@@ -313,7 +313,7 @@ class Plan:
     #: Exact/identical host entries already claimed by an earlier server whose listener was dropped (e.g. ssl_conf_command),
     #: keyed by protocol -> {lowercased host -> (first owner server index, first owner ref)}. Refuses later duplicates.
     duplicate_hosts_by_proto: dict[str, dict[str, tuple[int, str]]] = field(default_factory=dict)
-    #: Deferred default-server-listener diagnostics for servers split into a per-protocol default fallback
-    #: plus a named route on the other protocol: tuples of ``(ref, fallback_proto, named_proto, server_index)``.
-    deferred_listener_defaults: list[tuple[str, str, str, int]] = field(default_factory=list)
+    #: Deferred default-server-listener diagnostics for partial-listener default servers:
+    #: tuples of ``(ref, fallback_proto, named_proto, server_index, has_fallback_projection)``.
+    deferred_listener_defaults: list[tuple[str, str, str, int, bool]] = field(default_factory=list)
     settings: SettingsHints = field(default_factory=SettingsHints)

@@ -696,7 +696,7 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
 
 def _report_deferred_listener_defaults(plan: Plan, candidates: list, mode: str, report: Report) -> None:
     """Emit default-server caveats based on the final emitted candidates and selected frontend mode."""
-    for ref, fallback_proto, named_proto, sidx in plan.deferred_listener_defaults:
+    for ref, fallback_proto, named_proto, sidx, has_fallback_projection in plan.deferred_listener_defaults:
         has_live_fallback = any(
             not c.placeholder and c.kind_label in ("migrated", "terminated")
             and c.route is not None and not c.route.refusals
@@ -709,7 +709,7 @@ def _report_deferred_listener_defaults(plan: Plan, candidates: list, mode: str, 
             and c.route.source_server_index == sidx and bool(c.hosts)
             for c in candidates
         )
-        if mode == fallback_proto:
+        if has_fallback_projection and mode == fallback_proto:
             if has_live_fallback:
                 report.info(
                     "nginx-default-server",

@@ -3459,6 +3459,120 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertIn("no named routes survived", listener_msgs[0])
         self.assertNotIn("migrated for its own server_name hosts only", listener_msgs[0])
 
+    def test_round20_asymmetric_protocol_aliases_and_partial_default_auth_request_caveat(self):
+        # 1. Mixed server owning `a.example.test` and `b.example.test` on HTTPS while an earlier HTTP-only server
+        #    owns `a.example.test` on port 80:
+        #    * Under `--tls-only`: BOTH `a.example.test` and `b.example.test` stay on the mixed server's HTTPS route
+        #      AND its `scope-default` 404 closure covers `a.example.test` so requests for `a.example.test` NEVER
+        #      fall through to the unrelated HTTPS default backend!
+        #    * Under default HTTP mode: `a.example.test` routes to the earlier HTTP-only server while `b.example.test`
+        #      routes to the mixed server.
+        asym_alias_conf = """
+            http {
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /http-a/ { proxy_pass http://http-a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://https-def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name a.example.test b.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://mixed.internal:8080; }
+                }
+            }
+        """
+        tls_res, _tls_rep, _ = nginx(asym_alias_conf, tls_only=True)
+        self.assertEqual(tls_res.frontend_protocols, "https")
+        p_a = one_proxy(self, tls_res.config, "/app", "a.example.test")
+        self.assertEqual(p_a["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_a["backend_host"], "mixed.internal")
+        self.assertEqual(p_a["hosts"], ["a.example.test", "b.example.test"])
+        # Scope-default 404 closure protects `a.example.test` from falling through to `https-def.internal`.
+        closures = [p for p in proxies(tls_res.config, host="a.example.test")
+                    if p["labels"]["ferrum-migration/status"] == "scope-default"]
+        self.assertEqual(len(closures), 1)
+        self.assertEqual(closures[0]["hosts"], ["a.example.test", "b.example.test"])
+
+        http_res, _http_rep, _ = nginx(asym_alias_conf)
+        self.assertEqual(http_res.frontend_protocols, "http")
+        p_b = one_proxy(self, http_res.config, "/app", "b.example.test")
+        self.assertEqual(p_b["hosts"], ["b.example.test"])
+        self.assertEqual(p_b["backend_host"], "mixed.internal")
+
+        # Same asymmetric alias scenario with a shared HTTP/HTTPS default server: both HTTP `a.example.test` and
+        # `b.example.test` migrate cleanly in default mode AND HTTPS `a.example.test`+`b.example.test` in `--tls-only`.
+        asym_shared_def = """
+            http {
+                server {
+                    listen 80 default_server;
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://shared-def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /http-a/ { proxy_pass http://http-a.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name a.example.test b.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://mixed.internal:8080; }
+                }
+            }
+        """
+        sh_http_res, _sh_http_rep, _ = nginx(asym_shared_def)
+        self.assertEqual(sh_http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, sh_http_res.config, "/http-a", "a.example.test")["backend_host"],
+                         "http-a.internal")
+        self.assertEqual(one_proxy(self, sh_http_res.config, "/app", "b.example.test")["hosts"], ["b.example.test"])
+        sh_tls_res, _sh_tls_rep, _ = nginx(asym_shared_def, tls_only=True)
+        self.assertEqual(one_proxy(self, sh_tls_res.config, "/app", "a.example.test")["hosts"],
+                         ["a.example.test", "b.example.test"])
+
+        # 2. Partial-listener default (non-split) whose named route is refused by `auth_request`:
+        #    `nginx-default-server-listener` must say `no named routes survived`, NOT that it migrated for its hosts.
+        partial_refused_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /secret/ {
+                        auth_request /auth;
+                        proxy_pass http://secret.internal:8080;
+                    }
+                }
+            }
+        """
+        _pr_res, pr_rep, _ = nginx(partial_refused_conf)
+        msgs = [c.message for c in pr_rep.caveats if c.code == "nginx-default-server-listener"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("no named routes survived", msgs[0])
+        self.assertNotIn("migrated for its own server_name hosts only", msgs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

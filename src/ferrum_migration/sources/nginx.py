@@ -1219,8 +1219,9 @@ class _Nginx:
             settings.main_http_port is not None
             and self.default_server.get((settings.main_http_port, False)) == info["index"]
         )
-        emit_https_default_fallback = False
-        emit_http_default_fallback = False
+        # Secondary per-protocol projection `(base_overrides, is_https)` when a dual-protocol server has
+        # distinct accepted alias sets (or a per-protocol default fallback) on HTTP vs HTTPS.
+        secondary_projection: tuple[dict, bool] | None = None
         if (on_plain and source_on_tls and effective_tls_sockets and source_hosts
                 and not is_https_default
                 and not https_live_hosts and https_shadowed_clean and not https_shadowed_affected
@@ -1272,79 +1273,15 @@ class _Nginx:
                         return
                     base["hosts"] = remaining_hosts
             elif on_plain and on_tls:
-                # Dual-protocol server: drop aliases shadowed/rejected on BOTH protocols, and drop any protocol
-                # whose aliases are all shadowed on that protocol (or strip aliases shadowed on either protocol so
-                # a mixed server never exposes a host on a protocol owned by an earlier server).
+                # Dual-protocol server: compute accepted aliases independently per listener so an alias
+                # shadowed on one protocol (e.g. HTTP) is NEVER dropped from the other protocol (e.g. HTTPS),
+                # where dropping it would let traffic fall through to an unrelated default backend.
                 http_blocked = http_shadowed_clean | http_rejected_unit_hosts
                 https_blocked = https_shadowed_clean | https_rejected_unit_hosts
-                blocked_both = http_blocked & https_blocked
-                blocked_https_only = https_blocked - blocked_both
-                blocked_http_only = http_blocked - blocked_both
-                if blocked_https_only and not any(h.lower() not in https_blocked for h in base["hosts"]):
-                    remaining_http = [h for h in base["hosts"] if h.lower() not in http_blocked]
-                    if is_https_default and not ssl_conf_refuse and not dropped_tls_for_ssl_conf:
-                        self.dropped_tls_servers.add(info["index"])
-                        if not remaining_http:
-                            # All named hosts shadowed on both protocols, but this server still owns HTTPS default.
-                            on_plain = False
-                            base["on_plain"] = False
-                            base["requires_tls"] = True
-                            base["hosts"] = []
-                        else:
-                            # Keep named HTTP routes on HTTP AND emit a separate HTTPS-only catch-all fallback so
-                            # --tls-only preserves the working HTTPS default while HTTP keeps its named host tier.
-                            on_tls = False
-                            source_on_tls = False
-                            base["on_tls"] = False
-                            base["source_on_tls"] = False
-                            base["requires_tls"] = False
-                            base["hosts"] = remaining_http
-                            emit_https_default_fallback = True
-                    else:
-                        on_tls = False
-                        source_on_tls = False
-                        base["on_tls"] = False
-                        base["source_on_tls"] = False
-                        base["requires_tls"] = False
-                        self.dropped_tls_servers.add(info["index"])
-                        if not remaining_http:
-                            self.report.warning("nginx-duplicate-server-name", ref,
-                                                "All server_name entries on this server are shadowed by an earlier "
-                                                "server block on the same socket; skipped.")
-                            return
-                        base["hosts"] = remaining_http
-                elif blocked_http_only and not any(h.lower() not in http_blocked for h in base["hosts"]):
-                    remaining_https = [h for h in base["hosts"] if h.lower() not in https_blocked]
-                    if is_http_default:
-                        self.dropped_tls_servers.add(info["index"])
-                        if not remaining_https:
-                            on_tls = False
-                            source_on_tls = False
-                            base["on_tls"] = False
-                            base["source_on_tls"] = False
-                            base["requires_tls"] = False
-                            base["hosts"] = []
-                        else:
-                            on_plain = False
-                            base["on_plain"] = False
-                            base["requires_tls"] = True
-                            base["hosts"] = remaining_https
-                            emit_http_default_fallback = True
-                    else:
-                        on_plain = False
-                        base["on_plain"] = False
-                        base["requires_tls"] = True
-                        self.dropped_tls_servers.add(info["index"])
-                        if not remaining_https:
-                            self.report.warning("nginx-duplicate-server-name", ref,
-                                                "All server_name entries on this server are shadowed by an earlier "
-                                                "server block on the same socket; skipped.")
-                            return
-                        base["hosts"] = remaining_https
-                elif blocked_both or blocked_https_only or blocked_http_only:
-                    blocked_any = blocked_both | blocked_https_only | blocked_http_only
-                    remaining_hosts = [h for h in base["hosts"] if h.lower() not in blocked_any]
-                    if not remaining_hosts:
+                remaining_http = [h for h in base["hosts"] if h.lower() not in http_blocked]
+                remaining_https = [h for h in base["hosts"] if h.lower() not in https_blocked]
+                if remaining_http == remaining_https:
+                    if not remaining_http:
                         if is_https_default and not ssl_conf_refuse and not dropped_tls_for_ssl_conf:
                             on_plain = False
                             base["on_plain"] = False
@@ -1364,24 +1301,66 @@ class _Nginx:
                                                 "All server_name entries on this server are shadowed by an earlier "
                                                 "server block on the same socket; skipped.")
                             return
-                    else:
+                    elif len(remaining_http) < len(base["hosts"]):
                         self.report.warning("nginx-duplicate-server-name", ref,
                                             "One or more server_name entries on this server are shadowed by an earlier "
                                             "server block on the same socket and were dropped.")
-                        base["hosts"] = remaining_hosts
+                        base["hosts"] = remaining_http
+                elif remaining_http and remaining_https:
+                    # Distinct non-empty accepted alias sets on HTTP vs HTTPS: emit each protocol's own
+                    # projection and HostScope so --tls-only preserves all HTTPS aliases and HTTP preserves all
+                    # unshadowed HTTP aliases without cross-protocol leakage.
+                    on_tls = False
+                    source_on_tls = False
+                    base["on_tls"] = False
+                    base["source_on_tls"] = False
+                    base["requires_tls"] = False
+                    base["hosts"] = remaining_http
+                    self.dropped_tls_servers.add(info["index"])
+                    secondary_projection = (
+                        {"hosts": remaining_https, "on_plain": False, "on_tls": True,
+                         "source_on_tls": True, "requires_tls": True},
+                        True,
+                    )
+                    self.report.warning("nginx-duplicate-server-name", ref,
+                                        "One or more server_name entries on this server are shadowed on one listener "
+                                        "by an earlier server block; HTTP and HTTPS aliases were projected separately.")
+                elif remaining_http and not remaining_https:
+                    on_tls = False
+                    source_on_tls = False
+                    base["on_tls"] = False
+                    base["source_on_tls"] = False
+                    base["requires_tls"] = False
+                    base["hosts"] = remaining_http
+                    self.dropped_tls_servers.add(info["index"])
+                    if is_https_default and not ssl_conf_refuse and not dropped_tls_for_ssl_conf:
+                        secondary_projection = (
+                            {"hosts": [], "on_plain": False, "on_tls": True,
+                             "source_on_tls": True, "requires_tls": True},
+                            True,
+                        )
+                elif remaining_https and not remaining_http:
+                    on_plain = False
+                    base["on_plain"] = False
+                    base["requires_tls"] = True
+                    base["hosts"] = remaining_https
+                    self.dropped_tls_servers.add(info["index"])
+                    if is_http_default:
+                        secondary_projection = (
+                            {"hosts": [], "on_plain": True, "on_tls": False,
+                             "source_on_tls": False, "requires_tls": False},
+                            False,
+                        )
         if partial_listener_default:
-            if emit_https_default_fallback or (is_https_default and not is_http_default and base["hosts"] == []):
-                self.plan.deferred_listener_defaults.append((ref, "https", "http", info["index"]))
-            elif emit_http_default_fallback or (is_http_default and not is_https_default and base["hosts"] == []):
-                self.plan.deferred_listener_defaults.append((ref, "http", "https", info["index"]))
-            else:
-                self.report.error("nginx-default-server-listener", ref,
-                                  "This server is the default server on some of the listeners Ferrum serves it on, "
-                                  "but not on others. Ferrum cannot scope a catch-all route to one of them, so it is "
-                                  "migrated for its own server_name hosts only; requests for unknown host names, "
-                                  "which NGINX sent to it on one listener, are not routed to it (fail closed).",
-                                  "Give each listener its own default server in the source (or serve them from "
-                                  "separate Ferrum frontends), then convert again.")
+            fallback_proto = "https" if is_https_default else "http"
+            named_proto = "http" if is_https_default else "https"
+            has_fallback_projection = (
+                base["hosts"] == []
+                or (secondary_projection is not None and secondary_projection[0]["hosts"] == [])
+            )
+            self.plan.deferred_listener_defaults.append(
+                (ref, fallback_proto, named_proto, info["index"], has_fallback_projection)
+            )
         if source_host_problem:
             # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
             # server_name owns both its regex matches and any UNSHADOWED representable aliases across ALL paths ('/')
@@ -1442,24 +1421,33 @@ class _Nginx:
                 self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
             if dropped_tls_exact:
                 self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, [route])
-            if emit_https_default_fallback or emit_http_default_fallback:
-                fb_tls = emit_https_default_fallback
-                fb_base = dict(base, hosts=[], on_plain=not fb_tls, on_tls=fb_tls,
-                               source_on_tls=fb_tls, requires_tls=fb_tls)
-                fb_route = self._new_route(fb_base, "/", "prefix", ref + " return")
-                self._apply_return(fb_route, server_return.args)
-                for problem in (https_fb_problems if fb_tls else http_fb_problems):
-                    fb_route.refuse(problem)
-                self.plan.routes.append(fb_route)
-                if fb_tls:
-                    self.https_routes_by_server.setdefault(info["index"], []).append(fb_route)
-                    self.https_server_coverage[info["index"]] = (True, ())
-                self._note_catch_all(info, fb_base, [fb_route])
+            if secondary_projection is not None:
+                sec_overrides, sec_tls = secondary_projection
+                sec_base = dict(base, **sec_overrides)
+                sec_kind, sec_path = ("hostonly", None) if sec_base["hosts"] else ("prefix", "/")
+                sec_route = self._new_route(sec_base, sec_path, sec_kind, ref + " return")
+                self._apply_return(sec_route, server_return.args)
+                for problem in (https_fb_problems if sec_tls else http_fb_problems):
+                    sec_route.refuse(problem)
+                self.plan.routes.append(sec_route)
+                if sec_tls:
+                    self.https_routes_by_server.setdefault(info["index"], []).append(sec_route)
+                    self.https_server_coverage[info["index"]] = (sec_base["hosts"] == [], tuple(sec_base["hosts"] or ()))
+                self._note_catch_all(info, sec_base, [sec_route])
+                if sec_base["hosts"]:
+                    self._add_host_scope(info["index"], ref, sec_base["hosts"], listen_port,
+                                         self._base_scope_protocols(sec_base))
             return
         locations = [d for d in server.block or [] if d.name == "location"]
         if not locations:
             if base["hosts"]:
                 self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
+            if secondary_projection is not None:
+                sec_overrides, _sec_tls = secondary_projection
+                sec_base = dict(base, **sec_overrides)
+                if sec_base["hosts"]:
+                    self._add_host_scope(info["index"], ref, sec_base["hosts"], listen_port,
+                                         self._base_scope_protocols(sec_base))
             if dropped_tls_exact:
                 self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, [])
             self.report.warning("nginx-no-locations", ref, "Server has no locations (static files); skipped.")
@@ -1488,23 +1476,25 @@ class _Nginx:
             self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
         if dropped_tls_exact:
             self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, routes)
-        if emit_https_default_fallback or emit_http_default_fallback:
-            fb_tls = emit_https_default_fallback
-            fb_base = dict(base, hosts=[], on_plain=not fb_tls, on_tls=fb_tls,
-                           source_on_tls=fb_tls, requires_tls=fb_tls)
-            fb_scope = replace(scope, problems=list(https_fb_problems if fb_tls else http_fb_problems))
-            fb_routes = []
+        if secondary_projection is not None:
+            sec_overrides, sec_tls = secondary_projection
+            sec_base = dict(base, **sec_overrides)
+            sec_scope = replace(scope, problems=list(https_fb_problems if sec_tls else http_fb_problems))
+            sec_routes = []
             for location in locations:
-                fb_route = self._location(location, fb_scope, fb_base, allow_https_redirect=False)
-                if fb_route is not None:
-                    fb_routes.append(fb_route)
-            if fb_routes:
-                _check_precedence(fb_routes)
-                self.plan.routes.extend(fb_routes)
-                if fb_tls:
-                    self.https_routes_by_server.setdefault(info["index"], []).extend(fb_routes)
-                    self.https_server_coverage[info["index"]] = (True, ())
-                self._note_catch_all(info, fb_base, fb_routes)
+                sec_route = self._location(location, sec_scope, sec_base, allow_https_redirect=False)
+                if sec_route is not None:
+                    sec_routes.append(sec_route)
+            if sec_routes:
+                _check_precedence(sec_routes)
+                self.plan.routes.extend(sec_routes)
+                if sec_tls:
+                    self.https_routes_by_server.setdefault(info["index"], []).extend(sec_routes)
+                    self.https_server_coverage[info["index"]] = (sec_base["hosts"] == [], tuple(sec_base["hosts"] or ()))
+                self._note_catch_all(info, sec_base, sec_routes)
+            if sec_base["hosts"]:
+                self._add_host_scope(info["index"], ref, sec_base["hosts"], listen_port,
+                                     self._base_scope_protocols(sec_base))
 
     def _retain_skipped_tcp_ownership(self, info: dict, listens: list[dict], ref: str,
                                       on_plain: bool, on_tls: bool,
