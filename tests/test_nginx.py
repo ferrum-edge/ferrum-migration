@@ -1289,6 +1289,35 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, rx_noloc_res.config, "/outside")["labels"][
             "ferrum-migration/status"], "refused")
 
+        # An HTTPS-only server with ssl_conf_command + regex server_name must likewise poison sibling HTTPS routes
+        # across all paths (both when it has only /api/ and when it has no locations).
+        for label, loc_block in (("narrow-location", "location /api/ { proxy_pass http://api.internal:8080; }"),
+                                 ("no-locations", "")):
+            with self.subTest(https_only_regex=label):
+                https_rx_conf = f"""
+                    http {{
+                        server {{
+                            listen 443 ssl;
+                            server_name app.example.test ~^api-[0-9]+\\.example\\.test$;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            ssl_conf_command MinProtocol TLSv1.3;
+                            {loc_block}
+                        }}
+                        server {{
+                            listen 443 ssl default_server;
+                            server_name other.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /outside/ {{ proxy_pass http://outside.internal:8080; }}
+                        }}
+                    }}
+                """
+                h_res, h_rep, _ = nginx(https_rx_conf, tls_only=True)
+                self.assertEqual(one_proxy(self, h_res.config, "/outside")["labels"][
+                    "ferrum-migration/status"], "refused")
+                self.assertIn("nginx-ssl-conf-command", codes(h_rep, "error"))
+
         # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
         #    must retain its HTTP default ownership and working HTTP catch-all route even when another server is the
         #    HTTPS default with its own routes.

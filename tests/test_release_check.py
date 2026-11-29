@@ -278,6 +278,60 @@ class RepoConsistencyTest(unittest.TestCase):
                 '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
                 '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
             )
+        elif step_mode == "step_env_override":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        env:\n"
+                "          FERRUM_EDGE_VERSION: v0.9.99\n"
+                f"          FERRUM_EDGE_COMMIT: {'c' * 40}\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "step_env_inline":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                f"        env: {{FERRUM_EDGE_COMMIT: {'c' * 40}}}\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "step_env_other_var":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        env:\n"
+                "          RUNNER_TEMP: /tmp/custom\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "other_step_env_override":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+                "      - name: Test\n"
+                "        env:\n"
+                "          FERRUM_EDGE_SRC: /tmp/unverified\n"
+                "        run: python -m unittest\n"
+            )
         elif step_mode == "disabled":
             step_yaml = (
                 "      - name: Fetch\n"
@@ -393,6 +447,10 @@ class RepoConsistencyTest(unittest.TestCase):
             "swallowed verifier error (|| true)": (good, good, good, "0.9.21", "v0.9.21", "swallowed_error", False),
             "folded block scalar (>)": (good, good, good, "0.9.21", "v0.9.21", "folded", False),
             "missing explicit shell: bash": (good, good, good, "0.9.21", "v0.9.21", "missing_shell", False),
+            "step-level env override": (good, good, good, "0.9.21", "v0.9.21", "step_env_override", False),
+            "inline step-level env override": (good, good, good, "0.9.21", "v0.9.21", "step_env_inline", False),
+            "fetch step custom env": (good, good, good, "0.9.21", "v0.9.21", "step_env_other_var", False),
+            "other step overrides FERRUM_EDGE_SRC": (good, good, good, "0.9.21", "v0.9.21", "other_step_env_override", False),
             "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
             "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
             "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),

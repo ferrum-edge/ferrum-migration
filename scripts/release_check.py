@@ -168,6 +168,8 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[st
     step_indent = 0
     in_run_block = False
     run_indent = 0
+    in_step_env = False
+    step_env_indent = 0
     for line in job_lines:
         stripped = line.lstrip(" ")
         if not stripped or stripped.startswith("#"):
@@ -178,6 +180,7 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[st
             section_indent = indent
             current_step = None
             in_run_block = False
+            in_step_env = False
             continue
         if section == "env" and indent > section_indent:
             kv = re.match(r"^([A-Z0-9_]+):\s*(.+?)\s*$", stripped)
@@ -193,16 +196,31 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[st
                 current_step["run_lines"].append(stripped)  # type: ignore[union-attr]
                 continue
             in_run_block = False
+            if in_step_env and indent > step_env_indent and current_step is not None:
+                kv = re.match(r"""^['"]?([A-Za-z0-9_]+)['"]?\s*:""", stripped)
+                if kv:
+                    current_step["env_keys"].add(kv.group(1))  # type: ignore[union-attr]
+                continue
+            in_step_env = False
             if stripped.startswith("- "):
                 step_indent = indent
-                current_step = {"has_if": False, "has_continue_on_error": False, "shell": None,
-                                "run_style": None, "run_lines": []}
+                current_step = {"has_if": False, "has_continue_on_error": False, "has_env": False,
+                                "env_keys": set(), "shell": None, "run_style": None, "run_lines": []}
                 steps.append(current_step)
                 rest = stripped[2:].lstrip(" ")
                 if rest.startswith("if:"):
                     current_step["has_if"] = True
                 elif rest.startswith("continue-on-error:"):
                     current_step["has_continue_on_error"] = True
+                elif rest.startswith("env:"):
+                    current_step["has_env"] = True
+                    inline_env = rest[4:].strip()
+                    if not inline_env or inline_env.startswith("#"):
+                        in_step_env = True
+                        step_env_indent = indent + 2
+                    else:
+                        for match in re.finditer(r"""['"]?([A-Za-z0-9_]+)['"]?\s*:""", inline_env):
+                            current_step["env_keys"].add(match.group(1))  # type: ignore[union-attr]
                 elif rest.startswith("shell:"):
                     current_step["shell"] = rest[6:].strip().strip("'\"")
                 elif rest.startswith("run:"):
@@ -223,6 +241,15 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[st
                     current_step["has_if"] = True
                 elif stripped.startswith("continue-on-error:"):
                     current_step["has_continue_on_error"] = True
+                elif stripped.startswith("env:"):
+                    current_step["has_env"] = True
+                    inline_env = stripped[4:].strip()
+                    if not inline_env or inline_env.startswith("#"):
+                        in_step_env = True
+                        step_env_indent = indent
+                    else:
+                        for match in re.finditer(r"""['"]?([A-Za-z0-9_]+)['"]?\s*:""", inline_env):
+                            current_step["env_keys"].add(match.group(1))  # type: ignore[union-attr]
                 elif stripped.startswith("shell:"):
                     current_step["shell"] = stripped[6:].strip().strip("'\"")
                 elif stripped.startswith("run:"):
@@ -290,7 +317,7 @@ _FETCH_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_SRC=\$src_dir"\s+>>\s+"\$
 
 def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
     """Require a dedicated, unconditional, fail-fast literal Bash step whose verifier exit code controls success."""
-    if step.get("has_if") or step.get("has_continue_on_error"):
+    if step.get("has_if") or step.get("has_continue_on_error") or step.get("has_env"):
         return False
     if step.get("run_style") != "literal":
         return False
@@ -356,6 +383,13 @@ def check_reference_commits(root: Path = ROOT) -> str:
     if ci_commit != pkg_commit:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_COMMIT ({ci_commit!r}) does not match "
                            f"{INIT} ({pkg_commit!r})")
+    for step in steps:
+        step_env_keys = step.get("env_keys") or set()
+        overridden = sorted(step_env_keys & {"FERRUM_EDGE_VERSION", "FERRUM_EDGE_COMMIT", "FERRUM_EDGE_SRC"})  # type: ignore[operator]
+        if overridden:
+            raise ReleaseError(
+                f"{CI_WORKFLOW}: ferrum-runtime step must not override {', '.join(overridden)} in step env"
+            )
     if not any(_step_invokes_fetch_edge_source(step) for step in steps):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional step running "
                            'scripts/release_check.py fetch-edge-source with --tag "$FERRUM_EDGE_VERSION" '

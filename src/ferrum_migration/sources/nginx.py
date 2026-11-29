@@ -341,6 +341,17 @@ class _Nginx:
                 raise InputError("location blocks must be inside a server block")
             http = top
         self.http_directives = http
+        self.http_legacy_ssl = False
+        self.http_has_ssl_conf_cmd = False
+        for directive in http:
+            if directive.name == "ssl" and directive.args:
+                val = directive.args[0].lower()
+                if val == "on":
+                    self.http_legacy_ssl = True
+                elif val == "off":
+                    self.http_legacy_ssl = False
+            elif directive.name == "ssl_conf_command":
+                self.http_has_ssl_conf_cmd = True
         self.http_scope = self.apply(_Scope(), [d for d in http if d.name not in ("server",)], "nginx http")
         servers = []
         real_ip_header: str | None = None
@@ -369,7 +380,7 @@ class _Nginx:
         self._elect_ports(infos)
         for info in infos:
             self._translate_server(info)
-        if any(d.name == "ssl_conf_command" for d in http) and not any(
+        if self.http_has_ssl_conf_cmd and not any(
                 listen["ssl"] for info in infos for listen in info["listens"] if not listen.get("invalid")):
             self.report.warning("nginx-ssl-conf-command", "nginx http",
                                 "ssl_conf_command is not migrated (no TLS server uses it in this input).")
@@ -467,14 +478,8 @@ class _Nginx:
     def _server_info(self, server: Directive, index: int) -> dict:
         listens = []
         names: list[str] = []
-        ssl_on = False
-        for directive in self.http_directives:
-            if directive.name == "ssl" and directive.args:
-                val = directive.args[0].lower()
-                if val == "on":
-                    ssl_on = True
-                elif val == "off":
-                    ssl_on = False
+        ssl_on = self.http_legacy_ssl
+        has_own_ssl_conf_cmd = False
         for directive in server.block or []:
             if directive.name == "listen" and directive.args:
                 parsed = _parse_listen(directive.args)
@@ -490,11 +495,13 @@ class _Nginx:
                     ssl_on = True
                 elif val == "off":
                     ssl_on = False
+            elif directive.name == "ssl_conf_command":
+                has_own_ssl_conf_cmd = True
         if not listens:
             listens = [{"addr": None, "port": 80, "family": "v4", "ssl": False, "default": False, "flags": set()}]
         label = names[0] if names and names[0] not in ("_", "") else "default"
         return {"directive": server, "listens": listens, "names": names, "index": index,
-                "legacy_ssl": ssl_on,
+                "legacy_ssl": ssl_on, "has_own_ssl_conf_cmd": has_own_ssl_conf_cmd,
                 "ref": f"nginx server '{safe_label(label, 64)}' (line {server.line})", "label": label}
 
     def _merge_shared_tls_sockets(self, infos: list[dict]) -> None:
@@ -556,6 +563,15 @@ class _Nginx:
                         counts[key] = counts.get(key, 0) + 1
         self.default_server = {key: explicit.get(key, index) for key, index in first.items()}
         self.listener_server_counts = counts
+        by_index = {info["index"]: info for info in infos}
+        self.tls_sockets_with_default_ssl_conf = {
+            sock_key for sock_key, def_idx in getattr(self, "socket_default_server", {}).items()
+            if by_index[def_idx].get("has_own_ssl_conf_cmd")
+        }
+        self.tls_ports_with_default_ssl_conf = {
+            port for (port, is_ssl), def_idx in self.default_server.items()
+            if is_ssl and by_index[def_idx].get("has_own_ssl_conf_cmd")
+        }
         addresses = {listen.get("addr") for info in infos for listen in info["listens"] if not listen.get("invalid")}
         specific = {addr for addr in addresses if addr}
         if specific and None not in addresses and len(specific) == 1:
@@ -571,22 +587,18 @@ class _Nginx:
 
     def _has_effective_ssl_conf_command(self, info: dict, listens: list[dict], main_https_port: int | None) -> bool:
         """True if ``ssl_conf_command`` applies to this server via ``http``, itself, or a shared TLS socket's default server."""
-        if any(d.name == "ssl_conf_command" for block in (info["directive"].block or [], self.http_directives) for d in block):
+        if self.http_has_ssl_conf_cmd or info.get("has_own_ssl_conf_cmd"):
             return True
         if main_https_port is None:
             return False
-        by_index = {item["index"]: item for item in self.infos}
-        socket_defaults = getattr(self, "socket_default_server", {})
+        if not self.tls_sockets_with_default_ssl_conf and not self.tls_ports_with_default_ssl_conf:
+            return False
         for listen in listens:
             if listen.get("invalid") or not listen["ssl"] or listen["port"] != main_https_port:
                 continue
             sock_key = (listen["addr"], listen["port"], listen.get("family", "v4"), bool(listen.get("http3")))
-            for def_idx in (socket_defaults.get(sock_key), self.default_server.get((listen["port"], True))):
-                if def_idx is None:
-                    continue
-                def_info = by_index.get(def_idx)
-                if def_info is not None and any(d.name == "ssl_conf_command" for d in (def_info["directive"].block or [])):
-                    return True
+            if sock_key in self.tls_sockets_with_default_ssl_conf or listen["port"] in self.tls_ports_with_default_ssl_conf:
+                return True
         return False
 
     def _translate_server(self, info: dict) -> None:
@@ -668,7 +680,7 @@ class _Nginx:
                                   "listener. Affected HTTPS routes were refused (fail closed).",
                                   "Configure Ferrum's global frontend TLS policy settings explicitly and recreate the "
                                   "affected routes after verifying TLS parity.")
-        elif not on_tls and any(d.name == "ssl_conf_command" for d in (server.block or [])):
+        elif not on_tls and info.get("has_own_ssl_conf_cmd"):
             self.report.warning("nginx-ssl-conf-command", ref,
                                 "ssl_conf_command has no effect on a plaintext-only server and is not migrated.")
         # Default ownership is decided on the retained listeners Ferrum actually serves this server on. Ports dropped
@@ -749,8 +761,14 @@ class _Nginx:
                 "server_label": info["label"], "server_ref": ref, "extra": bool(host_problem),
                 "client_cas": client_cas, "client_ca_problem": client_ca_problem,
                 "on_plain": on_plain, "on_tls": on_tls, "source_on_tls": source_on_tls}
-        dropped_tls_exact = source_hosts if (dropped_tls_for_ssl_conf and (is_default or host_problem) and source_hosts) else []
-        dropped_tls_extra = bool(dropped_tls_for_ssl_conf and source_host_problem)
+        dropped_tls_exact = (
+            source_hosts
+            if (((dropped_tls_for_ssl_conf and (is_default or host_problem))
+                 or (ssl_conf_refuse and host_problem))
+                and source_hosts)
+            else []
+        )
+        dropped_tls_extra = bool((dropped_tls_for_ssl_conf or ssl_conf_refuse) and source_host_problem)
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
         for condition in server_if:
             if _is_https_redirect_if(condition, literal_redirect_host):
@@ -850,7 +868,7 @@ class _Nginx:
                 protocols=frozenset({"https"}),
                 extra_conditions=True,
             )
-            extra_route.refuse("server_name is not representable on dropped HTTPS listener")
+            extra_route.refuse("server_name is not representable on affected HTTPS listener")
             self.plan.routes.append(extra_route)
 
     def _note_catch_all(self, info: dict, base: dict, routes: list[RouteSpec]) -> None:
