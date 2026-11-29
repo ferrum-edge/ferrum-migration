@@ -235,7 +235,7 @@ class _Nginx:
             "http": HostOwnershipIndex(),
             "https": HostOwnershipIndex(),
         }
-        self.first_https_host_owner: dict[str, tuple[int, str, bool]] = {}
+        self.first_https_host_owner: dict[tuple[tuple, str], tuple[int, str, bool]] = {}
         self.effective_bind_family: str = "v4"
 
     # --------------------------------------------------------- scope merge
@@ -659,6 +659,29 @@ class _Nginx:
                               "listen elsewhere; Ferrum binds one proxy address, which would expose it more widely. "
                               "Skipped.")
             return
+        plain_main_listens = [l for l in listens if not l["ssl"] and l["port"] == settings.main_http_port]
+        tls_main_listens = [l for l in listens if l["ssl"] and l["port"] == settings.main_https_port]
+        plain_family_ok = any(l.get("family", "v4") == self.effective_bind_family for l in plain_main_listens)
+        tls_family_ok = any(l.get("family", "v4") == self.effective_bind_family for l in tls_main_listens)
+        if on_plain and on_tls and plain_family_ok != tls_family_ok:
+            if plain_family_ok and not tls_family_ok:
+                on_tls = False
+                self.report.error("nginx-bind-address", ref,
+                                  "This server's HTTPS listener uses a different address family than Ferrum's "
+                                  "effective bind address; its HTTPS listener was dropped so routes on another "
+                                  "address family are not exposed on Ferrum's bind (plaintext HTTP routes are kept "
+                                  "only on HTTP).",
+                                  "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 "
+                                  "listeners.")
+            elif tls_family_ok and not plain_family_ok:
+                on_plain = False
+                self.report.error("nginx-bind-address", ref,
+                                  "This server's plaintext HTTP listener uses a different address family than "
+                                  "Ferrum's effective bind address; its plaintext listener was dropped so routes on "
+                                  "another address family are not exposed on Ferrum's bind (HTTPS routes are kept "
+                                  "only on HTTPS).",
+                                  "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 "
+                                  "listeners.")
         source_on_tls = on_tls
         listen_port = None
         if on_plain or on_tls:
@@ -818,17 +841,42 @@ class _Nginx:
                 "extra": bool(host_problem),
                 "client_cas": client_cas, "client_ca_problem": client_ca_problem,
                 "on_plain": on_plain, "on_tls": on_tls, "source_on_tls": source_on_tls}
+        effective_tls_sockets = [
+            (l["addr"], l["port"], l.get("family", "v4"), bool(l.get("http3")))
+            for l in tls_main_listens
+            if l.get("family", "v4") == self.effective_bind_family
+        ]
+        shadowed_by_clean_https: set[str] = set()
+        if source_on_tls and effective_tls_sockets and source_hosts:
+            # Track the first server claiming each HTTPS host per effective-family listen socket in source
+            # declaration order. Later duplicates shadowed by an earlier clean owner are suppressed so their
+            # placeholders never poison the real owner; earlier affected owners refuse later duplicates.
+            owner_affected = bool(dropped_tls_for_ssl_conf or ssl_conf_refuse)
+            for host in source_hosts:
+                h = host.lower()
+                claimed_clean = False
+                for sock_key in effective_tls_sockets:
+                    key = (sock_key, h)
+                    existing = self.first_https_host_owner.get(key)
+                    if existing is None:
+                        self.first_https_host_owner[key] = (info["index"], ref, owner_affected)
+                    elif existing[0] != info["index"] and not existing[2]:
+                        claimed_clean = True
+                if claimed_clean:
+                    shadowed_by_clean_https.add(h)
         dropped_tls_exact = (
-            source_hosts
+            [h for h in source_hosts if h.lower() not in shadowed_by_clean_https]
             if ((dropped_tls_for_ssl_conf or (ssl_conf_refuse and host_problem)) and source_hosts)
             else []
         )
-        if source_on_tls and source_hosts:
-            # Track the first server claiming each HTTPS host in source declaration order (NGINX ignores
-            # later duplicates on the same socket, so only an earlier affected owner refuses later duplicates).
-            owner_affected = bool(dropped_tls_for_ssl_conf or ssl_conf_refuse)
-            for host in source_hosts:
-                self.first_https_host_owner.setdefault(host.lower(), (info["index"], ref, owner_affected))
+        if not on_plain and on_tls and shadowed_by_clean_https and base["hosts"]:
+            remaining_hosts = [h for h in base["hosts"] if h.lower() not in shadowed_by_clean_https]
+            if not remaining_hosts:
+                self.report.warning("nginx-duplicate-server-name", ref,
+                                    "All HTTPS server_name entries on this server are shadowed by an earlier server "
+                                    "block on the same socket; skipped.")
+                return
+            base["hosts"] = remaining_hosts
         if source_host_problem:
             # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
             # server_name owns both its regex matches and any representable aliases across ALL paths ('/') on
@@ -954,11 +1002,12 @@ class _Nginx:
             if owned_index.refs:
                 self.plan.owned_hosts_by_proto[protocol] = owned_index
             if protocol == "https":
-                affected_dups = {
-                    host: (owner_idx, owner_ref)
-                    for host, (owner_idx, owner_ref, affected) in self.first_https_host_owner.items()
-                    if affected
-                }
+                affected_dups: dict[str, tuple[int, str]] = {}
+                for (_sock_key, host), (owner_idx, owner_ref, affected) in self.first_https_host_owner.items():
+                    if affected:
+                        prev = affected_dups.get(host)
+                        if prev is None or owner_idx < prev[0]:
+                            affected_dups[host] = (owner_idx, owner_ref)
                 if affected_dups:
                     self.plan.duplicate_hosts_by_proto["https"] = affected_dups
             entries = self.all_path_unrepresentable.get(protocol)

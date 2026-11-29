@@ -810,6 +810,66 @@ class RepoConsistencyTest(unittest.TestCase):
             (rel_dir / f"{asset}.sha256").write_text(f"{'f' * 64}  {asset}\n", encoding="utf-8")
             with self.assertRaises(ReleaseError):
                 release_check.fetch_edge_binary(root / "bad-sidecar", "v0.9.21", asset, digest, base_url=base_url)
+            # Failed re-fetch into an existing verified dest directory must preserve the previously verified binary.
+            (rel_dir / f"{asset}.sha256").write_text(f"{digest}  {asset}\n", encoding="utf-8")
+            bin_src.write_text('#!/bin/sh\necho "tampered"\n', encoding="utf-8")
+            with self.assertRaises(ReleaseError):
+                release_check.fetch_edge_binary(root / "ok", "v0.9.21", asset, digest, base_url=base_url)
+            self.assertEqual(release_check.sha256_file(out_path), digest)
+            self.assertEqual([p.name for p in (root / "ok").iterdir() if p.name.startswith(".fetch-edge-")], [])
+
+    def test_download_file_enforces_https_only_redirects_and_tls12_floor(self):
+        import ssl
+        import urllib.request
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp) / "out.bin"
+            # Plaintext HTTP URL is rejected upfront.
+            with self.assertRaisesRegex(ReleaseError, "non-HTTPS"):
+                release_check._download_file("http://example.test/bin", dest)
+
+            # Plaintext HTTP redirect hop is rejected BEFORE issuing a plaintext request.
+            handler = release_check._HttpsOnlyRedirectHandler()
+            req = urllib.request.Request("https://github.com/ferrum-edge/ferrum-edge/releases/download/v0.9.21/bin")
+            with self.assertRaisesRegex(ReleaseError, "non-HTTPS redirect"):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://mirror.example.test/bin")
+
+            # HTTPS download configures TLSv1.2 minimum floor on the SSL context.
+            seen_contexts: list[ssl.SSLContext] = []
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+                def geturl(self):
+                    return "https://objects.githubusercontent.com/bin"
+
+                def read(self, _n=-1):
+                    if not getattr(self, "_done", False):
+                        self._done = True
+                        return b"ok"
+                    return b""
+
+            class _FakeOpener:
+                def open(self, _req, timeout=60):
+                    return _FakeResp()
+
+            def fake_build_opener(*handlers):
+                for h in handlers:
+                    if isinstance(h, urllib.request.HTTPSHandler):
+                        seen_contexts.append(h._context)
+                return _FakeOpener()
+
+            with mock.patch("urllib.request.build_opener", side_effect=fake_build_opener):
+                release_check._download_file("https://github.com/ferrum-edge/ferrum-edge/releases/download/v0.9.21/bin",
+                                             dest)
+            self.assertEqual(len(seen_contexts), 1)
+            self.assertEqual(seen_contexts[0].minimum_version, ssl.TLSVersion.TLSv1_2)
+            self.assertEqual(dest.read_bytes(), b"ok")
 
 
 

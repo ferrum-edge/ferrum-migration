@@ -23,6 +23,7 @@ import ctypes.util
 import errno
 import os
 import secrets
+import signal
 import stat
 import sys
 import tempfile
@@ -202,6 +203,19 @@ def _lstat_entry(directory: str, name: str, dir_fd: int | None) -> os.stat_resul
         raise OutputError(f"cannot inspect {name} in the output directory") from None
 
 
+@contextlib.contextmanager
+def _defer_sigint():
+    """Block SIGINT across descriptor acquisition/handoff so Ctrl-C cannot leak an unbound fd."""
+    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIGINT"):
+        prev = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        try:
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev)
+    else:
+        yield
+
+
 def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None:
     open_flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                   | getattr(os, "O_CLOEXEC", 0))
@@ -212,8 +226,9 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
         for _ in range(32):
             candidate = f".ferrum-migration-{secrets.token_hex(12)}"
             try:
-                temp_name = candidate
-                fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
+                with _defer_sigint():
+                    temp_name = candidate
+                    fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
                 break
             except FileExistsError:
                 temp_name = None
@@ -224,8 +239,9 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
         if temp_name is None or fd < 0:
             raise OutputError(f"failed to write {name}")
         os.fchmod(fd, 0o600)
-        stream = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
-        fd = -1
+        with _defer_sigint():
+            stream = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+            fd = -1
         with stream:
             stream.write(content)
             stream.flush()
@@ -292,9 +308,11 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
             temp_path: str | None = None
             published = False
             try:
-                handle, temp_path = tempfile.mkstemp(prefix=".ferrum-migration-", dir=directory)
-                stream = os.fdopen(handle, "w", encoding="utf-8", newline="\n")
-                handle = -1
+                with _defer_sigint():
+                    handle, temp_path = tempfile.mkstemp(prefix=".ferrum-migration-", dir=directory)
+                with _defer_sigint():
+                    stream = os.fdopen(handle, "w", encoding="utf-8", newline="\n")
+                    handle = -1
                 with stream:
                     stream.write(content)
                     stream.flush()

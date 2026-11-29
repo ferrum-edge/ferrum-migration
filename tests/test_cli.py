@@ -577,22 +577,24 @@ class CliTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out3, "resources.yaml")))
 
         if os.name == "posix" and os.open in os.supports_dir_fd:
+            import signal
             out4 = self.out_dir("interrupt-acquire")
             os.makedirs(out4, mode=0o700)
             os.chmod(out4, 0o700)
             opened_temp_fds: list[int] = []
             real_open = os.open
 
-            def track_open(path, flags, *args, **kwargs):
+            def open_then_sigint(path, flags, *args, **kwargs):
                 res_fd = real_open(path, flags, *args, **kwargs)
                 if isinstance(path, str) and path.startswith(".ferrum-migration-"):
                     opened_temp_fds.append(res_fd)
+                    # Deliver a real SIGINT right after os.open returns, before fd assignment completes.
+                    os.kill(os.getpid(), signal.SIGINT)
                 return res_fd
 
             dir_fd = real_open(out4, os.O_RDONLY)
             try:
-                with mock.patch("ferrum_migration.writer.os.open", side_effect=track_open), \
-                     mock.patch("ferrum_migration.writer.os.fchmod", side_effect=KeyboardInterrupt):
+                with mock.patch("ferrum_migration.writer.os.open", side_effect=open_then_sigint):
                     with self.assertRaises(KeyboardInterrupt):
                         writer._write_one_dir_fd(dir_fd, "resources.yaml", "secret-body\n", force=False)
             finally:

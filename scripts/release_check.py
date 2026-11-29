@@ -34,12 +34,14 @@ import ast
 import datetime
 import hashlib
 import json
+import os
 import re
 import shutil
 import ssl
 import subprocess
 import sys
 import tarfile
+import tempfile
 import tomllib
 import urllib.error
 import urllib.parse
@@ -257,6 +259,16 @@ def fetch_edge_source(dest: Path, tag: str, commit: str, repo: str = EDGE_REPO_U
     return tag_commit
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject any non-HTTPS redirect hop before issuing a plaintext request."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        if urllib.parse.urlparse(target).scheme.lower() != "https":
+            raise ReleaseError(f"refusing non-HTTPS redirect to {target!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _download_file(url: str, dest: Path) -> None:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme == "file":
@@ -267,11 +279,15 @@ def _download_file(url: str, dest: Path) -> None:
         raise ReleaseError(f"refusing non-HTTPS download URL {url!r}")
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ctx),
+        _HttpsOnlyRedirectHandler(),
+    )
     last_err: Exception | None = None
     for _ in range(3):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "ferrum-migration-release-check"})
-            with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:
+            with opener.open(req, timeout=60) as resp:
                 if not resp.geturl().startswith("https://"):
                     raise ReleaseError(f"download redirected to non-HTTPS URL {resp.geturl()!r}")
                 with dest.open("wb") as out:
@@ -286,7 +302,7 @@ def _download_file(url: str, dest: Path) -> None:
 
 def fetch_edge_binary(dest: Path, version: str, asset: str, sha256: str,
                       base_url: str = EDGE_RELEASE_BASE_URL) -> Path:
-    """Download ``asset`` and its ``.sha256`` sidecar, verify both against ``sha256``, and run ``version --json``."""
+    """Download ``asset`` and its ``.sha256`` sidecar privately, verify & smoke-run, then publish atomically."""
     if not TAG_RE.fullmatch(version):
         raise ReleaseError(f"Edge release version {version!r} is not a strict vX.Y.Z tag")
     if asset != SUPPORTED_LINUX_EDGE_ASSET:
@@ -297,26 +313,32 @@ def fetch_edge_binary(dest: Path, version: str, asset: str, sha256: str,
     bin_path = dest / asset
     sidecar_path = dest / f"{asset}.sha256"
     release_base = f"{base_url.rstrip('/')}/{version}"
-    _download_file(f"{release_base}/{asset}", bin_path)
-    _download_file(f"{release_base}/{asset}.sha256", sidecar_path)
-    sidecar_lines = [line.strip() for line in sidecar_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    sidecar_digest: str | None = None
-    for line in sidecar_lines:
-        parts = line.split()
-        if len(parts) == 2 and parts[1].lstrip("*") == asset:
-            sidecar_digest = parts[0].lower()
-            break
-    if sidecar_digest is None or not _SHA256_HEX_RE.fullmatch(sidecar_digest):
-        raise ReleaseError(f"{sidecar_path.name} does not contain a valid SHA-256 entry for {asset}")
-    if sidecar_digest != sha256:
-        raise ReleaseError(f"sidecar SHA-256 ({sidecar_digest}) does not match pinned SHA-256 ({sha256})")
-    actual_digest = sha256_file(bin_path)
-    if actual_digest != sha256:
-        raise ReleaseError(f"downloaded {asset} SHA-256 ({actual_digest}) does not match pinned SHA-256 ({sha256})")
-    bin_path.chmod(0o755)
-    proc = subprocess.run([str(bin_path), "version", "--json"], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise ReleaseError(f"{asset} version --json failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    with tempfile.TemporaryDirectory(prefix=".fetch-edge-", dir=str(dest)) as stage_tmp:
+        stage = Path(stage_tmp)
+        stage_bin = stage / asset
+        stage_sidecar = stage / f"{asset}.sha256"
+        _download_file(f"{release_base}/{asset}", stage_bin)
+        _download_file(f"{release_base}/{asset}.sha256", stage_sidecar)
+        sidecar_lines = [line.strip() for line in stage_sidecar.read_text(encoding="utf-8").splitlines() if line.strip()]
+        sidecar_digest: str | None = None
+        for line in sidecar_lines:
+            parts = line.split()
+            if len(parts) == 2 and parts[1].lstrip("*") == asset:
+                sidecar_digest = parts[0].lower()
+                break
+        if sidecar_digest is None or not _SHA256_HEX_RE.fullmatch(sidecar_digest):
+            raise ReleaseError(f"{stage_sidecar.name} does not contain a valid SHA-256 entry for {asset}")
+        if sidecar_digest != sha256:
+            raise ReleaseError(f"sidecar SHA-256 ({sidecar_digest}) does not match pinned SHA-256 ({sha256})")
+        actual_digest = sha256_file(stage_bin)
+        if actual_digest != sha256:
+            raise ReleaseError(f"downloaded {asset} SHA-256 ({actual_digest}) does not match pinned SHA-256 ({sha256})")
+        stage_bin.chmod(0o755)
+        proc = subprocess.run([str(stage_bin), "version", "--json"], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise ReleaseError(f"{asset} version --json failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        os.replace(stage_sidecar, sidecar_path)
+        os.replace(stage_bin, bin_path)
     return bin_path
 
 

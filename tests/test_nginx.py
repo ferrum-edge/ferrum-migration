@@ -1904,8 +1904,9 @@ class NginxFrontendScopeTest(unittest.TestCase):
         dup_rev_res, _dup_rev_rep, _ = nginx(dup_rev_conf, tls_only=True)
         self.assertEqual(one_proxy(self, dup_rev_res.config, "/a", "dup.example.test")["labels"][
             "ferrum-migration/status"], "migrated")
-        self.assertEqual(one_proxy(self, dup_rev_res.config, "/b", "dup.example.test")["labels"][
-            "ferrum-migration/status"], "refused")
+        # Shadowed later duplicate on HTTPS is suppressed and never forwards to b.internal.
+        self.assertEqual(proxies(dup_rev_res.config, "/b", "dup.example.test"), [])
+        self.assertNotIn("b.internal", json.dumps(dup_rev_res.config))
 
         # 12. Separate IPv4 default (return 404) and IPv6-only default (proxy_pass): IPv6-only server must NOT
         #     migrate as a live catch-all onto Ferrum's default IPv4 bind.
@@ -1928,6 +1929,137 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, v6_res.config, "/")["labels"]["ferrum-migration/status"], "refused")
         # IPv6-only backend must never be migrated onto Ferrum's IPv4 bind.
         self.assertNotIn("v6.internal", json.dumps(v6_res.config))
+
+        # 13. Split-family server (IPv4 HTTP listen 80 + IPv6-only HTTPS listen [::]:443 ssl):
+        #     HTTP migrates cleanly on IPv4 in default mode without claiming HTTPS, and under --tls-only
+        #     the IPv6-only HTTPS side must NEVER stay live on Ferrum's IPv4 HTTPS listener.
+        split_fam_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen [::]:443 ssl;
+                    server_name split.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://split.internal:8080; }
+                }
+            }
+        """
+        sf_default_res, sf_default_rep, _ = nginx(split_fam_conf)
+        self.assertIn("nginx-bind-address", codes(sf_default_rep, "error"))
+        self.assertEqual(sf_default_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, sf_default_res.config, "/app")["labels"]["ferrum-migration/status"], "migrated")
+
+        sf_tls_res, sf_tls_rep, _ = nginx(split_fam_conf, tls_only=True)
+        self.assertIn("nginx-bind-address", codes(sf_tls_rep, "error"))
+        self.assertEqual(one_proxy(self, sf_tls_res.config, "/app")["labels"]["ferrum-migration/status"], "refused")
+        self.assertNotIn("split.internal", json.dumps(sf_tls_res.config))
+
+        # 14. Identical-path HTTPS duplicates in both declaration orders (clean first vs affected first,
+        #     including HTTPS-only and mixed later affected duplicates) and cross-family IPv6/IPv4 duplicate.
+        for label, second_listens in (("https-only-dup", "listen 443 ssl;"),
+                                      ("mixed-dup", "listen 80; listen 443 ssl;")):
+            with self.subTest(same_path_clean_first=label):
+                same_clean_first = f"""
+                    http {{
+                        server {{
+                            listen 443 ssl default_server;
+                            server_name def.other.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /def/ {{ proxy_pass http://def.internal:8080; }}
+                        }}
+                        server {{
+                            listen 443 ssl;
+                            server_name dup.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /same/ {{ proxy_pass http://first.internal:8080; }}
+                        }}
+                        server {{
+                            {second_listens}
+                            server_name dup.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            ssl_conf_command MinProtocol TLSv1.3;
+                            location /same/ {{ proxy_pass http://second.internal:8080; }}
+                        }}
+                    }}
+                """
+                scf_res, _scf_rep, _ = nginx(same_clean_first, tls_only=True)
+                p = one_proxy(self, scf_res.config, "/same", "dup.example.test")
+                self.assertEqual(p["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p["backend_host"], "first.internal")
+
+        same_affected_first = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /same/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /same/ { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        saf_res, _saf_rep, _ = nginx(same_affected_first, tls_only=True)
+        self.assertEqual(one_proxy(self, saf_res.config, "/same", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # Earlier clean IPv6-only declaration must NOT mask the first IPv4 affected owner and let a later IPv4 dup live.
+        cross_family_dup = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen [::]:443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /v6/ { proxy_pass http://v6.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://b.internal:8080; }
+                }
+            }
+        """
+        cfd_res, _cfd_rep, _ = nginx(cross_family_dup, tls_only=True)
+        self.assertEqual(one_proxy(self, cfd_res.config, "/b", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
 
         # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
         #    must retain its HTTP default ownership and working HTTP catch-all route even when another server is the
