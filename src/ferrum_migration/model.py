@@ -143,6 +143,10 @@ class RouteSpec:
     skip_reason: str = ""
     #: True for synthetic ownership/poisoning markers that are not source routes.
     synthetic_marker: bool = False
+    #: Optional declaration index of the source virtual server (used to preserve duplicate-vhost order).
+    source_server_index: int | None = None
+    #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.
+    opened_protocol_refusal: str | None = None
     https_redirect_fold: tuple[str, str] | None = None
     # Maintained by the emitter.
     path_ok: bool = True
@@ -306,6 +310,6 @@ class Plan:
     collapsed_protocols: dict[str, list[str]] = field(default_factory=dict)
     owned_hosts_by_proto: dict[str, HostOwnershipIndex] = field(default_factory=dict)
     #: Exact/identical host entries already claimed by an earlier server whose listener was dropped (e.g. ssl_conf_command),
-    #: keyed by protocol -> {lowercased host -> first owner ref}. Refuses later duplicate virtual hosts on that protocol.
-    duplicate_hosts_by_proto: dict[str, dict[str, str]] = field(default_factory=dict)
+    #: keyed by protocol -> {lowercased host -> (first owner server index, first owner ref)}. Refuses later duplicates.
+    duplicate_hosts_by_proto: dict[str, dict[str, tuple[int, str]]] = field(default_factory=dict)
     settings: SettingsHints = field(default_factory=SettingsHints)

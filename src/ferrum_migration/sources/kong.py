@@ -310,6 +310,21 @@ class _Kong:
         if reason not in self.plan.global_refusals:
             self.plan.global_refusals.append(reason)
 
+    @staticmethod
+    def _unique_ref_match(ref: str, *tables: dict[str, list[Any]]) -> Any | None:
+        """Resolve an untyped string reference in O(1) without copying ambiguous candidate lists."""
+        matched: Any | None = None
+        for table in tables:
+            candidates = table.get(ref)
+            if not candidates:
+                continue
+            if len(candidates) > 1:
+                return None
+            if matched is not None and matched != candidates[0]:
+                return None
+            matched = candidates[0]
+        return matched
+
     def _resolve_typed_ref(self, ref: Any, by_id: dict[str, list[Any]], by_name: dict[str, list[Any]]) -> Any | None:
         """Resolve an entity reference strictly by typed dict fields (``id`` / ``name``) or unique string."""
         if isinstance(ref, dict):
@@ -332,8 +347,7 @@ class _Kong:
                 matched = candidates[0]
             return matched if seen_field else None
         if isinstance(ref, str):
-            matches = set(by_id.get(ref, ())) | set(by_name.get(ref, ()))
-            return next(iter(matches)) if len(matches) == 1 else None
+            return self._unique_ref_match(ref, by_id, by_name)
         return None
 
     def _ref_matches_any(self, ref: Any, by_id: dict[str, list[Any]], by_name: dict[str, list[Any]]) -> bool:
@@ -375,10 +389,8 @@ class _Kong:
                 matched = indices[0]
             return matched if seen_field else None
         if isinstance(ref, str):
-            matches = (set(self.consumer_by_id.get(ref, ()))
-                       | set(self.consumer_by_username.get(ref, ()))
-                       | set(self.consumer_by_custom_id.get(ref, ())))
-            return next(iter(matches)) if len(matches) == 1 else None
+            return self._unique_ref_match(ref, self.consumer_by_id, self.consumer_by_username,
+                                          self.consumer_by_custom_id)
         return None
 
     def _resolve_group_ref(self, ref: Any) -> int | None:
@@ -402,8 +414,7 @@ class _Kong:
                 matched = indices[0]
             return matched if seen_field else None
         if isinstance(ref, str):
-            matches = set(self.group_by_id.get(ref, ())) | set(self.group_by_name.get(ref, ()))
-            return next(iter(matches)) if len(matches) == 1 else None
+            return self._unique_ref_match(ref, self.group_by_id, self.group_by_name)
         return None
 
     def _matching_consumer_indices(self, ref: Any) -> set[int]:

@@ -262,14 +262,16 @@ class RepoConsistencyTest(unittest.TestCase):
             "        shell: bash\n"
             "        run: |\n"
             "          set -euo pipefail\n"
-            '          dir="$RUNNER_TEMP/ferrum-edge"\n'
-            '          echo "$FERRUM_EDGE_SHA256  $FERRUM_EDGE_ASSET" | sha256sum -c -\n'
-            '          echo "FERRUM_EDGE_BIN=$dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"\n'
+            '          bin_dir="$RUNNER_TEMP/ferrum-edge"\n'
+            '          python scripts/release_check.py fetch-edge-binary --dest "$bin_dir" '
+            '--version "$FERRUM_EDGE_VERSION" --asset "$FERRUM_EDGE_ASSET" --sha256 "$FERRUM_EDGE_SHA256"\n'
+            '          echo "FERRUM_EDGE_BIN=$bin_dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"\n'
         )
         valid_schema_step = (
             "      - name: Schema\n"
             "        shell: bash\n"
             "        env:\n"
+            '          FERRUM_EDGE_REQUIRE_BIN: "1"\n'
             '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
             '          FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"\n'
             "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
@@ -284,7 +286,9 @@ class RepoConsistencyTest(unittest.TestCase):
             '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
             '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
         )
+        wf_extra = ""
         job_extra = ""
+        asset_value = "ferrum-edge-linux-x86_64"
         prepend_bin = True
         append_schema = True
         if step_mode == "valid":
@@ -292,6 +296,38 @@ class RepoConsistencyTest(unittest.TestCase):
         elif step_mode == "missing_bin_step":
             prepend_bin = False
             step_yaml = valid_fetch_step
+        elif step_mode == "bin_step_no_download":
+            prepend_bin = False
+            step_yaml = (
+                "      - name: Fetch binary\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          bin_dir="$RUNNER_TEMP/ferrum-edge"\n'
+                '          echo "$FERRUM_EDGE_SHA256  $FERRUM_EDGE_ASSET" | sha256sum -c -\n'
+                '          echo "FERRUM_EDGE_BIN=$bin_dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"\n'
+                + valid_fetch_step
+            )
+        elif step_mode == "workflow_env_sha256":
+            wf_extra = f"env:\n  FERRUM_EDGE_SHA256: {'1' * 64}\n"
+            step_yaml = valid_fetch_step
+        elif step_mode == "workflow_env_asset":
+            wf_extra = "env:\n  FERRUM_EDGE_ASSET: ferrum-edge-linux-x86_64\n"
+            step_yaml = valid_fetch_step
+        elif step_mode == "bad_asset_name":
+            asset_value = "evil/path"
+            step_yaml = valid_fetch_step
+        elif step_mode == "schema_missing_require_bin":
+            append_schema = False
+            step_yaml = (
+                valid_fetch_step
+                + "      - name: Schema\n"
+                "        shell: bash\n"
+                "        env:\n"
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                '          FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"\n'
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
+            )
         elif step_mode == "schema_empty_edge_bin":
             append_schema = False
             step_yaml = (
@@ -300,6 +336,7 @@ class RepoConsistencyTest(unittest.TestCase):
                 "        shell: bash\n"
                 "        env:\n"
                 '          FERRUM_EDGE_BIN: ""\n'
+                '          FERRUM_EDGE_REQUIRE_BIN: "1"\n'
                 '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
                 '          FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"\n'
                 "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
@@ -312,6 +349,7 @@ class RepoConsistencyTest(unittest.TestCase):
                 "        shell: bash\n"
                 "        env:\n"
                 f'          FERRUM_EDGE_SRC_COMMIT: "{"d" * 40}"\n'
+                '          FERRUM_EDGE_REQUIRE_BIN: "1"\n'
                 '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
                 '          FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"\n'
                 "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
@@ -323,6 +361,7 @@ class RepoConsistencyTest(unittest.TestCase):
                 + "      - name: Schema\n"
                 "        shell: bash\n"
                 "        env:\n"
+                '          FERRUM_EDGE_REQUIRE_BIN: "1"\n'
                 '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
                 "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
             )
@@ -604,13 +643,14 @@ class RepoConsistencyTest(unittest.TestCase):
         else:
             step_yaml = '      - name: Fetch\n        run: echo "no bind"\n'
         ci.write_text(
+            f"{wf_extra}"
             "jobs:\n"
             "  ferrum-runtime:\n"
             f"{job_extra}"
             "    env:\n"
             f"      {prefix}FERRUM_EDGE_VERSION: {ci_edge_ver}\n"
             f"      {prefix}FERRUM_EDGE_COMMIT: {ci_commit}\n"
-            "      FERRUM_EDGE_ASSET: ferrum-edge-linux-x86_64\n"
+            f"      FERRUM_EDGE_ASSET: {asset_value}\n"
             f"      FERRUM_EDGE_SHA256: {'0' * 64}\n"
             "    steps:\n"
             f"{valid_bin_step if prepend_bin else ''}"
@@ -688,6 +728,11 @@ class RepoConsistencyTest(unittest.TestCase):
             "schema step working-directory": (good, good, good, "0.9.21", "v0.9.21", "schema_step_workdir", False),
             "schema step discover invocation": (good, good, good, "0.9.21", "v0.9.21", "schema_step_discover", False),
             "missing binary fetch step": (good, good, good, "0.9.21", "v0.9.21", "missing_bin_step", False),
+            "binary step without fetch-edge-binary": (good, good, good, "0.9.21", "v0.9.21", "bin_step_no_download", False),
+            "workflow-level FERRUM_EDGE_SHA256": (good, good, good, "0.9.21", "v0.9.21", "workflow_env_sha256", False),
+            "workflow-level FERRUM_EDGE_ASSET": (good, good, good, "0.9.21", "v0.9.21", "workflow_env_asset", False),
+            "unsupported FERRUM_EDGE_ASSET value": (good, good, good, "0.9.21", "v0.9.21", "bad_asset_name", False),
+            "schema step omits FERRUM_EDGE_REQUIRE_BIN": (good, good, good, "0.9.21", "v0.9.21", "schema_missing_require_bin", False),
             "schema step empties FERRUM_EDGE_BIN": (good, good, good, "0.9.21", "v0.9.21", "schema_empty_edge_bin", False),
             "schema step overrides FERRUM_EDGE_SRC_COMMIT": (good, good, good, "0.9.21", "v0.9.21", "schema_override_src_commit", False),
             "schema step omits FERRUM_EDGE_REQUIRE_SYNTHETIC_CA": (good, good, good, "0.9.21", "v0.9.21", "schema_missing_synthetic_ca", False),
@@ -738,6 +783,33 @@ class RepoConsistencyTest(unittest.TestCase):
             dest_bad = base / "checkout-bad"
             with self.assertRaisesRegex(ReleaseError, "resolves to"):
                 release_check.fetch_edge_source(dest_bad, "v0.9.21", c2, repo=str(upstream))
+
+    def test_fetch_edge_binary_verifies_sidecar_pinned_sha_and_executes(self):
+        if os.name != "posix":
+            self.skipTest("POSIX executable shell script")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rel_dir = root / "releases" / "v0.9.21"
+            rel_dir.mkdir(parents=True)
+            asset = release_check.SUPPORTED_LINUX_EDGE_ASSET
+            bin_src = rel_dir / asset
+            bin_src.write_text('#!/bin/sh\necho \'{"version":"0.9.21"}\'\n', encoding="utf-8")
+            digest = release_check.sha256_file(bin_src)
+            (rel_dir / f"{asset}.sha256").write_text(f"{digest}  {asset}\n", encoding="utf-8")
+            base_url = (root / "releases").as_uri()
+            out_path = release_check.fetch_edge_binary(root / "ok", "v0.9.21", asset, digest, base_url=base_url)
+            self.assertEqual(out_path, root / "ok" / asset)
+            self.assertTrue(os.access(out_path, os.X_OK))
+            # Pinned SHA-256 mismatch fails closed.
+            with self.assertRaises(ReleaseError):
+                release_check.fetch_edge_binary(root / "bad-pin", "v0.9.21", asset, "0" * 64, base_url=base_url)
+            # Unsupported asset name fails closed.
+            with self.assertRaises(ReleaseError):
+                release_check.fetch_edge_binary(root / "bad-asset", "v0.9.21", "other-bin", digest, base_url=base_url)
+            # Tampered sidecar fails closed.
+            (rel_dir / f"{asset}.sha256").write_text(f"{'f' * 64}  {asset}\n", encoding="utf-8")
+            with self.assertRaises(ReleaseError):
+                release_check.fetch_edge_binary(root / "bad-sidecar", "v0.9.21", asset, digest, base_url=base_url)
 
 
 

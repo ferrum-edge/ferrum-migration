@@ -235,7 +235,8 @@ class _Nginx:
             "http": HostOwnershipIndex(),
             "https": HostOwnershipIndex(),
         }
-        self.duplicate_hosts_by_proto: dict[str, dict[str, str]] = {"http": {}, "https": {}}
+        self.first_https_host_owner: dict[str, tuple[int, str, bool]] = {}
+        self.effective_bind_family: str = "v4"
 
     # --------------------------------------------------------- scope merge
 
@@ -553,22 +554,47 @@ class _Nginx:
         settings = self.plan.settings
         settings.main_http_port = choose_main_port(plain)
         settings.main_https_port = choose_main_port(tls)
-        explicit = {}
-        for info in infos:
-            for listen in info["listens"]:
-                if not listen.get("invalid") and listen["default"]:
-                    explicit[(listen["port"], listen["ssl"])] = info["index"]
+        addresses = {listen.get("addr") for info in infos for listen in info["listens"] if not listen.get("invalid")}
+        specific = {addr for addr in addresses if addr}
+        if specific and None not in addresses and len(specific) == 1:
+            settings.bind_address = next(iter(specific))
+        self.bind_conflict = bool(specific) and (None in addresses or len(specific) > 1)
+        self.effective_bind_family = "v6" if (settings.bind_address and ":" in settings.bind_address) else "v4"
+
+        explicit: dict[tuple[int, bool], int] = {}
         first: dict[tuple[int, bool], int] = {}
         counts: dict[tuple[int, bool], int] = {}
+        # Prefer listens matching Ferrum's effective bind address family so an IPv6-only default never
+        # overwrites IPv4 default ownership (or steals catch-all ownership on Ferrum's IPv4 bind).
         for info in infos:
             seen_keys: set[tuple[int, bool]] = set()
             for listen in info["listens"]:
-                if not listen.get("invalid"):
-                    key = (listen["port"], listen["ssl"])
-                    first.setdefault(key, info["index"])
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        counts[key] = counts.get(key, 0) + 1
+                if listen.get("invalid"):
+                    continue
+                if listen.get("family", "v4") != self.effective_bind_family:
+                    continue
+                key = (listen["port"], listen["ssl"])
+                if listen["default"]:
+                    explicit[key] = info["index"]
+                first.setdefault(key, info["index"])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    counts[key] = counts.get(key, 0) + 1
+        # Fall back to any family only for ports that have no listeners on effective_bind_family at all.
+        for info in infos:
+            seen_keys_fb: set[tuple[int, bool]] = set()
+            for listen in info["listens"]:
+                if listen.get("invalid"):
+                    continue
+                key = (listen["port"], listen["ssl"])
+                if key in first and key in counts:
+                    continue
+                if listen["default"] and key not in explicit:
+                    explicit[key] = info["index"]
+                first.setdefault(key, info["index"])
+                if key not in seen_keys_fb:
+                    seen_keys_fb.add(key)
+                    counts[key] = counts.get(key, 0) + 1
         self.default_server = {key: explicit.get(key, index) for key, index in first.items()}
         self.listener_server_counts = counts
         by_index = {info["index"]: info for info in infos}
@@ -580,11 +606,6 @@ class _Nginx:
             port for (port, is_ssl), def_idx in self.default_server.items()
             if is_ssl and by_index[def_idx].get("has_own_ssl_conf_cmd")
         }
-        addresses = {listen.get("addr") for info in infos for listen in info["listens"] if not listen.get("invalid")}
-        specific = {addr for addr in addresses if addr}
-        if specific and None not in addresses and len(specific) == 1:
-            settings.bind_address = next(iter(specific))
-        self.bind_conflict = bool(specific) and (None in addresses or len(specific) > 1)
         if any(listen.get("http3") for info in infos for listen in info["listens"] if not listen.get("invalid")):
             settings.http3 = True
         if any(listen.get("proxy_protocol") for info in infos for listen in info["listens"]
@@ -701,22 +722,30 @@ class _Nginx:
         elif not on_tls and info.get("has_own_ssl_conf_cmd"):
             self.report.warning("nginx-ssl-conf-command", ref,
                                 "ssl_conf_command has no effect on a plaintext-only server and is not migrated.")
-        # Default ownership is decided on the retained listeners Ferrum actually serves this server on. Ports dropped
-        # above (extra plaintext/TLS ports, or HTTPS dropped for ssl_conf_command) must not skew ownership.
+        # Default ownership is decided on the retained listeners matching Ferrum's effective bind address family.
+        # A server listening ONLY on another address family (e.g. IPv6-only `[::]:80` when Ferrum binds IPv4)
+        # cannot be safely widened onto Ferrum's bind address and must fail closed without taking default ownership.
         if on_plain or on_tls:
             selected = [listen for listen in listens
                         if (on_plain and not listen["ssl"] and listen["port"] == settings.main_http_port)
                         or (on_tls and listen["ssl"] and listen["port"] == settings.main_https_port)]
         else:
             selected = [listen for listen in listens if not listen["ssl"] and listen["port"] == listen_port]
-        ownership = {self.default_server.get((listen["port"], listen["ssl"])) == info["index"] for listen in selected}
+        family_widened = bool(selected) and not any(
+            listen.get("family", "v4") == self.effective_bind_family for listen in selected
+        )
+        effective_selected = [listen for listen in selected if listen.get("family", "v4") == self.effective_bind_family]
+        ownership = (
+            {self.default_server.get((listen["port"], listen["ssl"])) == info["index"] for listen in effective_selected}
+            if effective_selected else {False}
+        )
         is_default = ownership == {True}
-        explicit_default = any(listen.get("default") for listen in selected)
+        explicit_default = any(listen.get("default") for listen in effective_selected)
         plain_shared_default = any(
             not listen["ssl"]
             and self.default_server.get((listen["port"], False)) == info["index"]
             and self.listener_server_counts.get((listen["port"], False), 0) > 1
-            for listen in selected
+            for listen in effective_selected
         )
         literal_redirect_host = (
             hosts[0].lower()
@@ -756,6 +785,14 @@ class _Nginx:
         if host_problem:
             self.report.error("nginx-server-name", ref, f"server_name not representable ({host_problem}).")
         scope = self.apply(self.http_scope, [d for d in server.block or [] if d.name != "location"], ref)
+        family_widened_reason: str | None = None
+        if family_widened:
+            self.report.error("nginx-bind-address", ref,
+                              "This server listens only on an address family that does not match Ferrum's effective "
+                              "bind address; migrating it would widen its network exposure. Affected routes were "
+                              "refused (fail closed).",
+                              "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 listeners.")
+            family_widened_reason = "address-family-scoped listener would be widened onto Ferrum's bind address"
         if ssl_conf_refuse:
             scope.problems.append("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
         if not dropped_tls_for_ssl_conf:
@@ -776,7 +813,9 @@ class _Nginx:
             scope.problems.append("ssl_reject_handshake cannot be reproduced by Ferrum's HTTPS listener")
         base = {"hosts": None if host_problem else hosts, "literal_redirect_host": literal_redirect_host,
                 "listen_port": listen_port, "requires_tls": requires_tls,
-                "server_label": info["label"], "server_ref": ref, "extra": bool(host_problem),
+                "server_label": info["label"], "server_ref": ref, "server_index": info["index"],
+                "opened_protocol_refusal": family_widened_reason,
+                "extra": bool(host_problem),
                 "client_cas": client_cas, "client_ca_problem": client_ca_problem,
                 "on_plain": on_plain, "on_tls": on_tls, "source_on_tls": source_on_tls}
         dropped_tls_exact = (
@@ -784,9 +823,12 @@ class _Nginx:
             if ((dropped_tls_for_ssl_conf or (ssl_conf_refuse and host_problem)) and source_hosts)
             else []
         )
-        if (dropped_tls_for_ssl_conf or ssl_conf_refuse) and source_hosts:
+        if source_on_tls and source_hosts:
+            # Track the first server claiming each HTTPS host in source declaration order (NGINX ignores
+            # later duplicates on the same socket, so only an earlier affected owner refuses later duplicates).
+            owner_affected = bool(dropped_tls_for_ssl_conf or ssl_conf_refuse)
             for host in source_hosts:
-                self.duplicate_hosts_by_proto["https"].setdefault(host.lower(), ref)
+                self.first_https_host_owner.setdefault(host.lower(), (info["index"], ref, owner_affected))
         if source_host_problem:
             # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
             # server_name owns both its regex matches and any representable aliases across ALL paths ('/') on
@@ -911,9 +953,14 @@ class _Nginx:
             owned_index = self.owned_hosts_by_proto[protocol]
             if owned_index.refs:
                 self.plan.owned_hosts_by_proto[protocol] = owned_index
-            dup_hosts = self.duplicate_hosts_by_proto[protocol]
-            if dup_hosts:
-                self.plan.duplicate_hosts_by_proto[protocol] = dict(dup_hosts)
+            if protocol == "https":
+                affected_dups = {
+                    host: (owner_idx, owner_ref)
+                    for host, (owner_idx, owner_ref, affected) in self.first_https_host_owner.items()
+                    if affected
+                }
+                if affected_dups:
+                    self.plan.duplicate_hosts_by_proto["https"] = affected_dups
             entries = self.all_path_unrepresentable.get(protocol)
             if not entries:
                 continue
@@ -941,8 +988,6 @@ class _Nginx:
     def _emit_dropped_tls_host_placeholders(self, ref: str, label: str, exact_hosts: list[str],
                                             routes: list[RouteSpec]) -> None:
         """Preserve HTTPS hostname ownership for exact hosts when HTTPS was dropped or refused."""
-        for host in exact_hosts:
-            self.duplicate_hosts_by_proto["https"].setdefault(host.lower(), ref)
         for src in routes:
             tls_route = RouteSpec(
                 ref=src.ref + " (https)",
@@ -1137,6 +1182,8 @@ class _Nginx:
 
     def _new_route(self, base: dict, path: str, kind: str, ref: str) -> RouteSpec:
         route = RouteSpec(ref=ref, name=f"{base['server_label']}-{path}")
+        route.source_server_index = base.get("server_index")
+        route.opened_protocol_refusal = base.get("opened_protocol_refusal")
         route.hosts = None if base["hosts"] is None else list(base["hosts"])
         route.kind, route.path = kind, path
         route.listen_port = base["listen_port"]

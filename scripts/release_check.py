@@ -36,11 +36,13 @@ import hashlib
 import json
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from email.parser import HeaderParser
@@ -61,6 +63,8 @@ REQUIRED_DEPENDENCY = re.compile(r"(?i)^pyyaml\b")
 STABLE_DEV_STATUS = "Development Status :: 5 - Production/Stable"
 PREVIEW_DEV_STATUSES = frozenset({"Development Status :: 3 - Alpha", "Development Status :: 4 - Beta"})
 EDGE_REPO_URL = "https://github.com/ferrum-edge/ferrum-edge.git"
+EDGE_RELEASE_BASE_URL = "https://github.com/ferrum-edge/ferrum-edge/releases/download"
+SUPPORTED_LINUX_EDGE_ASSET = "ferrum-edge-linux-x86_64"
 PYPI_JSON = "https://pypi.org/pypi"
 #: A changelog section containing this comment documents a version that was never tagged
 #: (a historical entry); the release workflow refuses to release it.
@@ -192,12 +196,21 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, object], list[dict
     if not isinstance(raw_env, dict):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must be a mapping")
     wf_env = doc.get("env")
-    disallowed_preset = ("FERRUM_EDGE_SRC", "FERRUM_EDGE_SRC_COMMIT", "FERRUM_EDGE_BIN")
+    workflow_disallowed = (
+        "FERRUM_EDGE_VERSION",
+        "FERRUM_EDGE_COMMIT",
+        "FERRUM_EDGE_SRC",
+        "FERRUM_EDGE_SRC_COMMIT",
+        "FERRUM_EDGE_BIN",
+        "FERRUM_EDGE_SHA256",
+        "FERRUM_EDGE_ASSET",
+    )
+    job_disallowed = ("FERRUM_EDGE_SRC", "FERRUM_EDGE_SRC_COMMIT", "FERRUM_EDGE_BIN")
     if isinstance(wf_env, dict):
-        bad = [k for k in disallowed_preset if k in wf_env]
+        bad = [k for k in workflow_disallowed if k in wf_env]
         if bad:
-            raise ReleaseError(f"{CI_WORKFLOW}: workflow env must not pre-set {', '.join(bad)}")
-    bad_job = [k for k in disallowed_preset if k in raw_env]
+            raise ReleaseError(f"{CI_WORKFLOW}: workflow env must not declare {', '.join(bad)}")
+    bad_job = [k for k in job_disallowed if k in raw_env]
     if bad_job:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must not pre-set {', '.join(bad_job)}")
     raw_steps = job.get("steps")
@@ -244,6 +257,69 @@ def fetch_edge_source(dest: Path, tag: str, commit: str, repo: str = EDGE_REPO_U
     return tag_commit
 
 
+def _download_file(url: str, dest: Path) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme == "file":
+        src = Path(urllib.request.url2pathname(parsed.path))
+        shutil.copyfile(src, dest)
+        return
+    if parsed.scheme != "https":
+        raise ReleaseError(f"refusing non-HTTPS download URL {url!r}")
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    last_err: Exception | None = None
+    for _ in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ferrum-migration-release-check"})
+            with urllib.request.urlopen(req, timeout=60, context=ctx) as resp:
+                if not resp.geturl().startswith("https://"):
+                    raise ReleaseError(f"download redirected to non-HTTPS URL {resp.geturl()!r}")
+                with dest.open("wb") as out:
+                    shutil.copyfileobj(resp, out)
+            return
+        except ReleaseError:
+            raise
+        except (urllib.error.URLError, OSError) as exc:
+            last_err = exc
+    raise ReleaseError(f"download failed for {url}: {last_err}") from None
+
+
+def fetch_edge_binary(dest: Path, version: str, asset: str, sha256: str,
+                      base_url: str = EDGE_RELEASE_BASE_URL) -> Path:
+    """Download ``asset`` and its ``.sha256`` sidecar, verify both against ``sha256``, and run ``version --json``."""
+    if not TAG_RE.fullmatch(version):
+        raise ReleaseError(f"Edge release version {version!r} is not a strict vX.Y.Z tag")
+    if asset != SUPPORTED_LINUX_EDGE_ASSET:
+        raise ReleaseError(f"Edge asset {asset!r} is not the supported Linux asset {SUPPORTED_LINUX_EDGE_ASSET!r}")
+    if not _SHA256_HEX_RE.fullmatch(sha256):
+        raise ReleaseError(f"Edge SHA-256 {sha256!r} is not a 64-hex lowercase digest")
+    dest.mkdir(parents=True, exist_ok=True)
+    bin_path = dest / asset
+    sidecar_path = dest / f"{asset}.sha256"
+    release_base = f"{base_url.rstrip('/')}/{version}"
+    _download_file(f"{release_base}/{asset}", bin_path)
+    _download_file(f"{release_base}/{asset}.sha256", sidecar_path)
+    sidecar_lines = [line.strip() for line in sidecar_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    sidecar_digest: str | None = None
+    for line in sidecar_lines:
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == asset:
+            sidecar_digest = parts[0].lower()
+            break
+    if sidecar_digest is None or not _SHA256_HEX_RE.fullmatch(sidecar_digest):
+        raise ReleaseError(f"{sidecar_path.name} does not contain a valid SHA-256 entry for {asset}")
+    if sidecar_digest != sha256:
+        raise ReleaseError(f"sidecar SHA-256 ({sidecar_digest}) does not match pinned SHA-256 ({sha256})")
+    actual_digest = sha256_file(bin_path)
+    if actual_digest != sha256:
+        raise ReleaseError(f"downloaded {asset} SHA-256 ({actual_digest}) does not match pinned SHA-256 ({sha256})")
+    bin_path.chmod(0o755)
+    proc = subprocess.run([str(bin_path), "version", "--json"], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise ReleaseError(f"{asset} version --json failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return bin_path
+
+
 _FETCH_STEP_SET_E = re.compile(r"^set\s+-[A-Za-z]*e[A-Za-z]*(?:\s+(?:-o\s+)?pipefail)?$")
 _FETCH_STEP_SRCDIR = re.compile(r'^src_dir="\$RUNNER_TEMP/ferrum-edge-src"$')
 _FETCH_STEP_CMD = re.compile(
@@ -251,7 +327,13 @@ _FETCH_STEP_CMD = re.compile(
     r'\s+--dest\s+"\$src_dir"\s+--tag\s+"\$FERRUM_EDGE_VERSION"\s+--commit\s+"\$FERRUM_EDGE_COMMIT"$'
 )
 _FETCH_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_SRC=\$src_dir"\s+>>\s+"\$GITHUB_ENV"$')
-_BIN_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_BIN=\$dir/\$FERRUM_EDGE_ASSET"\s+>>\s+"\$GITHUB_ENV"$')
+_BIN_STEP_DIR = re.compile(r'^bin_dir="\$RUNNER_TEMP/ferrum-edge"$')
+_BIN_STEP_CMD = re.compile(
+    r'^python3?(?:\s+-I)?\s+scripts/release_check\.py\s+fetch-edge-binary'
+    r'\s+--dest\s+"\$bin_dir"\s+--version\s+"\$FERRUM_EDGE_VERSION"'
+    r'\s+--asset\s+"\$FERRUM_EDGE_ASSET"\s+--sha256\s+"\$FERRUM_EDGE_SHA256"$'
+)
+_BIN_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_BIN=\$bin_dir/\$FERRUM_EDGE_ASSET"\s+>>\s+"\$GITHUB_ENV"$')
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SCHEMA_STEP_CMD = re.compile(
     r"^python3?(?:\s+-I)?\s+-m\s+unittest\s+(?:tests/test_ferrum_reference\.py|tests\.test_ferrum_reference)(?:\s+-v)?$"
@@ -259,7 +341,7 @@ _SCHEMA_STEP_CMD = re.compile(
 
 
 def _step_fetches_edge_binary(step: dict[str, object]) -> bool:
-    """Require an unconditional, fail-fast repo-root Bash step that verifies SHA-256 and exports FERRUM_EDGE_BIN."""
+    """Require a dedicated, unconditional, fail-fast repo-root Bash step invoking fetch-edge-binary before export."""
     if "if" in step or "continue-on-error" in step or "env" in step or "working-directory" in step:
         return False
     if step.get("shell") != "bash":
@@ -268,11 +350,36 @@ def _step_fetches_edge_binary(step: dict[str, object]) -> bool:
     if not isinstance(raw_run, str):
         return False
     run_lines = [line.strip() for line in raw_run.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-    if not run_lines or not _FETCH_STEP_SET_E.fullmatch(run_lines[0]):
+    if not run_lines:
         return False
-    has_sha = any("sha256sum -c" in line and "$FERRUM_EDGE_SHA256" in line for line in run_lines)
-    has_export = any(_BIN_STEP_EXPORT.fullmatch(line) for line in run_lines)
-    return has_sha and has_export
+    saw_set_e = False
+    saw_bin_dir = False
+    saw_export = False
+    set_e_before_cmd = False
+    cmd_index = -1
+    for idx, line in enumerate(run_lines):
+        if _FETCH_STEP_SET_E.fullmatch(line):
+            saw_set_e = True
+        elif _BIN_STEP_DIR.fullmatch(line):
+            if cmd_index >= 0:
+                return False
+            saw_bin_dir = True
+        elif _BIN_STEP_CMD.fullmatch(line):
+            if cmd_index >= 0 or not saw_bin_dir:
+                return False
+            cmd_index = idx
+            set_e_before_cmd = saw_set_e
+        elif _BIN_STEP_EXPORT.fullmatch(line):
+            if cmd_index < 0:
+                return False
+            saw_export = True
+        else:
+            return False
+    if cmd_index < 0 or not saw_export:
+        return False
+    if cmd_index < len(run_lines) - 1 and not set_e_before_cmd:
+        return False
+    return True
 
 
 def _step_runs_schema_tests(step: dict[str, object]) -> bool:
@@ -284,7 +391,7 @@ def _step_runs_schema_tests(step: dict[str, object]) -> bool:
     step_env = step.get("env")
     if not isinstance(step_env, dict):
         return False
-    for required_key in ("FERRUM_EDGE_REQUIRE_SRC", "FERRUM_EDGE_REQUIRE_SYNTHETIC_CA"):
+    for required_key in ("FERRUM_EDGE_REQUIRE_BIN", "FERRUM_EDGE_REQUIRE_SRC", "FERRUM_EDGE_REQUIRE_SYNTHETIC_CA"):
         val = step_env.get(required_key)
         if isinstance(val, bool) or str(val) != "1":
             return False
@@ -376,8 +483,10 @@ def check_reference_commits(root: Path = ROOT, *, check_ci: bool = True) -> str:
     if not isinstance(ci_sha256, str) or not _SHA256_HEX_RE.fullmatch(ci_sha256):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_SHA256 must be a 64-hex SHA-256 digest")
     ci_asset = env.get("FERRUM_EDGE_ASSET")
-    if not isinstance(ci_asset, str) or not ci_asset:
-        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_ASSET must be a non-empty string")
+    if ci_asset != SUPPORTED_LINUX_EDGE_ASSET:
+        raise ReleaseError(
+            f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_ASSET ({ci_asset!r}) must be {SUPPORTED_LINUX_EDGE_ASSET!r}"
+        )
     protected = {
         "FERRUM_EDGE_VERSION",
         "FERRUM_EDGE_COMMIT",
@@ -627,6 +736,12 @@ def main(argv: list[str] | None = None) -> int:
     fetch.add_argument("--tag", required=True)
     fetch.add_argument("--commit", required=True)
     fetch.add_argument("--repo", default=EDGE_REPO_URL)
+    fetch_bin = sub.add_parser("fetch-edge-binary", help="download, SHA-256 verify, and smoke-check ferrum-edge binary")
+    fetch_bin.add_argument("--dest", type=Path, required=True)
+    fetch_bin.add_argument("--version", required=True)
+    fetch_bin.add_argument("--asset", required=True)
+    fetch_bin.add_argument("--sha256", required=True)
+    fetch_bin.add_argument("--base-url", default=EDGE_RELEASE_BASE_URL)
     tag = sub.add_parser("tag", help="require a tag equal to v + the package version")
     tag.add_argument("--tag", required=True)
     notes = sub.add_parser("notes", help="write a CHANGELOG.md section body")
@@ -657,6 +772,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "fetch-edge-source":
             resolved = fetch_edge_source(args.dest, args.tag, args.commit, args.repo)
             print(f"ok: {args.tag} -> {resolved}")
+        elif args.command == "fetch-edge-binary":
+            binary = fetch_edge_binary(args.dest, args.version, args.asset, args.sha256, args.base_url)
+            print(f"ok: {binary}")
         elif args.command == "tag":
             check_tag(args.tag, version)
             check_pyproject_classifiers(version)

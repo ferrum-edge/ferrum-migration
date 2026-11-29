@@ -205,22 +205,24 @@ def _lstat_entry(directory: str, name: str, dir_fd: int | None) -> os.stat_resul
 def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None:
     open_flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                   | getattr(os, "O_CLOEXEC", 0))
-    temp_name = None
+    temp_name: str | None = None
     fd = -1
-    for _ in range(32):
-        candidate = f".ferrum-migration-{secrets.token_hex(12)}"
-        try:
-            fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
-            temp_name = candidate
-            break
-        except FileExistsError:
-            continue
-        except OSError:
-            raise OutputError(f"failed to write {name}") from None
-    if temp_name is None or fd < 0:
-        raise OutputError(f"failed to write {name}")
     temp_removed = False
     try:
+        for _ in range(32):
+            candidate = f".ferrum-migration-{secrets.token_hex(12)}"
+            try:
+                temp_name = candidate
+                fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
+                break
+            except FileExistsError:
+                temp_name = None
+                continue
+            except OSError:
+                temp_name = None
+                raise OutputError(f"failed to write {name}") from None
+        if temp_name is None or fd < 0:
+            raise OutputError(f"failed to write {name}")
         os.fchmod(fd, 0o600)
         stream = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
         fd = -1
@@ -253,7 +255,7 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
                 os.close(fd)
             except OSError:
                 pass
-        if not temp_removed:
+        if temp_name is not None and not temp_removed:
             try:
                 os.unlink(temp_name, dir_fd=dir_fd)
             except OSError:
@@ -286,9 +288,11 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
         if dir_fd is not None:
             _write_one_dir_fd(dir_fd, name, content, force)
         else:
-            handle, temp_path = tempfile.mkstemp(prefix=".ferrum-migration-", dir=directory)
+            handle = -1
+            temp_path: str | None = None
             published = False
             try:
+                handle, temp_path = tempfile.mkstemp(prefix=".ferrum-migration-", dir=directory)
                 stream = os.fdopen(handle, "w", encoding="utf-8", newline="\n")
                 handle = -1
                 with stream:
@@ -306,7 +310,7 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
                         os.close(handle)
                     except OSError:
                         pass
-                if not published:
+                if temp_path is not None and not published:
                     try:
                         os.unlink(temp_path)
                     except OSError:

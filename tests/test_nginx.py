@@ -1232,8 +1232,11 @@ class NginxFrontendScopeTest(unittest.TestCase):
         closures = [p for p in proxies(w_res.config, host="app.example.test") if "listen_path" not in p]
         self.assertEqual(len(closures), 1)
         self.assertIn("nginx-ssl-conf-command", codes(w_rep, "error"))
-        # Synthetic HTTPS placeholder copy must not inflate source_routes (2 locations total in config).
+        # Synthetic HTTPS placeholder copy must not inflate source_routes or refused_routes while still counting
+        # as an emitted fail-closed placeholder (2 source locations total, both refused under tls_only).
         self.assertEqual(w_res.stats["source_routes"], 2)
+        self.assertEqual(w_res.stats["refused_routes"], 2)
+        self.assertEqual(w_res.stats["fail_closed_placeholders"], 2)
 
         # 2. A mixed server with BOTH an exact name AND a regex in server_name that drops HTTPS must preserve the
         #    exact HTTPS host scope AND poison overlapping HTTPS siblings for the unrepresentable regex under --tls-only.
@@ -1570,11 +1573,15 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertTrue(idx_over_len.has_unindexable)
         self.assertTrue(idx_over_len.overlaps(["any.example.test"]))
 
+        # Dot-count boundary isolated strictly below the 255-char length limit (128 <= 255 and 129 <= 255).
+        ok_dots_host = "." * MAX_INDEXED_HOST_DOTS + "x"
+        over_dots_host = "." * (MAX_INDEXED_HOST_DOTS + 1) + "x"
+        self.assertLessEqual(len(over_dots_host), MAX_INDEXED_HOST_LEN)
         idx_ok_dots = HostOwnershipIndex()
-        idx_ok_dots.add("ok", ["a." * MAX_INDEXED_HOST_DOTS + "x"])
+        idx_ok_dots.add("ok", [ok_dots_host])
         self.assertFalse(idx_ok_dots.has_unindexable)
         idx_over_dots = HostOwnershipIndex()
-        idx_over_dots.add("over", ["a." * (MAX_INDEXED_HOST_DOTS + 1) + "x"])
+        idx_over_dots.add("over", [over_dots_host])
         self.assertTrue(idx_over_dots.has_unindexable)
         self.assertTrue(idx_over_dots.overlaps(["any.example.test"]))
 
@@ -1865,6 +1872,62 @@ class NginxFrontendScopeTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
         self.assertEqual(one_proxy(self, dup_res.config, "/b", "dup.example.test")["labels"][
             "ferrum-migration/status"], "refused")
+
+        # Reverse order: clean first owner MUST stay migrated even when a later duplicate carries ssl_conf_command.
+        dup_rev_conf = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /b/ { proxy_pass http://b.internal:8080; }
+                }
+            }
+        """
+        dup_rev_res, _dup_rev_rep, _ = nginx(dup_rev_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, dup_rev_res.config, "/a", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertEqual(one_proxy(self, dup_rev_res.config, "/b", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 12. Separate IPv4 default (return 404) and IPv6-only default (proxy_pass): IPv6-only server must NOT
+        #     migrate as a live catch-all onto Ferrum's default IPv4 bind.
+        v4_v6_defaults_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    return 404;
+                }
+                server {
+                    listen [::]:80 default_server;
+                    server_name v6only.example.test;
+                    location / { proxy_pass http://v6.internal:8080; }
+                }
+            }
+        """
+        v6_res, v6_rep, _ = nginx(v4_v6_defaults_conf)
+        self.assertIn("nginx-bind-address", codes(v6_rep, "error"))
+        self.assertEqual(one_proxy(self, v6_res.config, "/")["labels"]["ferrum-migration/status"], "refused")
+        # IPv6-only backend must never be migrated onto Ferrum's IPv4 bind.
+        self.assertNotIn("v6.internal", json.dumps(v6_res.config))
 
         # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
         #    must retain its HTTP default ownership and working HTTP catch-all route even when another server is the

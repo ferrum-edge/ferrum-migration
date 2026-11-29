@@ -146,21 +146,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! printf '%s' "$FERRUM_EDGE_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
-            echo "::error::FERRUM_EDGE_SHA256 is not pinned to a 64-hex digest of ${FERRUM_EDGE_ASSET} ${FERRUM_EDGE_VERSION}"
-            exit 1
-          fi
-          dir="$RUNNER_TEMP/ferrum-edge"
-          mkdir -p "$dir"
-          cd "$dir"
-          base="https://github.com/ferrum-edge/ferrum-edge/releases/download/${FERRUM_EDGE_VERSION}"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$FERRUM_EDGE_ASSET" "$base/$FERRUM_EDGE_ASSET"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$FERRUM_EDGE_ASSET.sha256" "$base/$FERRUM_EDGE_ASSET.sha256"
-          sha256sum -c "$FERRUM_EDGE_ASSET.sha256"
-          echo "$FERRUM_EDGE_SHA256  $FERRUM_EDGE_ASSET" | sha256sum -c -
-          chmod 0755 "$FERRUM_EDGE_ASSET"
-          ./"$FERRUM_EDGE_ASSET" version --json
-          echo "FERRUM_EDGE_BIN=$dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"
+          bin_dir="$RUNNER_TEMP/ferrum-edge"
+          python scripts/release_check.py fetch-edge-binary --dest "$bin_dir" --version "$FERRUM_EDGE_VERSION" --asset "$FERRUM_EDGE_ASSET" --sha256 "$FERRUM_EDGE_SHA256"
+          echo "FERRUM_EDGE_BIN=$bin_dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"
 
       - name: Fetch pinned ferrum-edge v0.9.21 source for schema checks
         shell: bash
@@ -173,6 +161,7 @@ jobs:
       - name: Converter output passes ferrum-edge validate (synthetic CA for operator-CA fixtures)
         shell: bash
         env:
+          FERRUM_EDGE_REQUIRE_BIN: "1"
           FERRUM_EDGE_REQUIRE_SRC: "1"
           FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"
         run: python -m unittest tests/test_ferrum_reference.py -v

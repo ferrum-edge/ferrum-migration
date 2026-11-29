@@ -659,7 +659,16 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
             mode = "http"
             plaintext_only = sum(1 for route in remaining if "https" not in _effective_protocols(route))
             dual = len(remaining) - plaintext_only
-            if _source_https_activity(plan, present):
+            http_port = plan.settings.main_http_port or 8000
+            https_port = plan.settings.main_https_port or 8443
+            if (plan.settings.main_https_port or _source_https_activity(plan, present)) and http_port == https_port:
+                report.error("frontend-port-conflict", "frontend listeners",
+                             f"The source binds both plaintext HTTP and HTTPS on port {http_port}. Ferrum cannot "
+                             "open both listeners on the same port and bind address, so the profile disables the "
+                             "HTTPS listener (FERRUM_PROXY_HTTPS_PORT=0).",
+                             "Serve the plaintext and HTTPS listeners on distinct ports or from separate Ferrum "
+                             "instances, then convert again.")
+            elif _source_https_activity(plan, present):
                 scope_note = (
                     f" ({len(asymmetric_scope_hosts)} host scope(s) also existed on only one listener)"
                     if asymmetric_scope_hosts else ""
@@ -761,6 +770,12 @@ def _hosts_merge_in_slot(a: list[str], b: list[str], *, host_only: bool) -> bool
 def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode: str = "both") -> None:
     """Apply protocol-scoped listener/host ownership refusals only for listeners the emitted profile opens."""
     opened = FRONTEND_MODES[mode]
+    for route in routes:
+        if route.skip or route.synthetic_marker or not route.opened_protocol_refusal:
+            continue
+        rprotos = _effective_protocols(route)
+        if rprotos is None or bool(opened & rprotos):
+            route.refuse(route.opened_protocol_refusal)
     for protocol in ("http", "https"):
         if protocol not in opened:
             continue
@@ -801,12 +816,14 @@ def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode
                 if rprotos is not None and protocol not in rprotos:
                     continue
                 for host in route.hosts:
-                    owner_ref = dup_hosts.get(host.lower())
-                    if owner_ref is not None:
-                        route.refuse(
-                            f"duplicate virtual host '{host}' was already claimed on {protocol} by {owner_ref}"
-                        )
-                        break
+                    owner = dup_hosts.get(host.lower())
+                    if owner is not None:
+                        owner_idx, owner_ref = owner
+                        if route.source_server_index is None or route.source_server_index > owner_idx:
+                            route.refuse(
+                                f"duplicate virtual host '{host}' was already claimed on {protocol} by {owner_ref}"
+                            )
+                            break
 
 
 def _poison_key(route: RouteSpec) -> tuple:

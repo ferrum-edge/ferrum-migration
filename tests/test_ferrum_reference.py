@@ -302,6 +302,22 @@ class SyntheticCaPolicyTest(unittest.TestCase):
             if saved_src is not None:
                 os.environ["FERRUM_EDGE_SRC"] = saved_src
 
+    def test_require_bin_flag_fails_when_binary_missing(self):
+        saved_req = os.environ.get("FERRUM_EDGE_REQUIRE_BIN")
+        saved_bin = os.environ.get("FERRUM_EDGE_BIN")
+        try:
+            os.environ["FERRUM_EDGE_REQUIRE_BIN"] = "1"
+            os.environ.pop("FERRUM_EDGE_BIN", None)
+            with self.assertRaises(AssertionError):
+                FerrumBinaryValidateTest.setUpClass()
+        finally:
+            os.environ.pop("FERRUM_EDGE_REQUIRE_BIN", None)
+            os.environ.pop("FERRUM_EDGE_BIN", None)
+            if saved_req is not None:
+                os.environ["FERRUM_EDGE_REQUIRE_BIN"] = saved_req
+            if saved_bin is not None:
+                os.environ["FERRUM_EDGE_BIN"] = saved_bin
+
 
 def with_synthetic_tls_files(config: dict, files: dict) -> dict:
     """Copy of ``config`` whose backend TLS file fields point at the synthetic files."""
@@ -314,8 +330,16 @@ def with_synthetic_tls_files(config: dict, files: dict) -> dict:
     return patched
 
 
-@unittest.skipUnless(os.environ.get("FERRUM_EDGE_BIN"), "set FERRUM_EDGE_BIN to a ferrum-edge binary")
 class FerrumBinaryValidateTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        binary = os.environ.get("FERRUM_EDGE_BIN", "").strip()
+        if not binary or not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+            if os.environ.get("FERRUM_EDGE_REQUIRE_BIN") == "1":
+                raise AssertionError(
+                    "FERRUM_EDGE_REQUIRE_BIN=1 but FERRUM_EDGE_BIN is missing or not executable"
+                )
+            raise unittest.SkipTest("set FERRUM_EDGE_BIN to a ferrum-edge binary")
     def validate(self, binary: str, directory: str, config: dict, basic_auth: bool, fmt: str = "yaml"):
         if fmt == "json":
             path = os.path.join(directory, "resources.json")

@@ -564,7 +564,8 @@ class CliTest(unittest.TestCase):
             self.assertEqual(published_order[0], ".gitignore")
             self.assertTrue(os.path.exists(os.path.join(out2, ".gitignore")))
 
-        # 3. KeyboardInterrupt mid-write before publication must clean up unpublished temp files (no leftover secrets).
+        # 3. KeyboardInterrupt during acquisition (immediately after temp open) or mid-write before publication
+        #    must clean up unpublished temp files and close descriptors (no leftover secrets).
         out3 = self.out_dir("interrupt-cleanup")
         os.makedirs(out3, mode=0o700)
         os.chmod(out3, 0o700)
@@ -574,6 +575,32 @@ class CliTest(unittest.TestCase):
         leftover = [entry for entry in os.listdir(out3) if entry.startswith(".ferrum-migration-")]
         self.assertEqual(leftover, [])
         self.assertFalse(os.path.exists(os.path.join(out3, "resources.yaml")))
+
+        if os.name == "posix" and os.open in os.supports_dir_fd:
+            out4 = self.out_dir("interrupt-acquire")
+            os.makedirs(out4, mode=0o700)
+            os.chmod(out4, 0o700)
+            opened_temp_fds: list[int] = []
+            real_open = os.open
+
+            def track_open(path, flags, *args, **kwargs):
+                res_fd = real_open(path, flags, *args, **kwargs)
+                if isinstance(path, str) and path.startswith(".ferrum-migration-"):
+                    opened_temp_fds.append(res_fd)
+                return res_fd
+
+            dir_fd = real_open(out4, os.O_RDONLY)
+            try:
+                with mock.patch("ferrum_migration.writer.os.open", side_effect=track_open), \
+                     mock.patch("ferrum_migration.writer.os.fchmod", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        writer._write_one_dir_fd(dir_fd, "resources.yaml", "secret-body\n", force=False)
+            finally:
+                os.close(dir_fd)
+            self.assertEqual([e for e in os.listdir(out4) if e.startswith(".ferrum-migration-")], [])
+            self.assertEqual(len(opened_temp_fds), 1)
+            with self.assertRaises(OSError):
+                os.fstat(opened_temp_fds[0])  # descriptor must already be closed
 
 
 if __name__ == "__main__":

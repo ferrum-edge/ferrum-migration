@@ -1522,6 +1522,16 @@ class KongV3HardeningTest(unittest.TestCase):
                 self.assert_placeholder_503(res.config, "/r1")
                 self.assertIn("kong-plugin-orphan", codes(rep, "error"))
 
+    def test_ambiguous_untyped_ref_resolution_is_constant_time(self):
+        from ferrum_migration.sources.kong import _Kong
+
+        many = list(range(500))
+        self.assertIsNone(_Kong._unique_ref_match("dup", {"dup": many}, {}))
+        self.assertIsNone(_Kong._unique_ref_match("dup", {"dup": [1]}, {"dup": [2]}))
+        # Same entity referenced in both by_id and by_name resolves uniquely in O(1).
+        self.assertEqual(_Kong._unique_ref_match("same", {"same": [7]}, {"same": [7]}), 7)
+        self.assertIsNone(_Kong._unique_ref_match("missing", {"other": [1]}, {}))
+
 
 if __name__ == "__main__":
     unittest.main()
