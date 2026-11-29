@@ -192,6 +192,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _assert_no_listener_scoped_proxies(config)
     _assert_unique_proxy_names(config)
     _report_routes(routes, report)
+    _report_deferred_listener_defaults(plan, candidates, mode, report)
     _report_timeout_semantics(plan, routes, report)
     stats = builder.stats(routes, candidates)
     stats["tls_only"] = tls_only
@@ -690,36 +691,68 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
                             "disables Ferrum's HTTPS listener explicitly (FERRUM_PROXY_HTTPS_PORT=0); otherwise it "
                             "would open on its default port as soon as frontend TLS material is configured.")
     plan.settings.frontend_protocols = mode
-    for ref, fallback_proto, named_proto in plan.deferred_listener_defaults:
+    return mode
+
+
+def _report_deferred_listener_defaults(plan: Plan, candidates: list, mode: str, report: Report) -> None:
+    """Emit default-server caveats based on the final emitted candidates and selected frontend mode."""
+    for ref, fallback_proto, named_proto, sidx in plan.deferred_listener_defaults:
+        has_live_fallback = any(
+            not c.placeholder and c.kind_label in ("migrated", "terminated")
+            and c.route is not None and not c.route.refusals
+            and c.route.source_server_index == sidx and not c.hosts
+            for c in candidates
+        )
+        has_live_named = any(
+            not c.placeholder and c.kind_label in ("migrated", "terminated")
+            and c.route is not None and not c.route.refusals
+            and c.route.source_server_index == sidx and bool(c.hosts)
+            for c in candidates
+        )
         if mode == fallback_proto:
-            report.info(
-                "nginx-default-server",
-                ref,
-                f"Default server on {fallback_proto.upper()}: its routes are catch-all (any Host) on the emitted "
-                f"{fallback_proto.upper()} listener.",
-            )
+            if has_live_fallback:
+                report.info(
+                    "nginx-default-server",
+                    ref,
+                    f"Default server on {fallback_proto.upper()}: its routes are catch-all (any Host) on the emitted "
+                    f"{fallback_proto.upper()} listener.",
+                )
         elif mode == named_proto:
-            report.error(
-                "nginx-default-server-listener",
-                ref,
-                f"This server is the default server on {fallback_proto.upper()} only; on the emitted "
-                f"{named_proto.upper()} listener it is migrated for its own server_name hosts only, and requests for "
-                "unknown host names are not routed to it (fail closed).",
-                "Give each listener its own default server in the source (or serve them from separate "
-                "Ferrum frontends, or re-run with --tls-only for the HTTPS fallback), then convert again.",
-            )
+            if has_live_named:
+                report.error(
+                    "nginx-default-server-listener",
+                    ref,
+                    f"This server is the default server on {fallback_proto.upper()} only; on the emitted "
+                    f"{named_proto.upper()} listener it is migrated for its own server_name hosts only, and requests "
+                    "for unknown host names are not routed to it (fail closed).",
+                    "Give each listener its own default server in the source (or serve them from separate "
+                    "Ferrum frontends, or re-run with --tls-only for the HTTPS fallback), then convert again.",
+                )
+            else:
+                report.error(
+                    "nginx-default-server-listener",
+                    ref,
+                    f"This server is the default server on {fallback_proto.upper()} only; on the emitted "
+                    f"{named_proto.upper()} listener its fallback role is not migrated and no named routes survived "
+                    "(fail closed).",
+                    "Give each listener its own default server in the source (or serve them from separate "
+                    "Ferrum frontends, or re-run with --tls-only for the HTTPS fallback), then convert again.",
+                )
         else:
+            detail = (
+                "it is migrated for its own server_name hosts only; requests for unknown host names, which NGINX sent "
+                "to it on one listener, are not routed to it (fail closed)."
+                if has_live_named else
+                "its fallback role is not migrated and no named routes survived (fail closed)."
+            )
             report.error(
                 "nginx-default-server-listener",
                 ref,
                 "This server is the default server on some of the listeners Ferrum serves it on, but "
-                "not on others. Ferrum cannot scope a catch-all route to one of them, so it is migrated "
-                "for its own server_name hosts only; requests for unknown host names, which NGINX sent "
-                "to it on one listener, are not routed to it (fail closed).",
+                f"not on others. Ferrum cannot scope a catch-all route to one of them, so {detail}",
                 "Give each listener its own default server in the source (or serve them from separate "
                 "Ferrum frontends), then convert again.",
             )
-    return mode
 
 
 def _resolve_frontend_client_ca(plan: Plan, routes: list[RouteSpec], report: Report, mode: str = "both") -> None:

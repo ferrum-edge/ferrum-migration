@@ -829,7 +829,7 @@ class FerrumBinaryValidateTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 ca = make_synthetic_ca(directory)
                 if ca is None:
-                    self.skipTest("openssl unavailable for synthetic frontend TLS cert")
+                    missing_synthetic_ca(self, "openssl unavailable for synthetic frontend TLS cert")
                 conf = f"""
                 http {{
                     server {{
@@ -860,8 +860,6 @@ class FerrumBinaryValidateTest(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
                 spec_path = os.path.join(directory, "resources.yaml")
-                with open(spec_path, "w", encoding="utf-8") as fh:
-                    fh.write(dump_yaml(result.config))
                 https_port = _free_port()
                 admin_port = _free_port()
                 env = dict(os.environ)

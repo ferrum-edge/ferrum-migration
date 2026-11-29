@@ -1371,9 +1371,9 @@ class _Nginx:
                         base["hosts"] = remaining_hosts
         if partial_listener_default:
             if emit_https_default_fallback or (is_https_default and not is_http_default and base["hosts"] == []):
-                self.plan.deferred_listener_defaults.append((ref, "https", "http"))
+                self.plan.deferred_listener_defaults.append((ref, "https", "http", info["index"]))
             elif emit_http_default_fallback or (is_http_default and not is_https_default and base["hosts"] == []):
-                self.plan.deferred_listener_defaults.append((ref, "http", "https"))
+                self.plan.deferred_listener_defaults.append((ref, "http", "https", info["index"]))
             else:
                 self.report.error("nginx-default-server-listener", ref,
                                   "This server is the default server on some of the listeners Ferrum serves it on, "
@@ -1404,18 +1404,22 @@ class _Nginx:
                     self.owned_hosts_by_proto["https"].add(ref, https_live_hosts)
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
         https_fb_problems = list(scope.problems)
+        http_fb_problems = list(scope.problems)
         for condition in server_if:
             if _is_https_redirect_if(condition, literal_redirect_host) and tls_ports:
+                # On any HTTP-only projection (`http_fb_problems` or a demoted HTTP-only `base`),
+                # `if ($scheme = http)` cannot be enforced without HTTPS — refuse the HTTP projection while
+                # keeping the HTTPS projection (`https_fb_problems`) unrefused since `$scheme = http` is a no-op on HTTPS.
+                http_fb_problems.append("an 'if' block is not supported")
                 if on_tls or dropped_tls_for_ssl_conf or ssl_conf_refuse:
                     base["requires_tls"] = True
                     settings.https_redirect_seen = True
                     continue
-                # On a split server whose HTTPS default fallback is projected separately, `if ($scheme = http)`
-                # is a no-op on HTTPS — refuse only the HTTP projection (`scope.problems`), not `https_fb_problems`.
                 scope.problems.append("an 'if' block is not supported")
                 continue
             scope.problems.append("an 'if' block is not supported")
             https_fb_problems.append("an 'if' block is not supported")
+            http_fb_problems.append("an 'if' block is not supported")
         if server_return is not None:
             ret_kind, ret_path = ("hostonly", None) if base["hosts"] else ("prefix", "/")
             if _is_https_redirect(server_return.args, literal_redirect_host) and not tls_ports:
@@ -1435,21 +1439,16 @@ class _Nginx:
                 self.https_server_coverage[info["index"]] = (base["hosts"] == [], tuple(base["hosts"] or ()))
             self._note_catch_all(info, base, [route])
             if base["hosts"]:
-                scope_protos = self._base_scope_protocols(base)
-                self.plan.host_scopes.append(
-                    HostScope(ref, list(base["hosts"]), listen_port, protocols=scope_protos)
-                )
-                if listen_port is None and "https" in scope_protos:
-                    self.https_scope_hosts_by_server.setdefault(info["index"], []).extend(base["hosts"])
+                self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
             if dropped_tls_exact:
-                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, [route])
+                self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, [route])
             if emit_https_default_fallback or emit_http_default_fallback:
                 fb_tls = emit_https_default_fallback
                 fb_base = dict(base, hosts=[], on_plain=not fb_tls, on_tls=fb_tls,
                                source_on_tls=fb_tls, requires_tls=fb_tls)
                 fb_route = self._new_route(fb_base, "/", "prefix", ref + " return")
                 self._apply_return(fb_route, server_return.args)
-                for problem in (https_fb_problems if fb_tls else scope.problems):
+                for problem in (https_fb_problems if fb_tls else http_fb_problems):
                     fb_route.refuse(problem)
                 self.plan.routes.append(fb_route)
                 if fb_tls:
@@ -1460,14 +1459,9 @@ class _Nginx:
         locations = [d for d in server.block or [] if d.name == "location"]
         if not locations:
             if base["hosts"]:
-                scope_protos = self._base_scope_protocols(base)
-                self.plan.host_scopes.append(
-                    HostScope(ref, list(base["hosts"]), listen_port, protocols=scope_protos)
-                )
-                if listen_port is None and "https" in scope_protos:
-                    self.https_scope_hosts_by_server.setdefault(info["index"], []).extend(base["hosts"])
+                self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
             if dropped_tls_exact:
-                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, [])
+                self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, [])
             self.report.warning("nginx-no-locations", ref, "Server has no locations (static files); skipped.")
             return
         routes = []
@@ -1491,19 +1485,14 @@ class _Nginx:
             self.https_server_coverage[info["index"]] = (base["hosts"] == [], tuple(base["hosts"] or ()))
         self._note_catch_all(info, base, routes)
         if base["hosts"]:
-            scope_protos = self._base_scope_protocols(base)
-            self.plan.host_scopes.append(
-                HostScope(ref, list(base["hosts"]), listen_port, protocols=scope_protos)
-            )
-            if listen_port is None and "https" in scope_protos:
-                self.https_scope_hosts_by_server.setdefault(info["index"], []).extend(base["hosts"])
+            self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
         if dropped_tls_exact:
-            self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, routes)
+            self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, routes)
         if emit_https_default_fallback or emit_http_default_fallback:
             fb_tls = emit_https_default_fallback
             fb_base = dict(base, hosts=[], on_plain=not fb_tls, on_tls=fb_tls,
                            source_on_tls=fb_tls, requires_tls=fb_tls)
-            fb_scope = replace(scope, problems=list(https_fb_problems if fb_tls else scope.problems))
+            fb_scope = replace(scope, problems=list(https_fb_problems if fb_tls else http_fb_problems))
             fb_routes = []
             for location in locations:
                 fb_route = self._location(location, fb_scope, fb_base, allow_https_redirect=False)
@@ -1552,11 +1541,7 @@ class _Nginx:
                     self.owned_hosts_by_proto[proto].mark_unindexable(ref)
                 if accepted_hosts:
                     self.owned_hosts_by_proto[proto].add(ref, accepted_hosts)
-                    self.plan.host_scopes.append(
-                        HostScope(ref, list(accepted_hosts), None, protocols=frozenset({proto}))
-                    )
-                    if proto == "https":
-                        self.https_scope_hosts_by_server.setdefault(info["index"], []).extend(accepted_hosts)
+                    self._add_host_scope(info["index"], ref, accepted_hosts, None, frozenset({proto}))
                 if (source_host_problem or not source_hosts
                         or self.default_server.get((port, is_ssl)) == info["index"]):
                     self._record_all_path_unrepresentable(proto, ref, fallback_reason)
@@ -1725,7 +1710,14 @@ class _Nginx:
             marker.refuse(reason)
             self.plan.routes.append(marker)
 
-    def _emit_dropped_tls_host_placeholders(self, ref: str, label: str, exact_hosts: list[str],
+    def _add_host_scope(self, server_index: int, ref: str, hosts: list[str],
+                        listen_port: int | None, protocols: frozenset[str] | None) -> None:
+        """Append a HostScope and register every effective HTTPS HostScope for HTTP/3 parity checks."""
+        self.plan.host_scopes.append(HostScope(ref, list(hosts), listen_port, protocols=protocols))
+        if listen_port is None and (protocols is None or "https" in protocols):
+            self.https_scope_hosts_by_server.setdefault(server_index, []).extend(hosts)
+
+    def _emit_dropped_tls_host_placeholders(self, server_index: int, ref: str, label: str, exact_hosts: list[str],
                                             routes: list[RouteSpec]) -> None:
         """Preserve HTTPS hostname ownership for exact hosts when HTTPS was dropped or refused."""
         for src in routes:
@@ -1742,8 +1734,7 @@ class _Nginx:
             )
             tls_route.refuse("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
             self.plan.routes.append(tls_route)
-        self.plan.host_scopes.append(HostScope(ref + " (https)", list(exact_hosts), None,
-                                               protocols=frozenset({"https"})))
+        self._add_host_scope(server_index, ref + " (https)", exact_hosts, None, frozenset({"https"}))
 
     def _note_catch_all(self, info: dict, base: dict, routes: list[RouteSpec]) -> None:
         """Remember port-agnostic catch-all routes per server (checked for conflicting defaults in run())."""
@@ -1796,9 +1787,8 @@ class _Nginx:
             self.plan.routes.extend(routes)
             self._note_catch_all(info, base, routes)
             if base["hosts"]:
-                self.plan.host_scopes.append(
-                    HostScope(ref, list(base["hosts"]), base["listen_port"], protocols=self._base_scope_protocols(base))
-                )
+                self._add_host_scope(info["index"], ref, base["hosts"], base["listen_port"],
+                                     self._base_scope_protocols(base))
 
     def _apply_ssl_reject_handshake(self, infos: list[dict]) -> None:
         """If any server on the main TLS listener enables ssl_reject_handshake, refuse every HTTPS route."""

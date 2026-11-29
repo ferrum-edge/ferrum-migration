@@ -3327,6 +3327,138 @@ class NginxFrontendScopeTest(unittest.TestCase):
         _ds_res, _ds_rep, ds_plan = nginx(dual_scope_conf, tls_only=True)
         self.assertTrue(ds_plan.settings.http3)
 
+    def test_round19_split_http_redirect_dropped_tls_http3_scope_and_final_candidate_caveat(self):
+        # 1. Reversed split HTTP default with `if ($scheme = http) { return 301 https://$host$request_uri; }`:
+        #    HTTP fallback projection MUST be refused (for both `location` and server-level `return`),
+        #    while under `--tls-only` the HTTPS named tier stays migrated.
+        for label, body, path in (
+            ("location", "location /fallback/ { proxy_pass http://fallback.internal:8080; }", "/fallback"),
+            ("return", "return 200 'secret';", "/"),
+        ):
+            with self.subTest(split_http_default_redirect=label):
+                rev_conf = f"""
+                    http {{
+                        server {{
+                            listen 80;
+                            server_name dup.example.test;
+                            location /a/ {{ proxy_pass http://first.internal:8080; }}
+                        }}
+                        server {{
+                            listen 443 ssl default_server;
+                            server_name _;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /tlsdef/ {{ proxy_pass http://tlsdef.internal:8080; }}
+                        }}
+                        server {{
+                            listen 80 default_server;
+                            listen 443 ssl;
+                            server_name dup.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            if ($scheme = http) {{ return 301 https://$host$request_uri; }}
+                            {body}
+                        }}
+                    }}
+                """
+                http_res, _http_rep, _ = nginx(rev_conf)
+                self.assertEqual(http_res.frontend_protocols, "http")
+                self.assertEqual(one_proxy(self, http_res.config, path)["labels"]["ferrum-migration/status"], "refused")
+                self.assertNotIn("fallback.internal", json.dumps(http_res.config))
+
+                tls_res, _tls_rep, _ = nginx(rev_conf, tls_only=True)
+                self.assertEqual(tls_res.frontend_protocols, "https")
+                expected_path = None if label == "return" else path
+                p_https = one_proxy(self, tls_res.config, expected_path, "dup.example.test")
+                self.assertEqual(p_https["labels"]["ferrum-migration/status"],
+                                 "terminated" if label == "return" else "migrated")
+
+        # 2. HTTP/3 parity must also catch HTTPS HostScope closures created after dropping TLS (`ssl_conf_command`
+        #    on a mixed server with no locations).
+        dropped_tls_scope_conf = """
+            http {
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ { proxy_pass http://main.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dropped.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                }
+            }
+        """
+        _dt_res, _dt_rep, dt_plan = nginx(dropped_tls_scope_conf, tls_only=True)
+        self.assertFalse(dt_plan.settings.http3)
+
+        # 3. Deferred listener-default caveat must reflect actual surviving routes:
+        #    (a) Location-less split default under --tls-only must NOT emit `nginx-default-server` info.
+        no_loc_split = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        _nl_res, nl_rep, _ = nginx(no_loc_split, tls_only=True)
+        default_refs = [c.ref for c in nl_rep.caveats if c.code == "nginx-default-server"]
+        self.assertFalse(any("dup.example.test" in r for r in default_refs))
+
+        #    (b) In HTTP mode when the split server's named HTTP route was refused (e.g. `if ($scheme = http)`),
+        #        `nginx-default-server-listener` must NOT claim it was migrated for its own server_name hosts.
+        refused_named_http = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    if ($scheme = http) { return 301 https://$host$request_uri; }
+                    location /fallback/ { proxy_pass http://fallback.internal:8080; }
+                }
+            }
+        """
+        _rn_res, rn_rep, _ = nginx(refused_named_http)
+        listener_msgs = [c.message for c in rn_rep.caveats if c.code == "nginx-default-server-listener"]
+        self.assertEqual(len(listener_msgs), 1)
+        self.assertIn("no named routes survived", listener_msgs[0])
+        self.assertNotIn("migrated for its own server_name hosts only", listener_msgs[0])
+
 
 if __name__ == "__main__":
     unittest.main()
