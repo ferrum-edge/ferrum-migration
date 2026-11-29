@@ -1390,6 +1390,34 @@ class KongV3HardeningTest(unittest.TestCase):
         self.assert_placeholder_503(a_res.config, "/b")
         self.assertIn("kong-plugin-orphan", codes(a_rep, "error"))
 
+    def test_route_plus_service_plugin_beats_route_only_in_both_declaration_orders(self):
+        route_service_plugin = {
+            "name": "rate-limiting",
+            "route": {"name": "r1"},
+            "service": {"name": "s1"},
+            "config": {"minute": 60},
+            "partials": [{"id": "shared-redis"}],
+        }
+        route_only_plugin = {
+            "name": "rate-limiting",
+            "route": {"name": "r1"},
+            "config": {"minute": 100},
+        }
+        for label, plugins in (
+            ("route+service before route-only", [route_service_plugin, route_only_plugin]),
+            ("route-only before route+service", [route_only_plugin, route_service_plugin]),
+        ):
+            with self.subTest(label):
+                doc = {
+                    "_format_version": "3.0",
+                    "services": [{"name": "s1", "url": "http://s1.internal:8080"}],
+                    "routes": [{"name": "r1", "service": {"name": "s1"}, "paths": ["/r1/"]}],
+                    "plugins": plugins,
+                }
+                res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+                self.assert_placeholder_503(res.config, "/r1")
+                self.assertIn("route-refused", codes(rep, "error"))
+
 
 if __name__ == "__main__":
     unittest.main()

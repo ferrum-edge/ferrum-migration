@@ -41,10 +41,16 @@ _LINUX_ACL_XATTRS = (
     "system.nfs4_acl",
     "system.nfs4_dacl",
     "system.nfs4_sacl",
+    "system.cifs_acl",
+    "system.smb3_acl",
+    "system.cifs_ntsd",
+    "system.cifs_ntsd_full",
+    "system.smb3_ntsd",
+    "system.smb3_ntsd_full",
     "system.richacl",
     "security.NTACL",
 )
-_LINUX_ACL_PREFIXES = ("system.posix_acl", "system.nfs4_", "system.richacl")
+_LINUX_ACL_PREFIXES = ("system.posix_acl", "system.nfs4_", "system.cifs_", "system.smb3_", "system.richacl")
 _DARWIN_ACL_TYPE_EXTENDED = 0x00000100
 _DARWIN_LIBC = None
 
@@ -159,12 +165,13 @@ def open_output_dir(path: str, *, require_private: bool = False,
             if exc.errno == errno.ENOTDIR:
                 raise OutputError("the output path exists and is not a directory") from None
             raise OutputError("the output directory cannot be opened safely") from None
-        if lock and fcntl is not None:
+        if lock:
+            if fcntl is None:
+                raise OutputError("the output directory cannot be locked safely to serialize writes")
             try:
                 fcntl.flock(dir_fd, fcntl.LOCK_EX)
-            except OSError as exc:
-                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
-                    raise OutputError("the output directory could not be locked safely") from None
+            except OSError:
+                raise OutputError("the output directory could not be locked safely to serialize writes") from None
         info = os.fstat(dir_fd)
         if not stat.S_ISDIR(info.st_mode):
             raise OutputError("the output path exists and is not a directory")
@@ -221,20 +228,18 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        if not force and os.link in os.supports_dir_fd:
+        if not force:
+            if os.link not in os.supports_dir_fd:
+                raise OutputError(f"cannot publish {name} without --force: atomic no-clobber linking is unavailable")
             try:
                 os.link(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 published = True
                 os.unlink(temp_name, dir_fd=dir_fd)
             except FileExistsError:
                 raise OutputError(f"{name} already exists in the output directory (use --force to replace)") from None
-            except OSError as exc:
-                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
-                    raise
-                if _lstat_entry("", name, dir_fd) is not None:
-                    raise OutputError(f"{name} already exists in the output directory (use --force to replace)") from None
-                os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                published = True
+            except OSError:
+                raise OutputError(f"cannot publish {name} without --force: atomic no-clobber linking is not "
+                                  "supported on this filesystem") from None
         else:
             os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             published = True

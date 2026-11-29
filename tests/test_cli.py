@@ -299,21 +299,28 @@ class CliTest(unittest.TestCase):
                 self.assertIn("extended ACL", stderr)
                 self.assertEqual(os.listdir(mac_dir), [])
 
-    def test_linux_acl_xattr_detection_covers_posix_and_nfsv4(self):
+    def test_linux_acl_xattr_detection_covers_posix_nfsv4_and_smb(self):
         import errno
         from unittest import mock
         from ferrum_migration import writer
 
         no_data = OSError(getattr(errno, "ENODATA", errno.ENOENT), "no data")
         with mock.patch.object(writer.sys, "platform", "linux"):
-            with mock.patch.object(writer.os, "listxattr", return_value=["system.posix_acl_access"], create=True):
-                self.assertTrue(writer._has_extended_acl(0))
-            with mock.patch.object(writer.os, "listxattr", return_value=["system.nfs4_acl"], create=True):
-                self.assertTrue(writer._has_extended_acl(0))
+            for listed in ("system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl",
+                           "system.nfs4_dacl", "system.smb3_acl", "system.cifs_acl"):
+                with self.subTest(listed=listed), \
+                        mock.patch.object(writer.os, "listxattr", return_value=[listed], create=True):
+                    self.assertTrue(writer._has_extended_acl(0))
+            for probed in ("system.posix_acl_default", "system.nfs4_acl", "system.nfs4_dacl", "system.nfs4_sacl",
+                           "system.smb3_acl", "system.cifs_acl", "system.cifs_ntsd", "system.smb3_ntsd_full"):
+                with self.subTest(probed=probed), \
+                        mock.patch.object(writer.os, "listxattr", return_value=[], create=True), \
+                        mock.patch.object(writer.os, "getxattr",
+                                          side_effect=lambda _fd, attr, target=probed: b"acl" if attr == target else (_ for _ in ()).throw(no_data),
+                                          create=True):
+                    self.assertTrue(writer._has_extended_acl(0))
             with mock.patch.object(writer.os, "listxattr", return_value=[], create=True), \
-                    mock.patch.object(writer.os, "getxattr",
-                                      side_effect=lambda _fd, attr: b"acl" if attr == "system.nfs4_acl" else (_ for _ in ()).throw(no_data),
-                                      create=True):
+                    mock.patch.object(writer.os, "getxattr", side_effect=OSError(errno.EACCES, "denied"), create=True):
                 self.assertTrue(writer._has_extended_acl(0))
             with mock.patch.object(writer.os, "listxattr", return_value=["user.comment"], create=True), \
                     mock.patch.object(writer.os, "getxattr", side_effect=no_data, create=True):
@@ -321,9 +328,12 @@ class CliTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "POSIX dir_fd locking and no-clobber")
     def test_concurrent_conversions_serialize_and_no_clobber_without_force(self):
+        import errno
         import threading
+        from unittest import mock
+        from ferrum_migration import writer
         from ferrum_migration.errors import OutputError
-        from ferrum_migration.writer import _write_one_dir_fd, open_output_dir
+        from ferrum_migration.writer import _write_one_dir_fd, open_output_dir, write_output_files
 
         # 1. Atomic no-clobber without --force: if target exists when publishing, existing file is never overwritten.
         no_clobber_dir = self.out_dir("no-clobber")
@@ -334,9 +344,20 @@ class CliTest(unittest.TestCase):
                 _write_one_dir_fd(dir_fd, "resources.yaml", "overwritten\n", force=False)
         self.assertEqual(self.read(no_clobber_dir, "resources.yaml"), "original\n")
 
-        # 2. Concurrent yaml + json publications targeting the same directory serialize via flock so exactly one
+        # 2. Unsupported flock or unsupported hard-link no-clobber fails closed instead of falling back unsafely.
+        fallback_dir = self.out_dir("fallback-fail-closed")
+        os.mkdir(fallback_dir, 0o700)
+        with mock.patch.object(writer.fcntl, "flock", side_effect=OSError(errno.EOPNOTSUPP, "no flock")):
+            with self.assertRaisesRegex(OutputError, "locked safely"):
+                write_output_files(fallback_dir, {"resources.yaml": "a\n"}, force=False)
+        self.assertEqual(os.listdir(fallback_dir), [])
+        with mock.patch.object(writer.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no hardlink")):
+            with self.assertRaisesRegex(OutputError, "no-clobber"):
+                write_output_files(fallback_dir, {"resources.yaml": "a\n"}, force=False)
+        self.assertEqual(os.listdir(fallback_dir), [])
+
+        # 3. Concurrent yaml + json publications targeting the same directory serialize via flock so exactly one
         # succeeds and resources.yaml + resources.json never coexist.
-        from ferrum_migration.writer import write_output_files
 
         shared_dir = self.out_dir("concurrent")
         os.mkdir(shared_dir, 0o700)

@@ -435,7 +435,7 @@ class _Kong:
                 route_idx = self._resolve_route_ref(raw.get("route"))
                 service_key = self._resolve_service_ref(raw.get("service"))
                 if route_idx is not None and service_key is not None and self.routes[route_idx][1] == service_key:
-                    self._register_plugin(raw, "route", str(route_idx))
+                    self._register_plugin(raw, "route_service", str(route_idx))
                 else:
                     self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
                                       "Plugin has an unknown, ambiguous or mismatched route/service reference; "
@@ -962,6 +962,14 @@ class _Kong:
                 if pp is not None and not pp:
                     continue
             by_name[plugin.name] = (plugin, "route")
+        for plugin in self.plugins_by_owner.get(("route_service", str(route_index)), []):
+            if plugin.raw.get("enabled") is False:
+                continue
+            if plugin.name == "correlation-id":
+                pp = _plugin_protocols(plugin.raw)
+                if pp is not None and not pp:
+                    continue
+            by_name[plugin.name] = (plugin, "route+service")
         plugins: list[PluginSpec] = []
         refusals: list[str] = []
         termination = None

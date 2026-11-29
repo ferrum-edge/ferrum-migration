@@ -195,11 +195,13 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[st
             in_run_block = False
             if stripped.startswith("- "):
                 step_indent = indent
-                current_step = {"has_if": False, "run_lines": []}
+                current_step = {"has_if": False, "has_continue_on_error": False, "run_lines": []}
                 steps.append(current_step)
                 rest = stripped[2:].lstrip(" ")
                 if rest.startswith("if:"):
                     current_step["has_if"] = True
+                elif rest.startswith("continue-on-error:"):
+                    current_step["has_continue_on_error"] = True
                 elif rest.startswith("run:"):
                     val = rest[4:].strip()
                     if val in ("|", "|-", "|+", ">", ">-", ">+"):
@@ -210,6 +212,8 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[st
             elif current_step is not None and indent > step_indent:
                 if stripped.startswith("if:"):
                     current_step["has_if"] = True
+                elif stripped.startswith("continue-on-error:"):
+                    current_step["has_continue_on_error"] = True
                 elif stripped.startswith("run:"):
                     val = stripped[4:].strip()
                     if val in ("|", "|-", "|+", ">", ">-", ">+"):
@@ -258,16 +262,49 @@ def fetch_edge_source(dest: Path, tag: str, commit: str, repo: str = EDGE_REPO_U
     return tag_commit
 
 
+_FETCH_STEP_SET_E = re.compile(r"^set\s+-[A-Za-z]*e[A-Za-z]*(?:\s+(?:-o\s+)?pipefail)?$")
+_FETCH_STEP_SRCDIR = re.compile(r'^src_dir="\$RUNNER_TEMP/ferrum-edge-src"$')
+_FETCH_STEP_CMD = re.compile(
+    r'^python3?(?:\s+-I)?\s+scripts/release_check\.py\s+fetch-edge-source'
+    r'\s+--dest\s+"\$src_dir"\s+--tag\s+"\$FERRUM_EDGE_VERSION"\s+--commit\s+"\$FERRUM_EDGE_COMMIT"$'
+)
+_FETCH_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_SRC=\$src_dir"\s+>>\s+"\$GITHUB_ENV"$')
+
+
 def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
-    if step.get("has_if"):
+    """Require a dedicated, unconditional, fail-fast step whose verifier exit code controls step success."""
+    if step.get("has_if") or step.get("has_continue_on_error"):
         return False
-    for line in step.get("run_lines") or []:  # type: ignore[union-attr]
-        if re.match(
-            r"^(?:python3?(?:\s+-I)?)\s+scripts/release_check\.py\s+fetch-edge-source\b",
-            line,
-        ) and '--tag "$FERRUM_EDGE_VERSION"' in line and '--commit "$FERRUM_EDGE_COMMIT"' in line:
-            return True
-    return False
+    run_lines: list[str] = list(step.get("run_lines") or [])  # type: ignore[arg-type]
+    if not run_lines:
+        return False
+    saw_set_e = False
+    saw_src_dir = False
+    set_e_before_cmd = False
+    cmd_index = -1
+    for idx, line in enumerate(run_lines):
+        if _FETCH_STEP_SET_E.fullmatch(line):
+            saw_set_e = True
+        elif _FETCH_STEP_SRCDIR.fullmatch(line):
+            if cmd_index >= 0:
+                return False
+            saw_src_dir = True
+        elif _FETCH_STEP_CMD.fullmatch(line):
+            if cmd_index >= 0 or not saw_src_dir:
+                return False
+            cmd_index = idx
+            set_e_before_cmd = saw_set_e
+        elif _FETCH_STEP_EXPORT.fullmatch(line):
+            if cmd_index < 0:
+                return False
+        else:
+            return False
+    if cmd_index < 0:
+        return False
+    # If anything runs after fetch-edge-source (e.g. writing GITHUB_ENV), set -e must already be active before it.
+    if cmd_index < len(run_lines) - 1 and not set_e_before_cmd:
+        return False
+    return True
 
 
 def check_reference_commits(root: Path = ROOT) -> str:

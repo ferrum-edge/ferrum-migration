@@ -261,16 +261,49 @@ class RepoConsistencyTest(unittest.TestCase):
             step_yaml = (
                 "      - name: Fetch\n"
                 "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
                 '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
                 '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
             )
         elif step_mode == "disabled":
             step_yaml = (
                 "      - name: Fetch\n"
                 "        if: false\n"
                 "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
                 '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
                 '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+            )
+        elif step_mode == "continue_on_error":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        continue-on-error: true\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+            )
+        elif step_mode == "unreachable":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        run: |\n"
+                "          exit 0\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+            )
+        elif step_mode == "swallowed_error":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT" || true\n'
             )
         elif step_mode == "echo":
             step_yaml = (
@@ -333,6 +366,9 @@ class RepoConsistencyTest(unittest.TestCase):
             "edge version mismatch": (good, good, good, "0.9.21", "v0.9.22", "valid", False),
             "missing tag-to-commit helper": (good, good, good, "0.9.21", "v0.9.21", "missing", False),
             "disabled if:false step": (good, good, good, "0.9.21", "v0.9.21", "disabled", False),
+            "continue-on-error step": (good, good, good, "0.9.21", "v0.9.21", "continue_on_error", False),
+            "unreachable command after exit 0": (good, good, good, "0.9.21", "v0.9.21", "unreachable", False),
+            "swallowed verifier error (|| true)": (good, good, good, "0.9.21", "v0.9.21", "swallowed_error", False),
             "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
             "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
             "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),

@@ -1179,6 +1179,111 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertIn("nginx-ssl-conf-command", codes(rep_tls, "error"))
         self.assertIn("frontend-protocol-scope", codes(rep_tls, "error"))
 
+    def test_default_server_ssl_conf_command_refuses_shared_socket_sibling(self):
+        res, rep, _ = nginx("""
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name default.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /def/ { proxy_pass http://d.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name sibling.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /sib/ { proxy_pass http://s.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res.config, "/sib", "sibling.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("nginx-ssl-conf-command", codes(rep, "error"))
+
+    def test_mixed_server_dropped_https_keeps_https_scope_and_http_default_ownership(self):
+        # 1. Under --tls-only, a mixed server with ssl_conf_command must keep its HTTPS host scope & placeholder
+        #    so app.example.test never falls through to a live *.example.test wildcard server.
+        wildcard_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location / { proxy_pass http://wild.internal:8080; }
+                }
+            }
+        """
+        w_res, w_rep, _ = nginx(wildcard_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, w_res.config, "/api", "app.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        closures = [p for p in proxies(w_res.config, host="app.example.test") if "listen_path" not in p]
+        self.assertEqual(len(closures), 1)
+        self.assertIn("nginx-ssl-conf-command", codes(w_rep, "error"))
+
+        # 2. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
+        #    must retain its HTTP default ownership and working HTTP catch-all route instead of being skipped as
+        #    unreachable when another server is the HTTPS default.
+        def_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    listen 443 ssl;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location / { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name other.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        d_res, d_rep, _ = nginx(def_conf)
+        self.assertEqual(one_proxy(self, d_res.config, "/")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(d_res.frontend_protocols, "http")
+        self.assertIn("nginx-ssl-conf-command", codes(d_rep, "error"))
+        self.assertNotIn("nginx-unreachable-server", codes(d_rep))
+
+    def test_legacy_ssl_on_sibling_does_not_flip_ssl_off_default_socket(self):
+        # On a shared socket, an ssl off default server keeps the socket plaintext even if a sibling inherits ssl on.
+        res, rep, _ = nginx("""
+            http {
+                ssl on;
+                server {
+                    listen 80 default_server;
+                    ssl off;
+                    server_name def.example.test;
+                    location /def/ { proxy_pass http://d.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name sib.example.test;
+                    location /sib/ { proxy_pass http://s.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, res.config, "/sib", "sib.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertFalse(rep.has_errors)
+
 
 if __name__ == "__main__":
     unittest.main()
