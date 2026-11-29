@@ -1232,6 +1232,8 @@ class NginxFrontendScopeTest(unittest.TestCase):
         closures = [p for p in proxies(w_res.config, host="app.example.test") if "listen_path" not in p]
         self.assertEqual(len(closures), 1)
         self.assertIn("nginx-ssl-conf-command", codes(w_rep, "error"))
+        # Synthetic HTTPS placeholder copy must not inflate source_routes (2 locations total in config).
+        self.assertEqual(w_res.stats["source_routes"], 2)
 
         # 2. A mixed server with BOTH an exact name AND a regex in server_name that drops HTTPS must preserve the
         #    exact HTTPS host scope AND poison overlapping HTTPS siblings for the unrepresentable regex under --tls-only.
@@ -1554,52 +1556,85 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(nl_res.stats["source_routes"], 0)
         self.assertEqual(nl_res.stats["refused_routes"], 0)
 
-        # 5. Scaling with populated locations AND many named exact/wildcard + catch-all sibling routes (N=64):
-        #    overlap checks must stay linear (O(N)) and HostOwnershipIndex must handle named/wildcard siblings linearly.
-        n = 64
-        rx_servers = [
-            f"""server {{
-                listen 443 ssl;
-                server_name priv-{i}.example.test ~^svc-{i}\\.example\\.test$;
-                ssl_certificate /etc/synthetic/server.crt;
-                ssl_certificate_key /etc/synthetic/server.key;
-                ssl_conf_command MinProtocol TLSv1.3;
-                location /loc-{i}/ {{ proxy_pass http://svc{i}.internal:8080; }}
-            }}"""
-            for i in range(n)
-        ]
-        for i in range(n):
-            host = f"*.sub-{i}.other.test" if i % 2 else f"named-{i}.other.test"
+        # 5. Scaling with populated locations AND many named exact/wildcard + catch-all sibling routes across
+        #    increasing sizes (16, 32, 64): measure BOTH route_overlaps AND ownership lookup work (_parent_suffixes
+        #    and hosts_overlap) to prove linear scaling, plus independent length/dot boundary unit tests.
+        from ferrum_migration.model import HostOwnershipIndex, MAX_INDEXED_HOST_DOTS, MAX_INDEXED_HOST_LEN
+
+        # Independent boundary tests for HostOwnershipIndex length (255) and dot-count (127) caps.
+        idx_ok_len = HostOwnershipIndex()
+        idx_ok_len.add("ok", ["a" * MAX_INDEXED_HOST_LEN])
+        self.assertFalse(idx_ok_len.has_unindexable)
+        idx_over_len = HostOwnershipIndex()
+        idx_over_len.add("over", ["a" * (MAX_INDEXED_HOST_LEN + 1)])
+        self.assertTrue(idx_over_len.has_unindexable)
+        self.assertTrue(idx_over_len.overlaps(["any.example.test"]))
+
+        idx_ok_dots = HostOwnershipIndex()
+        idx_ok_dots.add("ok", ["a." * MAX_INDEXED_HOST_DOTS + "x"])
+        self.assertFalse(idx_ok_dots.has_unindexable)
+        idx_over_dots = HostOwnershipIndex()
+        idx_over_dots.add("over", ["a." * (MAX_INDEXED_HOST_DOTS + 1) + "x"])
+        self.assertTrue(idx_over_dots.has_unindexable)
+        self.assertTrue(idx_over_dots.overlaps(["any.example.test"]))
+
+        overlap_counts = []
+        suffix_counts = []
+        for n in (16, 32, 64):
+            rx_servers = [
+                f"""server {{
+                    listen 443 ssl;
+                    server_name priv-{i}.example.test ~^svc-{i}\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /loc-{i}/ {{ proxy_pass http://svc{i}.internal:8080; }}
+                }}"""
+                for i in range(n)
+            ]
+            for i in range(n):
+                host = f"*.sub-{i}.other.test" if i % 2 else f"named-{i}.other.test"
+                rx_servers.append(f"""server {{
+                    listen 443 ssl;
+                    server_name {host};
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /named-{i}/ {{ proxy_pass http://named{i}.internal:8080; }}
+                }}""")
+            fb_locs = "\n".join(f"location /fb-{i}/ {{ proxy_pass http://fb{i}.internal:8080; }}" for i in range(n))
             rx_servers.append(f"""server {{
-                listen 443 ssl;
-                server_name {host};
+                listen 443 ssl default_server;
+                server_name fallback.other.test;
                 ssl_certificate /etc/synthetic/server.crt;
                 ssl_certificate_key /etc/synthetic/server.key;
-                location /named-{i}/ {{ proxy_pass http://named{i}.internal:8080; }}
+                {fb_locs}
             }}""")
-        fb_locs = "\n".join(f"location /fb-{i}/ {{ proxy_pass http://fb{i}.internal:8080; }}" for i in range(n))
-        rx_servers.append(f"""server {{
-            listen 443 ssl default_server;
-            server_name fallback.other.test;
-            ssl_certificate /etc/synthetic/server.crt;
-            ssl_certificate_key /etc/synthetic/server.key;
-            {fb_locs}
-        }}""")
-        overlap_calls = 0
-        real_overlaps = matching.route_overlaps
+            overlap_calls = 0
+            suffix_calls = 0
+            real_overlaps = matching.route_overlaps
+            real_parent_suffixes = HostOwnershipIndex._parent_suffixes
 
-        def count_overlaps(a, b):
-            nonlocal overlap_calls
-            overlap_calls += 1
-            return real_overlaps(a, b)
+            def count_overlaps(a, b):
+                nonlocal overlap_calls
+                overlap_calls += 1
+                return real_overlaps(a, b)
 
-        with mock.patch.object(matching, "route_overlaps", side_effect=count_overlaps):
-            pop_res, _pop_rep, _ = nginx("http {\n" + "\n".join(rx_servers) + "\n}\n", tls_only=True)
-        self.assertEqual(one_proxy(self, pop_res.config, "/fb-0")["labels"]["ferrum-migration/status"], "refused")
-        self.assertEqual(one_proxy(self, pop_res.config, "/named-0", "named-0.other.test")["labels"][
-            "ferrum-migration/status"], "migrated")
-        # 1 subsuming all-path marker across 64 catch-all + 64 named siblings << 64*64.
-        self.assertLessEqual(overlap_calls, n * 6, f"expected linear overlap checks, got {overlap_calls}")
+            def count_suffixes(name):
+                nonlocal suffix_calls
+                suffix_calls += 1
+                return real_parent_suffixes(name)
+
+            with mock.patch.object(matching, "route_overlaps", side_effect=count_overlaps), \
+                 mock.patch.object(HostOwnershipIndex, "_parent_suffixes", staticmethod(count_suffixes)):
+                pop_res, _pop_rep, _ = nginx("http {\n" + "\n".join(rx_servers) + "\n}\n", tls_only=True)
+            self.assertEqual(one_proxy(self, pop_res.config, "/fb-0")["labels"]["ferrum-migration/status"], "refused")
+            self.assertEqual(one_proxy(self, pop_res.config, "/named-0", "named-0.other.test")["labels"][
+                "ferrum-migration/status"], "migrated")
+            overlap_counts.append(overlap_calls)
+            suffix_counts.append(suffix_calls)
+        # 4x input growth (16 -> 64) must stay linear (<= 5x), never quadratic (~16x).
+        self.assertLessEqual(overlap_counts[-1], overlap_counts[0] * 5, f"nonlinear overlaps: {overlap_counts}")
+        self.assertLessEqual(suffix_counts[-1], suffix_counts[0] * 5, f"nonlinear ownership lookups: {suffix_counts}")
 
         # 6. Distinct all-path groups with the same protocol (source path_ok=False PCRE lookahead + synthetic '/')
         #    must NOT mutually subsume each other and leave the default '/' fallback live.
@@ -1620,10 +1655,18 @@ class NginxFrontendScopeTest(unittest.TestCase):
         pcre_res, _pcre_rep, _ = nginx(pcre_rx_conf)
         self.assertEqual(one_proxy(self, pcre_res.config, "/")["labels"]["ferrum-migration/status"], "refused")
 
-        # 7. HTTPS-only regex server with exact alias must refuse dual-protocol *.example.test when HTTPS is open,
-        #    but MUST NOT refuse *.example.test on HTTP when the emitted profile closes HTTPS (mode == "http").
+        # 7. HTTPS-only regex server with exact alias (with a SEPARATE clean TLS default server so *.example.test
+        #    is otherwise eligible for HTTPS) must refuse *.example.test ONLY when HTTPS is open, NOT when closed.
+        from ferrum_migration import ferrum
         closed_https_conf = """
             http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name tlsdef.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tlsdef/ { proxy_pass http://tlsdef.internal:8080; }
+                }
                 server {
                     listen 443 ssl;
                     server_name private.example.test ~^api-[0-9]+\\.example\\.test$;
@@ -1647,14 +1690,56 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 }
             }
         """
+        # Confirm *.example.test is genuinely eligible for HTTPS when ownership refusals are bypassed.
+        with mock.patch.object(ferrum, "_apply_protocol_ownership_refusals"):
+            bypass_res, _bp_rep, _ = nginx(closed_https_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, bypass_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+
         http_only_res, _ho_rep, _ = nginx(closed_https_conf)
         self.assertEqual(http_only_res.frontend_protocols, "http")
         self.assertEqual(one_proxy(self, http_only_res.config, "/outside", "*.example.test")["labels"][
             "ferrum-migration/status"], "migrated")
-        https_open_res, _hopen_rep, _ = nginx(closed_https_conf, tls_only=True)
+        https_open_res, https_open_rep, _ = nginx(closed_https_conf, tls_only=True)
         self.assertEqual(https_open_res.frontend_protocols, "https")
         self.assertEqual(one_proxy(self, https_open_res.config, "/outside", "*.example.test")["labels"][
             "ferrum-migration/status"], "refused")
+        self.assertTrue(any("virtual-server ownership cannot be preserved" in c.message for c in https_open_rep.caveats))
+
+        # Equivalent open/closed pair for collapsed_protocols (127.0.0.1:443 collapses HTTPS only, never HTTP-only output).
+        collapsed_https_conf = """
+            http {
+                server {
+                    listen 127.0.0.1:443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    return 404;
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dual.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /dual/ { proxy_pass http://dual.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name plain.other.test;
+                    location /plain/ { proxy_pass http://plain.internal:8080; }
+                }
+            }
+        """
+        col_http_res, _ch_rep, _ = nginx(collapsed_https_conf)
+        self.assertEqual(col_http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, col_http_res.config, "/dual", "dual.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        col_https_res, col_https_rep, _ = nginx(collapsed_https_conf, tls_only=True)
+        self.assertEqual(col_https_res.frontend_protocols, "https")
+        self.assertEqual(one_proxy(self, col_https_res.config, "/dual", "dual.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertTrue(any("address-specific listener" in c.message for c in col_https_rep.caveats))
 
         # 8. Specific bind on an EXTRA port (127.0.0.1:8080) alongside wildcard listen 80 must NOT collapse port 80
         #    for unrelated named routes; only the skipped server's own hosts/default ownership is retained.
@@ -1714,6 +1799,71 @@ class NginxFrontendScopeTest(unittest.TestCase):
         ov_res, _ov_rep, ov_plan = nginx(oversized_conf)
         self.assertTrue(ov_plan.owned_hosts_by_proto["http"].has_unindexable)
         self.assertEqual(one_proxy(self, ov_res.config, "/ok", "sibling.other.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 10. server_name $hostname (unresolved runtime exact owner) must refuse both named siblings and catch-all,
+        #     both on normal servers and on skipped servers retaining a valid main TCP listener.
+        for label, extra_listen in (("normal", ""), ("unix-skipped", "listen unix:/run/host.sock;")):
+            with self.subTest(dollar_hostname=label):
+                dh_conf = f"""
+                    http {{
+                        server {{
+                            {extra_listen}
+                            listen 80;
+                            server_name $hostname;
+                            location /host/ {{ proxy_pass http://host.internal:8080; }}
+                        }}
+                        server {{
+                            listen 80;
+                            server_name app.example.test;
+                            location /app/ {{ proxy_pass http://app.internal:8080; }}
+                        }}
+                        server {{
+                            listen 80 default_server;
+                            server_name def.other.test;
+                            location / {{ proxy_pass http://def.internal:8080; }}
+                        }}
+                    }}
+                """
+                dh_res, _dh_rep, _ = nginx(dh_conf)
+                self.assertEqual(one_proxy(self, dh_res.config, "/app", "app.example.test")["labels"][
+                    "ferrum-migration/status"], "refused")
+                self.assertEqual(one_proxy(self, dh_res.config, "/")["labels"][
+                    "ferrum-migration/status"], "refused")
+
+        # 11. Dropping HTTPS for ssl_conf_command on the first server must refuse a later duplicate virtual host
+        #     with the same exact server_name on a different path (/b/).
+        dup_tls_conf = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://b.internal:8080; }
+                }
+            }
+        """
+        dup_res, _dup_rep, _ = nginx(dup_tls_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, dup_res.config, "/a", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, dup_res.config, "/b", "dup.example.test")["labels"][
             "ferrum-migration/status"], "refused")
 
         # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command

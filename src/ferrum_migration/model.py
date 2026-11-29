@@ -237,6 +237,10 @@ class HostOwnershipIndex:
     def _is_indexable(host: str) -> bool:
         return bool(host) and len(host) <= MAX_INDEXED_HOST_LEN and host.count(".") <= MAX_INDEXED_HOST_DOTS
 
+    def mark_unindexable(self, ref: str) -> None:
+        self.refs.append(ref)
+        self.has_unindexable = True
+
     def add(self, ref: str, hosts: list[str]) -> None:
         if not hosts:
             return
@@ -301,4 +305,7 @@ class Plan:
     host_scopes: list[HostScope] = field(default_factory=list)
     collapsed_protocols: dict[str, list[str]] = field(default_factory=dict)
     owned_hosts_by_proto: dict[str, HostOwnershipIndex] = field(default_factory=dict)
+    #: Exact/identical host entries already claimed by an earlier server whose listener was dropped (e.g. ssl_conf_command),
+    #: keyed by protocol -> {lowercased host -> first owner ref}. Refuses later duplicate virtual hosts on that protocol.
+    duplicate_hosts_by_proto: dict[str, dict[str, str]] = field(default_factory=dict)
     settings: SettingsHints = field(default_factory=SettingsHints)

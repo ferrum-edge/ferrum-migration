@@ -792,6 +792,21 @@ def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode
                     route.refuse(
                         f"its hosts overlap {owned_label}, whose virtual-server ownership cannot be preserved"
                     )
+        dup_hosts = plan.duplicate_hosts_by_proto.get(protocol)
+        if dup_hosts:
+            for route in routes:
+                if route.skip or route.synthetic_marker or route.listen_port is not None or not route.hosts or route.refusals:
+                    continue
+                rprotos = _effective_protocols(route)
+                if rprotos is not None and protocol not in rprotos:
+                    continue
+                for host in route.hosts:
+                    owner_ref = dup_hosts.get(host.lower())
+                    if owner_ref is not None:
+                        route.refuse(
+                            f"duplicate virtual host '{host}' was already claimed on {protocol} by {owner_ref}"
+                        )
+                        break
 
 
 def _poison_key(route: RouteSpec) -> tuple:

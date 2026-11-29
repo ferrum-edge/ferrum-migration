@@ -235,6 +235,7 @@ class _Nginx:
             "http": HostOwnershipIndex(),
             "https": HostOwnershipIndex(),
         }
+        self.duplicate_hosts_by_proto: dict[str, dict[str, str]] = {"http": {}, "https": {}}
 
     # --------------------------------------------------------- scope merge
 
@@ -783,19 +784,28 @@ class _Nginx:
             if ((dropped_tls_for_ssl_conf or (ssl_conf_refuse and host_problem)) and source_hosts)
             else []
         )
+        if (dropped_tls_for_ssl_conf or ssl_conf_refuse) and source_hosts:
+            for host in source_hosts:
+                self.duplicate_hosts_by_proto["https"].setdefault(host.lower(), ref)
         if source_host_problem:
             # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
             # server_name owns both its regex matches and any representable aliases across ALL paths ('/') on
-            # every active protocol.
+            # every active protocol. Dynamic $hostname resolves to an unknown exact name at runtime, so it
+            # conservatively claims all named hosts as well.
+            has_dynamic_hostname = any(not name.startswith("~") and "$" in name for name in info["names"])
             if on_plain:
                 self._record_all_path_unrepresentable("http", ref, "server_name is not representable on HTTP listener")
-                if source_hosts:
+                if has_dynamic_hostname:
+                    self.owned_hosts_by_proto["http"].mark_unindexable(ref)
+                elif source_hosts:
                     self.owned_hosts_by_proto["http"].add(ref, source_hosts)
             if on_tls or dropped_tls_for_ssl_conf or ssl_conf_refuse:
                 self._record_all_path_unrepresentable(
                     "https", ref, "server_name is not representable on affected HTTPS listener"
                 )
-                if source_hosts:
+                if has_dynamic_hostname:
+                    self.owned_hosts_by_proto["https"].mark_unindexable(ref)
+                elif source_hosts:
                     self.owned_hosts_by_proto["https"].add(ref, source_hosts)
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
         for condition in server_if:
@@ -867,6 +877,7 @@ class _Nginx:
                                       fallback_reason: str) -> None:
         """Retain main-port ownership for a server skipped due to invalid listens or bind-address conflict."""
         settings = self.plan.settings
+        has_dynamic_hostname = any(not name.startswith("~") and "$" in name for name in info["names"])
         for proto, port, is_ssl, active in (
             ("http", settings.main_http_port, False, on_plain),
             ("https", settings.main_https_port, True, on_tls),
@@ -877,6 +888,8 @@ class _Nginx:
                                           if listen["ssl"] == is_ssl and listen["port"] == port):
                 self.collapsed_bind_protocols.setdefault(proto, []).append(ref)
             else:
+                if has_dynamic_hostname:
+                    self.owned_hosts_by_proto[proto].mark_unindexable(ref)
                 if source_hosts:
                     self.owned_hosts_by_proto[proto].add(ref, source_hosts)
                     self.plan.host_scopes.append(
@@ -898,6 +911,9 @@ class _Nginx:
             owned_index = self.owned_hosts_by_proto[protocol]
             if owned_index.refs:
                 self.plan.owned_hosts_by_proto[protocol] = owned_index
+            dup_hosts = self.duplicate_hosts_by_proto[protocol]
+            if dup_hosts:
+                self.plan.duplicate_hosts_by_proto[protocol] = dict(dup_hosts)
             entries = self.all_path_unrepresentable.get(protocol)
             if not entries:
                 continue
@@ -925,6 +941,8 @@ class _Nginx:
     def _emit_dropped_tls_host_placeholders(self, ref: str, label: str, exact_hosts: list[str],
                                             routes: list[RouteSpec]) -> None:
         """Preserve HTTPS hostname ownership for exact hosts when HTTPS was dropped or refused."""
+        for host in exact_hosts:
+            self.duplicate_hosts_by_proto["https"].setdefault(host.lower(), ref)
         for src in routes:
             tls_route = RouteSpec(
                 ref=src.ref + " (https)",
@@ -935,6 +953,7 @@ class _Nginx:
                 requires_tls=True,
                 protocols=frozenset({"https"}),
                 report_prefix_siblings=src.report_prefix_siblings,
+                synthetic_marker=True,
             )
             tls_route.refuse("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
             self.plan.routes.append(tls_route)
@@ -1676,6 +1695,9 @@ def _representable_server_hosts(names: list[str]) -> tuple[list[str], str | None
             continue
         if name.startswith("~"):
             problem = problem or "regex server_name"
+            continue
+        if "$" in name:
+            problem = problem or "dynamic $hostname server_name"
             continue
         if name.startswith("."):
             hosts.extend([name[1:], "*" + name])

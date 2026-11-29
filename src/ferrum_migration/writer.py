@@ -219,7 +219,7 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
             raise OutputError(f"failed to write {name}") from None
     if temp_name is None or fd < 0:
         raise OutputError(f"failed to write {name}")
-    published = False
+    temp_removed = False
     try:
         os.fchmod(fd, 0o600)
         stream = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
@@ -233,8 +233,8 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
                 raise OutputError(f"cannot publish {name} without --force: atomic no-clobber linking is unavailable")
             try:
                 os.link(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                published = True
                 os.unlink(temp_name, dir_fd=dir_fd)
+                temp_removed = True
             except FileExistsError:
                 raise OutputError(f"{name} already exists in the output directory (use --force to replace)") from None
             except OSError:
@@ -242,31 +242,22 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
                                   "supported on this filesystem") from None
         else:
             os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            published = True
+            temp_removed = True
     except OutputError:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if not published:
-            try:
-                os.unlink(temp_name, dir_fd=dir_fd)
-            except OSError:
-                pass
         raise
     except OSError:
+        raise OutputError(f"failed to write {name}") from None
+    finally:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        if not published:
+        if not temp_removed:
             try:
                 os.unlink(temp_name, dir_fd=dir_fd)
             except OSError:
                 pass
-        raise OutputError(f"failed to write {name}") from None
 
 
 def write_files(directory: str, files: dict[str, str], force: bool, forbidden: tuple[str, ...] = (), *,
@@ -296,19 +287,30 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
             _write_one_dir_fd(dir_fd, name, content, force)
         else:
             handle, temp_path = tempfile.mkstemp(prefix=".ferrum-migration-", dir=directory)
+            published = False
             try:
-                with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+                stream = os.fdopen(handle, "w", encoding="utf-8", newline="\n")
+                handle = -1
+                with stream:
                     stream.write(content)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.chmod(temp_path, 0o600)
                 os.replace(temp_path, target)
+                published = True
             except OSError:
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
                 raise OutputError(f"failed to write {name}") from None
+            finally:
+                if handle >= 0:
+                    try:
+                        os.close(handle)
+                    except OSError:
+                        pass
+                if not published:
+                    try:
+                        os.unlink(temp_path)
+                    except OSError:
+                        pass
         written.append(target)
     return written
 

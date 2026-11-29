@@ -257,11 +257,21 @@ class RepoConsistencyTest(unittest.TestCase):
         ci = root / ".github" / "workflows" / "ci.yml"
         ci.parent.mkdir(parents=True, exist_ok=True)
         prefix = "# " if comment_out_ci else ""
+        valid_bin_step = (
+            "      - name: Fetch binary\n"
+            "        shell: bash\n"
+            "        run: |\n"
+            "          set -euo pipefail\n"
+            '          dir="$RUNNER_TEMP/ferrum-edge"\n'
+            '          echo "$FERRUM_EDGE_SHA256  $FERRUM_EDGE_ASSET" | sha256sum -c -\n'
+            '          echo "FERRUM_EDGE_BIN=$dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"\n'
+        )
         valid_schema_step = (
             "      - name: Schema\n"
             "        shell: bash\n"
             "        env:\n"
             '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+            '          FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"\n'
             "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
         )
         valid_fetch_step = (
@@ -275,9 +285,47 @@ class RepoConsistencyTest(unittest.TestCase):
             '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
         )
         job_extra = ""
+        prepend_bin = True
         append_schema = True
         if step_mode == "valid":
             step_yaml = valid_fetch_step
+        elif step_mode == "missing_bin_step":
+            prepend_bin = False
+            step_yaml = valid_fetch_step
+        elif step_mode == "schema_empty_edge_bin":
+            append_schema = False
+            step_yaml = (
+                valid_fetch_step
+                + "      - name: Schema\n"
+                "        shell: bash\n"
+                "        env:\n"
+                '          FERRUM_EDGE_BIN: ""\n'
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                '          FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"\n'
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
+            )
+        elif step_mode == "schema_override_src_commit":
+            append_schema = False
+            step_yaml = (
+                valid_fetch_step
+                + "      - name: Schema\n"
+                "        shell: bash\n"
+                "        env:\n"
+                f'          FERRUM_EDGE_SRC_COMMIT: "{"d" * 40}"\n'
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                '          FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"\n'
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
+            )
+        elif step_mode == "schema_missing_synthetic_ca":
+            append_schema = False
+            step_yaml = (
+                valid_fetch_step
+                + "      - name: Schema\n"
+                "        shell: bash\n"
+                "        env:\n"
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
+            )
         elif step_mode == "job_if_false":
             job_extra = "    if: false\n"
             step_yaml = valid_fetch_step
@@ -562,7 +610,10 @@ class RepoConsistencyTest(unittest.TestCase):
             "    env:\n"
             f"      {prefix}FERRUM_EDGE_VERSION: {ci_edge_ver}\n"
             f"      {prefix}FERRUM_EDGE_COMMIT: {ci_commit}\n"
+            "      FERRUM_EDGE_ASSET: ferrum-edge-linux-x86_64\n"
+            f"      FERRUM_EDGE_SHA256: {'0' * 64}\n"
             "    steps:\n"
+            f"{valid_bin_step if prepend_bin else ''}"
             f"{step_yaml}"
             f"{valid_schema_step if append_schema else ''}",
             encoding="utf-8",
@@ -636,6 +687,10 @@ class RepoConsistencyTest(unittest.TestCase):
             "schema step missing explicit shell": (good, good, good, "0.9.21", "v0.9.21", "schema_step_missing_shell", False),
             "schema step working-directory": (good, good, good, "0.9.21", "v0.9.21", "schema_step_workdir", False),
             "schema step discover invocation": (good, good, good, "0.9.21", "v0.9.21", "schema_step_discover", False),
+            "missing binary fetch step": (good, good, good, "0.9.21", "v0.9.21", "missing_bin_step", False),
+            "schema step empties FERRUM_EDGE_BIN": (good, good, good, "0.9.21", "v0.9.21", "schema_empty_edge_bin", False),
+            "schema step overrides FERRUM_EDGE_SRC_COMMIT": (good, good, good, "0.9.21", "v0.9.21", "schema_override_src_commit", False),
+            "schema step omits FERRUM_EDGE_REQUIRE_SYNTHETIC_CA": (good, good, good, "0.9.21", "v0.9.21", "schema_missing_synthetic_ca", False),
             "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
             "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
             "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),

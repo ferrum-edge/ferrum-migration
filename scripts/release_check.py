@@ -192,10 +192,14 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, object], list[dict
     if not isinstance(raw_env, dict):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must be a mapping")
     wf_env = doc.get("env")
-    if isinstance(wf_env, dict) and "FERRUM_EDGE_SRC" in wf_env:
-        raise ReleaseError(f"{CI_WORKFLOW}: workflow env must not pre-set FERRUM_EDGE_SRC")
-    if "FERRUM_EDGE_SRC" in raw_env:
-        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must not pre-set FERRUM_EDGE_SRC")
+    disallowed_preset = ("FERRUM_EDGE_SRC", "FERRUM_EDGE_SRC_COMMIT", "FERRUM_EDGE_BIN")
+    if isinstance(wf_env, dict):
+        bad = [k for k in disallowed_preset if k in wf_env]
+        if bad:
+            raise ReleaseError(f"{CI_WORKFLOW}: workflow env must not pre-set {', '.join(bad)}")
+    bad_job = [k for k in disallowed_preset if k in raw_env]
+    if bad_job:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must not pre-set {', '.join(bad_job)}")
     raw_steps = job.get("steps")
     if not isinstance(raw_steps, list) or not all(isinstance(step, dict) for step in raw_steps):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime steps must be a list of mappings")
@@ -247,13 +251,32 @@ _FETCH_STEP_CMD = re.compile(
     r'\s+--dest\s+"\$src_dir"\s+--tag\s+"\$FERRUM_EDGE_VERSION"\s+--commit\s+"\$FERRUM_EDGE_COMMIT"$'
 )
 _FETCH_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_SRC=\$src_dir"\s+>>\s+"\$GITHUB_ENV"$')
+_BIN_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_BIN=\$dir/\$FERRUM_EDGE_ASSET"\s+>>\s+"\$GITHUB_ENV"$')
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SCHEMA_STEP_CMD = re.compile(
     r"^python3?(?:\s+-I)?\s+-m\s+unittest\s+(?:tests/test_ferrum_reference\.py|tests\.test_ferrum_reference)(?:\s+-v)?$"
 )
 
 
+def _step_fetches_edge_binary(step: dict[str, object]) -> bool:
+    """Require an unconditional, fail-fast repo-root Bash step that verifies SHA-256 and exports FERRUM_EDGE_BIN."""
+    if "if" in step or "continue-on-error" in step or "env" in step or "working-directory" in step:
+        return False
+    if step.get("shell") != "bash":
+        return False
+    raw_run = step.get("run")
+    if not isinstance(raw_run, str):
+        return False
+    run_lines = [line.strip() for line in raw_run.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if not run_lines or not _FETCH_STEP_SET_E.fullmatch(run_lines[0]):
+        return False
+    has_sha = any("sha256sum -c" in line and "$FERRUM_EDGE_SHA256" in line for line in run_lines)
+    has_export = any(_BIN_STEP_EXPORT.fullmatch(line) for line in run_lines)
+    return has_sha and has_export
+
+
 def _step_runs_schema_tests(step: dict[str, object]) -> bool:
-    """Require an unconditional, fail-fast repo-root Bash step invoking tests/test_ferrum_reference.py directly."""
+    """Require an unconditional, fail-fast repo-root Bash step running source schema + binary + synthetic-CA checks."""
     if "if" in step or "continue-on-error" in step or "working-directory" in step:
         return False
     if step.get("shell") != "bash":
@@ -261,9 +284,10 @@ def _step_runs_schema_tests(step: dict[str, object]) -> bool:
     step_env = step.get("env")
     if not isinstance(step_env, dict):
         return False
-    req = step_env.get("FERRUM_EDGE_REQUIRE_SRC")
-    if isinstance(req, bool) or str(req) != "1":
-        return False
+    for required_key in ("FERRUM_EDGE_REQUIRE_SRC", "FERRUM_EDGE_REQUIRE_SYNTHETIC_CA"):
+        val = step_env.get(required_key)
+        if isinstance(val, bool) or str(val) != "1":
+            return False
     raw_run = step.get("run")
     if not isinstance(raw_run, str):
         return False
@@ -348,7 +372,21 @@ def check_reference_commits(root: Path = ROOT, *, check_ci: bool = True) -> str:
     if ci_commit != pkg_commit:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_COMMIT ({ci_commit!r}) does not match "
                            f"{INIT} ({pkg_commit!r})")
-    protected = {"FERRUM_EDGE_VERSION", "FERRUM_EDGE_COMMIT", "FERRUM_EDGE_SRC"}
+    ci_sha256 = env.get("FERRUM_EDGE_SHA256")
+    if not isinstance(ci_sha256, str) or not _SHA256_HEX_RE.fullmatch(ci_sha256):
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_SHA256 must be a 64-hex SHA-256 digest")
+    ci_asset = env.get("FERRUM_EDGE_ASSET")
+    if not isinstance(ci_asset, str) or not ci_asset:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_ASSET must be a non-empty string")
+    protected = {
+        "FERRUM_EDGE_VERSION",
+        "FERRUM_EDGE_COMMIT",
+        "FERRUM_EDGE_SRC",
+        "FERRUM_EDGE_SRC_COMMIT",
+        "FERRUM_EDGE_BIN",
+        "FERRUM_EDGE_SHA256",
+        "FERRUM_EDGE_ASSET",
+    }
     for step in steps:
         if "env" in step:
             step_env = step["env"]
@@ -360,14 +398,20 @@ def check_reference_commits(root: Path = ROOT, *, check_ci: bool = True) -> str:
                     raise ReleaseError(
                         f"{CI_WORKFLOW}: ferrum-runtime step must not override {', '.join(overridden)} in step env"
                     )
+    bin_idx = next((idx for idx, step in enumerate(steps) if _step_fetches_edge_binary(step)), None)
+    if bin_idx is None:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional Bash step fetching, "
+                           "verifying FERRUM_EDGE_SHA256, and exporting FERRUM_EDGE_BIN")
     fetch_idx = next((idx for idx, step in enumerate(steps) if _step_invokes_fetch_edge_source(step)), None)
     if fetch_idx is None:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional step running "
                            'scripts/release_check.py fetch-edge-source with --tag "$FERRUM_EDGE_VERSION" '
                            'and --commit "$FERRUM_EDGE_COMMIT"')
-    if not any(_step_runs_schema_tests(step) for step in steps[fetch_idx + 1:]):
-        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional schema-verification step "
-                           'after fetch-edge-source running test_ferrum_reference.py with FERRUM_EDGE_REQUIRE_SRC: "1"')
+    after_both = max(bin_idx, fetch_idx) + 1
+    if not any(_step_runs_schema_tests(step) for step in steps[after_both:]):
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional schema & binary admission "
+                           "step after binary and source fetches running tests/test_ferrum_reference.py with "
+                           'FERRUM_EDGE_REQUIRE_SRC: "1" and FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"')
     return pkg_commit
 
 

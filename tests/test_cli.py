@@ -564,6 +564,17 @@ class CliTest(unittest.TestCase):
             self.assertEqual(published_order[0], ".gitignore")
             self.assertTrue(os.path.exists(os.path.join(out2, ".gitignore")))
 
+        # 3. KeyboardInterrupt mid-write before publication must clean up unpublished temp files (no leftover secrets).
+        out3 = self.out_dir("interrupt-cleanup")
+        os.makedirs(out3, mode=0o700)
+        os.chmod(out3, 0o700)
+        with mock.patch("ferrum_migration.writer.os.fsync", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                writer.write_output_files(out3, {"resources.yaml": "secret-body\n"}, force=False, require_private=True)
+        leftover = [entry for entry in os.listdir(out3) if entry.startswith(".ferrum-migration-")]
+        self.assertEqual(leftover, [])
+        self.assertFalse(os.path.exists(os.path.join(out3, "resources.yaml")))
+
 
 if __name__ == "__main__":
     unittest.main()
