@@ -167,6 +167,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
         scope for scope in plan.host_scopes
         if scope.protocols is None or bool(opened & scope.protocols)
     ]
+    _apply_protocol_ownership_refusals(plan, routes, mode)
     _poison(routes, mode)
     _poison_case_variants(plan, routes, mode)
     _resolve_frontend_client_ca(plan, routes, report, mode)
@@ -247,6 +248,7 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
         route.https_redirect_fold = None
         route.refuse("HTTP-to-HTTPS redirect cannot be folded away because no live HTTPS route survived validation")
         _validate_route(route, plan, options, report)
+    _apply_protocol_ownership_refusals(plan, routes, mode)
     _poison(routes, mode)
     _poison_case_variants(plan, routes, mode)
     rebuilt = _build_candidates(routes)
@@ -756,6 +758,42 @@ def _hosts_merge_in_slot(a: list[str], b: list[str], *, host_only: bool) -> bool
     return False
 
 
+def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode: str = "both") -> None:
+    """Apply protocol-scoped listener/host ownership refusals only for listeners the emitted profile opens."""
+    opened = FRONTEND_MODES[mode]
+    for protocol in ("http", "https"):
+        if protocol not in opened:
+            continue
+        collapsed_refs = plan.collapsed_protocols.get(protocol)
+        if collapsed_refs:
+            collapsed_label = (
+                collapsed_refs[0] if len(collapsed_refs) == 1
+                else f"{collapsed_refs[0]} and {len(collapsed_refs) - 1} other address-specific server(s)"
+            )
+            for route in routes:
+                if route.skip or route.synthetic_marker or route.listen_port is not None:
+                    continue
+                rprotos = _effective_protocols(route)
+                if rprotos is None or protocol in rprotos:
+                    route.refuse(
+                        f"listener shares port with {collapsed_label}, whose address-specific listener "
+                        "cannot be isolated from Ferrum's single bind address"
+                    )
+        owned_index = plan.owned_hosts_by_proto.get(protocol)
+        if owned_index and owned_index.refs:
+            owned_label = owned_index.label()
+            for route in routes:
+                if route.skip or route.synthetic_marker or route.listen_port is not None or not route.hosts or route.refusals:
+                    continue
+                rprotos = _effective_protocols(route)
+                if rprotos is not None and protocol not in rprotos:
+                    continue
+                if owned_index.overlaps(route.hosts):
+                    route.refuse(
+                        f"its hosts overlap {owned_label}, whose virtual-server ownership cannot be preserved"
+                    )
+
+
 def _poison_key(route: RouteSpec) -> tuple:
     """Equivalence key for unrepresentable routes in ``_poison`` (same match envelope -> identical overlap)."""
     return (
@@ -786,8 +824,9 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
     request in that envelope to the placeholder unless the other route is
     more specific. Only such more-specific (or ambiguous) routes are refused.
     Equivalent unrepresentable routes are aggregated by match envelope, and
-    narrower ``hosts=None`` routes covered by an all-path marker are subsumed,
-    so overlap checks and recorded refusal reasons stay bounded.
+    narrower ``hosts=None`` routes covered by a maximal surviving all-path
+    marker are subsumed, so overlap checks and recorded refusal reasons stay
+    bounded without mutual-subsumption cycles.
     """
     opened = FRONTEND_MODES[mode]
     grouped: dict[tuple, list[RouteSpec]] = {}
@@ -795,20 +834,32 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
         if (not r.skip and r.refusals and r.extra_conditions
                 and ((protos := _effective_protocols(r)) is None or bool(opened & protos))):
             grouped.setdefault(_poison_key(r), []).append(r)
-    all_path_keys = [
+    all_path_candidates = [
         (key, _effective_protocols(members[0]))
         for key, members in grouped.items()
         if _is_all_path_unrepresentable(members[0])
     ]
+    # Pick one deterministic survivor per maximal protocol coverage set (broadest first) so two
+    # distinct all-path keys with equal coverage can never subsume each other.
+    all_path_candidates.sort(key=lambda item: (0 if item[1] is None else 1, -(len(item[1]) if item[1] is not None else 0)))
+    survivors: list[tuple[tuple, frozenset[str] | None]] = []
+    for key, m_protos in all_path_candidates:
+        covered = any(
+            s_protos is None or (m_protos is not None and m_protos <= s_protos)
+            for _sk, s_protos in survivors
+        )
+        if not covered:
+            survivors.append((key, m_protos))
+    survivor_keys = {sk for sk, _ in survivors}
     active_groups: dict[tuple, tuple[RouteSpec, int]] = {}
     subsumed_into: dict[tuple, int] = {}
     for key, members in grouped.items():
         rep = members[0]
-        if rep.hosts is None:
+        if key not in survivor_keys and rep.hosts is None:
             rep_protos = _effective_protocols(rep)
             subsumer = next(
-                (mk for mk, m_protos in all_path_keys
-                 if mk != key and (m_protos is None or (rep_protos is not None and rep_protos <= m_protos))),
+                (sk for sk, s_protos in survivors
+                 if s_protos is None or (rep_protos is not None and rep_protos <= s_protos)),
                 None,
             )
             if subsumer is not None:

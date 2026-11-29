@@ -259,40 +259,42 @@ class RepoConsistencyTest(unittest.TestCase):
         prefix = "# " if comment_out_ci else ""
         valid_schema_step = (
             "      - name: Schema\n"
+            "        shell: bash\n"
             "        env:\n"
             '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
-            "        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v\n"
+            "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
+        )
+        valid_fetch_step = (
+            "      - name: Fetch\n"
+            "        shell: bash\n"
+            "        run: |\n"
+            "          set -euo pipefail\n"
+            '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+            '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+            '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+            '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
         )
         job_extra = ""
         append_schema = True
         if step_mode == "valid":
-            step_yaml = (
-                "      - name: Fetch\n"
-                "        shell: bash\n"
-                "        run: |\n"
-                "          set -euo pipefail\n"
-                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
-                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
-                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
-                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
-            )
+            step_yaml = valid_fetch_step
         elif step_mode == "job_if_false":
             job_extra = "    if: false\n"
-            step_yaml = (
-                "      - name: Fetch\n"
-                "        shell: bash\n"
-                "        run: |\n"
-                "          set -euo pipefail\n"
-                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
-                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
-                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
-                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
-            )
+            step_yaml = valid_fetch_step
         elif step_mode == "job_continue_on_error":
             job_extra = "    continue-on-error: true\n"
+            step_yaml = valid_fetch_step
+        elif step_mode == "job_needs":
+            job_extra = "    needs: [test]\n"
+            step_yaml = valid_fetch_step
+        elif step_mode == "job_defaults_workdir":
+            job_extra = "    defaults:\n      run:\n        working-directory: /tmp\n"
+            step_yaml = valid_fetch_step
+        elif step_mode == "fetch_workdir":
             step_yaml = (
                 "      - name: Fetch\n"
                 "        shell: bash\n"
+                "        working-directory: /tmp\n"
                 "        run: |\n"
                 "          set -euo pipefail\n"
                 '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
@@ -303,46 +305,64 @@ class RepoConsistencyTest(unittest.TestCase):
         elif step_mode == "schema_step_disabled":
             append_schema = False
             step_yaml = (
-                "      - name: Fetch\n"
+                valid_fetch_step
+                + "      - name: Schema\n"
                 "        shell: bash\n"
-                "        run: |\n"
-                "          set -euo pipefail\n"
-                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
-                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
-                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
-                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
-                "      - name: Schema\n"
                 "        if: false\n"
                 "        env:\n"
                 '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
-                "        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v\n"
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
             )
         elif step_mode == "schema_step_missing_require":
             append_schema = False
             step_yaml = (
-                "      - name: Fetch\n"
+                valid_fetch_step
+                + "      - name: Schema\n"
                 "        shell: bash\n"
-                "        run: |\n"
-                "          set -euo pipefail\n"
-                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
-                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
-                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
-                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
-                "      - name: Schema\n"
-                "        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v\n"
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
             )
         elif step_mode == "schema_step_before_fetch":
             append_schema = False
+            step_yaml = valid_schema_step + valid_fetch_step
+        elif step_mode == "schema_step_non_bash_shell":
+            append_schema = False
             step_yaml = (
-                valid_schema_step
-                + "      - name: Fetch\n"
+                valid_fetch_step
+                + "      - name: Schema\n"
+                "        shell: sh\n"
+                "        env:\n"
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
+            )
+        elif step_mode == "schema_step_missing_shell":
+            append_schema = False
+            step_yaml = (
+                valid_fetch_step
+                + "      - name: Schema\n"
+                "        env:\n"
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
+            )
+        elif step_mode == "schema_step_workdir":
+            append_schema = False
+            step_yaml = (
+                valid_fetch_step
+                + "      - name: Schema\n"
                 "        shell: bash\n"
-                "        run: |\n"
-                "          set -euo pipefail\n"
-                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
-                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
-                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
-                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+                "        working-directory: /tmp\n"
+                "        env:\n"
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                "        run: python -m unittest tests/test_ferrum_reference.py -v\n"
+            )
+        elif step_mode == "schema_step_discover":
+            append_schema = False
+            step_yaml = (
+                valid_fetch_step
+                + "      - name: Schema\n"
+                "        shell: bash\n"
+                "        env:\n"
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                "        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v\n"
             )
         elif step_mode == "missing_shell":
             step_yaml = (
@@ -606,9 +626,16 @@ class RepoConsistencyTest(unittest.TestCase):
             "duplicate YAML mapping key": (good, good, good, "0.9.21", "v0.9.21", "duplicate_key", False),
             "job-level if:false on ferrum-runtime": (good, good, good, "0.9.21", "v0.9.21", "job_if_false", False),
             "job-level continue-on-error on ferrum-runtime": (good, good, good, "0.9.21", "v0.9.21", "job_continue_on_error", False),
+            "job-level needs on ferrum-runtime": (good, good, good, "0.9.21", "v0.9.21", "job_needs", False),
+            "job defaults working-directory": (good, good, good, "0.9.21", "v0.9.21", "job_defaults_workdir", False),
+            "fetch step working-directory": (good, good, good, "0.9.21", "v0.9.21", "fetch_workdir", False),
             "schema step disabled (if:false)": (good, good, good, "0.9.21", "v0.9.21", "schema_step_disabled", False),
             "schema step missing FERRUM_EDGE_REQUIRE_SRC": (good, good, good, "0.9.21", "v0.9.21", "schema_step_missing_require", False),
             "schema step before fetch-edge-source": (good, good, good, "0.9.21", "v0.9.21", "schema_step_before_fetch", False),
+            "schema step non-bash shell": (good, good, good, "0.9.21", "v0.9.21", "schema_step_non_bash_shell", False),
+            "schema step missing explicit shell": (good, good, good, "0.9.21", "v0.9.21", "schema_step_missing_shell", False),
+            "schema step working-directory": (good, good, good, "0.9.21", "v0.9.21", "schema_step_workdir", False),
+            "schema step discover invocation": (good, good, good, "0.9.21", "v0.9.21", "schema_step_discover", False),
             "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
             "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
             "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),

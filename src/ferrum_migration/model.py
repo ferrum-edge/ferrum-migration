@@ -207,6 +207,89 @@ class SettingsHints:
     frontend_protocols: str | None = None
 
 
+MAX_INDEXED_HOST_LEN = 255
+MAX_INDEXED_HOST_DOTS = 127
+
+
+class HostOwnershipIndex:
+    """Bounded, linear-time exact and wildcard host overlap index for refused/skipped virtual servers."""
+
+    def __init__(self) -> None:
+        self.exact: set[str] = set()
+        self.wild_suffixes: set[str] = set()
+        self.exact_parent_suffixes: set[str] = set()
+        self.wild_parent_suffixes: set[str] = set()
+        self.refs: list[str] = []
+        self.has_unindexable: bool = False
+
+    @staticmethod
+    def _parent_suffixes(name: str) -> list[str]:
+        """Proper dot-prefixed parent suffixes of a bounded hostname or wildcard suffix."""
+        s = name[1:] if name.startswith("*.") else name
+        out: list[str] = []
+        pos = s.find(".", 1) if s.startswith(".") else s.find(".")
+        while pos != -1:
+            out.append(s[pos:])
+            pos = s.find(".", pos + 1)
+        return out
+
+    @staticmethod
+    def _is_indexable(host: str) -> bool:
+        return bool(host) and len(host) <= MAX_INDEXED_HOST_LEN and host.count(".") <= MAX_INDEXED_HOST_DOTS
+
+    def add(self, ref: str, hosts: list[str]) -> None:
+        if not hosts:
+            return
+        self.refs.append(ref)
+        for host in hosts:
+            h = host.lower()
+            if not self._is_indexable(h):
+                self.has_unindexable = True
+                continue
+            if h.startswith("*."):
+                suffix = h[1:]
+                self.wild_suffixes.add(suffix)
+                for parent in self._parent_suffixes(suffix):
+                    self.wild_parent_suffixes.add(parent)
+            else:
+                self.exact.add(h)
+                for parent in self._parent_suffixes(h):
+                    self.exact_parent_suffixes.add(parent)
+
+    def label(self) -> str:
+        if not self.refs:
+            return ""
+        if len(self.refs) == 1:
+            return self.refs[0]
+        return f"{self.refs[0]} and {len(self.refs) - 1} other server(s)"
+
+    def overlaps(self, hosts: list[str]) -> bool:
+        if not self.refs:
+            return False
+        if self.has_unindexable:
+            return True
+        for host in hosts:
+            h = host.lower()
+            if not self._is_indexable(h):
+                return True
+            if h.startswith("*."):
+                suffix = h[1:]
+                if (suffix in self.wild_suffixes
+                        or suffix in self.exact_parent_suffixes
+                        or suffix in self.wild_parent_suffixes):
+                    return True
+                for parent in self._parent_suffixes(suffix):
+                    if parent in self.wild_suffixes:
+                        return True
+            else:
+                if h in self.exact:
+                    return True
+                for parent in self._parent_suffixes(h):
+                    if parent in self.wild_suffixes:
+                        return True
+        return False
+
+
 @dataclass
 class Plan:
     platform: str
@@ -216,4 +299,6 @@ class Plan:
     global_plugins: list[PluginSpec] = field(default_factory=list)
     global_refusals: list[str] = field(default_factory=list)
     host_scopes: list[HostScope] = field(default_factory=list)
+    collapsed_protocols: dict[str, list[str]] = field(default_factory=dict)
+    owned_hosts_by_proto: dict[str, HostOwnershipIndex] = field(default_factory=dict)
     settings: SettingsHints = field(default_factory=SettingsHints)

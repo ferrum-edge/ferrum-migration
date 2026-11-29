@@ -180,6 +180,14 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, object], list[dict
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job must be unconditional (no job-level 'if')")
     if "continue-on-error" in job:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job must not set 'continue-on-error'")
+    if "needs" in job:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job must not depend on another job ('needs')")
+    for scope_name, container in (("workflow", doc), ("ferrum-runtime job", job)):
+        defaults = container.get("defaults")
+        if isinstance(defaults, dict):
+            run_defaults = defaults.get("run")
+            if isinstance(run_defaults, dict) and "working-directory" in run_defaults:
+                raise ReleaseError(f"{CI_WORKFLOW}: {scope_name} defaults.run must not set 'working-directory'")
     raw_env = job.get("env")
     if not isinstance(raw_env, dict):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must be a mapping")
@@ -240,13 +248,15 @@ _FETCH_STEP_CMD = re.compile(
 )
 _FETCH_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_SRC=\$src_dir"\s+>>\s+"\$GITHUB_ENV"$')
 _SCHEMA_STEP_CMD = re.compile(
-    r"""^python3?(?:\s+-I)?\s+-m\s+unittest\s+discover\s+-s\s+tests\s+-p\s+['"]?test_ferrum_reference\.py['"]?(?:\s+-v)?$"""
+    r"^python3?(?:\s+-I)?\s+-m\s+unittest\s+(?:tests/test_ferrum_reference\.py|tests\.test_ferrum_reference)(?:\s+-v)?$"
 )
 
 
 def _step_runs_schema_tests(step: dict[str, object]) -> bool:
-    """Require an unconditional, fail-fast step running test_ferrum_reference.py with FERRUM_EDGE_REQUIRE_SRC=1."""
-    if "if" in step or "continue-on-error" in step:
+    """Require an unconditional, fail-fast repo-root Bash step invoking tests/test_ferrum_reference.py directly."""
+    if "if" in step or "continue-on-error" in step or "working-directory" in step:
+        return False
+    if step.get("shell") != "bash":
         return False
     step_env = step.get("env")
     if not isinstance(step_env, dict):
@@ -268,8 +278,8 @@ def _step_runs_schema_tests(step: dict[str, object]) -> bool:
 
 
 def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
-    """Require a dedicated, unconditional, fail-fast Bash step whose verifier exit code controls success."""
-    if "if" in step or "continue-on-error" in step or "env" in step:
+    """Require a dedicated, unconditional, fail-fast repo-root Bash step whose verifier exit code controls success."""
+    if "if" in step or "continue-on-error" in step or "env" in step or "working-directory" in step:
         return False
     if step.get("shell") != "bash":
         return False

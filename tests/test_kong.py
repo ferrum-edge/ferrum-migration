@@ -1092,6 +1092,7 @@ class KongV3HardeningTest(unittest.TestCase):
         self.assert_placeholder_503(result.config, "/svc-partial")
         self.assert_placeholder_503(result.config, "/route-partial")
         self.assertEqual(one_proxy(self, result.config, "/ok")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-plugin-partials", codes(report, "error"))
         self.assertIn("route-refused", codes(report, "error"))
         self.assertIn("kong-entity-unsupported", codes(report, "error"))
         refusals = " ".join(c.message for c in report.caveats if c.code == "route-refused")
@@ -1468,6 +1469,58 @@ class KongV3HardeningTest(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertFalse(rep.has_errors)
         self.assertEqual(res.stats["migrated_routes"], 64)
+
+    def test_consumer_scoped_deck_partials_emit_dedicated_code_and_quarantine(self):
+        doc = {
+            "_format_version": "3.0",
+            "partials": [{
+                "name": "shared-redis",
+                "type": "redis-ce",
+                "config": {"host": "redis.internal", "port": 6379},
+            }],
+            "services": [{
+                "name": "s1",
+                "url": "http://s1.internal:8080",
+                "routes": [{"name": "r1", "paths": ["/r1/"]}],
+            }],
+            "consumers": [{
+                "username": "alice",
+                "keyauth_credentials": [{"key": "alice-secret-key-0123456789"}],
+                "plugins": [{
+                    "name": "rate-limiting",
+                    "config": {"minute": 60},
+                    "partials": [{"name": "shared-redis"}],
+                }],
+            }],
+        }
+        res, rep, _ = migrate("kong", yaml.safe_dump(doc), include_secrets=True)
+        self.assertIn("kong-plugin-partials", codes(rep, "error"))
+        self.assertIn("kong-consumer-quarantined", codes(rep, "error"))
+        self.assertEqual(res.secrets_emitted, 0)
+        self.assertEqual(len(res.config["consumers"]), 1)
+        self.assertNotIn("credentials", res.config["consumers"][0])
+        self.assertNotIn("alice-secret-key", yaml.safe_dump(res.config))
+
+    def test_malformed_top_level_plugin_route_and_service_refs_fail_closed(self):
+        for label, scope_field, bad_ref in (
+            ("route list", "route", []),
+            ("route non-str id", "route", {"id": False}),
+            ("service list", "service", []),
+            ("service non-str id", "service", {"id": False}),
+        ):
+            with self.subTest(label):
+                doc = {
+                    "_format_version": "3.0",
+                    "services": [{
+                        "name": "s1",
+                        "url": "http://s1.internal:8080",
+                        "routes": [{"name": "r1", "paths": ["/r1/"]}],
+                    }],
+                    "plugins": [{"name": "key-auth", scope_field: bad_ref}],
+                }
+                res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+                self.assert_placeholder_503(res.config, "/r1")
+                self.assertIn("kong-plugin-orphan", codes(rep, "error"))
 
 
 if __name__ == "__main__":

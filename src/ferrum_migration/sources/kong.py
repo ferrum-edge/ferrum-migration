@@ -430,6 +430,10 @@ class _Kong:
             if isinstance(raw.get("id"), str):
                 self.consumer_plugin_ids.add(raw["id"])
             pname = safe_label(raw.get("name"), 40)
+            if raw.get("enabled") is not False and self._raw_uses_partials(raw):
+                self.report.error("kong-plugin-partials", f"kong consumer plugin {pname}",
+                                  "Consumer-scoped plugin references Kong 3.x partials which are not resolved "
+                                  "offline; affected consumers are quarantined (fail closed).")
             if has_consumer:
                 cidx = self._resolve_consumer_ref(raw_consumer)
                 if cidx is not None:
@@ -486,28 +490,34 @@ class _Kong:
                     if raw.get("enabled") is not False:
                         self._add_global_refusal("a top-level plugin has an unresolvable route/service reference")
             elif has_route:
-                route_idx = self._resolve_route_ref(raw.get("route"))
+                route_ref = raw.get("route")
+                route_idx = self._resolve_route_ref(route_ref)
                 if route_idx is None:
-                    ambiguous = self._ref_matches_any(raw.get("route"), self.route_by_id, self.route_by_name)
-                    if ambiguous and raw.get("enabled") is not False:
+                    malformed = not self._ref_shape_valid(route_ref)
+                    ambiguous = self._ref_matches_any(route_ref, self.route_by_id, self.route_by_name)
+                    if (malformed or ambiguous) and raw.get("enabled") is not False:
+                        kind = "malformed" if malformed else "ambiguous"
                         self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
-                                          "Plugin has an ambiguous route reference; every route is refused "
+                                          f"Plugin has a {kind} route reference; every route is refused "
                                           "(fail closed).")
-                        self._add_global_refusal("a top-level plugin has an ambiguous route reference")
+                        self._add_global_refusal(f"a top-level plugin has a {kind} route reference")
                     else:
                         self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
                                           "Plugin references an unknown route; ignored.")
                     continue
                 self._register_plugin(raw, "route", str(route_idx))
             elif has_service:
-                service_key = self._resolve_service_ref(raw.get("service"))
+                service_ref = raw.get("service")
+                service_key = self._resolve_service_ref(service_ref)
                 if service_key is None:
-                    ambiguous = self._ref_matches_any(raw.get("service"), self.service_by_id, self.service_by_name)
-                    if ambiguous and raw.get("enabled") is not False:
+                    malformed = not self._ref_shape_valid(service_ref)
+                    ambiguous = self._ref_matches_any(service_ref, self.service_by_id, self.service_by_name)
+                    if (malformed or ambiguous) and raw.get("enabled") is not False:
+                        kind = "malformed" if malformed else "ambiguous"
                         self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
-                                          "Plugin has an ambiguous service reference; every route is refused "
+                                          f"Plugin has a {kind} service reference; every route is refused "
                                           "(fail closed).")
-                        self._add_global_refusal("a top-level plugin has an ambiguous service reference")
+                        self._add_global_refusal(f"a top-level plugin has a {kind} service reference")
                     else:
                         self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
                                           "Plugin references an unknown service; ignored.")
@@ -640,6 +650,11 @@ class _Kong:
                 if isinstance(plugin, dict):
                     if isinstance(plugin.get("id"), str):
                         self.consumer_plugin_ids.add(plugin["id"])
+                    if plugin.get("enabled") is not False and self._raw_uses_partials(plugin):
+                        pname = safe_label(plugin.get("name"), 40)
+                        self.report.error("kong-plugin-partials", f"kong consumer plugin {pname}",
+                                          "Consumer-scoped plugin references Kong 3.x partials which are not resolved "
+                                          "offline; consumer is quarantined (fail closed).")
                     self.consumer_quarantine_by_idx.setdefault(index, []).append(
                         f"plugin {safe_label(plugin.get('name'), 40)} is scoped to this consumer and has no Ferrum "
                         "equivalent")
@@ -951,13 +966,36 @@ class _Kong:
                     self.report.error("kong-plugin-refused", ref, f"Not translatable: {outcome[1]}. Every route is "
                                       "refused because this plugin applied globally.")
 
+    @staticmethod
+    def _ref_shape_valid(ref: Any) -> bool:
+        """True if ``ref`` has a valid Kong entity reference shape (non-empty str or typed {id/name} dict)."""
+        if isinstance(ref, str):
+            return bool(ref)
+        if isinstance(ref, dict):
+            if not ref or any(k not in ("id", "name") for k in ref):
+                return False
+            seen = False
+            for field in ("id", "name"):
+                val = ref.get(field)
+                if val is None:
+                    continue
+                if not isinstance(val, str) or not val:
+                    return False
+                seen = True
+            return seen
+        return False
+
+    @staticmethod
+    def _raw_uses_partials(raw: dict) -> bool:
+        if "partials" not in raw or raw["partials"] is None:
+            return False
+        raw_partials = raw["partials"]
+        return not isinstance(raw_partials, list) or len(raw_partials) > 0
+
     def _plugin_uses_partials(self, plugin: _Plugin) -> bool:
         if id(plugin) in self.partial_linked_plugins:
             return True
-        if "partials" not in plugin.raw or plugin.raw["partials"] is None:
-            return False
-        raw_partials = plugin.raw["partials"]
-        return not isinstance(raw_partials, list) or len(raw_partials) > 0
+        return self._raw_uses_partials(plugin.raw)
 
     def _translate_plugin(self, plugin: _Plugin, ref: str) -> tuple:
         raw = plugin.raw

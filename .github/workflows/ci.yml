@@ -171,10 +171,11 @@ jobs:
           echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"
 
       - name: Converter output passes ferrum-edge validate (synthetic CA for operator-CA fixtures)
+        shell: bash
         env:
           FERRUM_EDGE_REQUIRE_SRC: "1"
           FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"
-        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
+        run: python -m unittest tests/test_ferrum_reference.py -v
 
       - name: Runtime smoke gate (one working migration per source, loopback)
         run: >-
