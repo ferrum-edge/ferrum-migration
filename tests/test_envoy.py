@@ -210,18 +210,31 @@ class EnvoyFrontendScopeTest(unittest.TestCase):
         plain_host = None if plain_domains == ("*",) else plain_domains[0]
         self.assertNotIn("envoy-frontend-scope-conflict", codes(report))
         if tls_only:
-            self.assertEqual(self.status(result, "/plain", plain_host), "refused")
+            if plain_host == "app.example.test":
+                # Disabled plaintext route on a host owned by HTTPS is refused in the report and omitted so it does
+                # not override the active HTTPS scope's 404 closure on /plain.
+                self.assertEqual(proxies(result.config, "/plain", plain_host), [])
+                self.assertEqual(self.status(result, None, "app.example.test"), "scope-default")
+            else:
+                self.assertEqual(self.status(result, "/plain", plain_host), "refused")
             self.assertEqual(self.status(result, "/secure", "app.example.test"), "migrated")
             self.assertEqual(live_routes(result.config), [("/secure", ["app.example.test"])])
             self.assertIn("frontend-protocol-scope", codes(report, "error"))
+            self.assertIn("route-refused", codes(report, "error"))
             self.assertEqual(plan.settings.client_ca_paths, [self.CA])
             assert_listener_contract(self, plan, result, "https", http_port=0, https_port=8443,
                                      cert_pair=self.CERT, client_ca=self.CA)
         else:
             self.assertEqual(self.status(result, "/plain", plain_host), "migrated")
-            self.assertEqual(self.status(result, "/secure", "app.example.test"), "refused")
+            if plain_host in ("app.example.test", None):
+                # Active HTTP listener owns app.example.test (directly or via catch-all), so the disabled HTTPS
+                # /secure route is refused in the report and omitted rather than turning HTTP /secure into 503.
+                self.assertEqual(proxies(result.config, "/secure", "app.example.test"), [])
+            else:
+                self.assertEqual(self.status(result, "/secure", "app.example.test"), "refused")
             self.assertEqual(live_routes(result.config), [("/plain", [plain_host] if plain_host else [])])
             self.assertIn("frontend-https-disabled", codes(report, "error"))
+            self.assertIn("route-refused", codes(report, "error"))
             self.assertEqual(plan.settings.client_ca_paths, [])
             assert_listener_contract(self, plan, result, "http", http_port=8080, https_port=0)
 

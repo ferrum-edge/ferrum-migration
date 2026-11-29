@@ -502,10 +502,14 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 # return 444 on the default server (both listeners) becomes a live catch-all 403 termination.
                 self.assertEqual(self.status(result, "/"), "terminated")
                 if tls_only:
-                    self.assertEqual(self.status(result, "/plain", "app.example.test"), "refused")
+                    # Plaintext-only /plain is refused in the report and pruned so it does not override the active
+                    # HTTPS host scope's 404 closure on /plain/.
+                    self.assertEqual(proxies(result.config, "/plain", "app.example.test"), [])
+                    self.assertEqual(self.status(result, None, "app.example.test"), "scope-default")
                     self.assertEqual(self.status(result, "/secure", "app.example.test"), "migrated")
                     self.assertEqual(live_routes(result.config), [("/secure", ["app.example.test"])])
                     self.assertIn("frontend-protocol-scope", codes(report, "error"))
+                    self.assertIn("route-refused", codes(report, "error"))
                     # The one client CA now also applies to the default server's 403 over HTTPS (stricter).
                     self.assertEqual(plan.settings.client_ca_paths, [self.CA])
                     self.assertIn("frontend-client-ca-shared", codes(report, "warning"))
@@ -514,9 +518,11 @@ class NginxFrontendScopeTest(unittest.TestCase):
                                              client_ca=self.CA)
                 else:
                     self.assertEqual(self.status(result, "/plain", "app.example.test"), "migrated")
-                    self.assertEqual(self.status(result, "/secure", "app.example.test"), "refused")
+                    self.assertEqual(proxies(result.config, "/secure", "app.example.test"), [])
+                    self.assertEqual(self.status(result, None, "app.example.test"), "scope-default")
                     self.assertEqual(live_routes(result.config), [("/plain", ["app.example.test"])])
                     self.assertIn("frontend-https-disabled", codes(report, "error"))
+                    self.assertIn("route-refused", codes(report, "error"))
                     self.assertEqual(plan.settings.client_ca_paths, [])
                     assert_listener_contract(self, plan, result, "http", http_port=80, https_port=0)
 
@@ -2156,9 +2162,12 @@ class NginxFrontendScopeTest(unittest.TestCase):
         p_a = one_proxy(self, md_res.config, "/a", "dup.example.test")
         self.assertEqual(p_a["labels"]["ferrum-migration/status"], "migrated")
         self.assertEqual(p_a["backend_host"], "first.internal")
-        # Later mixed duplicate was demoted to HTTP-only, so under --tls-only /b/ is refused (never forwarded).
-        self.assertEqual(one_proxy(self, md_res.config, "/b", "dup.example.test")["labels"][
-            "ferrum-migration/status"], "refused")
+        # Later mixed duplicate was demoted to HTTP-only, so under --tls-only /b/ is refused in the report and pruned
+        # so it neither forwards to second.internal nor overrides first's HTTPS 404 closure on /b/.
+        self.assertIn("route-refused", codes(_md_rep, "error"))
+        self.assertEqual(proxies(md_res.config, "/b", "dup.example.test"), [])
+        self.assertEqual(one_proxy(self, md_res.config, None, "dup.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
         self.assertNotIn("second.internal", json.dumps(md_res.config))
 
         mixed_redirect_same_path = f"""
@@ -3854,6 +3863,100 @@ class NginxFrontendScopeTest(unittest.TestCase):
         assert_structurally_valid(self, cr_res.config)
         self.assertEqual(proxies(cr_res.config, "/"), [])
         self.assertEqual(one_proxy(self, cr_res.config, "/def")["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_round23_locationless_https_scope_and_nonroot_off_protocol_placeholders(self):
+        # 1. Location-less HTTPS host scope with no route candidates at all still prunes an HTTP-only root
+        #    placeholder on the same host so its `scope-default` 404 closure is emitted under `--tls-only`.
+        noloc_https = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location / { try_files $uri =404; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        nl_res, nl_rep, _ = nginx(noloc_https, tls_only=True)
+        assert_structurally_valid(self, nl_res.config)
+        self.assertIn("route-refused", codes(nl_rep, "error"))
+        self.assertEqual(proxies(nl_res.config, "/", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, nl_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+
+        # 2. Non-root HTTP-only placeholders (`location = /legacy` and `location /legacy/`) must not override the
+        #    active HTTPS host scope's 404 closure (with or without an active HTTPS catch-all).
+        nonroot_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location = /legacy { proxy_pass http://legacy-exact.internal:8080; }
+                    location /legacy/ { proxy_pass http://legacy-prefix.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name only-http.example.test;
+                    location = /legacy { proxy_pass http://only-http.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://https-def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        nr_res, nr_rep, _ = nginx(nonroot_conf, tls_only=True)
+        assert_structurally_valid(self, nr_res.config)
+        self.assertIn("route-refused", codes(nr_rep, "error"))
+        self.assertEqual(proxies(nr_res.config, "=/legacy", "a.example.test"), [])
+        self.assertEqual(proxies(nr_res.config, "/legacy", "a.example.test"), [])
+        self.assertEqual(proxies(nr_res.config, "=/legacy", "only-http.example.test"), [])
+        self.assertEqual(one_proxy(self, nr_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+        self.assertEqual(one_proxy(self, nr_res.config, "/def")["labels"]["ferrum-migration/status"], "migrated")
+
+        # Same non-root pruning for `a.example.test` when there is NO live HTTPS catch-all route.
+        nr_nocatch_res, _nr_nocatch_rep, _ = nginx(
+            nonroot_conf.replace("location /def/ { proxy_pass http://https-def.internal:8080; }", ""),
+            tls_only=True,
+        )
+        assert_structurally_valid(self, nr_nocatch_res.config)
+        self.assertEqual(proxies(nr_nocatch_res.config, "=/legacy", "a.example.test"), [])
+        self.assertEqual(proxies(nr_nocatch_res.config, "/legacy", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, nr_nocatch_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+        # Unowned HTTP-only host `only-http.example.test` keeps its fail-closed 503 when no HTTPS catch-all exists.
+        self.assertEqual(one_proxy(self, nr_nocatch_res.config, "=/legacy", "only-http.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
 
 
 if __name__ == "__main__":

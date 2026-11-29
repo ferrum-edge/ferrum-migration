@@ -1130,7 +1130,7 @@ def _drop_off_protocol_slot_conflicts(plan: Plan, candidates: list[_Cand], mode:
                 for h in cand.hosts:
                     if h.startswith("*."):
                         wmap.setdefault(h[1:], set()).add(p)
-    if not has_any_on_protocol:
+    if not has_any_on_protocol and not plan.host_scopes:
         return candidates
     for scope in plan.host_scopes:
         sh = _scope_hosts(scope)
@@ -1281,14 +1281,8 @@ def _drop_off_protocol_slot_conflicts(plan: Plan, candidates: list[_Cand], mode:
                     dot = host.find(".", dot + 1)
         return False
 
-    def _is_scope_eclipsing_placeholder(cand: _Cand) -> bool:
-        r = cand.route
-        return (
-            r.kind in ("hostonly", "regex")
-            or r.case_insensitive
-            or cand.listen_path in (None, "/", "=/", REGEX_CLOSURE_PATH)
-            or (r.kind in ("prefix", "exact") and (r.path or "/") == "/")
-        )
+    def _has_active_catchall(port: int | None) -> bool:
+        return bool(live_any_idx.catchall.get(port) or (port is not None and live_any_idx.catchall.get(None)))
 
     kept: list[_Cand] = []
     dropped_routes: list[RouteSpec] = []
@@ -1296,22 +1290,21 @@ def _drop_off_protocol_slot_conflicts(plan: Plan, candidates: list[_Cand], mode:
         if cand.placeholder:
             protos = _effective_protocols(cand.route)
             if protos is not None and not (opened & protos):
-                if _is_scope_eclipsing_placeholder(cand):
-                    if cand.hosts:
-                        host_only = cand.listen_path is None
-                        kept_hosts = [
-                            h for h in cand.hosts
-                            if not _host_eclipses_active_scope(cand.listen_port, h, host_only=host_only)
-                        ]
-                        if not kept_hosts:
-                            dropped_routes.append(cand.route)
-                            continue
-                        if len(kept_hosts) < len(cand.hosts):
-                            cand = _Cand(cand.route, cand.placeholder, kept_hosts, cand.listen_path, cand.listen_port,
-                                         cand.termination, list(cand.guards), cand.kind_label)
-                    elif live_any_idx.catchall.get(cand.listen_port):
+                if _has_active_catchall(cand.listen_port):
+                    dropped_routes.append(cand.route)
+                    continue
+                if cand.hosts:
+                    host_only = cand.listen_path is None
+                    kept_hosts = [
+                        h for h in cand.hosts
+                        if not _host_eclipses_active_scope(cand.listen_port, h, host_only=host_only)
+                    ]
+                    if not kept_hosts:
                         dropped_routes.append(cand.route)
                         continue
+                    if len(kept_hosts) < len(cand.hosts):
+                        cand = _Cand(cand.route, cand.placeholder, kept_hosts, cand.listen_path, cand.listen_port,
+                                     cand.termination, list(cand.guards), cand.kind_label)
                 idx = on_protocol_by_path.get(cand.listen_path)
                 same_slot = idx is not None and idx.has_conflict(
                     cand.listen_port, cand.hosts, path_slot=cand.listen_path is not None

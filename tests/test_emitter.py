@@ -78,18 +78,21 @@ class EmitterTest(unittest.TestCase):
         self.assertNotIn("frontend-protocol-scope", codes(report))
 
         # A route the source served over plaintext only. Default: it stays live and HTTPS is disabled, so it is never
-        # served over HTTPS. --tls-only: it is refused instead of being exposed on the HTTPS listener.
+        # served over HTTPS (and the HTTPS-only catch-all is omitted so it does not turn HTTP /s into 503 instead of
+        # 404). --tls-only: the plaintext-only catch-all is refused in the report and omitted from the HTTPS listener.
         def mixed():
             return [route("s", "/s", requires_tls=True, protocols=HTTPS), route("p", "/p", protocols=PLAINTEXT)]
 
         result, report = run(mixed())
-        self.assertEqual(statuses(result), {"/s": "refused", "/p": "migrated"})
+        self.assertEqual(statuses(result), {"/p": "migrated"})
         self.assertEqual(result.frontend_protocols, "http")
         self.assertIn("frontend-https-disabled", codes(report, "error"))
+        self.assertIn("route-refused", codes(report, "error"))
         result, report = run(mixed(), tls_only=True)
-        self.assertEqual(statuses(result), {"/s": "migrated", "/p": "refused"})
+        self.assertEqual(statuses(result), {"/s": "migrated"})
         self.assertEqual(result.frontend_protocols, "https")
         self.assertIn("frontend-protocol-scope", codes(report, "error"))
+        self.assertIn("route-refused", codes(report, "error"))
 
     def test_backend_tls_verification_policy(self):
         tls = TlsSpec(verify=False)
