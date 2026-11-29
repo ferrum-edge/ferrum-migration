@@ -604,6 +604,61 @@ class CliTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(opened_temp_fds[0])  # descriptor must already be closed
 
+            # 4. Real SIGINT at os.fdopen handoff must close the stream/fd BEFORE returning (while exc is live).
+            import errno as _errno
+            out5 = self.out_dir("interrupt-fdopen")
+            os.makedirs(out5, mode=0o700)
+            os.chmod(out5, 0o700)
+            handed_fds: list[int] = []
+            real_fdopen = os.fdopen
+
+            def fdopen_then_sigint(fd_arg, *args, **kwargs):
+                stream = real_fdopen(fd_arg, *args, **kwargs)
+                handed_fds.append(fd_arg)
+                os.kill(os.getpid(), signal.SIGINT)
+                return stream
+
+            dir_fd5 = real_open(out5, os.O_RDONLY)
+            try:
+                with mock.patch("ferrum_migration.writer.os.fdopen", side_effect=fdopen_then_sigint):
+                    try:
+                        writer._write_one_dir_fd(dir_fd5, "resources.yaml", "secret-body\n", force=False)
+                        self.fail("expected KeyboardInterrupt")
+                    except KeyboardInterrupt as exc:
+                        self.assertIsNotNone(exc)
+                        self.assertEqual(len(handed_fds), 1)
+                        # Descriptor MUST already be closed while the exception traceback is still live.
+                        with self.assertRaises(OSError) as fd_cm:
+                            os.fstat(handed_fds[0])
+                        self.assertEqual(fd_cm.exception.errno, _errno.EBADF)
+            finally:
+                os.close(dir_fd5)
+            self.assertEqual([e for e in os.listdir(out5) if e.startswith(".ferrum-migration-")], [])
+
+            # 5. Real SIGINT at directory os.open in open_output_dir must close dir_fd while exc is still live.
+            out6 = self.out_dir("interrupt-dir-open")
+            os.makedirs(out6, mode=0o700)
+            os.chmod(out6, 0o700)
+            opened_dir_fds: list[int] = []
+
+            def dir_open_then_sigint(path, flags, *args, **kwargs):
+                res_fd = real_open(path, flags, *args, **kwargs)
+                opened_dir_fds.append(res_fd)
+                os.kill(os.getpid(), signal.SIGINT)
+                return res_fd
+
+            with mock.patch.object(writer, "_supports_posix_dir_fd", return_value=True), \
+                    mock.patch("ferrum_migration.writer.os.open", side_effect=dir_open_then_sigint):
+                try:
+                    with writer.open_output_dir(out6, require_private=True):
+                        self.fail("expected KeyboardInterrupt")
+                except KeyboardInterrupt as exc:
+                    self.assertIsNotNone(exc)
+                    self.assertEqual(len(opened_dir_fds), 1)
+                    with self.assertRaises(OSError) as dir_cm:
+                        os.fstat(opened_dir_fds[0])
+                    self.assertEqual(dir_cm.exception.errno, _errno.EBADF)
+
 
 if __name__ == "__main__":
     unittest.main()

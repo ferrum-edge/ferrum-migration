@@ -159,7 +159,8 @@ def open_output_dir(path: str, *, require_private: bool = False,
     dir_fd = -1
     try:
         try:
-            dir_fd = os.open(target, flags)
+            with _defer_sigint():
+                dir_fd = os.open(target, flags)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise OutputError("the output directory must not be a symlink") from None
@@ -221,6 +222,7 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
                   | getattr(os, "O_CLOEXEC", 0))
     temp_name: str | None = None
     fd = -1
+    stream = None
     temp_removed = False
     try:
         for _ in range(32):
@@ -266,6 +268,11 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
     except OSError:
         raise OutputError(f"failed to write {name}") from None
     finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
         if fd >= 0:
             try:
                 os.close(fd)
@@ -305,6 +312,7 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
             _write_one_dir_fd(dir_fd, name, content, force)
         else:
             handle = -1
+            stream = None
             temp_path: str | None = None
             published = False
             try:
@@ -323,6 +331,11 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
             except OSError:
                 raise OutputError(f"failed to write {name}") from None
             finally:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
                 if handle >= 0:
                     try:
                         os.close(handle)

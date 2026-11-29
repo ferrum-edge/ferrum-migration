@@ -311,7 +311,6 @@ def fetch_edge_binary(dest: Path, version: str, asset: str, sha256: str,
         raise ReleaseError(f"Edge SHA-256 {sha256!r} is not a 64-hex lowercase digest")
     dest.mkdir(parents=True, exist_ok=True)
     bin_path = dest / asset
-    sidecar_path = dest / f"{asset}.sha256"
     release_base = f"{base_url.rstrip('/')}/{version}"
     with tempfile.TemporaryDirectory(prefix=".fetch-edge-", dir=str(dest)) as stage_tmp:
         stage = Path(stage_tmp)
@@ -337,7 +336,7 @@ def fetch_edge_binary(dest: Path, version: str, asset: str, sha256: str,
         proc = subprocess.run([str(stage_bin), "version", "--json"], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise ReleaseError(f"{asset} version --json failed: {proc.stderr.strip() or proc.stdout.strip()}")
-        os.replace(stage_sidecar, sidecar_path)
+        # Keep the sidecar private inside staging and publish ONLY the verified executable in one atomic replace.
         os.replace(stage_bin, bin_path)
     return bin_path
 

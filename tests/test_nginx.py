@@ -1926,9 +1926,11 @@ class NginxFrontendScopeTest(unittest.TestCase):
         """
         v6_res, v6_rep, _ = nginx(v4_v6_defaults_conf)
         self.assertIn("nginx-bind-address", codes(v6_rep, "error"))
-        self.assertEqual(one_proxy(self, v6_res.config, "/")["labels"]["ferrum-migration/status"], "refused")
-        # IPv6-only backend must never be migrated onto Ferrum's IPv4 bind.
+        # IPv4 default (return 404) stays intact on IPv4 while IPv6-only server is completely omitted.
+        self.assertEqual(one_proxy(self, v6_res.config, "/")["labels"]["ferrum-migration/status"], "terminated")
+        # IPv6-only backend and host must never be migrated onto Ferrum's IPv4 bind.
         self.assertNotIn("v6.internal", json.dumps(v6_res.config))
+        self.assertNotIn("v6only.example.test", json.dumps(v6_res.config))
 
         # 13. Split-family server (IPv4 HTTP listen 80 + IPv6-only HTTPS listen [::]:443 ssl):
         #     HTTP migrates cleanly on IPv4 in default mode without claiming HTTPS, and under --tls-only
@@ -2115,6 +2117,261 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, res.config, "/sib", "sib.example.test")["labels"][
             "ferrum-migration/status"], "migrated")
         self.assertFalse(rep.has_errors)
+
+    def test_round12_mixed_shadowing_dot_shorthand_quic_family_and_regex_isolation(self):
+        # 1. Mixed HTTP+HTTPS later duplicate shadowed on HTTPS:
+        #    (a) Different path (/b/): under --tls-only, /b/ must NOT forward on HTTPS.
+        #    (b) Identical path (/same/) with ssl_conf_command + HTTP->HTTPS redirect: under --tls-only,
+        #        the earlier clean HTTPS owner's /same/ must remain migrated to first.internal!
+        mixed_diff_path = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        md_res, _md_rep, _ = nginx(mixed_diff_path, tls_only=True)
+        p_a = one_proxy(self, md_res.config, "/a", "dup.example.test")
+        self.assertEqual(p_a["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_a["backend_host"], "first.internal")
+        # Later mixed duplicate was demoted to HTTP-only, so under --tls-only /b/ is refused (never forwarded).
+        self.assertEqual(one_proxy(self, md_res.config, "/b", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertNotIn("second.internal", json.dumps(md_res.config))
+
+        mixed_redirect_same_path = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /same/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    if ($scheme = http) { return 301 https://$host$request_uri; }
+                    location /same/ { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        mr_res, _mr_rep, _ = nginx(mixed_redirect_same_path, tls_only=True)
+        p_same = one_proxy(self, mr_res.config, "/same", "dup.example.test")
+        self.assertEqual(p_same["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_same["backend_host"], "first.internal")
+        self.assertNotIn("second.internal", json.dumps(mr_res.config))
+        # In default mode (HTTP+HTTPS), second.internal must still never be served live over plaintext HTTP.
+        mr_def_res, _mr_def_rep, _ = nginx(mixed_redirect_same_path)
+        self.assertNotIn("second.internal", json.dumps(mr_def_res.config))
+
+        # 2. `.example.test` shorthand resolved as an atomic unit before expansion in both declaration orders:
+        #    (a) `example.test` first, `.example.test` second -> NGINX rejects `.example.test` as a unit,
+        #        so NEITHER `example.test` NOR `*.example.test` goes to second.internal.
+        dot_second = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        ds_res, ds_rep, _ = nginx(dot_second, tls_only=True)
+        self.assertEqual(one_proxy(self, ds_res.config, "/a", "example.test")["backend_host"], "first.internal")
+        self.assertEqual(proxies(ds_res.config, "/b"), [])
+        self.assertNotIn("*.example.test", json.dumps(ds_res.config))
+        self.assertNotIn("second.internal", json.dumps(ds_res.config))
+        self.assertIn("nginx-duplicate-server-name", codes(ds_rep, "warning"))
+
+        #    (b) `.example.test` first, `example.test` and `*.example.test` second -> first owner keeps both
+        #        apex and subdomain; neither later duplicate leaks.
+        dot_first = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://second.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /c/ { proxy_pass http://third.internal:8080; }
+                }
+            }
+        """
+        df_res, _df_rep, _ = nginx(dot_first, tls_only=True)
+        p_apex = one_proxy(self, df_res.config, "/a", "example.test")
+        p_sub = one_proxy(self, df_res.config, "/a", "*.example.test")
+        self.assertEqual(p_apex["backend_host"], "first.internal")
+        self.assertEqual(p_sub["backend_host"], "first.internal")
+        self.assertNotIn("second.internal", json.dumps(df_res.config))
+        self.assertNotIn("third.internal", json.dumps(df_res.config))
+
+        # 3. Separate `listen 443 ssl` and `listen 443 quic` sharing a hostname (both declaration orders):
+        #    TCP HTTPS route stays migrated; QUIC-only route is refused (503) and never exposed over TCP HTTPS.
+        for quic_first in (False, True):
+            with self.subTest(quic_first=quic_first):
+                tcp_blk = """
+                    server {
+                        listen 443 ssl;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                    }
+                """
+                quic_blk = """
+                    server {
+                        listen 443 quic;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /quic/ { proxy_pass http://quic.internal:8080; }
+                    }
+                """
+                q_conf = f"http {{ {(quic_blk + tcp_blk) if quic_first else (tcp_blk + quic_blk)} }}"
+                q_res, q_rep, _ = nginx(q_conf, tls_only=True)
+                self.assertIn("nginx-quic-only", codes(q_rep, "error"))
+                p_tcp = one_proxy(self, q_res.config, "/tcp", "app.example.test")
+                self.assertEqual(p_tcp["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_tcp["backend_host"], "tcp.internal")
+                self.assertEqual(one_proxy(self, q_res.config, "/quic", "app.example.test")["labels"][
+                    "ferrum-migration/status"], "refused")
+                self.assertNotIn("quic.internal", json.dumps(q_res.config))
+
+        # 4. Foreign-family IPv6-only HTTPS sharing IDENTICAL host and path with clean IPv4 HTTPS (both orders):
+        #    IPv4 route stays migrated; IPv6-only route is excluded with nginx-bind-address diagnostic.
+        for v6_first in (False, True):
+            with self.subTest(v6_first=v6_first):
+                v4_blk = """
+                    server {
+                        listen 443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://v4.internal:8080; }
+                    }
+                """
+                v6_blk = """
+                    server {
+                        listen [::]:443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://v6.internal:8080; }
+                    }
+                """
+                fam_conf = f"http {{ {(v6_blk + v4_blk) if v6_first else (v4_blk + v6_blk)} }}"
+                fam_res, fam_rep, _ = nginx(fam_conf, tls_only=True)
+                self.assertIn("nginx-bind-address", codes(fam_rep, "error"))
+                p_v4 = one_proxy(self, fam_res.config, "/same", "dup.example.test")
+                self.assertEqual(p_v4["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_v4["backend_host"], "v4.internal")
+                self.assertNotIn("v6.internal", json.dumps(fam_res.config))
+
+        # 5. Split-family default (IPv4 HTTP default + IPv6-only HTTPS) alongside separate IPv4 HTTPS default:
+        #    disjoint single-listener defaults must NOT be falsely refused by default-server conflict check.
+        split_defaults = """
+            http {
+                server {
+                    listen 80 default_server;
+                    listen [::]:443 ssl;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://httpsdef.internal:8080; }
+                }
+            }
+        """
+        sd_http_res, sd_http_rep, _ = nginx(split_defaults)
+        self.assertEqual(sd_http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, sd_http_res.config, "/a")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("nginx-default-server-conflict", codes(sd_http_rep))
+
+        sd_tls_res, sd_tls_rep, _ = nginx(split_defaults, tls_only=True)
+        self.assertEqual(sd_tls_res.frontend_protocols, "https")
+        self.assertEqual(one_proxy(self, sd_tls_res.config, "/b")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("nginx-default-server-conflict", codes(sd_tls_rep))
+
+        # 6. Later affected vhost with shadowed exact alias + regex must NOT poison earlier clean exact owner.
+        regex_later = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /same/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test ~^rx\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /same/ { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        rl_res, _rl_rep, _ = nginx(regex_later, tls_only=True)
+        p_clean = one_proxy(self, rl_res.config, "/same", "dup.example.test")
+        self.assertEqual(p_clean["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_clean["backend_host"], "first.internal")
+        # Catch-all fallback for unmatched/regex hosts is still refused (fail closed).
+        self.assertEqual(one_proxy(self, rl_res.config, "/def")["labels"]["ferrum-migration/status"], "refused")
+        self.assertNotIn("def.internal", json.dumps(rl_res.config))
+        self.assertNotIn("second.internal", json.dumps(rl_res.config))
 
 
 if __name__ == "__main__":
