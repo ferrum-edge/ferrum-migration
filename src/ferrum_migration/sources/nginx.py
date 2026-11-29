@@ -702,15 +702,15 @@ class _Nginx:
             ]
             if not eff:
                 continue
-            if self.bind_conflict and any(
-                l["addr"] for l in valid
-                if _listen_matches_family(l, self.effective_bind_family) and (not l["ssl"] or not l.get("http3"))
-            ):
-                continue
             by_port_ssl: dict[tuple[int, bool], list[tuple[str | None, str]]] = {}
             for l in eff:
                 by_port_ssl.setdefault((l["port"], l["ssl"]), []).append((l["addr"], self.effective_bind_family))
             for (port, is_ssl), raw_socks in by_port_ssl.items():
+                # Only omit a server from an elected socket's accepted-name index if THAT elected socket itself
+                # collapses via a bind-address conflict (off-port specific binds keep their main-port ownership
+                # and emit main-port guards, so default classification must see the exact same accepted names).
+                if self.bind_conflict and any(addr for addr, _fam in raw_socks):
+                    continue
                 socks = list(dict.fromkeys(raw_socks))
                 live: list[str] = []
                 live_keys: set[str] = set()
@@ -761,8 +761,11 @@ class _Nginx:
             return
         retained_set = set(retained)
         by_index = {info["index"]: info for info in infos}
-        # Evaluate QUIC default ownership and accepted hosts on UDP sockets covering Ferrum's bind.
-        valid_udp_addrs = {None, settings.bind_address}
+        # Evaluate ALL matching-family UDP QUIC listeners on the elected HTTPS port.
+        # When Ferrum binds wildcard (`bind_address is None`), ANY address-specific UDP listener on this port
+        # takes precedence in NGINX for that local IP and prevents global wildcard HTTP/3 parity.
+        # When Ferrum binds a specific IP, an address-specific UDP listener on that IP takes precedence over wildcard.
+        all_udp_addrs: set[str | None] = set()
         quic_explicit_default: dict[str | None, int] = {}
         quic_first: dict[str | None, int] = {}
         quic_reserved: dict[tuple[str | None, str], int] = {}
@@ -773,13 +776,13 @@ class _Nginx:
                 l for l in info["listens"]
                 if not l.get("invalid") and l["ssl"] and l.get("http3")
                 and l["port"] == port and _listen_matches_family(l, self.effective_bind_family)
-                and l["addr"] in valid_udp_addrs
             ]
             if not q_listens:
                 continue
             addrs = list(dict.fromkeys(l["addr"] for l in q_listens))
             for l in q_listens:
                 a = l["addr"]
+                all_udp_addrs.add(a)
                 quic_first.setdefault(a, info["index"])
                 if l.get("default"):
                     quic_explicit_default[a] = info["index"]
@@ -809,32 +812,44 @@ class _Nginx:
                 quic_accepted[(info["index"], a)] = live_keys
         quic_default = {a: quic_explicit_default.get(a, first_idx) for a, first_idx in quic_first.items()}
 
+        if settings.bind_address is None:
+            # Wildcard Ferrum bind: any address-specific UDP override on the same port/family breaks global parity.
+            if any(a is not None for a in all_udp_addrs) or None not in all_udp_addrs:
+                settings.http3 = False
+                return
+            eff_udp_addr: str | None = None
+        else:
+            if settings.bind_address in all_udp_addrs:
+                eff_udp_addr = settings.bind_address
+            elif None in all_udp_addrs:
+                eff_udp_addr = None
+            else:
+                settings.http3 = False
+                return
+
+        # No unmigrated or http3-off server may share the effective UDP address, and the source TCP and QUIC
+        # default servers MUST match on that address regardless of whether the TCP default is emitted as named.
+        udp_servers = quic_servers_on_addr.get(eff_udp_addr, set())
+        if not udp_servers or any(
+            other not in retained_set or not by_index[other].get("http3_enabled", True)
+            for other in udp_servers
+        ):
+            settings.http3 = False
+            return
+        tcp_default_idx = self.default_server.get((port, True))
+        if tcp_default_idx is None or quic_default.get(eff_udp_addr) != tcp_default_idx:
+            settings.http3 = False
+            return
+
         def _server_quic_matches(idx: int) -> bool:
             s_info = by_index[idx]
-            if not s_info.get("http3_enabled", True):
-                return False
-            q_addrs = [
-                l["addr"] for l in s_info["listens"]
-                if not l.get("invalid") and l["ssl"] and l.get("http3")
-                and l["port"] == port and _listen_matches_family(l, self.effective_bind_family)
-                and l["addr"] in valid_udp_addrs
-            ]
-            if not q_addrs:
+            if not s_info.get("http3_enabled", True) or idx not in udp_servers:
                 return False
             is_catch_all, migrated_hosts = self.https_server_coverage.get(idx, (False, ()))
-            for a in dict.fromkeys(q_addrs):
-                # No unmigrated/http3-off server may share this UDP socket and diverge QUIC routing from TCP.
-                if any(other not in retained_set or not by_index[other].get("http3_enabled", True)
-                       for other in quic_servers_on_addr.get(a, ())):
-                    continue
-                if is_catch_all:
-                    if quic_default.get(a) == idx:
-                        return True
-                else:
-                    acc = quic_accepted.get((idx, a), set())
-                    if all(h.lower() in acc for h in migrated_hosts):
-                        return True
-            return False
+            if is_catch_all:
+                return quic_default.get(eff_udp_addr) == idx
+            acc = quic_accepted.get((idx, eff_udp_addr), set())
+            return all(h.lower() in acc for h in migrated_hosts)
 
         settings.http3 = all(_server_quic_matches(idx) for idx in retained)
 
@@ -948,13 +963,29 @@ class _Nginx:
                                   "file mode; the server is skipped.",
                                   "Move it to the main TLS port or migrate it manually.")
             else:
-                if any(l["ssl"] and not _listen_matches_family(l, self.effective_bind_family) for l in listens):
+                has_foreign_tls = any(
+                    l["ssl"] and not _listen_matches_family(l, self.effective_bind_family) for l in listens
+                )
+                has_quic_tls = any(l["ssl"] and l.get("http3") for l in listens)
+                if has_foreign_tls and has_quic_tls:
+                    self.report.error("nginx-bind-address", ref,
+                                      "This server's TCP TLS listener is on a different address family than Ferrum's "
+                                      "effective bind address, while the retained address family has only QUIC; skipped.",
+                                      "Bind Ferrum explicitly to the matching address family or add a matching-family "
+                                      "TCP TLS listener on the main HTTPS port.")
+                    self.report.error("nginx-quic-only", ref,
+                                      "On Ferrum's retained address family this server has only a QUIC (HTTP/3) "
+                                      "listener without TCP HTTPS (its TCP TLS listener is on another address family); "
+                                      "skipped.",
+                                      "Add a TCP HTTPS listener on the retained address family or serve QUIC-only "
+                                      "vhosts from a separate instance.")
+                elif has_foreign_tls:
                     self.report.error("nginx-bind-address", ref,
                                       "This server listens only on an address family that does not match Ferrum's "
                                       "effective bind address; skipped.",
                                       "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 "
                                       "listeners.")
-                if any(l["ssl"] and l.get("http3") for l in listens):
+                elif has_quic_tls:
                     self.report.error("nginx-quic-only", ref,
                                       "This server listens on QUIC (HTTP/3) only without a TCP HTTPS listener; skipped.",
                                       "Add a TCP HTTPS listener or serve QUIC-only vhosts from a separate instance.")
@@ -1162,10 +1193,17 @@ class _Nginx:
             if (on_plain and effective_plain_sockets)
             else (list(source_hosts), set(), set(), set())
         )
-        # If a mixed HTTP+HTTPS server has ALL of its HTTPS aliases shadowed by an earlier clean HTTPS owner,
-        # drop its HTTPS side completely (including ssl_conf_refuse / HTTPS redirect promotion) so it stays
+        # If a non-default mixed HTTP+HTTPS server has ALL of its HTTPS aliases shadowed by an earlier clean HTTPS
+        # owner, drop its HTTPS side completely (including ssl_conf_refuse / HTTPS redirect promotion) so it stays
         # HTTP-only and never forwards or poisons the earlier clean HTTPS owner under --tls-only.
+        # If this server owns the HTTPS default_server fallback, preserve its HTTPS fallback even when its named
+        # aliases were shadowed on HTTPS.
+        is_https_default = (
+            settings.main_https_port is not None
+            and self.default_server.get((settings.main_https_port, True)) == info["index"]
+        )
         if (on_plain and source_on_tls and effective_tls_sockets and source_hosts
+                and not is_https_default
                 and not https_live_hosts and https_shadowed_clean and not https_shadowed_affected
                 and not source_host_problem):
             on_tls = False

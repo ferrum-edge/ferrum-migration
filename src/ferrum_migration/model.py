@@ -272,6 +272,13 @@ class HostOwnershipIndex:
         return f"{self.refs[0]} and {len(self.refs) - 1} other server(s)"
 
     def overlaps(self, hosts: list[str]) -> bool:
+        """True if any owned name in this index beats or equals a host in ``hosts`` (NGINX precedence).
+
+        In NGINX, exact names beat wildcards and longer (more specific) wildcards beat shorter wildcards.
+        So a live exact route ``a.example.test`` is NOT stolen from a skipped broader ``*.example.test``
+        server (exact wins in both NGINX and Ferrum), whereas a live ``*.example.test`` route WOULD steal
+        traffic from a skipped exact ``a.example.test`` or more-specific ``*.sub.example.test`` server.
+        """
         if not self.refs:
             return False
         if self.has_unindexable:
@@ -286,15 +293,9 @@ class HostOwnershipIndex:
                         or suffix in self.exact_parent_suffixes
                         or suffix in self.wild_parent_suffixes):
                     return True
-                for parent in self._parent_suffixes(suffix):
-                    if parent in self.wild_suffixes:
-                        return True
             else:
                 if h in self.exact:
                     return True
-                for parent in self._parent_suffixes(h):
-                    if parent in self.wild_suffixes:
-                        return True
         return False
 
 

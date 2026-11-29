@@ -2974,6 +2974,144 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertLess(peak, 8 * 1024 * 1024)
         self.assertEqual(one_proxy(self, sc_res.config, "/main")["labels"]["ferrum-migration/status"], "migrated")
 
+    def test_round16_quic_override_mixed_default_offport_bind_guard_and_http3_named_default(self):
+        # 1. Wildcard TCP+QUIC :443 plus address-specific `127.0.0.1:443 quic` with `http3 off` must NOT suggest HTTP/3.
+        quic_addr_override = """
+            http {
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 127.0.0.1:443 quic;
+                    http3 off;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://local.internal:8080; }
+                }
+            }
+        """
+        _qo_res, _qo_rep, qo_plan = nginx(quic_addr_override, tls_only=True)
+        self.assertFalse(qo_plan.settings.http3)
+
+        # 2. Earlier HTTPS vhost owning the sole name of a later mixed HTTP/HTTPS `default_server`:
+        #    under `--tls-only`, the later default's working HTTPS fallback MUST stay migrated (not 503).
+        mixed_dup_default = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        mdd_res, _mdd_rep, _ = nginx(mixed_dup_default, tls_only=True)
+        p_first = one_proxy(self, mdd_res.config, "/a", "dup.example.test")
+        self.assertEqual(p_first["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_first["backend_host"], "first.internal")
+        p_def = one_proxy(self, mdd_res.config, "/def")
+        self.assertEqual(p_def["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_def["backend_host"], "def.internal")
+        self.assertNotIn("hosts", p_def)
+
+        # 3. `*.example.test` server with `listen 443 ssl; listen 127.0.0.1:8443 ssl;` emits a port-443 wildcard
+        #    404 guard; the port-443 default named `a.example.test` MUST retain its exact `hosts=["a.example.test"]`
+        #    tier so the wildcard guard does NOT override exact `a.example.test` traffic.
+        offport_bind_wildcard = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    listen 127.0.0.1:8443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /wc/ { proxy_pass http://wc.internal:8080; }
+                }
+            }
+        """
+        obw_res, obw_rep, _ = nginx(offport_bind_wildcard, tls_only=True)
+        self.assertIn("nginx-default-server-named", codes(obw_rep, "error"))
+        self.assertIn("nginx-bind-address", codes(obw_rep, "error"))
+        p_exact = one_proxy(self, obw_res.config, "/a", "a.example.test")
+        self.assertEqual(p_exact["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_exact["backend_host"], "a.internal")
+        self.assertEqual(p_exact["hosts"], ["a.example.test"])
+        self.assertNotIn("wc.internal", json.dumps(obw_res.config))
+
+        # 4. TCP default named `a.example.test` (emitted as named due to `*.example.test` overlap) while
+        #    `*.example.test` is the QUIC default on :443 -> source TCP and QUIC defaults differ -> http3 is False.
+        named_tcp_vs_quic_def = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    listen 443 quic;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    listen 443 quic default_server;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /wc/ { proxy_pass http://wc.internal:8080; }
+                }
+            }
+        """
+        _ntq_res, _ntq_rep, ntq_plan = nginx(named_tcp_vs_quic_def, tls_only=True)
+        self.assertFalse(ntq_plan.settings.http3)
+
+        # 5. Mixed off-port (`[::]:8443 ssl` + `8443 quic`) emits accurate non-contradictory diagnostics.
+        mixed_offport = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                }
+                server {
+                    listen [::]:8443 ssl;
+                    listen 8443 quic;
+                    server_name off.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /off/ { proxy_pass http://off.internal:8080; }
+                }
+            }
+        """
+        _mo_res, mo_rep, _ = nginx(mixed_offport, tls_only=True)
+        msgs = {c.code: c.message for c in mo_rep.caveats if c.severity == "error"}
+        self.assertIn("nginx-bind-address", msgs)
+        self.assertIn("nginx-quic-only", msgs)
+        self.assertIn("retained address family has only QUIC", msgs["nginx-bind-address"])
+        self.assertIn("another address family", msgs["nginx-quic-only"])
+
 
 if __name__ == "__main__":
     unittest.main()
