@@ -3112,6 +3112,115 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertIn("retained address family has only QUIC", msgs["nginx-bind-address"])
         self.assertIn("another address family", msgs["nginx-quic-only"])
 
+    def test_round17_tls_only_mixed_default_udp_scale_and_foreign_quic_diagnostics(self):
+        # 1. Mixed HTTP/HTTPS `default_server` whose sole name is owned by an earlier HTTPS vhost, alongside a
+        #    separate `listen 80 default_server`:
+        #    * Under `--tls-only`: earlier vhost's named tier `/a/` stays migrated AND the later server's
+        #      HTTPS catch-all `/fallback/` stays migrated (not 503!).
+        #    * In default mode (HTTP): HTTP default `/httpdef/` and named HTTP `/fallback/` stay migrated.
+        split_default_dup = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /fallback/ { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        tls_res, _tls_rep, _ = nginx(split_default_dup, tls_only=True)
+        self.assertEqual(tls_res.frontend_protocols, "https")
+        p_named = one_proxy(self, tls_res.config, "/a", "dup.example.test")
+        self.assertEqual(p_named["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_named["backend_host"], "first.internal")
+        p_fb = one_proxy(self, tls_res.config, "/fallback")
+        self.assertEqual(p_fb["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_fb["backend_host"], "def.internal")
+        self.assertNotIn("hosts", p_fb)
+        self.assertNotIn("httpdef.internal", json.dumps(tls_res.config))
+
+        http_res, _http_rep, _ = nginx(split_default_dup)
+        self.assertEqual(http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, http_res.config, "/httpdef")["backend_host"], "httpdef.internal")
+        self.assertEqual(one_proxy(self, http_res.config, "/fallback", "dup.example.test")["backend_host"],
+                         "def.internal")
+        self.assertNotIn("first.internal", json.dumps(http_res.config))
+
+        # 2. HTTP/3 parity selects the effective UDP address BEFORE indexing hostnames so 600 names x 600
+        #    address-specific UDP listeners return early with low peak memory.
+        import tracemalloc
+        many_udp = "\n".join(f"listen 127.0.{(i // 250) + 1}.{(i % 250) + 1}:443 quic;" for i in range(600))
+        many_names = " ".join(f"h{i}.example.test" for i in range(600))
+        udp_scale_conf = f"""
+            http {{
+                server {{
+                    listen 443 ssl;
+                    listen 443 quic;
+                    server_name main.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ {{ proxy_pass http://main.internal:8080; }}
+                }}
+                server {{
+                    {many_udp}
+                    server_name {many_names};
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /u/ {{ proxy_pass http://u.internal:8080; }}
+                }}
+            }}
+        """
+        tracemalloc.start()
+        try:
+            _us_res, _us_rep, us_plan = nginx(udp_scale_conf, tls_only=True)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertFalse(us_plan.settings.http3)
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+        # 3. Off-port foreign-family QUIC-only (`listen [::]:8443 quic;`) must NOT falsely claim a foreign-family
+        #    TCP TLS listener or a retained-family QUIC listener exist.
+        foreign_quic_offport = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                }
+                server {
+                    listen [::]:8443 quic;
+                    server_name off.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /off/ { proxy_pass http://off.internal:8080; }
+                }
+            }
+        """
+        _fq_res, fq_rep, _ = nginx(foreign_quic_offport, tls_only=True)
+        fq_msgs = {c.code: c.message for c in fq_rep.caveats if c.severity == "error"}
+        self.assertIn("nginx-bind-address", fq_msgs)
+        self.assertIn("nginx-quic-only", fq_msgs)
+        self.assertNotIn("TCP TLS listener is on a different", fq_msgs["nginx-bind-address"])
+        self.assertNotIn("retained address family has only QUIC", fq_msgs["nginx-bind-address"])
+        self.assertNotIn("TCP TLS listener is on another", fq_msgs["nginx-quic-only"])
+
 
 if __name__ == "__main__":
     unittest.main()
