@@ -1135,6 +1135,30 @@ class _Nginx:
         elif is_default:
             hosts, host_problem = [], None
             self.report.info("nginx-default-server", ref, "Default server: its routes are catch-all (any Host).")
+        elif partial_listener_default and hosts == [] and not host_problem:
+            # Server has `server_name _;` (no real named hosts) and owns the default fallback on ONLY ONE
+            # main listener: project its catch-all strictly onto the listener that owns it rather than dropping it.
+            owns_https_def = (
+                on_tls and settings.main_https_port is not None
+                and self.default_server.get((settings.main_https_port, True)) == info["index"]
+            )
+            owns_http_def = (
+                on_plain and settings.main_http_port is not None
+                and self.default_server.get((settings.main_http_port, False)) == info["index"]
+            )
+            if owns_https_def and not owns_http_def:
+                on_plain = False
+                requires_tls = True
+                self.dropped_tls_servers.add(info["index"])
+            elif owns_http_def and not owns_https_def:
+                on_tls = False
+                source_on_tls = False
+                requires_tls = False
+                self.dropped_tls_servers.add(info["index"])
+            else:
+                self.report.info("nginx-unreachable-server", ref, "Server name only matches no real host and the "
+                                 "server is not a default server; skipped.")
+                return
         elif hosts == [] and not host_problem:
             self.report.info("nginx-unreachable-server", ref, "Server name only matches no real host and the server "
                              "is not a default server; skipped.")
