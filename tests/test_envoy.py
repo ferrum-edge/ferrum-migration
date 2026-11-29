@@ -1383,8 +1383,12 @@ class EnvoyHardeningTest(unittest.TestCase):
         ]
         pr_res, pr_rep, _ = migrate("envoy", yaml.safe_dump(port_redir))
         self.assertNotIn("envoy-https-redirect", codes(pr_rep, "info"))
-        self.assertEqual(one_proxy(self, pr_res.config, "/", "app.example.test")["labels"][
-            "ferrum-migration/status"], "refused")
+        self.assertIn("route-refused", codes(pr_rep, "error"))
+        # Plaintext listener is disabled on the HTTPS-only profile, so its root placeholder is pruned rather than
+        # overriding the HTTPS virtual host's 404 scope-default closure.
+        self.assertEqual(proxies(pr_res.config, "/", "app.example.test"), [])
+        self.assertEqual(one_proxy(self, pr_res.config, None, "app.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
         # port_redirect: 0 (proto3 unset) folds cleanly alongside live HTTPS, whereas an active buffer filter
         # (which can locally return 413 before the redirect) prevents folding.
         zero_redir = copy.deepcopy(port_redir)
@@ -1403,8 +1407,9 @@ class EnvoyHardeningTest(unittest.TestCase):
         ]
         br_res, br_rep, _ = migrate("envoy", yaml.safe_dump(buf_redir))
         self.assertNotIn("envoy-https-redirect", codes(br_rep, "info"))
+        self.assertIn("route-refused", codes(br_rep, "error"))
         self.assertEqual(one_proxy(self, br_res.config, None, "app.example.test")["labels"][
-            "ferrum-migration/status"], "refused")
+            "ferrum-migration/status"], "scope-default")
         # Active buffer filter (including wrapped {value: N}) also refuses static redirects and direct_response routes.
         buf_static = minimal_bootstrap({"path": "/old"})
         bshcm = buf_static["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]

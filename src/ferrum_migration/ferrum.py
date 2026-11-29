@@ -615,7 +615,6 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
                 route.refuse("served on an extra plaintext port, which cannot exist in TLS-only mode")
         exposed = [route for route in active if not route.refusals and "https" not in _effective_protocols(route)]
         for route in exposed:
-            route.disabled_listener_refusal = True
             route.refuse("the source served this route over plaintext only; with Ferrum's plaintext listener "
                          "disabled it would be served on the HTTPS listener, where the source never served it")
         if exposed:
@@ -629,7 +628,6 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
     else:
         for route in active:
             if "http" not in _effective_protocols(route):
-                route.disabled_listener_refusal = True
                 route.refuse("the source serves this route over HTTPS only, but other routes are plaintext and "
                              "Ferrum would expose it on the plaintext listener too (re-run with --tls-only)")
         remaining = [route for route in active if not route.refusals]
@@ -1134,15 +1132,12 @@ def _drop_off_protocol_slot_conflicts(plan: Plan, candidates: list[_Cand], mode:
                         wmap.setdefault(h[1:], set()).add(p)
     if not has_any_on_protocol:
         return candidates
-    scope_sibling_hosts: dict[int | None, set[str]] = {}
     for scope in plan.host_scopes:
         sh = _scope_hosts(scope)
         if sh:
             dummy = RouteSpec(ref=scope.ref, name=scope.ref, hosts=sh, kind="hostonly", path=None,
                               listen_port=scope.listen_port)
             on_protocol_scope_idx.add(_Cand(dummy, True, sh, None, scope.listen_port))
-            if len(sh) > 1:
-                scope_sibling_hosts.setdefault(scope.listen_port, set()).update(sh)
 
     sorted_catchall_paths: dict[int | None, list[str]] = {
         port: sorted(paths) for port, paths in live_catchall_paths_set.items()
@@ -1247,13 +1242,52 @@ def _drop_off_protocol_slot_conflicts(plan: Plan, candidates: list[_Cand], mode:
             return lit_idx is not None and lit_idx.has_lower_tier_overlap(port, unscoped_hosts)
         return _has_lower_descendant(port, unscoped_hosts, r, p)
 
+    def _host_eclipses_active_scope(port: int | None, host: str, *, host_only: bool) -> bool:
+        """Whether a scope-eclipsing off-protocol placeholder for ``host`` can override an active HostScope's 404."""
+        ports = (port,) if port is None else (port, None)
+        if host.startswith("*."):
+            suffix = host[1:]
+            for p in ports:
+                wmap = on_protocol_scope_idx.wild.get(p)
+                if wmap and suffix in wmap:
+                    return True
+                # Ferrum evaluates all matching wildcard path routes before any wildcard host-only closure, so
+                # both broader and narrower off-protocol wildcards can eclipse an active wildcard scope's 404.
+                wpar = on_protocol_scope_idx.wild_by_parent.get(p)
+                if wpar and suffix in wpar:
+                    return True
+                if wmap:
+                    dot = suffix.find(".", 1)
+                    while dot != -1:
+                        if suffix[dot:] in wmap:
+                            return True
+                        dot = suffix.find(".", dot + 1)
+                if host_only:
+                    ex_suf = on_protocol_scope_idx.exact_by_suffix.get(p)
+                    if ex_suf and suffix in ex_suf:
+                        return True
+            return False
+        for p in ports:
+            emap = on_protocol_scope_idx.exact.get(p)
+            if emap and host in emap:
+                return True
+            # Exact-tier placeholders run ahead of wildcard-tier scope-default closures.
+            wmap = on_protocol_scope_idx.wild.get(p)
+            if wmap:
+                dot = host.find(".")
+                while dot != -1:
+                    if host[dot:] in wmap:
+                        return True
+                    dot = host.find(".", dot + 1)
+        return False
+
     def _is_scope_eclipsing_placeholder(cand: _Cand) -> bool:
         r = cand.route
         return (
             r.kind in ("hostonly", "regex")
             or r.case_insensitive
-            or cand.listen_path in (None, "/", REGEX_CLOSURE_PATH)
-            or (r.kind == "prefix" and (r.path or "/") == "/")
+            or cand.listen_path in (None, "/", "=/", REGEX_CLOSURE_PATH)
+            or (r.kind in ("prefix", "exact") and (r.path or "/") == "/")
         )
 
     kept: list[_Cand] = []
@@ -1262,25 +1296,22 @@ def _drop_off_protocol_slot_conflicts(plan: Plan, candidates: list[_Cand], mode:
         if cand.placeholder:
             protos = _effective_protocols(cand.route)
             if protos is not None and not (opened & protos):
-                if cand.hosts and _is_scope_eclipsing_placeholder(cand):
-                    sibs = scope_sibling_hosts.get(cand.listen_port, ())
-                    kept_hosts = [
-                        h for h in cand.hosts
-                        if not (
-                            _host_has_own_scope(cand.listen_port, h)
-                            and (
-                                cand.route.disabled_listener_refusal
-                                or live_any_idx.has_lower_tier_overlap(cand.listen_port, [h])
-                                or h in sibs
-                            )
-                        )
-                    ]
-                    if not kept_hosts:
+                if _is_scope_eclipsing_placeholder(cand):
+                    if cand.hosts:
+                        host_only = cand.listen_path is None
+                        kept_hosts = [
+                            h for h in cand.hosts
+                            if not _host_eclipses_active_scope(cand.listen_port, h, host_only=host_only)
+                        ]
+                        if not kept_hosts:
+                            dropped_routes.append(cand.route)
+                            continue
+                        if len(kept_hosts) < len(cand.hosts):
+                            cand = _Cand(cand.route, cand.placeholder, kept_hosts, cand.listen_path, cand.listen_port,
+                                         cand.termination, list(cand.guards), cand.kind_label)
+                    elif live_any_idx.catchall.get(cand.listen_port):
                         dropped_routes.append(cand.route)
                         continue
-                    if len(kept_hosts) < len(cand.hosts):
-                        cand = _Cand(cand.route, cand.placeholder, kept_hosts, cand.listen_path, cand.listen_port,
-                                     cand.termination, list(cand.guards), cand.kind_label)
                 idx = on_protocol_by_path.get(cand.listen_path)
                 same_slot = idx is not None and idx.has_conflict(
                     cand.listen_port, cand.hosts, path_slot=cand.listen_path is not None

@@ -152,7 +152,6 @@ class RouteSpec:
     path_ok: bool = True
     trailing_slash: bool = False
     placeholder_emitted: bool = False
-    disabled_listener_refusal: bool = False
 
     def refuse(self, reason: str) -> None:
         if reason not in self.refusals:

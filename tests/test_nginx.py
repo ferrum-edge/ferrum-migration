@@ -3751,6 +3751,110 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(len(pp_closures), 1)
         self.assertEqual(pp_closures[0]["hosts"], ["a.example.test", "b.example.test"])
 
+    def test_round22_off_protocol_root_exact_root_and_broader_wildcard_closures(self):
+        # 1. HTTP-only root route refused during translation (`try_files $uri =404`) must not suppress the
+        #    single-host HTTPS scope's 404 closure under `--tls-only`.
+        try_files_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location / { try_files $uri =404; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        tf_res, tf_rep, _ = nginx(try_files_conf, tls_only=True)
+        assert_structurally_valid(self, tf_res.config)
+        self.assertIn("route-refused", codes(tf_rep, "error"))
+        self.assertEqual(proxies(tf_res.config, "/", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, tf_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+
+        # 2. HTTP-only exact root (`location = /`) must not override the active HTTPS scope's 404 closure at `/`.
+        exact_root_conf = try_files_conf.replace(
+            "location / { try_files $uri =404; }",
+            "location = / { proxy_pass http://http-root.internal:8080; }",
+        )
+        er_res, _er_rep, _ = nginx(exact_root_conf, tls_only=True)
+        assert_structurally_valid(self, er_res.config)
+        self.assertEqual(proxies(er_res.config, "=/", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, er_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+
+        # 3. Broader HTTP-only wildcard root (`*.example.test`) must not override a narrower active HTTPS wildcard
+        #    scope (`*.sub.example.test`) because Ferrum evaluates all wildcard path routes before wildcard closures.
+        broad_wild_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location / { proxy_pass http://http-wild.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.sub.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://sub.internal:8080; }
+                }
+            }
+        """
+        bw_res, _bw_rep, _ = nginx(broad_wild_conf, tls_only=True)
+        assert_structurally_valid(self, bw_res.config)
+        self.assertEqual(proxies(bw_res.config, "/", "*.example.test"), [])
+        self.assertEqual(one_proxy(self, bw_res.config, None, "*.sub.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+
+        # 4. Catch-all HTTP-only root (`location /`) must not override a live HTTPS default server's 404 at `/missing`.
+        catchall_root_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location / { proxy_pass http://http-def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://https-def.internal:8080; }
+                }
+            }
+        """
+        cr_res, _cr_rep, _ = nginx(catchall_root_conf, tls_only=True)
+        assert_structurally_valid(self, cr_res.config)
+        self.assertEqual(proxies(cr_res.config, "/"), [])
+        self.assertEqual(one_proxy(self, cr_res.config, "/def")["labels"]["ferrum-migration/status"], "migrated")
+
 
 if __name__ == "__main__":
     unittest.main()
