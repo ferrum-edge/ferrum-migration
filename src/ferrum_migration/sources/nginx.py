@@ -236,6 +236,7 @@ class _Nginx:
             "https": HostOwnershipIndex(),
         }
         self.first_host_owner: dict[tuple[str, tuple, str], tuple[int, str, bool]] = {}
+        self.reserved_socket_hosts: dict[tuple[str, tuple, str], tuple[int, str, bool]] = {}
         self.effective_bind_family: str = "v4"
         self.effective_listener_keys: set[tuple[int, bool]] = set()
 
@@ -544,23 +545,52 @@ class _Nginx:
                 listen["ssl"] = key in tls_sockets
 
     def _elect_ports(self, infos: list[dict]) -> None:
-        plain: dict[int, int] = {}
-        tls: dict[int, int] = {}
-        for info in infos:
-            for listen in info["listens"]:
-                if listen.get("invalid"):
-                    continue
-                bucket = tls if listen["ssl"] else plain
-                bucket[listen["port"]] = bucket.get(listen["port"], 0) + 1
         settings = self.plan.settings
-        settings.main_http_port = choose_main_port(plain)
-        settings.main_https_port = choose_main_port(tls)
         addresses = {listen.get("addr") for info in infos for listen in info["listens"] if not listen.get("invalid")}
         specific = {addr for addr in addresses if addr}
         if specific and None not in addresses and len(specific) == 1:
             settings.bind_address = next(iter(specific))
-        self.bind_conflict = bool(specific) and (None in addresses or len(specific) > 1)
         self.effective_bind_family = "v6" if (settings.bind_address and ":" in settings.bind_address) else "v4"
+        eff_addrs = {
+            listen.get("addr")
+            for info in infos
+            for listen in info["listens"]
+            if not listen.get("invalid")
+            and listen.get("family", "v4") == self.effective_bind_family
+            and (not listen["ssl"] or not listen.get("http3"))
+        }
+        eff_specific = {addr for addr in eff_addrs if addr}
+        if eff_addrs:
+            self.bind_conflict = bool(eff_specific) and (
+                settings.bind_address is None or None in eff_addrs or len(eff_specific) > 1
+            )
+        else:
+            self.bind_conflict = bool(specific) and (None in addresses or len(specific) > 1)
+
+        # Elect main HTTP and HTTPS ports from effective-family TCP listeners first so QUIC-only
+        # or foreign-family listeners never outvote a usable TCP listener on Ferrum's bind family.
+        plain_eff: dict[int, int] = {}
+        plain_all: dict[int, int] = {}
+        tls_tcp_eff: dict[int, int] = {}
+        tls_tcp_all: dict[int, int] = {}
+        tls_all: dict[int, int] = {}
+        for info in infos:
+            for listen in info["listens"]:
+                if listen.get("invalid"):
+                    continue
+                is_eff_family = listen.get("family", "v4") == self.effective_bind_family
+                if listen["ssl"]:
+                    tls_all[listen["port"]] = tls_all.get(listen["port"], 0) + 1
+                    if not listen.get("http3"):
+                        tls_tcp_all[listen["port"]] = tls_tcp_all.get(listen["port"], 0) + 1
+                        if is_eff_family:
+                            tls_tcp_eff[listen["port"]] = tls_tcp_eff.get(listen["port"], 0) + 1
+                else:
+                    plain_all[listen["port"]] = plain_all.get(listen["port"], 0) + 1
+                    if is_eff_family:
+                        plain_eff[listen["port"]] = plain_eff.get(listen["port"], 0) + 1
+        settings.main_http_port = choose_main_port(plain_eff or plain_all)
+        settings.main_https_port = choose_main_port(tls_tcp_eff or tls_tcp_all or tls_all)
 
         explicit: dict[tuple[int, bool], int] = {}
         first: dict[tuple[int, bool], int] = {}
@@ -612,8 +642,17 @@ class _Nginx:
             port for (port, is_ssl), def_idx in self.default_server.items()
             if is_ssl and by_index[def_idx].get("has_own_ssl_conf_cmd")
         }
-        if any(listen.get("http3") for info in infos for listen in info["listens"] if not listen.get("invalid")):
-            settings.http3 = True
+        # Only suggest HTTP/3 when a server serves BOTH TCP HTTPS and QUIC on the elected main HTTPS port
+        # and effective bind family; a QUIC-only server omitted from TCP HTTPS must not turn on HTTP/3 for TCP vhosts.
+        for info in infos:
+            valid_tls = [
+                l for l in info["listens"]
+                if not l.get("invalid") and l["ssl"] and l["port"] == settings.main_https_port
+                and l.get("family", "v4") == self.effective_bind_family
+            ]
+            if any(not l.get("http3") for l in valid_tls) and any(l.get("http3") for l in valid_tls):
+                settings.http3 = True
+                break
         if any(listen.get("proxy_protocol") for info in infos for listen in info["listens"]
                if not listen.get("invalid")):
             settings.proxy_protocol = True
@@ -629,9 +668,10 @@ class _Nginx:
         if not self.tls_sockets_with_default_ssl_conf and not self.tls_ports_with_default_ssl_conf:
             return False
         for listen in listens:
-            if listen.get("invalid") or not listen["ssl"] or listen["port"] != main_https_port:
+            if (listen.get("invalid") or not listen["ssl"] or listen["port"] != main_https_port
+                    or listen.get("http3") or listen.get("family", "v4") != self.effective_bind_family):
                 continue
-            sock_key = (listen["addr"], listen["port"], listen.get("family", "v4"), bool(listen.get("http3")))
+            sock_key = (listen["addr"], listen["port"], listen.get("family", "v4"), False)
             if sock_key in self.tls_sockets_with_default_ssl_conf or listen["port"] in self.tls_ports_with_default_ssl_conf:
                 return True
         return False
@@ -654,11 +694,15 @@ class _Nginx:
             self.report.error("nginx-listen-invalid", ref, "A listen directive (unix socket or malformed) is not "
                               "migrated; the server is skipped.")
             return
-        if self.bind_conflict and any(listen["addr"] for listen in listens):
-            # Only an address-specific bind ON the elected main port collapses that main listener;
-            # a wildcard main-port listener alongside a specific extra port keeps host/default ownership only.
+        eff_listens = [
+            l for l in listens
+            if l.get("family", "v4") == self.effective_bind_family and (not l["ssl"] or not l.get("http3"))
+        ]
+        if self.bind_conflict and any(listen["addr"] for listen in eff_listens):
+            # Only an address-specific bind on Ferrum's effective bind family/transport collapses that main listener;
+            # foreign-family or QUIC-only specific binds are handled by family/transport isolation below.
             self._retain_skipped_tcp_ownership(
-                info, listens, ref, on_plain, on_tls, source_hosts, source_host_problem,
+                info, eff_listens, ref, on_plain, on_tls, source_hosts, source_host_problem,
                 "skipped server with bind-address conflict also owned traffic on main listener",
             )
             self.report.error("nginx-bind-address", ref, "This server listens on a specific address while others "
@@ -781,8 +825,8 @@ class _Nginx:
             listen for listen in selected
             if listen.get("family", "v4") == self.effective_bind_family and (not listen["ssl"] or not listen.get("http3"))
         ]
-        # Exclude foreign-family servers completely from an effective listener's conflict/HostScope set when
-        # compatible listeners exist on that port, while preserving the nginx-bind-address error diagnostic.
+        # Exclude foreign-family and QUIC-only servers completely from an effective listener's conflict/HostScope set
+        # when compatible TCP listeners exist on that port, while preserving the diagnostic.
         effective_listener_exists = (
             (on_plain and (settings.main_http_port, False) in self.effective_listener_keys)
             or (on_tls and (settings.main_https_port, True) in self.effective_listener_keys)
@@ -793,6 +837,13 @@ class _Nginx:
                               "bind address; omitted from the effective listener so it cannot widen exposure or "
                               "conflict with matching-family routes.",
                               "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 listeners.")
+            return
+        if quic_only_server and effective_listener_exists:
+            self.report.error("nginx-quic-only", ref,
+                              "This server listens on QUIC (HTTP/3) only without a TCP HTTPS listener; omitted from "
+                              "the TCP HTTPS listener so QUIC-only routes are neither exposed over TCP nor able to "
+                              "replace valid TCP HTTPS routes.",
+                              "Add a TCP HTTPS listener or serve QUIC-only vhosts from a separate instance.")
             return
         ownership = (
             {self.default_server.get((listen["port"], listen["ssl"])) == info["index"] for listen in effective_selected}
@@ -822,7 +873,7 @@ class _Nginx:
                               "to it on one listener, are not routed to it (fail closed).",
                               "Give each listener its own default server in the source (or serve them from separate "
                               "Ferrum frontends), then convert again.")
-        if is_default and hosts and not host_problem and self._names_covered_elsewhere(info, selected, hosts):
+        if is_default and hosts and not host_problem and self._names_covered_elsewhere(info, effective_selected, hosts):
             # NGINX picks this server for its own names (exact beats wildcard, longer wildcard beats shorter) and
             # only falls back to it for unknown names. As a Ferrum catch-all, its own names would go to the other
             # server's exact/wildcard tier instead. Keep the named tier; the fallback role is not migrated.
@@ -932,6 +983,14 @@ class _Nginx:
         # Suppress aliases shadowed by an earlier clean owner (and shorthand `.example.test` units rejected as a unit
         # by NGINX when the apex/wildcard collided) BEFORE emitting routes or HostScopes.
         if base["hosts"]:
+            deduped_hosts: list[str] = []
+            seen_host_keys: set[str] = set()
+            for h in base["hosts"]:
+                hk = h.lower()
+                if hk not in seen_host_keys:
+                    seen_host_keys.add(hk)
+                    deduped_hosts.append(h)
+            base["hosts"] = deduped_hosts
             if not on_plain and on_tls:
                 blocked = https_shadowed_clean | https_rejected_unit_hosts
                 if blocked:
@@ -1097,8 +1156,15 @@ class _Nginx:
         ):
             if not active:
                 continue
-            if self.bind_conflict and any(listen["addr"] for listen in listens
-                                          if listen["ssl"] == is_ssl and listen["port"] == port):
+            matching_eff = [
+                listen for listen in listens
+                if listen["ssl"] == is_ssl and listen["port"] == port
+                and listen.get("family", "v4") == self.effective_bind_family
+                and (not is_ssl or not listen.get("http3"))
+            ]
+            if not matching_eff:
+                continue
+            if self.bind_conflict and any(listen["addr"] for listen in matching_eff):
                 self.collapsed_bind_protocols.setdefault(proto, []).append(ref)
             else:
                 if has_dynamic_hostname:
@@ -1115,14 +1181,22 @@ class _Nginx:
     def _resolve_socket_aliases(self, proto: str, sockets: list[tuple], raw_names: list[str],
                                 server_index: int, ref: str, owner_affected: bool,
                                 ) -> tuple[list[str], set[str], set[str], set[str]]:
-        """Resolve server_name ownership per socket on original tokens before expanding `.example.test` units.
+        """Resolve server_name ownership per socket in exact token order (matching NGINX ``ngx_hash_add_key``).
 
         Returns ``(live_hosts, shadowed_by_clean, shadowed_by_affected, rejected_unit_hosts)``.
-        When a `.example.test` shorthand collides with an earlier server on either `example.test` or
-        `*.example.test`, NGINX discards the entire `.example.test` unit (so the non-colliding half is never
-        emitted as a live wildcard or apex).
+        Matches NGINX 1.28.0 ``ngx_hash.c`` semantics:
+        * Collisions are checked in token order, including within a single server (so
+          ``server_name example.test .example.test`` keeps ``example.test`` and ignores the shorthand
+          rather than emitting ``*.example.test``).
+        * For ``.example.test``, NGINX inserts the exact apex ``example.test`` into the exact-name hash
+          BEFORE checking ``*.example.test`` in the wildcard-head hash. If ``example.test`` already exists,
+          the shorthand is rejected immediately without reserving ``*.example.test``. If ``example.test``
+          was free but ``*.example.test`` already exists, the shorthand is rejected as a whole while
+          ``example.test`` remains reserved against later servers (tracked in ``reserved_socket_hosts``
+          separately from live aliases in ``first_host_owner``).
         """
         live_hosts: list[str] = []
+        live_keys: set[str] = set()
         shadowed_clean: set[str] = set()
         shadowed_affected: set[str] = set()
         rejected_unit_hosts: set[str] = set()
@@ -1130,31 +1204,90 @@ class _Nginx:
             unit, _prob = _expand_name_unit(raw_name)
             if not unit:
                 continue
-            unit_keys = [h.lower() for h in unit]
-            collided_clean = False
-            collided_affected = False
-            for sock_key in sockets:
-                for h in unit_keys:
-                    existing = self.first_host_owner.get((proto, sock_key, h))
-                    if existing is not None and existing[0] != server_index:
+            if len(unit) == 1:
+                host = unit[0]
+                h = host.lower()
+                if h in live_keys:
+                    continue
+                collided_clean = False
+                collided_affected = False
+                for sock_key in sockets:
+                    existing = self.reserved_socket_hosts.get((proto, sock_key, h))
+                    if existing is not None:
                         if existing[2]:
                             collided_affected = True
                         else:
                             collided_clean = True
-            if collided_clean or collided_affected:
-                if len(unit_keys) > 1:
-                    # Shorthand `.example.test` unit rejected as a whole by NGINX (ngx_hash.c):
-                    # never emit the non-colliding sibling half (`*.example.test` or `example.test`).
-                    rejected_unit_hosts.update(unit_keys)
-                if collided_affected:
-                    shadowed_affected.update(unit_keys)
-                else:
-                    shadowed_clean.update(unit_keys)
-                continue
-            for sock_key in sockets:
-                for h in unit_keys:
+                if collided_clean or collided_affected:
+                    if collided_affected:
+                        shadowed_affected.add(h)
+                    else:
+                        shadowed_clean.add(h)
+                    continue
+                for sock_key in sockets:
+                    self.reserved_socket_hosts[(proto, sock_key, h)] = (server_index, ref, owner_affected)
                     self.first_host_owner[(proto, sock_key, h)] = (server_index, ref, owner_affected)
+                live_hosts.append(host)
+                live_keys.add(h)
+                continue
+
+            # Shorthand `.example.test` unit -> [apex, *.example.test]
+            apex_host, wc_host = unit[0], unit[1]
+            apex, wc = apex_host.lower(), wc_host.lower()
+            # Step 1: check exact apex in reserved_socket_hosts FIRST (including earlier tokens in same server).
+            apex_collided_clean = False
+            apex_collided_affected = False
+            for sock_key in sockets:
+                existing = self.reserved_socket_hosts.get((proto, sock_key, apex))
+                if existing is not None:
+                    if existing[2]:
+                        apex_collided_affected = True
+                    else:
+                        apex_collided_clean = True
+            if apex_collided_clean or apex_collided_affected:
+                # Shorthand rejected immediately; do NOT reserve `wc` (`*.example.test`), and never emit `wc`
+                # unless it was already legitimately claimed live earlier in this same server.
+                for k in (apex, wc):
+                    if k not in live_keys:
+                        rejected_unit_hosts.add(k)
+                        if apex_collided_affected:
+                            shadowed_affected.add(k)
+                        else:
+                            shadowed_clean.add(k)
+                continue
+
+            # Step 2: reserve exact apex in `reserved_socket_hosts` (NOT live yet), then check wildcard-head `wc`.
+            wc_collided_clean = False
+            wc_collided_affected = False
+            for sock_key in sockets:
+                existing_wc = self.reserved_socket_hosts.get((proto, sock_key, wc))
+                if existing_wc is not None:
+                    if existing_wc[2]:
+                        wc_collided_affected = True
+                    else:
+                        wc_collided_clean = True
+            if wc_collided_clean or wc_collided_affected:
+                # Reserve `apex` without making it live (exact ngx_hash.c behavior: later servers claiming
+                # `example.test` see the reservation and are also rejected, while this server gets neither).
+                for sock_key in sockets:
+                    self.reserved_socket_hosts[(proto, sock_key, apex)] = (server_index, ref, False)
+                for k in (apex, wc):
+                    if k not in live_keys:
+                        rejected_unit_hosts.add(k)
+                        if wc_collided_affected:
+                            shadowed_affected.add(k)
+                        else:
+                            shadowed_clean.add(k)
+                continue
+
+            # Step 3: both apex and wildcard succeeded -> record live ownership for both.
+            for sock_key in sockets:
+                self.reserved_socket_hosts[(proto, sock_key, apex)] = (server_index, ref, owner_affected)
+                self.reserved_socket_hosts[(proto, sock_key, wc)] = (server_index, ref, owner_affected)
+                self.first_host_owner[(proto, sock_key, apex)] = (server_index, ref, owner_affected)
+                self.first_host_owner[(proto, sock_key, wc)] = (server_index, ref, owner_affected)
             live_hosts.extend(unit)
+            live_keys.update((apex, wc))
         return live_hosts, shadowed_clean, shadowed_affected, rejected_unit_hosts
 
     def _record_all_path_unrepresentable(self, protocol: str, ref: str, reason: str) -> None:
@@ -1284,7 +1417,14 @@ class _Nginx:
             return
         rejecting = []
         for info in infos:
-            on_main_tls = any(not l.get("invalid") and l["ssl"] and l["port"] == port for l in info["listens"])
+            on_main_tls = any(
+                not l.get("invalid")
+                and l["ssl"]
+                and not l.get("http3")
+                and l.get("family", "v4") == self.effective_bind_family
+                and l["port"] == port
+                for l in info["listens"]
+            )
             if not on_main_tls:
                 continue
             setting = self._tls_setting(info["directive"], "ssl_reject_handshake")
@@ -1362,12 +1502,25 @@ class _Nginx:
                           "Ferrum frontends, then convert again.")
 
     def _names_covered_elsewhere(self, info: dict, listens: list[dict], hosts: list[str]) -> bool:
-        """Whether another server sharing a listen socket has a server name equal to or covering one of ``hosts``."""
-        sockets = {(listen["port"], listen["ssl"]) for listen in listens}
+        """Whether another server sharing an effective listen socket has a server name covering one of ``hosts``."""
+        sockets = {
+            (listen["port"], listen["ssl"])
+            for listen in listens
+            if listen.get("family", "v4") == self.effective_bind_family
+            and (not listen["ssl"] or not listen.get("http3"))
+        }
+        if not sockets:
+            return False
         for other in self.infos:
             if other is info:
                 continue
-            other_sockets = {(listen["port"], listen["ssl"]) for listen in other["listens"] if not listen.get("invalid")}
+            other_sockets = {
+                (listen["port"], listen["ssl"])
+                for listen in other["listens"]
+                if not listen.get("invalid")
+                and listen.get("family", "v4") == self.effective_bind_family
+                and (not listen["ssl"] or not listen.get("http3"))
+            }
             if not sockets & other_sockets:
                 continue
             other_hosts, other_problem = _server_hosts(other["names"])

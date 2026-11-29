@@ -17,10 +17,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import errno
 import json
 import os
+import signal
 import stat
 import sys
 import tomllib
@@ -35,6 +37,19 @@ from .limits import Limits
 from .redact import sanitize_parser_message
 
 
+@contextlib.contextmanager
+def _defer_sigint():
+    """Block SIGINT across descriptor acquisition/handoff so Ctrl-C cannot leak an unbound fd."""
+    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIGINT"):
+        prev = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        try:
+            yield
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev)
+    else:
+        yield
+
+
 def read_input(path: str, limits: Limits) -> str:
     if path == "-":
         data = sys.stdin.buffer.read(limits.max_input_bytes + 1)
@@ -44,6 +59,7 @@ def read_input(path: str, limits: Limits) -> str:
                       | getattr(os, "O_NOCTTY", 0))
         path_fd = -1
         fd = -1
+        handle = None
         try:
             if o_path:
                 # Acquire a metadata-only descriptor first (does not invoke device open handlers
@@ -51,14 +67,16 @@ def read_input(path: str, limits: Limits) -> str:
                 # via /proc/self/fd/<fd> so a concurrent pathname swap cannot redirect open() to
                 # a special file.
                 try:
-                    path_fd = os.open(path, o_path | getattr(os, "O_CLOEXEC", 0))
+                    with _defer_sigint():
+                        path_fd = os.open(path, o_path | getattr(os, "O_CLOEXEC", 0))
                 except OSError:
                     raise InputError("input file cannot be read") from None
                 path_info = os.fstat(path_fd)
                 if not stat.S_ISREG(path_info.st_mode):
                     raise InputError("input must be a regular file")
                 try:
-                    fd = os.open(f"/proc/self/fd/{path_fd}", read_flags)
+                    with _defer_sigint():
+                        fd = os.open(f"/proc/self/fd/{path_fd}", read_flags)
                 except OSError as exc:
                     if exc.errno in (errno.ENOENT, errno.ENOTDIR):
                         raise InputError(
@@ -81,14 +99,16 @@ def read_input(path: str, limits: Limits) -> str:
                 if not stat.S_ISREG(pre.st_mode):
                     raise InputError("input must be a regular file")
                 try:
-                    fd = os.open(path, read_flags)
+                    with _defer_sigint():
+                        fd = os.open(path, read_flags)
                 except OSError:
                     raise InputError("input file cannot be read") from None
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise InputError("input must be a regular file")
-            handle = os.fdopen(fd, "rb")
-            fd = -1
+            with _defer_sigint():
+                handle = os.fdopen(fd, "rb")
+                fd = -1
             with handle:
                 data = handle.read(limits.max_input_bytes + 1)
         except InputError:
@@ -96,6 +116,11 @@ def read_input(path: str, limits: Limits) -> str:
         except OSError:
             raise InputError("input file cannot be read") from None
         finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
             for open_fd in (fd, path_fd):
                 if open_fd >= 0:
                     try:

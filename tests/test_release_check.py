@@ -863,21 +863,30 @@ class RepoConsistencyTest(unittest.TestCase):
             thread.start()
             try:
                 seen_contexts: list[ssl.SSLContext] = []
+                downgrade_buffers: list[io.BytesIO] = []
 
                 def fake_https_downgrade(handler_self, req):
                     seen_contexts.append(handler_self._context)
                     hdrs = email.message.Message()
                     hdrs["Location"] = f"http://127.0.0.1:{port}/downgraded"
-                    resp = urllib.response.addinfourl(io.BytesIO(b""), hdrs, req.full_url, code=302)
+                    buf = io.BytesIO(b"")
+                    downgrade_buffers.append(buf)
+                    resp = urllib.response.addinfourl(buf, hdrs, req.full_url, code=302)
                     resp.msg = "Found"
                     return resp
 
                 with mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_downgrade):
-                    with self.assertRaisesRegex(ReleaseError, "non-HTTPS redirect"):
+                    try:
                         release_check._download_file(
                             "https://github.com/ferrum-edge/ferrum-edge/releases/download/v0.9.21/bin",
                             dest,
                         )
+                        self.fail("expected ReleaseError")
+                    except ReleaseError as exc:
+                        self.assertIn("non-HTTPS redirect", str(exc))
+                        self.assertEqual(len(downgrade_buffers), 1)
+                        # Redirect response MUST already be closed while the exception is still live.
+                        self.assertTrue(downgrade_buffers[0].closed)
                 self.assertEqual(received_http_requests, [])
                 self.assertEqual(len(seen_contexts), 1)
                 self.assertEqual(seen_contexts[0].minimum_version, ssl.TLSVersion.TLSv1_2)

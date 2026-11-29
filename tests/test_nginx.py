@@ -2267,14 +2267,15 @@ class NginxFrontendScopeTest(unittest.TestCase):
                     }
                 """
                 q_conf = f"http {{ {(quic_blk + tcp_blk) if quic_first else (tcp_blk + quic_blk)} }}"
-                q_res, q_rep, _ = nginx(q_conf, tls_only=True)
+                q_res, q_rep, q_plan = nginx(q_conf, tls_only=True)
                 self.assertIn("nginx-quic-only", codes(q_rep, "error"))
-                p_tcp = one_proxy(self, q_res.config, "/tcp", "app.example.test")
+                self.assertNotIn("nginx-default-server-named", codes(q_rep))
+                p_tcp = one_proxy(self, q_res.config, "/tcp")
                 self.assertEqual(p_tcp["labels"]["ferrum-migration/status"], "migrated")
                 self.assertEqual(p_tcp["backend_host"], "tcp.internal")
-                self.assertEqual(one_proxy(self, q_res.config, "/quic", "app.example.test")["labels"][
-                    "ferrum-migration/status"], "refused")
+                self.assertEqual(proxies(q_res.config, "/quic"), [])
                 self.assertNotIn("quic.internal", json.dumps(q_res.config))
+                self.assertFalse(q_plan.settings.http3)
 
         # 4. Foreign-family IPv6-only HTTPS sharing IDENTICAL host and path with clean IPv4 HTTPS (both orders):
         #    IPv4 route stays migrated; IPv6-only route is excluded with nginx-bind-address diagnostic.
@@ -2301,7 +2302,8 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 fam_conf = f"http {{ {(v6_blk + v4_blk) if v6_first else (v4_blk + v6_blk)} }}"
                 fam_res, fam_rep, _ = nginx(fam_conf, tls_only=True)
                 self.assertIn("nginx-bind-address", codes(fam_rep, "error"))
-                p_v4 = one_proxy(self, fam_res.config, "/same", "dup.example.test")
+                self.assertNotIn("nginx-default-server-named", codes(fam_rep))
+                p_v4 = one_proxy(self, fam_res.config, "/same")
                 self.assertEqual(p_v4["labels"]["ferrum-migration/status"], "migrated")
                 self.assertEqual(p_v4["backend_host"], "v4.internal")
                 self.assertNotIn("v6.internal", json.dumps(fam_res.config))
@@ -2372,6 +2374,206 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, rl_res.config, "/def")["labels"]["ferrum-migration/status"], "refused")
         self.assertNotIn("def.internal", json.dumps(rl_res.config))
         self.assertNotIn("second.internal", json.dumps(rl_res.config))
+
+    def test_round13_ngx_hash_token_order_quic_port_election_and_foreign_family_isolation(self):
+        # 1a. Within-server `server_name example.test .example.test;` in one non-default server:
+        #     NGINX 1.28.0 inserts `example.test`, then rejects `.example.test` on exact-hash collision
+        #     so subdomains go to the default server and `*.example.test` MUST NOT be emitted as a live alias.
+        within_server_dot = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name example.test .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        ws_res, _ws_rep, _ = nginx(within_server_dot, tls_only=True)
+        p_app = one_proxy(self, ws_res.config, "/app", "example.test")
+        self.assertEqual(p_app["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_app["backend_host"], "app.internal")
+        self.assertEqual(p_app["hosts"], ["example.test"])
+        self.assertNotIn("*.example.test", json.dumps(ws_res.config))
+
+        # 1b. Separate servers `*.example.test`, `.example.test`, then `example.test`:
+        #     NGINX reserves `example.test` when attempting `.example.test` BEFORE failing on `*.example.test`,
+        #     so BOTH Server 2 AND Server 3 are rejected (apex falls through to default, NOT Server 3!).
+        three_server_reserve = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /wc/ { proxy_pass http://wc.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /dot/ { proxy_pass http://dot.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /apex/ { proxy_pass http://apex.internal:8080; }
+                }
+            }
+        """
+        ts_res, _ts_rep, _ = nginx(three_server_reserve, tls_only=True)
+        p_wc = one_proxy(self, ts_res.config, "/wc", "*.example.test")
+        self.assertEqual(p_wc["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_wc["backend_host"], "wc.internal")
+        self.assertNotIn("dot.internal", json.dumps(ts_res.config))
+        self.assertNotIn("apex.internal", json.dumps(ts_res.config))
+        self.assertEqual(proxies(ts_res.config, "/apex", "example.test"), [])
+
+        # 2a. Separate `listen 443 ssl` and `listen 443 quic` sharing IDENTICAL host and path (both orders):
+        #     TCP HTTPS route stays migrated; QUIC-only server is omitted with nginx-quic-only diagnostic.
+        for quic_first in (False, True):
+            with self.subTest(quic_same_path_first=quic_first):
+                def_blk = """
+                    server {
+                        listen 443 ssl default_server;
+                        server_name _;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /def/ { proxy_pass http://def.internal:8080; }
+                    }
+                """
+                tcp_blk = """
+                    server {
+                        listen 443 ssl;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://tcp.internal:8080; }
+                    }
+                """
+                quic_blk = """
+                    server {
+                        listen 443 quic;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://quic.internal:8080; }
+                    }
+                """
+                q_conf = f"http {{ {def_blk} {(quic_blk + tcp_blk) if quic_first else (tcp_blk + quic_blk)} }}"
+                q_res, q_rep, q_plan = nginx(q_conf, tls_only=True)
+                self.assertIn("nginx-quic-only", codes(q_rep, "error"))
+                self.assertNotIn("nginx-default-server-named", codes(q_rep))
+                p_same = one_proxy(self, q_res.config, "/same", "app.example.test")
+                self.assertEqual(p_same["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_same["backend_host"], "tcp.internal")
+                self.assertNotIn("quic.internal", json.dumps(q_res.config))
+                self.assertFalse(q_plan.settings.http3)
+
+        # 2b. QUIC listeners on 8443 must NOT outvote usable TCP HTTPS port 443 during port election.
+        quic_vote_conf = """
+            http {
+                server {
+                    listen 8443 quic;
+                    server_name q1.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /q1/ { proxy_pass http://q1.internal:8080; }
+                }
+                server {
+                    listen 8443 quic;
+                    server_name q2.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /q2/ { proxy_pass http://q2.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                }
+            }
+        """
+        qv_res, _qv_rep, qv_plan = nginx(quic_vote_conf, tls_only=True)
+        self.assertEqual(qv_plan.settings.main_https_port, 443)
+        self.assertEqual(one_proxy(self, qv_res.config, "/tcp")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("q1.internal", json.dumps(qv_res.config))
+        self.assertNotIn("q2.internal", json.dumps(qv_res.config))
+
+        # 3a. Specific foreign-family `[::1]:443 ssl` alongside IPv4 `listen 443 ssl` (both orders, same path):
+        #     must NOT trigger bind-conflict poisoning on IPv4; IPv4 route stays migrated with nginx-bind-address.
+        for v6_first in (False, True):
+            with self.subTest(v6_loopback_first=v6_first):
+                v4_blk = """
+                    server {
+                        listen 443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://v4.internal:8080; }
+                    }
+                """
+                v6_blk = """
+                    server {
+                        listen [::1]:443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://v6.internal:8080; }
+                    }
+                """
+                lb_conf = f"http {{ {(v6_blk + v4_blk) if v6_first else (v4_blk + v6_blk)} }}"
+                lb_res, lb_rep, _ = nginx(lb_conf, tls_only=True)
+                self.assertIn("nginx-bind-address", codes(lb_rep, "error"))
+                p_v4 = one_proxy(self, lb_res.config, "/same")
+                self.assertEqual(p_v4["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_v4["backend_host"], "v4.internal")
+                self.assertNotIn("v6.internal", json.dumps(lb_res.config))
+                self.assertNotIn("nginx-default-server-named", codes(lb_rep))
+
+        # 3b. Foreign-family `[::]:443 ssl` with `ssl_reject_handshake on` must NOT refuse valid IPv4 HTTPS routes.
+        v6_reject_hs = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://v4.internal:8080; }
+                }
+                server {
+                    listen [::]:443 ssl default_server;
+                    server_name _;
+                    ssl_reject_handshake on;
+                }
+            }
+        """
+        rhs_res, rhs_rep, _ = nginx(v6_reject_hs, tls_only=True)
+        self.assertIn("nginx-bind-address", codes(rhs_rep, "error"))
+        self.assertNotIn("nginx-ssl-reject-handshake", codes(rhs_rep))
+        p_rhs = one_proxy(self, rhs_res.config, "/app")
+        self.assertEqual(p_rhs["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_rhs["backend_host"], "v4.internal")
 
 
 if __name__ == "__main__":

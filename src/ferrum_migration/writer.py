@@ -229,8 +229,8 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None
             candidate = f".ferrum-migration-{secrets.token_hex(12)}"
             try:
                 with _defer_sigint():
-                    temp_name = candidate
                     fd = os.open(candidate, open_flags, 0o600, dir_fd=dir_fd)
+                    temp_name = candidate
                 break
             except FileExistsError:
                 temp_name = None

@@ -659,6 +659,77 @@ class CliTest(unittest.TestCase):
                         os.fstat(opened_dir_fds[0])
                     self.assertEqual(dir_cm.exception.errno, _errno.EBADF)
 
+            # 6. Real SIGINT during a temp-file EEXIST collision MUST NOT unlink the pre-existing file.
+            out7 = self.out_dir("interrupt-eexist-collision")
+            os.makedirs(out7, mode=0o700)
+            os.chmod(out7, 0o700)
+            fixed_hex = "a" * 24
+            preexisting = os.path.join(out7, f".ferrum-migration-{fixed_hex}")
+            with open(preexisting, "w", encoding="utf-8") as fh:
+                fh.write("do-not-delete")
+
+            def eexist_then_sigint(path, flags, *args, **kwargs):
+                os.kill(os.getpid(), signal.SIGINT)
+                return real_open(path, flags, *args, **kwargs)
+
+            dir_fd7 = real_open(out7, os.O_RDONLY)
+            try:
+                with mock.patch("ferrum_migration.writer.secrets.token_hex", return_value=fixed_hex), \
+                        mock.patch("ferrum_migration.writer.os.open", side_effect=eexist_then_sigint):
+                    with self.assertRaises(KeyboardInterrupt):
+                        writer._write_one_dir_fd(dir_fd7, "resources.yaml", "secret-body\n", force=False)
+            finally:
+                os.close(dir_fd7)
+            self.assertTrue(os.path.exists(preexisting))
+            with open(preexisting, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "do-not-delete")
+
+            # 7. safe_load.read_input must not leak descriptors on live SIGINT at os.open or os.fdopen.
+            from ferrum_migration import safe_load
+            from ferrum_migration.limits import Limits
+            in_file = os.path.join(out7, "sample.yaml")
+            with open(in_file, "w", encoding="utf-8") as fh:
+                fh.write("key: value\n")
+
+            opened_in_fds: list[int] = []
+
+            def read_open_then_sigint(path, flags, *args, **kwargs):
+                res_fd = real_open(path, flags, *args, **kwargs)
+                opened_in_fds.append(res_fd)
+                os.kill(os.getpid(), signal.SIGINT)
+                return res_fd
+
+            with mock.patch("ferrum_migration.safe_load.os.open", side_effect=read_open_then_sigint):
+                try:
+                    safe_load.read_input(in_file, Limits())
+                    self.fail("expected KeyboardInterrupt")
+                except KeyboardInterrupt as exc:
+                    self.assertIsNotNone(exc)
+                    self.assertTrue(opened_in_fds)
+                    for fd_item in opened_in_fds:
+                        with self.assertRaises(OSError) as in_cm:
+                            os.fstat(fd_item)
+                        self.assertEqual(in_cm.exception.errno, _errno.EBADF)
+
+            handed_in_fds: list[int] = []
+
+            def read_fdopen_then_sigint(fd_arg, *args, **kwargs):
+                stream = real_fdopen(fd_arg, *args, **kwargs)
+                handed_in_fds.append(fd_arg)
+                os.kill(os.getpid(), signal.SIGINT)
+                return stream
+
+            with mock.patch("ferrum_migration.safe_load.os.fdopen", side_effect=read_fdopen_then_sigint):
+                try:
+                    safe_load.read_input(in_file, Limits())
+                    self.fail("expected KeyboardInterrupt")
+                except KeyboardInterrupt as exc:
+                    self.assertIsNotNone(exc)
+                    self.assertEqual(len(handed_in_fds), 1)
+                    with self.assertRaises(OSError) as in_fd_cm:
+                        os.fstat(handed_in_fds[0])
+                    self.assertEqual(in_fd_cm.exception.errno, _errno.EBADF)
+
 
 if __name__ == "__main__":
     unittest.main()
