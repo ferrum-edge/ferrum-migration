@@ -160,7 +160,7 @@ SAFE_IGNORED = {
     "gzip_vary",
     "gzip_buffers", "open_file_cache", "open_file_cache_valid", "open_file_cache_min_uses",
     "open_file_cache_errors", "reset_timedout_connection", "index", "absolute_redirect", "port_in_redirect",
-    "server_name_in_redirect", "chunked_transfer_encoding", "merge_slashes", "proxy_ignore_client_abort",
+    "server_name_in_redirect", "chunked_transfer_encoding", "proxy_ignore_client_abort",
     "proxy_socket_keepalive", "keepalive_disable", "lingering_close", "lingering_time", "lingering_timeout",
     "output_buffers", "postpone_output", "aio", "directio", "proxy_next_upstream_tries",
     "proxy_next_upstream_timeout", "real_ip_recursive", "variables_hash_max_size", "variables_hash_bucket_size",
@@ -168,7 +168,7 @@ SAFE_IGNORED = {
     "grpc_buffer_size", "proxy_headers_hash_max_size", "proxy_headers_hash_bucket_size",
     "client_body_temp_path", "fastcgi_temp_path", "uwsgi_temp_path", "scgi_temp_path", "sendfile_max_chunk",
     "log_subrequest", "open_log_file_cache", "limit_req_status", "limit_req_log_level", "ssl_password_file",
-    "ssl_conf_command", "http2_max_concurrent_streams", "client_body_in_file_only",
+    "http2_max_concurrent_streams", "client_body_in_file_only",
     # main-context directives that may appear in a bare snippet file
     "events", "worker_processes", "pid", "user", "worker_rlimit_nofile", "daemon", "master_process",
     "worker_cpu_affinity", "worker_priority", "pcre_jit", "timer_resolution", "lock_file", "working_directory",
@@ -303,6 +303,16 @@ class _Nginx:
                 child.gzip_http_version = args[0]
             elif name == "satisfy" and args and args[0] == "any":
                 child.problems.append("satisfy any (OR of access and auth) has no Ferrum equivalent")
+            elif name == "merge_slashes":
+                if not args or args[0].lower() != "on":
+                    self.report.warning("nginx-merge-slashes", ref,
+                                        "merge_slashes off is not migrated: Ferrum normalizes consecutive slashes "
+                                        "differently from NGINX when merge_slashes is disabled; review path-sensitive "
+                                        "routes.")
+            elif name == "ssl_conf_command":
+                self.report.warning("nginx-ssl-conf-command", ref,
+                                    "ssl_conf_command is not migrated: custom OpenSSL TLS parameters have no Ferrum "
+                                    "equivalent; review frontend TLS cipher and protocol requirements.")
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
                 continue
             elif name in COSMETIC_IGNORED:

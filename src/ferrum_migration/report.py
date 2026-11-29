@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from . import FERRUM_EDGE_REFERENCE_COMMIT, __version__
+from . import FERRUM_EDGE_REFERENCE_COMMIT, REPORT_SCHEMA_VERSION, __version__
 from .redact import safe_label
 
 SEVERITIES = ("error", "warning", "info")
@@ -89,6 +89,7 @@ class Report:
 
     def to_json_obj(self, summary: dict[str, Any], next_steps: list[str]) -> dict[str, Any]:
         return {
+            "schema_version": REPORT_SCHEMA_VERSION,
             "tool": "ferrum-migration",
             "tool_version": __version__,
             "ferrum_edge_reference_commit": FERRUM_EDGE_REFERENCE_COMMIT,

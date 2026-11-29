@@ -25,6 +25,7 @@
 """
 
 import copy
+import json
 import os
 import re
 import secrets
@@ -288,10 +289,16 @@ def with_synthetic_tls_files(config: dict, files: dict) -> dict:
 
 @unittest.skipUnless(os.environ.get("FERRUM_EDGE_BIN"), "set FERRUM_EDGE_BIN to a ferrum-edge binary")
 class FerrumBinaryValidateTest(unittest.TestCase):
-    def validate(self, binary: str, directory: str, config: dict, basic_auth: bool):
-        path = os.path.join(directory, "resources.yaml")
-        with open(path, "w", encoding="utf-8") as handle:
-            yaml.safe_dump(config, handle, sort_keys=False)
+    def validate(self, binary: str, directory: str, config: dict, basic_auth: bool, fmt: str = "yaml"):
+        if fmt == "json":
+            path = os.path.join(directory, "resources.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(config, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+        else:
+            path = os.path.join(directory, "resources.yaml")
+            with open(path, "w", encoding="utf-8") as handle:
+                yaml.safe_dump(config, handle, sort_keys=False)
         env = {"PATH": os.environ.get("PATH", ""), "HOME": directory}
         if basic_auth:
             env["FERRUM_BASIC_AUTH_HMAC_SECRET"] = secrets.token_hex(32)
@@ -301,18 +308,19 @@ class FerrumBinaryValidateTest(unittest.TestCase):
     def test_fixture_outputs_pass_ferrum_validate(self):
         binary = os.environ["FERRUM_EDGE_BIN"]
         for _platform, parts, result, _plan in outputs():
-            with self.subTest(fixture="/".join(parts)), tempfile.TemporaryDirectory() as directory:
-                config = result.config
-                if operator_tls_files(config):
-                    files = make_synthetic_ca(directory)
-                    if files is None:
-                        message = ("fixture names operator-supplied backend TLS files; openssl is needed to create "
-                                   "a synthetic CA for admission testing")
-                        missing_synthetic_ca(self, message)
-                    config = with_synthetic_tls_files(config, files)
-                completed = self.validate(binary, directory, config, result.basic_auth_used)
-                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-                self.assertIn("Validation passed", completed.stdout)
+            for fmt in ("yaml", "json"):
+                with self.subTest(fixture="/".join(parts), fmt=fmt), tempfile.TemporaryDirectory() as directory:
+                    config = result.config
+                    if operator_tls_files(config):
+                        files = make_synthetic_ca(directory)
+                        if files is None:
+                            message = ("fixture names operator-supplied backend TLS files; openssl is needed to create "
+                                       "a synthetic CA for admission testing")
+                            missing_synthetic_ca(self, message)
+                        config = with_synthetic_tls_files(config, files)
+                    completed = self.validate(binary, directory, config, result.basic_auth_used, fmt=fmt)
+                    self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                    self.assertIn("Validation passed", completed.stdout)
 
     def test_repeated_source_names_pass_ferrum_validate(self):
         """Admission regression: one route and one host scope projected twice must not repeat proxy names.

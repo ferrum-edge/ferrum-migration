@@ -48,7 +48,7 @@ License-Expression: PolyForm-Noncommercial-1.0.0
 License-File: LICENSE
 License-File: LICENSE-COMMERCIAL.md
 Project-URL: Source, https://github.com/ferrum-edge/ferrum-migration
-Classifier: Development Status :: 4 - Beta
+Classifier: {dev_status}
 Requires-Python: >=3.11
 Requires-Dist: PyYAML<7,>=6.0.1
 Description-Content-Type: text/markdown
@@ -57,14 +57,22 @@ Description-Content-Type: text/markdown
 """
 
 
+def _default_dev_status(version: str) -> str:
+    return ("Development Status :: 5 - Production/Stable"
+            if int(version.split(".", 1)[0]) >= 1
+            else "Development Status :: 4 - Beta")
+
+
 def build_fake_dists(directory: Path, version: str, metadata: str = METADATA, wheel_modules=None,
-                     sdist_modules=None) -> None:
+                     sdist_modules=None, dev_status: str | None = None) -> None:
     modules = release_check.source_modules()
     wheel_modules = modules if wheel_modules is None else wheel_modules
     sdist_modules = modules if sdist_modules is None else sdist_modules
+    status = _default_dev_status(version) if dev_status is None else dev_status
+    rendered_metadata = metadata.format(version=version, dev_status=status)
     info = f"ferrum_migration-{version}.dist-info"
     with zipfile.ZipFile(directory / f"ferrum_migration-{version}-py3-none-any.whl", "w") as wheel:
-        wheel.writestr(f"{info}/METADATA", metadata.format(version=version))
+        wheel.writestr(f"{info}/METADATA", rendered_metadata)
         wheel.writestr(f"{info}/entry_points.txt", "[console_scripts]\nferrum-migrate = ferrum_migration.cli:main\n")
         for name in ("LICENSE", "LICENSE-COMMERCIAL.md"):
             wheel.writestr(f"{info}/licenses/{name}", "license\n")
@@ -72,7 +80,7 @@ def build_fake_dists(directory: Path, version: str, metadata: str = METADATA, wh
             wheel.writestr(module, "")
     prefix = f"ferrum_migration-{version}"
     with tarfile.open(directory / f"{prefix}.tar.gz", "w:gz") as sdist:
-        members = {"PKG-INFO": metadata.format(version=version)}
+        members = {"PKG-INFO": rendered_metadata}
         for name in ("LICENSE", "LICENSE-COMMERCIAL.md", "README.md", "pyproject.toml"):
             members[name] = "x\n"
         for module in sdist_modules:
@@ -189,8 +197,8 @@ class DistTest(unittest.TestCase):
         bad = {
             "license": METADATA.replace("License-Expression: PolyForm-Noncommercial-1.0.0", "License-Expression: MIT"),
             "license file": METADATA.replace("License-File: LICENSE-COMMERCIAL.md\n", ""),
-            "classifier": METADATA.replace("Classifier: Development Status :: 4 - Beta",
-                                           "Classifier: License :: Free for non-commercial use"),
+            "license classifier": METADATA.replace("Classifier: {dev_status}",
+                                                   "Classifier: {dev_status}\nClassifier: License :: Free for non-commercial use"),
             "content type": METADATA.replace("text/markdown", "text/x-rst"),
             "urls": METADATA.replace("Project-URL: Source, https://github.com/ferrum-edge/ferrum-migration\n", ""),
             "version": METADATA.replace("Version: {version}", "Version: 0.0.1"),
@@ -201,6 +209,91 @@ class DistTest(unittest.TestCase):
                 build_fake_dists(Path(temp), "1.2.3", metadata)
                 with self.assertRaises(ReleaseError):
                     release_check.check_dists(Path(temp), "1.2.3")
+
+    def test_dev_status_classifier_matches_major_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            build_fake_dists(Path(temp), "0.1.0", dev_status="Development Status :: 4 - Beta")
+            release_check.check_dists(Path(temp), "0.1.0")
+        with tempfile.TemporaryDirectory() as temp:
+            build_fake_dists(Path(temp), "1.0.0", dev_status="Development Status :: 5 - Production/Stable")
+            release_check.check_dists(Path(temp), "1.0.0")
+        rejected = [
+            ("1.0.0 with Beta", "1.0.0", METADATA, "Development Status :: 4 - Beta"),
+            ("1.0.0 with Alpha", "1.0.0", METADATA, "Development Status :: 3 - Alpha"),
+            ("1.0.0 missing dev status", "1.0.0", METADATA.replace("Classifier: {dev_status}\n", ""), ""),
+            ("1.0.0 with Stable and Beta", "1.0.0",
+             METADATA.replace("Classifier: {dev_status}",
+                              "Classifier: Development Status :: 5 - Production/Stable\n"
+                              "Classifier: Development Status :: 4 - Beta"), ""),
+            ("0.1.0 with Stable", "0.1.0", METADATA, "Development Status :: 5 - Production/Stable"),
+        ]
+        for label, ver, meta, status in rejected:
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                build_fake_dists(Path(temp), ver, meta, dev_status=status)
+                with self.assertRaises(ReleaseError):
+                    release_check.check_dists(Path(temp), ver)
+
+
+class RepoConsistencyTest(unittest.TestCase):
+    def _write_repo(self, root: Path, version: str, classifiers: list[str],
+                    pkg_commit: str, harness_commit: str, ci_fetch_commit: str, ci_head_commit: str) -> None:
+        init = root / "src" / "ferrum_migration" / "__init__.py"
+        init.parent.mkdir(parents=True, exist_ok=True)
+        init.write_text(f'__version__ = "{version}"\nFERRUM_EDGE_REFERENCE_COMMIT = "{pkg_commit}"\n',
+                        encoding="utf-8")
+        harness = root / "acceptance" / "harness" / "__init__.py"
+        harness.parent.mkdir(parents=True, exist_ok=True)
+        harness.write_text(f'FERRUM_EDGE_REFERENCE_COMMIT = "{harness_commit}"\n', encoding="utf-8")
+        ci = root / ".github" / "workflows" / "ci.yml"
+        ci.parent.mkdir(parents=True, exist_ok=True)
+        ci.write_text(
+            f'git -C "$src_dir" fetch --depth 1 https://github.com/ferrum-edge/ferrum-edge.git {ci_fetch_commit}\n'
+            f'test "$(git -C "$src_dir" rev-parse HEAD)" = "{ci_head_commit}"\n',
+            encoding="utf-8",
+        )
+        cls_lines = ", ".join(f'"{c}"' for c in classifiers)
+        (root / "pyproject.toml").write_text(f'[project]\nname = "ferrum-migration"\nclassifiers = [{cls_lines}]\n',
+                                             encoding="utf-8")
+
+    def test_real_repository_passes_repo_checks(self):
+        release_check.check_pyproject_classifiers(__version__)
+        commit = release_check.check_reference_commits()
+        self.assertRegex(commit, r"^[0-9a-f]{40}$")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = release_check.main(["repo"])
+        self.assertEqual(code, 0)
+        self.assertIn(commit[:12], buf.getvalue())
+
+    def test_pyproject_classifiers_for_0_x_and_1_0(self):
+        commit = "a" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self._write_repo(root, "0.2.0", ["Development Status :: 4 - Beta"], commit, commit, commit, commit)
+            release_check.check_pyproject_classifiers("0.2.0", root)
+            self._write_repo(root, "1.0.0", ["Development Status :: 5 - Production/Stable"],
+                             commit, commit, commit, commit)
+            release_check.check_pyproject_classifiers("1.0.0", root)
+            for bad_cls in (["Development Status :: 4 - Beta"], ["Development Status :: 3 - Alpha"], []):
+                self._write_repo(root, "1.0.0", bad_cls, commit, commit, commit, commit)
+                with self.assertRaises(ReleaseError):
+                    release_check.check_pyproject_classifiers("1.0.0", root)
+
+    def test_reference_commit_sync_catches_drift(self):
+        good = "a" * 40
+        other = "b" * 40
+        cases = {
+            "harness mismatch": (good, other, good, good),
+            "ci fetch mismatch": (good, good, other, good),
+            "ci head mismatch": (good, good, good, other),
+            "short commit": ("a" * 8, "a" * 8, "a" * 8, "a" * 8),
+        }
+        for label, commits in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                self._write_repo(root, "1.0.0", ["Development Status :: 5 - Production/Stable"], *commits)
+                with self.assertRaises(ReleaseError):
+                    release_check.check_reference_commits(root)
 
 
 

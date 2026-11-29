@@ -1045,6 +1045,40 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, sym_res.config, None, "plainonly.example.test")["labels"][
             "ferrum-migration/status"], "scope-default")
 
+    def test_merge_slashes_off_and_ssl_conf_command_warn(self):
+        res_off, rep_off, _ = nginx("""
+            http {
+                merge_slashes off;
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384;
+                    location /api/ { proxy_pass http://a.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res_off.config, "/api")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertIn("nginx-merge-slashes", codes(rep_off, "warning"))
+        self.assertIn("nginx-ssl-conf-command", codes(rep_off, "warning"))
+
+        res_on, rep_on, _ = nginx("""
+            http {
+                merge_slashes on;
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /api/ { proxy_pass http://a.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res_on.config, "/api")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertNotIn("nginx-merge-slashes", codes(rep_on))
+        self.assertNotIn("nginx-ssl-conf-command", codes(rep_on))
+
 
 if __name__ == "__main__":
     unittest.main()

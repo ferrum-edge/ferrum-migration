@@ -366,7 +366,10 @@ tool, when it comes, will state its own compatibility promises in this section a
   report codes and the JSON report layout, exit codes, CLI flags and output files. Every
   such change is recorded in the
   [changelog](https://github.com/ferrum-edge/ferrum-migration/blob/main/CHANGELOG.md).
-  Pin an exact version in scripts.
+  Pin an exact version in scripts. The draft `1.x` stability and support contract (CLI,
+  exit codes, `migration-report.json` `schema_version: "1"`, Edge target and Python
+  policies) is documented in
+  [docs/compatibility.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/compatibility.md).
 * **One target Edge release per version.** The output of this version targets Ferrum Edge
   **v0.9.21** (`f9915358c8032214f4034a17c28cdf72d14006c3`). CI validates it against that
   exact release binary, verified against the release's checksum and a digest pinned in CI:

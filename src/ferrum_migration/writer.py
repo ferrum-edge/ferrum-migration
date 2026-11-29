@@ -1,6 +1,8 @@
 """Private, atomic output writing.
 
 * The output directory is created with mode 0700 and must not be a symlink.
+* When ``--include-secrets`` is used on POSIX, an existing output directory must
+  not be group- or world-accessible (``mode & 0o077 == 0``).
 * Every file is written to a ``mkstemp`` temp file (mode 0600) in the same
   directory, fsynced and atomically renamed into place.
 * Existing files are only replaced with ``--force``; symlinked targets are refused.
@@ -16,7 +18,7 @@ import tempfile
 from .errors import OutputError
 
 
-def prepare_output_dir(path: str) -> str:
+def prepare_output_dir(path: str, *, require_private: bool = False) -> str:
     target = os.path.abspath(path)
     if os.path.lexists(target):
         info = os.lstat(target)
@@ -24,6 +26,9 @@ def prepare_output_dir(path: str) -> str:
             raise OutputError("the output directory must not be a symlink")
         if not stat.S_ISDIR(info.st_mode):
             raise OutputError("the output path exists and is not a directory")
+        if require_private and os.name == "posix" and (stat.S_IMODE(info.st_mode) & 0o077) != 0:
+            raise OutputError("the output directory is group- or world-accessible; refusing to write secrets "
+                              "(chmod 0700 or choose a new output directory)")
     else:
         try:
             os.makedirs(target, mode=0o700)

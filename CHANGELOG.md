@@ -57,9 +57,34 @@ change report codes, exit codes, CLI flags and output layout (see
   the cluster CA through its outbound trust store.
 - An outlier detector is kept only when no other route, including a weighted split that
   contains its destination, uses that destination.
+- `migration-report.json` (and `ferrum-migrate check --json`) now includes
+  `"schema_version": "1"` (`ferrum_migration.REPORT_SCHEMA_VERSION`).
+- Draft `1.x` compatibility and support contract in `docs/compatibility.md`.
+- CodeQL static analysis workflow (`.github/workflows/codeql.yml`) for `python` and `actions`.
+- `scripts/release_check.py repo` check verifying `pyproject.toml` Development Status
+  classifiers match the package major version (`5 - Production/Stable` required for `>= 1`)
+  and `FERRUM_EDGE_REFERENCE_COMMIT` agrees across `src/ferrum_migration/__init__.py`,
+  `acceptance/harness/__init__.py` and `.github/workflows/ci.yml`.
+- Ferrum Edge admission tests now validate both `resources.yaml` and `resources.json`
+  (`--resources-format json`) with `ferrum-edge validate`.
 
 ### Changed
 
+- Kong 3.x plugins referencing `partials`, dynamic plugin `ordering` on non-observability
+  plugins, and service/route/top-level `filter_chains` now fail closed to HTTP 503
+  placeholders (`kong-filter-chain-unsupported`, `kong-plugin-ordering`) instead of
+  emitting live routes.
+- `migration-report.json` `summary.consumers` now reports the actual emitted consumer
+  count matching `resources.yaml` when consumers are skipped (`consumer-invalid` or
+  `consumer-identity-conflict`).
+- `safe_load.read_input` eliminates the `stat`-to-`open` TOCTOU window on POSIX by opening
+  with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` and verifying `S_ISREG` via `os.fstat`.
+- `convert --include-secrets` now refuses an existing group- or world-accessible output
+  directory (`mode & 0o077 != 0`) on POSIX with exit code `5`.
+- NGINX `merge_slashes off` and `ssl_conf_command` now emit warnings
+  (`nginx-merge-slashes`, `nginx-ssl-conf-command`) instead of being silently ignored.
+- `.github/workflows/release.yml` appends `(preview)` to the GitHub release title only
+  for `0.x` versions.
 - The version has one source, `ferrum_migration.__version__`; `pyproject.toml`
   reads it as a dynamic version.
 - README logo and badge header.

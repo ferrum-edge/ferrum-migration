@@ -243,6 +243,34 @@ class CliTest(unittest.TestCase):
         self.assertIn("plaintext credential", stderr)
         self.assertNotIn("test-only-key-alice-0001", stderr)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_include_secrets_refuses_group_or_world_accessible_output_dir(self):
+        for mode in (0o755, 0o750, 0o705):
+            with self.subTest(mode=oct(mode)):
+                out = self.out_dir(f"shared-{mode:o}")
+                os.mkdir(out)
+                os.chmod(out, mode)
+                code, _stdout, stderr = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                                "--out", out, "--include-secrets")
+                self.assertEqual(code, 5)
+                self.assertIn("group- or world-accessible", stderr)
+                self.assertEqual(os.listdir(out), [])
+        # Tightening the existing directory to 0700 allows writing secrets.
+        priv = self.out_dir("private-existing")
+        os.mkdir(priv)
+        os.chmod(priv, 0o700)
+        code, _stdout, _stderr = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                         "--out", priv, "--include-secrets")
+        self.assertEqual(code, 4)
+        self.assertIn("resources.yaml", os.listdir(priv))
+        # Without --include-secrets, an existing 0755 directory remains allowed.
+        pub = self.out_dir("public-no-secrets")
+        os.mkdir(pub)
+        os.chmod(pub, 0o755)
+        code, _stdout, _stderr = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx",
+                                         "--out", pub)
+        self.assertEqual(code, 0)
+
     def test_check_prints_report_without_writing(self):
         code, stdout, _ = run_cli("check", fixture_path("envoy", "envoy.yaml"), "--from", "envoy", "--json")
         self.assertEqual(code, 4)

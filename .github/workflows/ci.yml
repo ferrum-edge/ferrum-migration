@@ -48,6 +48,9 @@ jobs:
       - name: Byte-compile
         run: python -m compileall -q src tests acceptance scripts
 
+      - name: Check repository metadata and reference commit sync
+        run: python scripts/release_check.py repo
+
       - name: Unit, fail-closed, CLI and load tests
         run: python -m unittest discover -s tests -v
 

@@ -37,6 +37,31 @@ from .redact import sanitize_parser_message
 def read_input(path: str, limits: Limits) -> str:
     if path == "-":
         data = sys.stdin.buffer.read(limits.max_input_bytes + 1)
+    elif os.name == "posix":
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = -1
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            raise InputError("input file cannot be read") from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise InputError("input must be a regular file")
+            handle = os.fdopen(fd, "rb")
+            fd = -1
+            with handle:
+                data = handle.read(limits.max_input_bytes + 1)
+        except InputError:
+            raise
+        except OSError:
+            raise InputError("input file cannot be read") from None
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     else:
         try:
             info = os.stat(path)

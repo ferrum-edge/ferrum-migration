@@ -227,7 +227,7 @@ def _run(args: argparse.Namespace) -> int:
     }
     if result.secrets_emitted:
         files[".gitignore"] = "# Generated: this directory contains plaintext credentials.\n*\n"
-    directory = prepare_output_dir(args.out)
+    directory = prepare_output_dir(args.out, require_private=include_secrets)
     # A resources file of the other format left by an earlier run would be stale and ambiguous: Ferrum's spec
     # discovery prefers ./resources.yaml over ./resources.json. It is never replaced or deleted, not even with --force.
     other_format = RESOURCES_YAML if resources_name == RESOURCES_JSON else RESOURCES_JSON

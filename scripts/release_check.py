@@ -5,8 +5,13 @@ Used by CI (``package`` job) and by ``.github/workflows/release.yml``:
 
 * ``version`` prints the package version, read from ``src/ferrum_migration/__init__.py``
   without importing the package.
+* ``repo`` checks repository metadata consistency: ``pyproject.toml`` Development Status
+  classifiers match the package major version (``5 - Production/Stable`` required for ``>= 1``,
+  ``4 - Beta`` allowed on ``0.x``) and ``FERRUM_EDGE_REFERENCE_COMMIT`` agrees across
+  ``src/ferrum_migration/__init__.py``, ``acceptance/harness/__init__.py`` and
+  ``.github/workflows/ci.yml``.
 * ``tag --tag vX.Y.Z`` requires the tag to be exactly ``v`` + the package version, both
-  strict ``X.Y.Z`` (no prerelease or build suffix, no leading zeros).
+  strict ``X.Y.Z`` (no prerelease or build suffix, no leading zeros), and runs the ``repo`` checks.
 * ``notes --version X.Y.Z --out FILE`` writes the body of the ``## [X.Y.Z] - YYYY-MM-DD``
   section of ``CHANGELOG.md`` (refuses a missing, undated or empty section, and a section
   carrying the ``UNTAGGED_MARKER`` comment, which marks a historical, never-tagged version).
@@ -33,6 +38,7 @@ import re
 import shutil
 import sys
 import tarfile
+import tomllib
 import urllib.error
 import urllib.request
 import zipfile
@@ -41,12 +47,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 INIT = Path("src") / "ferrum_migration" / "__init__.py"
+HARNESS_INIT = Path("acceptance") / "harness" / "__init__.py"
+CI_WORKFLOW = Path(".github") / "workflows" / "ci.yml"
+PYPROJECT = Path("pyproject.toml")
 DIST_NAME = "ferrum-migration"
 FILE_STEM = "ferrum_migration"
 LICENSE_EXPRESSION = "PolyForm-Noncommercial-1.0.0"
 LICENSE_FILES = ("LICENSE", "LICENSE-COMMERCIAL.md")
 ENTRY_POINT = "ferrum-migrate = ferrum_migration.cli:main"
 REQUIRED_DEPENDENCY = re.compile(r"(?i)^pyyaml\b")
+STABLE_DEV_STATUS = "Development Status :: 5 - Production/Stable"
 PYPI_JSON = "https://pypi.org/pypi"
 #: A changelog section containing this comment documents a version that was never tagged
 #: (a historical entry); the release workflow refuses to release it.
@@ -55,6 +65,9 @@ UNTAGGED_MARKER = "<!-- release-check: untagged historical entry; never released
 _NUM = r"(?:0|[1-9][0-9]*)"
 VERSION_RE = re.compile(rf"{_NUM}\.{_NUM}\.{_NUM}")
 TAG_RE = re.compile(rf"v{_NUM}\.{_NUM}\.{_NUM}")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_CI_EDGE_FETCH_RE = re.compile(r"https://github\.com/ferrum-edge/ferrum-edge\.git\s+([0-9a-f]{40})\b")
+_CI_EDGE_HEAD_RE = re.compile(r'rev-parse HEAD\)"\s*=\s*"([0-9a-f]{40})"')
 _SECTION_RE = re.compile(r"^## \[(?P<name>[^\]]+)\](?P<rest>.*)$")
 _DATE_RE = re.compile(r" - [0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -63,24 +76,85 @@ class ReleaseError(Exception):
     """A release precondition does not hold."""
 
 
-def package_version(root: Path = ROOT) -> str:
-    """Return the ``__version__`` literal of the package, without importing it."""
-    path = root / INIT
+def _read_string_literal(path: Path, symbol: str, display: Path) -> str:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     found = []
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets
+            isinstance(target, ast.Name) and target.id == symbol for target in node.targets
         ):
             if not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
-                raise ReleaseError(f"{INIT}: __version__ must be a string literal")
+                raise ReleaseError(f"{display}: {symbol} must be a string literal")
             found.append(node.value.value)
     if len(found) != 1:
-        raise ReleaseError(f"{INIT}: expected exactly one __version__ assignment, found {len(found)}")
-    version = found[0]
+        raise ReleaseError(f"{display}: expected exactly one {symbol} assignment, found {len(found)}")
+    return found[0]
+
+
+def package_version(root: Path = ROOT) -> str:
+    """Return the ``__version__`` literal of the package, without importing it."""
+    version = _read_string_literal(root / INIT, "__version__", INIT)
     if not VERSION_RE.fullmatch(version):
         raise ReleaseError(f"{INIT}: __version__ {version!r} is not a strict X.Y.Z version")
     return version
+
+
+def check_dev_status_classifiers(classifiers: list[str], version: str) -> list[str]:
+    """Validate Development Status trove classifiers against ``version``'s major number."""
+    if not VERSION_RE.fullmatch(version):
+        return [f"version {version!r} is not a strict X.Y.Z version"]
+    major = int(version.split(".", 1)[0])
+    dev_statuses = [c for c in classifiers if c.startswith("Development Status ::")]
+    problems = []
+    if major >= 1:
+        if STABLE_DEV_STATUS not in dev_statuses:
+            problems.append(f"major version {version} requires classifier {STABLE_DEV_STATUS!r}")
+        non_stable = [c for c in dev_statuses if c != STABLE_DEV_STATUS]
+        if non_stable:
+            problems.append(f"major version {version} must not carry non-stable classifier(s): {non_stable}")
+    else:
+        if STABLE_DEV_STATUS in dev_statuses:
+            problems.append(f"0.x version {version} must not carry {STABLE_DEV_STATUS!r}")
+        if not dev_statuses:
+            problems.append(f"0.x version {version} is missing a Development Status :: classifier")
+    return problems
+
+
+def check_pyproject_classifiers(version: str, root: Path = ROOT) -> None:
+    """Require ``pyproject.toml`` classifiers to match ``version``'s maturity."""
+    path = root / PYPROJECT
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    classifiers = (data.get("project") or {}).get("classifiers") or []
+    if not isinstance(classifiers, list) or not all(isinstance(item, str) for item in classifiers):
+        raise ReleaseError(f"{PYPROJECT}: project.classifiers must be a list of strings")
+    problems = check_dev_status_classifiers(classifiers, version)
+    if problems:
+        raise ReleaseError(f"{PYPROJECT}: " + "; ".join(problems))
+
+
+def check_reference_commits(root: Path = ROOT) -> str:
+    """Require the Ferrum Edge reference commit to agree across package, harness and CI."""
+    pkg_commit = _read_string_literal(root / INIT, "FERRUM_EDGE_REFERENCE_COMMIT", INIT)
+    if not COMMIT_RE.fullmatch(pkg_commit):
+        raise ReleaseError(f"{INIT}: FERRUM_EDGE_REFERENCE_COMMIT {pkg_commit!r} is not a 40-hex commit id")
+    harness_commit = _read_string_literal(root / HARNESS_INIT, "FERRUM_EDGE_REFERENCE_COMMIT", HARNESS_INIT)
+    if not COMMIT_RE.fullmatch(harness_commit):
+        raise ReleaseError(f"{HARNESS_INIT}: FERRUM_EDGE_REFERENCE_COMMIT {harness_commit!r} is not a 40-hex commit id")
+    if harness_commit != pkg_commit:
+        raise ReleaseError(f"{HARNESS_INIT} FERRUM_EDGE_REFERENCE_COMMIT ({harness_commit}) does not match "
+                           f"{INIT} ({pkg_commit})")
+    ci_text = (root / CI_WORKFLOW).read_text(encoding="utf-8")
+    fetches = _CI_EDGE_FETCH_RE.findall(ci_text)
+    heads = _CI_EDGE_HEAD_RE.findall(ci_text)
+    if not fetches:
+        raise ReleaseError(f"{CI_WORKFLOW}: could not find pinned ferrum-edge source fetch commit")
+    if not heads:
+        raise ReleaseError(f"{CI_WORKFLOW}: could not find pinned ferrum-edge rev-parse HEAD commit check")
+    mismatched = sorted({commit for commit in fetches + heads if commit != pkg_commit})
+    if mismatched:
+        raise ReleaseError(f"{CI_WORKFLOW}: pinned ferrum-edge source commit(s) {mismatched} do not match "
+                           f"{INIT} ({pkg_commit})")
+    return pkg_commit
 
 
 def check_tag(tag: str, version: str) -> None:
@@ -141,8 +215,10 @@ def _check_metadata(meta, version: str, where: str) -> None:
     for name in LICENSE_FILES:
         if name not in license_files:
             problems.append(f"License-File {name!r} is missing")
-    if meta.get_all("Classifier") and any(c.startswith("License ::") for c in meta.get_all("Classifier")):
+    classifiers = meta.get_all("Classifier") or []
+    if any(c.startswith("License ::") for c in classifiers):
         problems.append("a License :: classifier is present next to License-Expression")
+    problems.extend(check_dev_status_classifiers(classifiers, version))
     if meta.get("Description-Content-Type", "").split(";")[0].strip() != "text/markdown":
         problems.append("Description-Content-Type is not text/markdown")
     if not meta.get_all("Project-URL"):
@@ -287,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("version", help="print the package version")
+    sub.add_parser("repo", help="check pyproject classifiers and cross-file Ferrum Edge reference commit sync")
     tag = sub.add_parser("tag", help="require a tag equal to v + the package version")
     tag.add_argument("--tag", required=True)
     notes = sub.add_parser("notes", help="write a CHANGELOG.md section body")
@@ -310,8 +387,14 @@ def main(argv: list[str] | None = None) -> int:
         version = package_version()
         if args.command == "version":
             print(version)
+        elif args.command == "repo":
+            check_pyproject_classifiers(version)
+            commit = check_reference_commits()
+            print(f"ok: version {version}, reference commit {commit[:12]}")
         elif args.command == "tag":
             check_tag(args.tag, version)
+            check_pyproject_classifiers(version)
+            check_reference_commits()
             print(version)
         elif args.command == "notes":
             if args.version != version:
@@ -319,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
             args.out.write_text(changelog_section(args.changelog.read_text(encoding="utf-8"), version),
                                 encoding="utf-8")
         elif args.command == "dist":
+            check_pyproject_classifiers(version)
+            check_reference_commits()
             for name in check_dists(args.dir, version):
                 print(f"ok: {name}")
         elif args.command == "release-assets":

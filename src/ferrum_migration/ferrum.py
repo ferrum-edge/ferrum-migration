@@ -2584,6 +2584,7 @@ class _Builder:
         self.upstream_id_by_key: dict[str, str] = {}
         self.basic_auth_used = False
         self.secrets_emitted = 0
+        self.emitted_consumers = 0
         self.guard_count = 0
 
     def labels(self, ref: str, status: str | None = None) -> dict[str, str]:
@@ -2602,6 +2603,7 @@ class _Builder:
         self._scope_outlier_detection(upstreams, proxies)
         self._report_kubernetes_discovery(upstreams, proxies)
         consumers = self._build_consumers()
+        self.emitted_consumers = len(consumers)
         return {
             "version": "1",
             "resource_counts": {
@@ -3003,7 +3005,7 @@ class _Builder:
             "skipped_source_routes": sum(1 for r in routes if r.skip),
             "proxies": len(candidates),
             "upstreams": len(self.upstream_id_by_key),
-            "consumers": len(self.plan.consumers),
+            "consumers": self.emitted_consumers,
             "plugin_configs": len(self.plugin_configs),
             "credentials_emitted": self.secrets_emitted,
         }

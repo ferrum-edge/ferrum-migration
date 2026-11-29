@@ -244,9 +244,13 @@ jobs:
             python3 -I scripts/release_check.py release-assets \
               --dist artifacts/dist --sums artifacts/SHA256SUMS --downloaded "$existing"
           elif grep -q 'HTTP 404' "$RUNNER_TEMP/release-lookup.err"; then
+            case "$RELEASE_VERSION" in
+              0.*) release_title="ferrum-migration ${RELEASE_VERSION} (preview)" ;;
+              *)   release_title="ferrum-migration ${RELEASE_VERSION}" ;;
+            esac
             gh release create "$RELEASE_TAG" \
               --verify-tag \
-              --title "ferrum-migration ${RELEASE_VERSION} (preview)" \
+              --title "$release_title" \
               --notes-file release-notes/RELEASE_NOTES.md \
               artifacts/dist/* artifacts/SHA256SUMS
           else
