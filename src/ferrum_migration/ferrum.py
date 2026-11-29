@@ -690,6 +690,35 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
                             "disables Ferrum's HTTPS listener explicitly (FERRUM_PROXY_HTTPS_PORT=0); otherwise it "
                             "would open on its default port as soon as frontend TLS material is configured.")
     plan.settings.frontend_protocols = mode
+    for ref, fallback_proto, named_proto in plan.deferred_listener_defaults:
+        if mode == fallback_proto:
+            report.info(
+                "nginx-default-server",
+                ref,
+                f"Default server on {fallback_proto.upper()}: its routes are catch-all (any Host) on the emitted "
+                f"{fallback_proto.upper()} listener.",
+            )
+        elif mode == named_proto:
+            report.error(
+                "nginx-default-server-listener",
+                ref,
+                f"This server is the default server on {fallback_proto.upper()} only; on the emitted "
+                f"{named_proto.upper()} listener it is migrated for its own server_name hosts only, and requests for "
+                "unknown host names are not routed to it (fail closed).",
+                "Give each listener its own default server in the source (or serve them from separate "
+                "Ferrum frontends, or re-run with --tls-only for the HTTPS fallback), then convert again.",
+            )
+        else:
+            report.error(
+                "nginx-default-server-listener",
+                ref,
+                "This server is the default server on some of the listeners Ferrum serves it on, but "
+                "not on others. Ferrum cannot scope a catch-all route to one of them, so it is migrated "
+                "for its own server_name hosts only; requests for unknown host names, which NGINX sent "
+                "to it on one listener, are not routed to it (fail closed).",
+                "Give each listener its own default server in the source (or serve them from separate "
+                "Ferrum frontends), then convert again.",
+            )
     return mode
 
 

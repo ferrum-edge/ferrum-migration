@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .. import matching, util
 from ..errors import InputError
@@ -240,6 +240,7 @@ class _Nginx:
         self.accepted_hosts_by_socket: dict[tuple[int, int, bool], list[str]] = {}
         self.https_routes_by_server: dict[int, list[RouteSpec]] = {}
         self.https_server_coverage: dict[int, tuple[bool, tuple[str, ...]]] = {}
+        self.https_scope_hosts_by_server: dict[int, list[str]] = {}
         self.effective_bind_family: str = "v4"
         self.effective_listener_keys: set[tuple[int, bool]] = set()
 
@@ -760,6 +761,10 @@ class _Nginx:
             settings.http3 = False
             return
         retained_set = set(retained)
+        # Include every server that contributed an effective TCP HTTPS HostScope (including servers with no
+        # location blocks or skipped-server guards) because Ferrum's shared route table closes those hosts on
+        # UDP/HTTP/3 too, whereas NGINX routes them to the QUIC default if they lack a matching QUIC listener.
+        active_https_servers = retained_set | set(self.https_scope_hosts_by_server)
         by_index = {info["index"]: info for info in infos}
         # First select the single effective UDP address (O(listens), zero hostname allocations) so
         # disqualifying address-specific UDP listeners return early without indexing discarded sockets.
@@ -798,7 +803,7 @@ class _Nginx:
             ]
             if not q_listens:
                 continue
-            if info["index"] not in retained_set or not info.get("http3_enabled", True):
+            if info["index"] not in active_https_servers or not info.get("http3_enabled", True):
                 settings.http3 = False
                 return
             if quic_first is None:
@@ -812,7 +817,7 @@ class _Nginx:
             settings.http3 = False
             return
         udp_server_ids = {info["index"] for info in udp_servers}
-        if not retained_set.issubset(udp_server_ids):
+        if not active_https_servers.issubset(udp_server_ids):
             settings.http3 = False
             return
 
@@ -844,13 +849,18 @@ class _Nginx:
             quic_accepted[info["index"]] = live_keys
 
         def _server_quic_matches(idx: int) -> bool:
+            acc = quic_accepted.get(idx, set())
+            scope_hosts = self.https_scope_hosts_by_server.get(idx, ())
+            if not all(h.lower() in acc for h in scope_hosts):
+                return False
+            if idx not in retained_set:
+                return True
             is_catch_all, migrated_hosts = self.https_server_coverage.get(idx, (False, ()))
             if is_catch_all:
                 return quic_default_idx == idx
-            acc = quic_accepted.get(idx, set())
             return all(h.lower() in acc for h in migrated_hosts)
 
-        settings.http3 = all(_server_quic_matches(idx) for idx in retained)
+        settings.http3 = all(_server_quic_matches(idx) for idx in active_https_servers)
 
     def _has_effective_ssl_conf_command(self, info: dict, listens: list[dict], main_https_port: int | None) -> bool:
         """True if ``ssl_conf_command`` applies to this server via ``http``, itself, or a shared TLS socket's default server."""
@@ -1107,16 +1117,9 @@ class _Nginx:
                 and len(hosts) == 1 and not hosts[0].startswith("*."))
             else None
         )
-        if ownership == {True, False}:
-            # Ferrum serves the same port-agnostic routes on every selected listener, so a catch-all would also take
-            # unknown host names from the listener where another server is the default.
-            self.report.error("nginx-default-server-listener", ref,
-                              "This server is the default server on some of the listeners Ferrum serves it on, but "
-                              "not on others. Ferrum cannot scope a catch-all route to one of them, so it is migrated "
-                              "for its own server_name hosts only; requests for unknown host names, which NGINX sent "
-                              "to it on one listener, are not routed to it (fail closed).",
-                              "Give each listener its own default server in the source (or serve them from separate "
-                              "Ferrum frontends), then convert again.")
+        # Defer the partial-listener default caveat until after per-protocol alias shadowing / fallback split
+        # so the report reflects the actual emitted listener and fallback.
+        partial_listener_default = ownership == {True, False}
         if is_default and hosts and not host_problem and self._names_covered_elsewhere(info, effective_selected, hosts):
             # NGINX picks this server for its own names (exact beats wildcard, longer wildcard beats shorter) and
             # only falls back to it for unknown names. As a Ferrum catch-all, its own names would go to the other
@@ -1366,6 +1369,19 @@ class _Nginx:
                                             "One or more server_name entries on this server are shadowed by an earlier "
                                             "server block on the same socket and were dropped.")
                         base["hosts"] = remaining_hosts
+        if partial_listener_default:
+            if emit_https_default_fallback or (is_https_default and not is_http_default and base["hosts"] == []):
+                self.plan.deferred_listener_defaults.append((ref, "https", "http"))
+            elif emit_http_default_fallback or (is_http_default and not is_https_default and base["hosts"] == []):
+                self.plan.deferred_listener_defaults.append((ref, "http", "https"))
+            else:
+                self.report.error("nginx-default-server-listener", ref,
+                                  "This server is the default server on some of the listeners Ferrum serves it on, "
+                                  "but not on others. Ferrum cannot scope a catch-all route to one of them, so it is "
+                                  "migrated for its own server_name hosts only; requests for unknown host names, "
+                                  "which NGINX sent to it on one listener, are not routed to it (fail closed).",
+                                  "Give each listener its own default server in the source (or serve them from "
+                                  "separate Ferrum frontends), then convert again.")
         if source_host_problem:
             # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
             # server_name owns both its regex matches and any UNSHADOWED representable aliases across ALL paths ('/')
@@ -1387,14 +1403,19 @@ class _Nginx:
                 elif https_live_hosts:
                     self.owned_hosts_by_proto["https"].add(ref, https_live_hosts)
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
+        https_fb_problems = list(scope.problems)
         for condition in server_if:
-            if _is_https_redirect_if(condition, literal_redirect_host) and tls_ports and (
-                on_tls or dropped_tls_for_ssl_conf or ssl_conf_refuse
-            ):
-                base["requires_tls"] = True
-                settings.https_redirect_seen = True
+            if _is_https_redirect_if(condition, literal_redirect_host) and tls_ports:
+                if on_tls or dropped_tls_for_ssl_conf or ssl_conf_refuse:
+                    base["requires_tls"] = True
+                    settings.https_redirect_seen = True
+                    continue
+                # On a split server whose HTTPS default fallback is projected separately, `if ($scheme = http)`
+                # is a no-op on HTTPS — refuse only the HTTP projection (`scope.problems`), not `https_fb_problems`.
+                scope.problems.append("an 'if' block is not supported")
                 continue
             scope.problems.append("an 'if' block is not supported")
+            https_fb_problems.append("an 'if' block is not supported")
         if server_return is not None:
             ret_kind, ret_path = ("hostonly", None) if base["hosts"] else ("prefix", "/")
             if _is_https_redirect(server_return.args, literal_redirect_host) and not tls_ports:
@@ -1414,9 +1435,12 @@ class _Nginx:
                 self.https_server_coverage[info["index"]] = (base["hosts"] == [], tuple(base["hosts"] or ()))
             self._note_catch_all(info, base, [route])
             if base["hosts"]:
+                scope_protos = self._base_scope_protocols(base)
                 self.plan.host_scopes.append(
-                    HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
+                    HostScope(ref, list(base["hosts"]), listen_port, protocols=scope_protos)
                 )
+                if listen_port is None and "https" in scope_protos:
+                    self.https_scope_hosts_by_server.setdefault(info["index"], []).extend(base["hosts"])
             if dropped_tls_exact:
                 self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, [route])
             if emit_https_default_fallback or emit_http_default_fallback:
@@ -1425,7 +1449,7 @@ class _Nginx:
                                source_on_tls=fb_tls, requires_tls=fb_tls)
                 fb_route = self._new_route(fb_base, "/", "prefix", ref + " return")
                 self._apply_return(fb_route, server_return.args)
-                for problem in scope.problems:
+                for problem in (https_fb_problems if fb_tls else scope.problems):
                     fb_route.refuse(problem)
                 self.plan.routes.append(fb_route)
                 if fb_tls:
@@ -1436,9 +1460,12 @@ class _Nginx:
         locations = [d for d in server.block or [] if d.name == "location"]
         if not locations:
             if base["hosts"]:
+                scope_protos = self._base_scope_protocols(base)
                 self.plan.host_scopes.append(
-                    HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
+                    HostScope(ref, list(base["hosts"]), listen_port, protocols=scope_protos)
                 )
+                if listen_port is None and "https" in scope_protos:
+                    self.https_scope_hosts_by_server.setdefault(info["index"], []).extend(base["hosts"])
             if dropped_tls_exact:
                 self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, [])
             self.report.warning("nginx-no-locations", ref, "Server has no locations (static files); skipped.")
@@ -1464,18 +1491,22 @@ class _Nginx:
             self.https_server_coverage[info["index"]] = (base["hosts"] == [], tuple(base["hosts"] or ()))
         self._note_catch_all(info, base, routes)
         if base["hosts"]:
+            scope_protos = self._base_scope_protocols(base)
             self.plan.host_scopes.append(
-                HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
+                HostScope(ref, list(base["hosts"]), listen_port, protocols=scope_protos)
             )
+            if listen_port is None and "https" in scope_protos:
+                self.https_scope_hosts_by_server.setdefault(info["index"], []).extend(base["hosts"])
         if dropped_tls_exact:
             self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, routes)
         if emit_https_default_fallback or emit_http_default_fallback:
             fb_tls = emit_https_default_fallback
             fb_base = dict(base, hosts=[], on_plain=not fb_tls, on_tls=fb_tls,
                            source_on_tls=fb_tls, requires_tls=fb_tls)
+            fb_scope = replace(scope, problems=list(https_fb_problems if fb_tls else scope.problems))
             fb_routes = []
             for location in locations:
-                fb_route = self._location(location, scope, fb_base, allow_https_redirect=False)
+                fb_route = self._location(location, fb_scope, fb_base, allow_https_redirect=False)
                 if fb_route is not None:
                     fb_routes.append(fb_route)
             if fb_routes:
@@ -1524,6 +1555,8 @@ class _Nginx:
                     self.plan.host_scopes.append(
                         HostScope(ref, list(accepted_hosts), None, protocols=frozenset({proto}))
                     )
+                    if proto == "https":
+                        self.https_scope_hosts_by_server.setdefault(info["index"], []).extend(accepted_hosts)
                 if (source_host_problem or not source_hosts
                         or self.default_server.get((port, is_ssl)) == info["index"]):
                     self._record_all_path_unrepresentable(proto, ref, fallback_reason)

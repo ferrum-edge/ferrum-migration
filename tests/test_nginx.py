@@ -3221,6 +3221,112 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertNotIn("retained address family has only QUIC", fq_msgs["nginx-bind-address"])
         self.assertNotIn("TCP TLS listener is on another", fq_msgs["nginx-quic-only"])
 
+    def test_round18_redirect_split_default_http3_host_scopes_and_deferred_caveat(self):
+        # 1 & 3. Mixed HTTP/HTTPS `default_server` with `if ($scheme = http) { return 301 https://$host$request_uri; }`
+        #        whose sole name is owned by an earlier HTTPS vhost, alongside a separate `listen 80 default_server`:
+        #        * Under `--tls-only`: earlier vhost `/a/` stays migrated, HTTPS fallback `/fallback/` stays migrated
+        #          (NOT 503 from the HTTP redirect `if`), and the report emits `nginx-default-server` (NOT the
+        #          misleading `nginx-default-server-listener` claiming unknown hosts cannot reach it).
+        #        * Under default HTTP mode: HTTP default `/httpdef/` stays migrated, the mixed server's HTTP route
+        #          is refused (never serves `def.internal` over plaintext HTTP), and `nginx-default-server-listener`
+        #          accurately reports that unknown HTTP hosts are not routed to it.
+        redirect_split_default = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    if ($scheme = http) { return 301 https://$host$request_uri; }
+                    location /fallback/ { proxy_pass http://fallback.internal:8080; }
+                }
+            }
+        """
+        tls_res, tls_rep, _ = nginx(redirect_split_default, tls_only=True)
+        self.assertEqual(tls_res.frontend_protocols, "https")
+        p_a = one_proxy(self, tls_res.config, "/a", "dup.example.test")
+        self.assertEqual(p_a["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_a["backend_host"], "first.internal")
+        p_fb = one_proxy(self, tls_res.config, "/fallback")
+        self.assertEqual(p_fb["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_fb["backend_host"], "fallback.internal")
+        self.assertNotIn("hosts", p_fb)
+        self.assertNotIn("nginx-default-server-listener", codes(tls_rep))
+        self.assertIn("nginx-default-server", codes(tls_rep, "info"))
+
+        http_res, http_rep, _ = nginx(redirect_split_default)
+        self.assertEqual(http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, http_res.config, "/httpdef")["backend_host"], "httpdef.internal")
+        self.assertEqual(one_proxy(self, http_res.config, "/fallback", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertNotIn("fallback.internal", json.dumps(http_res.config))
+        self.assertIn("nginx-default-server-listener", codes(http_rep, "error"))
+
+        # Without `if ($scheme = http)`, --tls-only must also omit `nginx-default-server-listener`.
+        plain_split_default = redirect_split_default.replace(
+            "if ($scheme = http) { return 301 https://$host$request_uri; }", ""
+        )
+        _pt_res, pt_rep, _ = nginx(plain_split_default, tls_only=True)
+        self.assertNotIn("nginx-default-server-listener", codes(pt_rep))
+        self.assertIn("nginx-default-server", codes(pt_rep, "info"))
+        _ph_res, ph_rep, _ = nginx(plain_split_default)
+        self.assertIn("nginx-default-server-listener", codes(ph_rep, "error"))
+
+        # 2. HTTP/3 parity must check ALL effective TCP HTTPS HostScopes (including servers with no locations).
+        tcp_only_scope_conf = """
+            http {
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ { proxy_pass http://main.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        _ts_res, _ts_rep, ts_plan = nginx(tcp_only_scope_conf, tls_only=True)
+        self.assertFalse(ts_plan.settings.http3)
+
+        dual_scope_conf = """
+            http {
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ { proxy_pass http://main.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    server_name dual.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        _ds_res, _ds_rep, ds_plan = nginx(dual_scope_conf, tls_only=True)
+        self.assertTrue(ds_plan.settings.http3)
+
 
 if __name__ == "__main__":
     unittest.main()

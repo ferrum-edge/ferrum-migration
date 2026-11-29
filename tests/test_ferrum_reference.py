@@ -791,6 +791,147 @@ class FerrumBinaryValidateTest(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             self.assertIn("Validation passed", completed.stdout)
 
+    def test_split_mixed_default_with_https_redirect_serves_fallback_over_loopback_https(self):
+        import http.client
+        import http.server
+        import secrets
+        import socket
+        import ssl
+        import threading
+        import time
+
+        binary = os.environ["FERRUM_EDGE_BIN"]
+
+        def _make_stub(body: bytes):
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args):
+                    pass
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+            thr = threading.Thread(target=srv.serve_forever, daemon=True)
+            thr.start()
+            return srv, srv.server_address[1]
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        first_srv, first_port = _make_stub(b"first-backend")
+        def_srv, def_port = _make_stub(b"fallback-backend")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                ca = make_synthetic_ca(directory)
+                if ca is None:
+                    self.skipTest("openssl unavailable for synthetic frontend TLS cert")
+                conf = f"""
+                http {{
+                    server {{
+                        listen 80 default_server;
+                        server_name _;
+                        location /httpdef/ {{ proxy_pass http://127.0.0.1:{first_port}; }}
+                    }}
+                    server {{
+                        listen 443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate {ca['cert']};
+                        ssl_certificate_key {ca['key']};
+                        location /a/ {{ proxy_pass http://127.0.0.1:{first_port}; }}
+                    }}
+                    server {{
+                        listen 80;
+                        listen 443 ssl default_server;
+                        server_name dup.example.test;
+                        ssl_certificate {ca['cert']};
+                        ssl_certificate_key {ca['key']};
+                        if ($scheme = http) {{ return 301 https://$host$request_uri; }}
+                        location /fallback/ {{ proxy_pass http://127.0.0.1:{def_port}; }}
+                    }}
+                }}
+                """
+                result, _report, _plan = migrate("nginx", conf, fmt="nginx", tls_only=True)
+                completed = self.validate(binary, directory, result.config, result.basic_auth_used)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+                spec_path = os.path.join(directory, "resources.yaml")
+                with open(spec_path, "w", encoding="utf-8") as fh:
+                    fh.write(dump_yaml(result.config))
+                https_port = _free_port()
+                admin_port = _free_port()
+                env = dict(os.environ)
+                env.update({
+                    "FERRUM_PROXY_HTTP_PORT": "0",
+                    "FERRUM_PROXY_HTTPS_PORT": str(https_port),
+                    "FERRUM_ADMIN_HTTP_PORT": str(admin_port),
+                    "FERRUM_ADMIN_HTTPS_PORT": "0",
+                    "FERRUM_PROXY_BIND_ADDRESS": "127.0.0.1",
+                    "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",
+                    "FERRUM_FRONTEND_TLS_CERT_PATH": ca["cert"],
+                    "FERRUM_FRONTEND_TLS_KEY_PATH": ca["key"],
+                    "FERRUM_ACCEPT_THREADS": "1",
+                    "FERRUM_POOL_WARMUP_ENABLED": "false",
+                    "FERRUM_SHUTDOWN_DRAIN_SECONDS": "0",
+                    "FERRUM_TLS_MANAGED_STORE_PATH": os.path.join(directory, "managed-tls"),
+                    "FERRUM_METRICS_BEARER_TOKEN": "loopback-" + secrets.token_hex(16),
+                    "FERRUM_ADMIN_JWT_SECRET": "loopback-" + secrets.token_hex(16),
+                    "FERRUM_ADMIN_JWT_ISSUER": "ferrum-test",
+                })
+                proc = subprocess.Popen(
+                    [binary, "run", "-m", "file", "-c", spec_path],
+                    cwd=directory,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    ctx = ssl._create_unverified_context()
+                    deadline = time.monotonic() + 15.0
+                    ready = False
+                    while time.monotonic() < deadline:
+                        if proc.poll() is not None:
+                            out, err = proc.communicate(timeout=2)
+                            self.fail(f"ferrum-edge exited early ({proc.returncode}): {out}\n{err}")
+                        try:
+                            with socket.create_connection(("127.0.0.1", https_port), timeout=0.5):
+                                ready = True
+                                break
+                        except OSError:
+                            time.sleep(0.1)
+                    self.assertTrue(ready, "ferrum-edge HTTPS listener did not become ready")
+
+                    def _get(host: str, path: str) -> tuple[int, bytes]:
+                        conn = http.client.HTTPSConnection("127.0.0.1", https_port, context=ctx, timeout=5)
+                        try:
+                            conn.request("GET", path, headers={"Host": host})
+                            resp = conn.getresponse()
+                            return resp.status, resp.read()
+                        finally:
+                            conn.close()
+
+                    self.assertEqual(_get("dup.example.test", "/a/"), (200, b"first-backend"))
+                    self.assertEqual(_get("unknown.example.test", "/fallback/"), (200, b"fallback-backend"))
+                    status_404, _body_404 = _get("dup.example.test", "/fallback/")
+                    self.assertEqual(status_404, 404)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+        finally:
+            first_srv.shutdown()
+            first_srv.server_close()
+            def_srv.shutdown()
+            def_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
