@@ -38,7 +38,17 @@ def read_input(path: str, limits: Limits) -> str:
     if path == "-":
         data = sys.stdin.buffer.read(limits.max_input_bytes + 1)
     elif os.name == "posix":
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        # Pre-check before open() so device open handlers are never invoked in steady state,
+        # then open non-blocking without acquiring a controlling terminal and re-check fstat(fd)
+        # to close the stat-to-open TOCTOU window.
+        try:
+            pre = os.stat(path)
+        except OSError:
+            raise InputError("input file cannot be read") from None
+        if not stat.S_ISREG(pre.st_mode):
+            raise InputError("input must be a regular file")
+        flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+                 | getattr(os, "O_NOCTTY", 0))
         fd = -1
         try:
             fd = os.open(path, flags)

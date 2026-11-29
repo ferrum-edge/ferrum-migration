@@ -1187,7 +1187,7 @@ class KongV3HardeningTest(unittest.TestCase):
         self.assert_placeholder_503(g_res.config, "/r1")
         self.assertIn("kong-filter-chain-unsupported", codes(g_rep, "error"))
 
-    def test_dynamic_plugin_ordering_refuses_policy_plugins_and_warns_observability(self):
+    def test_dynamic_plugin_ordering_refuses_all_active_plugins(self):
         text = textwrap.dedent("""
             _format_version: "3.0"
             services:
@@ -1204,10 +1204,11 @@ class KongV3HardeningTest(unittest.TestCase):
                   - name: r-obs-ordered
                     paths: [/obs/]
                     plugins:
-                      - name: prometheus
+                      - name: zipkin
                         ordering:
                           after:
                             access: [key-auth]
+                      - name: key-auth
                   - name: r-empty-ordering
                     paths: [/empty/]
                     plugins:
@@ -1216,10 +1217,117 @@ class KongV3HardeningTest(unittest.TestCase):
         """)
         result, report, _ = migrate("kong", text)
         self.assert_placeholder_503(result.config, "/ordered")
-        self.assertEqual(one_proxy(self, result.config, "/obs")["labels"]["ferrum-migration/status"], "migrated")
+        self.assert_placeholder_503(result.config, "/obs")
         self.assertEqual(one_proxy(self, result.config, "/empty")["labels"]["ferrum-migration/status"], "migrated")
         self.assertIn("kong-plugin-ordering", codes(report, "error"))
-        self.assertIn("kong-plugin-ordering", codes(report, "warning"))
+        self.assertNotIn("kong-plugin-ordering", codes(report, "warning"))
+
+    def test_dbless_plugins_partials_fail_closed(self):
+        text = textwrap.dedent("""
+            _format_version: "3.0"
+            partials:
+              - id: p-redis
+                name: shared-redis
+                type: redis-ce
+                config: {host: redis.internal, port: 6379}
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - name: r-linked
+                    paths: [/linked/]
+                    plugins:
+                      - id: pl-rate-1
+                        name: rate-limiting
+                        config: {minute: 60}
+                  - name: r-clean
+                    paths: [/clean/]
+            plugins_partials:
+              - plugin: pl-rate-1
+                partial: p-redis
+                path: config.redis
+        """)
+        result, report, _ = migrate("kong", text)
+        self.assert_placeholder_503(result.config, "/linked")
+        self.assertEqual(one_proxy(self, result.config, "/clean")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("route-refused", codes(report, "error"))
+
+        unresolved = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes: [{name: r1, paths: [/r1/]}]
+            plugins_partials:
+              - plugin: missing-plugin-id
+                partial: p-redis
+        """)
+        u_res, u_rep, _ = migrate("kong", unresolved)
+        self.assert_placeholder_503(u_res.config, "/r1")
+        self.assertIn("kong-plugin-partials", codes(u_rep, "error"))
+
+        falsy_bad = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes: [{name: r1, paths: [/r1/]}]
+            plugins_partials: ""
+        """)
+        fb_res, fb_rep, _ = migrate("kong", falsy_bad)
+        self.assert_placeholder_503(fb_res.config, "/r1")
+        self.assertIn("kong-plugin-partials", codes(fb_rep, "error"))
+
+    def test_filter_chains_typed_refs_disabled_and_malformed_shapes(self):
+        # Explicit {id: shared-val} must match route-b (whose id is shared-val), NOT route-a (whose name is shared-val).
+        typed_ref = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - id: id-a
+                    name: shared-val
+                    paths: [/a/]
+                  - id: shared-val
+                    name: route-b
+                    paths: [/b/]
+                  - name: route-disabled-fc
+                    paths: [/disabled/]
+                    filter_chains:
+                      - name: off-fc
+                        enabled: false
+                        filters: [{name: wasm-off}]
+            filter_chains:
+              - name: fc-by-id
+                route: {id: shared-val}
+                filters: [{name: wasm-auth}]
+              - name: fc-top-disabled
+                enabled: false
+                route: {name: shared-val}
+                filters: [{name: wasm-off}]
+        """)
+        res, rep, _ = migrate("kong", typed_ref)
+        self.assertEqual(one_proxy(self, res.config, "/a")["labels"]["ferrum-migration/status"], "migrated")
+        self.assert_placeholder_503(res.config, "/b")
+        self.assertEqual(one_proxy(self, res.config, "/disabled")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-filter-chain-unsupported", codes(rep, "error"))
+
+        # Malformed falsy top-level filter_chains ("") and multiple unresolved entries fail closed with one global refusal.
+        for bad_fc in ('""', "[{route: missing-1}, {route: missing-2}]"):
+            with self.subTest(bad_fc=bad_fc):
+                bad_text = textwrap.dedent(f"""
+                    _format_version: "3.0"
+                    services:
+                      - name: s
+                        url: http://s.internal:8080
+                        routes: [{{name: r1, paths: [/r1/]}}]
+                    filter_chains: {bad_fc}
+                """)
+                b_res, b_rep, b_plan = migrate("kong", bad_text)
+                self.assert_placeholder_503(b_res.config, "/r1")
+                self.assertIn("kong-filter-chain-unsupported", codes(b_rep, "error"))
+                self.assertEqual(len(b_plan.global_refusals), 1)
 
 
 if __name__ == "__main__":

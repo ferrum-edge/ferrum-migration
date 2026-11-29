@@ -1045,8 +1045,8 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, sym_res.config, None, "plainonly.example.test")["labels"][
             "ferrum-migration/status"], "scope-default")
 
-    def test_merge_slashes_off_and_ssl_conf_command_warn(self):
-        res_off, rep_off, _ = nginx("""
+    def test_merge_slashes_off_warns_and_ssl_conf_command_refuses_https(self):
+        res_tls, rep_tls, _ = nginx("""
             http {
                 merge_slashes off;
                 server {
@@ -1059,10 +1059,28 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 }
             }
         """)
-        self.assertEqual(one_proxy(self, res_off.config, "/api")["labels"][
-            "ferrum-migration/status"], "migrated")
-        self.assertIn("nginx-merge-slashes", codes(rep_off, "warning"))
-        self.assertIn("nginx-ssl-conf-command", codes(rep_off, "warning"))
+        proxy = one_proxy(self, res_tls.config, "/api")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(plugin(self, res_tls.config, proxy, "request_termination")["config"]["status_code"], 503)
+        self.assertIn("nginx-merge-slashes", codes(rep_tls, "warning"))
+        self.assertIn("HTTP 400", " ".join(c.message for c in rep_tls.caveats if c.code == "nginx-merge-slashes"))
+        self.assertIn("nginx-ssl-conf-command", codes(rep_tls, "error"))
+        self.assertIn("route-refused", codes(rep_tls, "error"))
+
+        # Plaintext server with merge_slashes off still migrates with warning; merge_slashes on does not warn.
+        res_plain, rep_plain, _ = nginx("""
+            http {
+                merge_slashes off;
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /api/ { proxy_pass http://a.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res_plain.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("nginx-merge-slashes", codes(rep_plain, "warning"))
+        self.assertFalse(rep_plain.has_errors)
 
         res_on, rep_on, _ = nginx("""
             http {
@@ -1074,8 +1092,7 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 }
             }
         """)
-        self.assertEqual(one_proxy(self, res_on.config, "/api")["labels"][
-            "ferrum-migration/status"], "migrated")
+        self.assertEqual(one_proxy(self, res_on.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
         self.assertNotIn("nginx-merge-slashes", codes(rep_on))
         self.assertNotIn("nginx-ssl-conf-command", codes(rep_on))
 

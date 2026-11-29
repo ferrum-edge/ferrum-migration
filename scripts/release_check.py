@@ -48,6 +48,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 INIT = Path("src") / "ferrum_migration" / "__init__.py"
 HARNESS_INIT = Path("acceptance") / "harness" / "__init__.py"
+HARNESS_FERRUM = Path("acceptance") / "harness" / "ferrum.py"
 CI_WORKFLOW = Path(".github") / "workflows" / "ci.yml"
 PYPROJECT = Path("pyproject.toml")
 DIST_NAME = "ferrum-migration"
@@ -57,6 +58,7 @@ LICENSE_FILES = ("LICENSE", "LICENSE-COMMERCIAL.md")
 ENTRY_POINT = "ferrum-migrate = ferrum_migration.cli:main"
 REQUIRED_DEPENDENCY = re.compile(r"(?i)^pyyaml\b")
 STABLE_DEV_STATUS = "Development Status :: 5 - Production/Stable"
+PREVIEW_DEV_STATUSES = frozenset({"Development Status :: 3 - Alpha", "Development Status :: 4 - Beta"})
 PYPI_JSON = "https://pypi.org/pypi"
 #: A changelog section containing this comment documents a version that was never tagged
 #: (a historical entry); the release workflow refuses to release it.
@@ -66,8 +68,6 @@ _NUM = r"(?:0|[1-9][0-9]*)"
 VERSION_RE = re.compile(rf"{_NUM}\.{_NUM}\.{_NUM}")
 TAG_RE = re.compile(rf"v{_NUM}\.{_NUM}\.{_NUM}")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
-_CI_EDGE_FETCH_RE = re.compile(r"https://github\.com/ferrum-edge/ferrum-edge\.git\s+([0-9a-f]{40})\b")
-_CI_EDGE_HEAD_RE = re.compile(r'rev-parse HEAD\)"\s*=\s*"([0-9a-f]{40})"')
 _SECTION_RE = re.compile(r"^## \[(?P<name>[^\]]+)\](?P<rest>.*)$")
 _DATE_RE = re.compile(r" - [0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -113,10 +113,14 @@ def check_dev_status_classifiers(classifiers: list[str], version: str) -> list[s
         if non_stable:
             problems.append(f"major version {version} must not carry non-stable classifier(s): {non_stable}")
     else:
-        if STABLE_DEV_STATUS in dev_statuses:
-            problems.append(f"0.x version {version} must not carry {STABLE_DEV_STATUS!r}")
         if not dev_statuses:
-            problems.append(f"0.x version {version} is missing a Development Status :: classifier")
+            problems.append(f"0.x version {version} is missing a preview Development Status :: classifier")
+        else:
+            invalid = [c for c in dev_statuses if c not in PREVIEW_DEV_STATUSES]
+            if invalid:
+                problems.append(f"0.x version {version} carries non-preview classifier(s): {invalid}")
+            if len(dev_statuses) > 1:
+                problems.append(f"0.x version {version} must carry exactly one Development Status :: classifier")
     return problems
 
 
@@ -132,8 +136,57 @@ def check_pyproject_classifiers(version: str, root: Path = ROOT) -> None:
         raise ReleaseError(f"{PYPROJECT}: " + "; ".join(problems))
 
 
+def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[str]]:
+    """Extract the ``ferrum-runtime`` job's ``env`` map and non-comment ``steps`` lines without PyYAML."""
+    lines = ci_text.splitlines()
+    job_start = None
+    job_indent = 0
+    for idx, line in enumerate(lines):
+        match = re.match(r"^(\s+)ferrum-runtime:\s*(?:#.*)?$", line)
+        if match:
+            job_start = idx + 1
+            job_indent = len(match.group(1))
+            break
+    if job_start is None:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job not found")
+    job_lines: list[str] = []
+    for line in lines[job_start:]:
+        stripped = line.lstrip(" ")
+        if stripped and not stripped.startswith("#"):
+            indent = len(line) - len(stripped)
+            if indent <= job_indent:
+                break
+        job_lines.append(line)
+
+    env: dict[str, str] = {}
+    steps_lines: list[str] = []
+    section: str | None = None
+    section_indent = 0
+    for line in job_lines:
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if indent == job_indent + 2 and re.match(r"^[A-Za-z0-9_-]+:", stripped):
+            section = stripped.split(":", 1)[0]
+            section_indent = indent
+            continue
+        if section == "env" and indent > section_indent:
+            kv = re.match(r"^([A-Z0-9_]+):\s*(.+?)\s*$", stripped)
+            if kv:
+                val = kv.group(2)
+                if "#" in val:
+                    val = val.split("#", 1)[0].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                env[kv.group(1)] = val
+        elif section == "steps" and indent > section_indent:
+            steps_lines.append(stripped)
+    return env, steps_lines
+
+
 def check_reference_commits(root: Path = ROOT) -> str:
-    """Require the Ferrum Edge reference commit to agree across package, harness and CI."""
+    """Require Ferrum Edge commit and release version pins to agree across package, harness and CI."""
     pkg_commit = _read_string_literal(root / INIT, "FERRUM_EDGE_REFERENCE_COMMIT", INIT)
     if not COMMIT_RE.fullmatch(pkg_commit):
         raise ReleaseError(f"{INIT}: FERRUM_EDGE_REFERENCE_COMMIT {pkg_commit!r} is not a 40-hex commit id")
@@ -143,17 +196,25 @@ def check_reference_commits(root: Path = ROOT) -> str:
     if harness_commit != pkg_commit:
         raise ReleaseError(f"{HARNESS_INIT} FERRUM_EDGE_REFERENCE_COMMIT ({harness_commit}) does not match "
                            f"{INIT} ({pkg_commit})")
+    expected_version = _read_string_literal(root / HARNESS_FERRUM, "EXPECTED_FERRUM_VERSION", HARNESS_FERRUM)
+    if not VERSION_RE.fullmatch(expected_version):
+        raise ReleaseError(f"{HARNESS_FERRUM}: EXPECTED_FERRUM_VERSION {expected_version!r} is not X.Y.Z")
+    expected_tag = f"v{expected_version}"
+
     ci_text = (root / CI_WORKFLOW).read_text(encoding="utf-8")
-    fetches = _CI_EDGE_FETCH_RE.findall(ci_text)
-    heads = _CI_EDGE_HEAD_RE.findall(ci_text)
-    if not fetches:
-        raise ReleaseError(f"{CI_WORKFLOW}: could not find pinned ferrum-edge source fetch commit")
-    if not heads:
-        raise ReleaseError(f"{CI_WORKFLOW}: could not find pinned ferrum-edge rev-parse HEAD commit check")
-    mismatched = sorted({commit for commit in fetches + heads if commit != pkg_commit})
-    if mismatched:
-        raise ReleaseError(f"{CI_WORKFLOW}: pinned ferrum-edge source commit(s) {mismatched} do not match "
-                           f"{INIT} ({pkg_commit})")
+    env, steps_lines = _parse_ci_ferrum_runtime(ci_text)
+    ci_version = env.get("FERRUM_EDGE_VERSION")
+    if ci_version != expected_tag:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_VERSION ({ci_version!r}) does not match "
+                           f"{HARNESS_FERRUM} ({expected_tag!r})")
+    ci_commit = env.get("FERRUM_EDGE_COMMIT")
+    if ci_commit != pkg_commit:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_COMMIT ({ci_commit!r}) does not match "
+                           f"{INIT} ({pkg_commit!r})")
+    steps_blob = "\n".join(steps_lines)
+    if "refs/tags/${FERRUM_EDGE_VERSION}" not in steps_blob or "$FERRUM_EDGE_COMMIT" not in steps_blob:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime steps must fetch refs/tags/${{FERRUM_EDGE_VERSION}} and "
+                           "verify it resolves to $FERRUM_EDGE_COMMIT")
     return pkg_commit
 
 

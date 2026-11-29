@@ -271,10 +271,39 @@ class CliTest(unittest.TestCase):
                                          "--out", pub)
         self.assertEqual(code, 0)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX ACLs")
+    def test_include_secrets_refuses_extended_acl_on_0700_output_dir(self):
+        import subprocess
+        import sys
+        from unittest import mock
+
+        acl_mock_dir = self.out_dir("acl-mock")
+        os.mkdir(acl_mock_dir)
+        os.chmod(acl_mock_dir, 0o700)
+        with mock.patch("ferrum_migration.writer._has_extended_acl", return_value=True):
+            code, _stdout, stderr = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                            "--out", acl_mock_dir, "--include-secrets")
+        self.assertEqual(code, 5)
+        self.assertIn("extended ACL", stderr)
+        self.assertEqual(os.listdir(acl_mock_dir), [])
+
+        if sys.platform == "darwin":
+            mac_dir = self.out_dir("mac-acl")
+            os.mkdir(mac_dir)
+            os.chmod(mac_dir, 0o700)
+            added = subprocess.run(["chmod", "+a", "everyone allow list", mac_dir], capture_output=True, check=False)
+            if added.returncode == 0:
+                code, _stdout, stderr = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                                "--out", mac_dir, "--include-secrets")
+                self.assertEqual(code, 5)
+                self.assertIn("extended ACL", stderr)
+                self.assertEqual(os.listdir(mac_dir), [])
+
     def test_check_prints_report_without_writing(self):
         code, stdout, _ = run_cli("check", fixture_path("envoy", "envoy.yaml"), "--from", "envoy", "--json")
         self.assertEqual(code, 4)
         report = json.loads(stdout)
+        self.assertEqual(report["schema_version"], "1")
         self.assertIn("route-refused", {c["code"] for c in report["caveats"]})
         self.assertEqual(os.listdir(self.temp.name), [])
 

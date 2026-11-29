@@ -32,7 +32,7 @@ from .safe_load import read_input
 from .sources import DESCRIPTIONS, SOURCES
 from .sources.common import SourceContext
 from .sources.traefik import CONTROLS_ASSERTION_FLAG
-from .writer import prepare_output_dir, write_files
+from .writer import write_output_files
 
 EXIT_OK = 0
 EXIT_INTERNAL = 1
@@ -227,11 +227,11 @@ def _run(args: argparse.Namespace) -> int:
     }
     if result.secrets_emitted:
         files[".gitignore"] = "# Generated: this directory contains plaintext credentials.\n*\n"
-    directory = prepare_output_dir(args.out, require_private=include_secrets)
     # A resources file of the other format left by an earlier run would be stale and ambiguous: Ferrum's spec
     # discovery prefers ./resources.yaml over ./resources.json. It is never replaced or deleted, not even with --force.
     other_format = RESOURCES_YAML if resources_name == RESOURCES_JSON else RESOURCES_JSON
-    write_files(directory, files, args.force, forbidden=(other_format,))
+    directory, _written = write_output_files(args.out, files, args.force, forbidden=(other_format,),
+                                             require_private=include_secrets)
     _print_text(report, summary, details=False)
     print(f"Wrote {', '.join(sorted(name for name in files if not name.startswith('.')))} to {directory}")
     if result.secrets_emitted:

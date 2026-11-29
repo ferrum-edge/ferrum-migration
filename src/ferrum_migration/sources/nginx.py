@@ -184,7 +184,7 @@ DEFINITIONS = {"map", "geo", "split_clients", "limit_conn_zone", "proxy_cache_pa
                "log_not_found", "underscores_in_headers", "ignore_invalid_headers"}
 STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc_pass", "return", "if",
               "ssl_certificate", "ssl_certificate_key", "ssl_client_certificate", "ssl_verify_client",
-              "ssl_crl", "ssl_ocsp", "ssl_reject_handshake",
+              "ssl_crl", "ssl_ocsp", "ssl_reject_handshake", "ssl_conf_command",
               "set_real_ip_from", "real_ip_header", "http2", "http3", "quic", "ssl", "include", "satisfy",
               "client_max_body_size", "proxy_connect_timeout", "proxy_read_timeout", "proxy_send_timeout",
               "grpc_connect_timeout", "grpc_read_timeout", "grpc_send_timeout", "auth_basic",
@@ -306,13 +306,9 @@ class _Nginx:
             elif name == "merge_slashes":
                 if not args or args[0].lower() != "on":
                     self.report.warning("nginx-merge-slashes", ref,
-                                        "merge_slashes off is not migrated: Ferrum normalizes consecutive slashes "
-                                        "differently from NGINX when merge_slashes is disabled; review path-sensitive "
-                                        "routes.")
-            elif name == "ssl_conf_command":
-                self.report.warning("nginx-ssl-conf-command", ref,
-                                    "ssl_conf_command is not migrated: custom OpenSSL TLS parameters have no Ferrum "
-                                    "equivalent; review frontend TLS cipher and protocol requirements.")
+                                        "merge_slashes off is not migrated: Ferrum Edge rejects consecutive slashes "
+                                        "(//) with HTTP 400 regardless of NGINX's merge_slashes setting; review routes "
+                                        "that rely on raw consecutive slashes.")
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
                 continue
             elif name in COSMETIC_IGNORED:
@@ -372,6 +368,10 @@ class _Nginx:
         self._elect_ports(infos)
         for info in infos:
             self._translate_server(info)
+        if any(d.name == "ssl_conf_command" for d in http) and not any(
+                listen["ssl"] for info in infos for listen in info["listens"] if not listen.get("invalid")):
+            self.report.warning("nginx-ssl-conf-command", "nginx http",
+                                "ssl_conf_command is not migrated (no TLS server uses it in this input).")
         self._apply_ssl_reject_handshake(infos)
         self._resolve_https_redirects()
         self._refuse_conflicting_defaults()
@@ -653,6 +653,19 @@ class _Nginx:
                               "Keep SNI handshake rejection on a front proxy, or review whether accepting handshakes "
                               "for unknown SNIs is acceptable before migrating.")
             scope.problems.append("ssl_reject_handshake cannot be reproduced by Ferrum's HTTPS listener")
+        has_ssl_conf_cmd = any(d.name == "ssl_conf_command"
+                               for block in (server.block or [], self.http_directives) for d in block)
+        if on_tls and has_ssl_conf_cmd:
+            self.report.error("nginx-ssl-conf-command", ref,
+                              "ssl_conf_command sets custom OpenSSL TLS parameters (such as minimum protocol or "
+                              "cipher restrictions) that cannot be proven equivalent to Ferrum's default TLS "
+                              "listener. Affected HTTPS routes were refused (fail closed).",
+                              "Configure Ferrum's global frontend TLS policy settings explicitly and recreate the "
+                              "affected routes after verifying TLS parity.")
+            scope.problems.append("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
+        elif not on_tls and any(d.name == "ssl_conf_command" for d in (server.block or [])):
+            self.report.warning("nginx-ssl-conf-command", ref,
+                                "ssl_conf_command has no effect on a plaintext-only server and is not migrated.")
         base = {"hosts": None if host_problem else hosts, "literal_redirect_host": literal_redirect_host,
                 "listen_port": listen_port, "requires_tls": requires_tls,
                 "server_label": info["label"], "server_ref": ref, "extra": bool(host_problem),

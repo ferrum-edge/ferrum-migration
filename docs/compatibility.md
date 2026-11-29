@@ -45,7 +45,7 @@ Exit codes `0` through `5` are part of the `1.x` stability contract:
 | Code | Meaning |
 |---|---|
 | `0` | Migrated; no error-level caveats (warnings allowed unless `--strict`). |
-| `1` | Internal error; nothing written. Exception text is never printed. |
+| `1` | Unexpected internal error. Exception text is never printed. Files are written individually by atomic rename, so an internal error before the write phase writes nothing, while an unexpected failure mid-write could leave already-renamed files behind. |
 | `2` | Usage error (invalid CLI arguments or scoped flag used with wrong platform). |
 | `3` | Input rejected (syntax, duplicate keys, size/node/depth/alias limits, unsupported shape, unrepresentable `ferrum.conf` value); nothing written. |
 | `4` | Output written (or printed by `check`), but review is required: error-level caveats are present (or warnings when `--strict` is set). |
@@ -76,7 +76,9 @@ Top-level keys guaranteed under schema version `"1"`:
 * `ferrum_edge_reference_commit` (`string`, 40-hex commit SHA)
 * `platform` (`string`, source platform name)
 * `input` (`string`, sanitized input basename or `"stdin"`)
-* `summary` (`object`, numeric counts matching emitted resources plus `run_mode`)
+* `summary` (`object`, containing integer counts matching emitted resources,
+  `tls_only` (`boolean`), `frontend_protocols` (`string`), and `run_mode`
+  (`string`))
 * `counts` (`object`, `error`, `warning`, `info` integer counts)
 * `severity_meaning` (`object`, human explanations for each severity)
 * `next_steps` (`array<string>`)

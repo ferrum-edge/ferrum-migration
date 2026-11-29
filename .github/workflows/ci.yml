@@ -120,6 +120,7 @@ jobs:
     timeout-minutes: 30
     env:
       FERRUM_EDGE_VERSION: v0.9.21
+      FERRUM_EDGE_COMMIT: f9915358c8032214f4034a17c28cdf72d14006c3
       FERRUM_EDGE_ASSET: ferrum-edge-linux-x86_64
       # SHA-256 of ferrum-edge-linux-x86_64 in the v0.9.21 release, cross-checked against the
       # GitHub release asset metadata and the release's published checksum file.
@@ -168,9 +169,14 @@ jobs:
           src_dir="$RUNNER_TEMP/ferrum-edge-src"
           mkdir -p "$src_dir"
           git -C "$src_dir" init -q
-          git -C "$src_dir" fetch --depth 1 https://github.com/ferrum-edge/ferrum-edge.git f9915358c8032214f4034a17c28cdf72d14006c3
-          git -C "$src_dir" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$src_dir" rev-parse HEAD)" = "f9915358c8032214f4034a17c28cdf72d14006c3"
+          git -C "$src_dir" fetch --depth 1 https://github.com/ferrum-edge/ferrum-edge.git "refs/tags/${FERRUM_EDGE_VERSION}:refs/tags/${FERRUM_EDGE_VERSION}"
+          tag_commit="$(git -C "$src_dir" rev-parse --verify "refs/tags/${FERRUM_EDGE_VERSION}^{commit}")"
+          if [ "$tag_commit" != "$FERRUM_EDGE_COMMIT" ]; then
+            echo "::error::tag ${FERRUM_EDGE_VERSION} resolves to ${tag_commit}, expected ${FERRUM_EDGE_COMMIT}"
+            exit 1
+          fi
+          git -C "$src_dir" checkout -q --detach "$tag_commit"
+          test "$(git -C "$src_dir" rev-parse HEAD)" = "$FERRUM_EDGE_COMMIT"
           echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"
 
       - name: Converter output passes ferrum-edge validate (synthetic CA for operator-CA fixtures)

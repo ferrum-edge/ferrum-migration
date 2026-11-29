@@ -62,27 +62,35 @@ change report codes, exit codes, CLI flags and output layout (see
 - Draft `1.x` compatibility and support contract in `docs/compatibility.md`.
 - CodeQL static analysis workflow (`.github/workflows/codeql.yml`) for `python` and `actions`.
 - `scripts/release_check.py repo` check verifying `pyproject.toml` Development Status
-  classifiers match the package major version (`5 - Production/Stable` required for `>= 1`)
-  and `FERRUM_EDGE_REFERENCE_COMMIT` agrees across `src/ferrum_migration/__init__.py`,
-  `acceptance/harness/__init__.py` and `.github/workflows/ci.yml`.
-- Ferrum Edge admission tests now validate both `resources.yaml` and `resources.json`
-  (`--resources-format json`) with `ferrum-edge validate`.
+  classifiers match the package major version (`5 - Production/Stable` required for `>= 1`,
+  preview classifiers only on `0.x`) and Ferrum Edge commit and release tag pins agree across
+  `src/ferrum_migration/__init__.py`, `acceptance/harness/__init__.py`,
+  `acceptance/harness/ferrum.py` and `.github/workflows/ci.yml` (which also verifies the
+  fetched Edge release tag resolves to the pinned commit).
+- Ferrum Edge fixture admission tests now validate both YAML and JSON resources, plus an
+  end-to-end CLI `convert --resources-format json` run (`--settings ferrum.conf --spec
+  resources.json`), with `ferrum-edge validate`.
 
 ### Changed
 
-- Kong 3.x plugins referencing `partials`, dynamic plugin `ordering` on non-observability
-  plugins, and service/route/top-level `filter_chains` now fail closed to HTTP 503
-  placeholders (`kong-filter-chain-unsupported`, `kong-plugin-ordering`) instead of
-  emitting live routes.
+- Kong 3.x plugins referencing `partials` (both decK nested `partials` and DB-less top-level
+  `plugins_partials`), dynamic plugin `ordering` on any active plugin, and active or malformed
+  service/route/top-level `filter_chains` (with strict typed `id`/`name` resolution, honoring
+  explicit `enabled: false`) now fail closed to HTTP 503 placeholders
+  (`kong-filter-chain-unsupported`, `kong-plugin-ordering`, `kong-plugin-partials`).
 - `migration-report.json` `summary.consumers` now reports the actual emitted consumer
   count matching `resources.yaml` when consumers are skipped (`consumer-invalid` or
   `consumer-identity-conflict`).
-- `safe_load.read_input` eliminates the `stat`-to-`open` TOCTOU window on POSIX by opening
-  with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` and verifying `S_ISREG` via `os.fstat`.
-- `convert --include-secrets` now refuses an existing group- or world-accessible output
-  directory (`mode & 0o077 != 0`) on POSIX with exit code `5`.
-- NGINX `merge_slashes off` and `ssl_conf_command` now emit warnings
-  (`nginx-merge-slashes`, `nginx-ssl-conf-command`) instead of being silently ignored.
+- `safe_load.read_input` pre-checks `stat` before opening on POSIX with
+  `O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY` and re-verifies `S_ISREG` via `os.fstat`.
+- On POSIX, `writer.py` binds directory validation and atomic writes to one verified
+  directory descriptor (`dir_fd`), and `convert --include-secrets` refuses output directories
+  that are not owned by the current user, have group/world permissions (`mode & 0o077 != 0`),
+  or carry extended filesystem ACLs (exit code `5`).
+- NGINX `ssl_conf_command` on HTTPS servers now refuses affected routes fail-closed
+  (`nginx-ssl-conf-command`, HTTP 503 placeholders) instead of silently weakening TLS policy,
+  and `merge_slashes off` emits a warning (`nginx-merge-slashes`) noting that Ferrum Edge
+  rejects consecutive slashes (`//`) with HTTP 400.
 - `.github/workflows/release.yml` appends `(preview)` to the GitHub release title only
   for `0.x` versions.
 - The version has one source, `ferrum_migration.__version__`; `pyproject.toml`

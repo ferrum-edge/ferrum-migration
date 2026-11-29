@@ -104,21 +104,47 @@ class SafeLoadTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix" and hasattr(os, "mkfifo"), "POSIX FIFOs")
     def test_read_input_rejects_fifo_nonblocking_and_allows_regular_symlink(self):
+        import threading
+        from unittest import mock
+
+        def run_bounded(fn, timeout=5.0):
+            outcome = {}
+
+            def worker():
+                try:
+                    outcome["result"] = fn()
+                except BaseException as exc:  # noqa: BLE001
+                    outcome["exc"] = exc
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            thread.join(timeout)
+            self.assertFalse(thread.is_alive(), "read_input blocked on FIFO")
+            if "exc" in outcome:
+                raise outcome["exc"]
+            return outcome.get("result")
+
         with tempfile.TemporaryDirectory() as directory:
             fifo = os.path.join(directory, "pipe.yaml")
             os.mkfifo(fifo)
             with self.assertRaisesRegex(InputError, "regular file"):
-                read_input(fifo, Limits())
+                run_bounded(lambda: read_input(fifo, Limits()))
             fifo_link = os.path.join(directory, "pipe-link.yaml")
             os.symlink(fifo, fifo_link)
             with self.assertRaisesRegex(InputError, "regular file"):
-                read_input(fifo_link, Limits())
+                run_bounded(lambda: read_input(fifo_link, Limits()))
             real = os.path.join(directory, "real.yaml")
             with open(real, "wb") as handle:
                 handle.write(b"a: 1\n")
             reg_link = os.path.join(directory, "link.yaml")
             os.symlink(real, reg_link)
             self.assertEqual(read_input(reg_link, Limits()), "a: 1\n")
+            # Simulate a stat->open TOCTOU swap from regular file to FIFO: open(O_NONBLOCK|O_NOCTTY) + fstat must
+            # still reject without blocking.
+            real_stat = os.stat(real)
+            with mock.patch("ferrum_migration.safe_load.os.stat", return_value=real_stat):
+                with self.assertRaisesRegex(InputError, "regular file"):
+                    run_bounded(lambda: read_input(fifo, Limits()))
 
 
 class RedactionTest(unittest.TestCase):

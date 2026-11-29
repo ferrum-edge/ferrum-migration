@@ -226,6 +226,12 @@ class DistTest(unittest.TestCase):
                               "Classifier: Development Status :: 5 - Production/Stable\n"
                               "Classifier: Development Status :: 4 - Beta"), ""),
             ("0.1.0 with Stable", "0.1.0", METADATA, "Development Status :: 5 - Production/Stable"),
+            ("0.1.0 with Mature", "0.1.0", METADATA, "Development Status :: 6 - Mature"),
+            ("0.1.0 with arbitrary status", "0.1.0", METADATA, "Development Status :: 9 - Custom"),
+            ("0.1.0 with duplicate preview", "0.1.0",
+             METADATA.replace("Classifier: {dev_status}",
+                              "Classifier: Development Status :: 3 - Alpha\n"
+                              "Classifier: Development Status :: 4 - Beta"), ""),
         ]
         for label, ver, meta, status in rejected:
             with self.subTest(label), tempfile.TemporaryDirectory() as temp:
@@ -236,7 +242,9 @@ class DistTest(unittest.TestCase):
 
 class RepoConsistencyTest(unittest.TestCase):
     def _write_repo(self, root: Path, version: str, classifiers: list[str],
-                    pkg_commit: str, harness_commit: str, ci_fetch_commit: str, ci_head_commit: str) -> None:
+                    pkg_commit: str, harness_commit: str, ci_commit: str,
+                    harness_edge_ver: str = "0.9.21", ci_edge_ver: str = "v0.9.21",
+                    include_tag_bind: bool = True, comment_out_ci: bool = False) -> None:
         init = root / "src" / "ferrum_migration" / "__init__.py"
         init.parent.mkdir(parents=True, exist_ok=True)
         init.write_text(f'__version__ = "{version}"\nFERRUM_EDGE_REFERENCE_COMMIT = "{pkg_commit}"\n',
@@ -244,11 +252,27 @@ class RepoConsistencyTest(unittest.TestCase):
         harness = root / "acceptance" / "harness" / "__init__.py"
         harness.parent.mkdir(parents=True, exist_ok=True)
         harness.write_text(f'FERRUM_EDGE_REFERENCE_COMMIT = "{harness_commit}"\n', encoding="utf-8")
+        ferrum_py = root / "acceptance" / "harness" / "ferrum.py"
+        ferrum_py.write_text(f'EXPECTED_FERRUM_VERSION = "{harness_edge_ver}"\n', encoding="utf-8")
         ci = root / ".github" / "workflows" / "ci.yml"
         ci.parent.mkdir(parents=True, exist_ok=True)
+        prefix = "# " if comment_out_ci else ""
+        bind_lines = (
+            '          git -C "$src_dir" fetch --depth 1 https://github.com/ferrum-edge/ferrum-edge.git '
+            '"refs/tags/${FERRUM_EDGE_VERSION}:refs/tags/${FERRUM_EDGE_VERSION}"\n'
+            '          test "$tag_commit" = "$FERRUM_EDGE_COMMIT"\n'
+            if include_tag_bind else '          echo "no bind"\n'
+        )
         ci.write_text(
-            f'git -C "$src_dir" fetch --depth 1 https://github.com/ferrum-edge/ferrum-edge.git {ci_fetch_commit}\n'
-            f'test "$(git -C "$src_dir" rev-parse HEAD)" = "{ci_head_commit}"\n',
+            "jobs:\n"
+            "  ferrum-runtime:\n"
+            "    env:\n"
+            f"      {prefix}FERRUM_EDGE_VERSION: {ci_edge_ver}\n"
+            f"      {prefix}FERRUM_EDGE_COMMIT: {ci_commit}\n"
+            "    steps:\n"
+            "      - name: Fetch\n"
+            "        run: |\n"
+            f"{bind_lines}",
             encoding="utf-8",
         )
         cls_lines = ", ".join(f'"{c}"' for c in classifiers)
@@ -269,29 +293,37 @@ class RepoConsistencyTest(unittest.TestCase):
         commit = "a" * 40
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            self._write_repo(root, "0.2.0", ["Development Status :: 4 - Beta"], commit, commit, commit, commit)
+            self._write_repo(root, "0.2.0", ["Development Status :: 4 - Beta"], commit, commit, commit)
             release_check.check_pyproject_classifiers("0.2.0", root)
             self._write_repo(root, "1.0.0", ["Development Status :: 5 - Production/Stable"],
-                             commit, commit, commit, commit)
+                             commit, commit, commit)
             release_check.check_pyproject_classifiers("1.0.0", root)
             for bad_cls in (["Development Status :: 4 - Beta"], ["Development Status :: 3 - Alpha"], []):
-                self._write_repo(root, "1.0.0", bad_cls, commit, commit, commit, commit)
+                self._write_repo(root, "1.0.0", bad_cls, commit, commit, commit)
                 with self.assertRaises(ReleaseError):
                     release_check.check_pyproject_classifiers("1.0.0", root)
+            for bad_0x in (["Development Status :: 5 - Production/Stable"],
+                           ["Development Status :: 6 - Mature"],
+                           ["Development Status :: 9 - Custom"]):
+                self._write_repo(root, "0.2.0", bad_0x, commit, commit, commit)
+                with self.assertRaises(ReleaseError):
+                    release_check.check_pyproject_classifiers("0.2.0", root)
 
     def test_reference_commit_sync_catches_drift(self):
         good = "a" * 40
         other = "b" * 40
         cases = {
-            "harness mismatch": (good, other, good, good),
-            "ci fetch mismatch": (good, good, other, good),
-            "ci head mismatch": (good, good, good, other),
-            "short commit": ("a" * 8, "a" * 8, "a" * 8, "a" * 8),
+            "harness commit mismatch": (good, other, good, "0.9.21", "v0.9.21", True, False),
+            "ci commit mismatch": (good, good, other, "0.9.21", "v0.9.21", True, False),
+            "edge version mismatch": (good, good, good, "0.9.21", "v0.9.22", True, False),
+            "missing tag-to-commit bind": (good, good, good, "0.9.21", "v0.9.21", False, False),
+            "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", True, True),
+            "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", True, False),
         }
-        for label, commits in cases.items():
+        for label, params in cases.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                self._write_repo(root, "1.0.0", ["Development Status :: 5 - Production/Stable"], *commits)
+                self._write_repo(root, "1.0.0", ["Development Status :: 5 - Production/Stable"], *params)
                 with self.assertRaises(ReleaseError):
                     release_check.check_reference_commits(root)
 

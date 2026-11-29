@@ -36,7 +36,7 @@ import unittest
 
 import yaml
 
-from helpers import ROOT, migrate, read_fixture
+from helpers import ROOT, fixture_path, migrate, read_fixture
 
 from ferrum_migration import FERRUM_EDGE_REFERENCE_COMMIT
 from ferrum_migration.envprofile import KNOWN_SETTINGS, render
@@ -321,6 +321,37 @@ class FerrumBinaryValidateTest(unittest.TestCase):
                     completed = self.validate(binary, directory, config, result.basic_auth_used, fmt=fmt)
                     self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
                     self.assertIn("Validation passed", completed.stdout)
+
+    def test_cli_convert_resources_format_json_passes_ferrum_validate(self):
+        """End-to-end CLI check: ``convert --resources-format json`` emits resources.json + ferrum.conf Edge admits."""
+        import contextlib
+        import io
+        from ferrum_migration.cli import main as cli_main
+
+        binary = os.environ["FERRUM_EDGE_BIN"]
+        with tempfile.TemporaryDirectory() as directory:
+            out = os.path.join(directory, "out")
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                code = cli_main(["convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                 "--out", out, "--resources-format", "json"])
+            self.assertEqual(code, 4, stderr_buf.getvalue() + stdout_buf.getvalue())
+            resources_json = os.path.join(out, "resources.json")
+            ferrum_conf = os.path.join(out, "ferrum.conf")
+            self.assertTrue(os.path.isfile(resources_json))
+            self.assertFalse(os.path.exists(os.path.join(out, "resources.yaml")))
+            self.assertTrue(os.path.isfile(ferrum_conf))
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": directory,
+                "FERRUM_BASIC_AUTH_HMAC_SECRET": secrets.token_hex(32),
+            }
+            completed = subprocess.run(
+                [binary, "validate", "--settings", ferrum_conf, "--spec", resources_json],
+                cwd=out, env=env, capture_output=True, text=True, timeout=300, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertIn("Validation passed", completed.stdout)
 
     def test_repeated_source_names_pass_ferrum_validate(self):
         """Admission regression: one route and one host scope projected twice must not repeat proxy names.
