@@ -131,6 +131,8 @@ class _Kong:
         self.plugins_by_id: dict[str, list[_Plugin]] = {}
         self.consumer_plugin_ids: set[str] = set()
         self.partial_linked_plugins: set[int] = set()
+        self.pending_nested_route_plugins: list[tuple[dict, int, str | None]] = []
+        self.pending_nested_service_plugins: list[tuple[dict, str]] = []
         self.consumer_quarantine: dict[str, list[str]] = {}
         self.consumer_quarantine_by_idx: dict[int, list[str]] = {}
         self.consumer_by_id: dict[str, list[int]] = {}
@@ -200,6 +202,7 @@ class _Kong:
         consumers = self._index_consumers()
         self._index_services()
         self._index_top_routes()
+        self._index_pending_nested_plugins()
         self._index_top_plugins()
         self._index_top_plugins_partials()
         self._index_top_filter_chains()
@@ -237,7 +240,10 @@ class _Kong:
                 self.service_by_id.setdefault(service["id"], []).append(key)
             for plugin in seq(service.get("plugins")):
                 if isinstance(plugin, dict):
-                    self._register_plugin(plugin, "service", key)
+                    if "route" in plugin and plugin.get("route") is not None:
+                        self.pending_nested_service_plugins.append((plugin, key))
+                    else:
+                        self._register_plugin(plugin, "service", key)
             for route in seq(service.get("routes")):
                 if isinstance(route, dict):
                     self._register_route(route, key)
@@ -253,7 +259,40 @@ class _Kong:
             self.route_by_id.setdefault(route["id"], []).append(index)
         for plugin in seq(route.get("plugins")):
             if isinstance(plugin, dict):
-                self._register_plugin(plugin, "route", str(index))
+                if "service" in plugin and plugin.get("service") is not None:
+                    self.pending_nested_route_plugins.append((plugin, index, service_key))
+                else:
+                    self._register_plugin(plugin, "route", str(index))
+
+    def _index_pending_nested_plugins(self) -> None:
+        for plugin, route_idx, owner_service_key in self.pending_nested_route_plugins:
+            if plugin.get("consumer") is not None or plugin.get("consumer_group") is not None:
+                self._register_plugin(plugin, "consumer", None)
+                continue
+            svc_key = self._resolve_service_ref(plugin.get("service"))
+            if svc_key is not None and svc_key == owner_service_key:
+                self._register_plugin(plugin, "route_service", str(route_idx))
+            else:
+                pname = safe_label(plugin.get("name"), 40)
+                self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                  "Nested route plugin has an unknown, ambiguous or mismatched service reference; "
+                                  "every route is refused (fail closed).")
+                if plugin.get("enabled") is not False:
+                    self._add_global_refusal("a nested route plugin has an unresolvable service reference")
+        for plugin, service_key in self.pending_nested_service_plugins:
+            if plugin.get("consumer") is not None or plugin.get("consumer_group") is not None:
+                self._register_plugin(plugin, "consumer", None)
+                continue
+            route_idx = self._resolve_route_ref(plugin.get("route"))
+            if route_idx is not None and self.routes[route_idx][1] == service_key:
+                self._register_plugin(plugin, "route_service", str(route_idx))
+            else:
+                pname = safe_label(plugin.get("name"), 40)
+                self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                  "Nested service plugin has an unknown, ambiguous or mismatched route reference; "
+                                  "every route is refused (fail closed).")
+                if plugin.get("enabled") is not False:
+                    self._add_global_refusal("a nested service plugin has an unresolvable route reference")
 
     def _index_top_routes(self) -> None:
         for route in seq(self.root.get("routes")):

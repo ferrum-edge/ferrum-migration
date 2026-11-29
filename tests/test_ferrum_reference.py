@@ -103,7 +103,12 @@ def outputs():
         yield platform, parts, result, plan
 
 
-@unittest.skipUnless(ferrum_src() is not None, "Ferrum Edge source not available (set FERRUM_EDGE_SRC)")
+def require_ferrum_src() -> bool:
+    return bool(os.environ.get("FERRUM_EDGE_REQUIRE_SRC"))
+
+
+@unittest.skipUnless(ferrum_src() is not None or require_ferrum_src(),
+                     "Ferrum Edge source not available (set FERRUM_EDGE_SRC)")
 class FerrumSourceSchemaTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -274,6 +279,23 @@ class SyntheticCaPolicyTest(unittest.TestCase):
             os.environ.pop("FERRUM_EDGE_REQUIRE_SYNTHETIC_CA", None)
             if saved is not None:
                 os.environ["FERRUM_EDGE_REQUIRE_SYNTHETIC_CA"] = saved
+
+    def test_require_src_flag_fails_when_source_missing(self):
+        saved_req = os.environ.pop("FERRUM_EDGE_REQUIRE_SRC", None)
+        saved_src = os.environ.pop("FERRUM_EDGE_SRC", None)
+        try:
+            os.environ["FERRUM_EDGE_SRC"] = ""
+            os.environ["FERRUM_EDGE_REQUIRE_SRC"] = "1"
+            self.assertTrue(require_ferrum_src())
+            with self.assertRaises(AssertionError):
+                FerrumSourceSchemaTest.setUpClass()
+        finally:
+            os.environ.pop("FERRUM_EDGE_REQUIRE_SRC", None)
+            os.environ.pop("FERRUM_EDGE_SRC", None)
+            if saved_req is not None:
+                os.environ["FERRUM_EDGE_REQUIRE_SRC"] = saved_req
+            if saved_src is not None:
+                os.environ["FERRUM_EDGE_SRC"] = saved_src
 
 
 def with_synthetic_tls_files(config: dict, files: dict) -> dict:

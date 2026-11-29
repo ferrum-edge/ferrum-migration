@@ -1233,9 +1233,38 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(len(closures), 1)
         self.assertIn("nginx-ssl-conf-command", codes(w_rep, "error"))
 
-        # 2. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
-        #    must retain its HTTP default ownership and working HTTP catch-all route instead of being skipped as
-        #    unreachable when another server is the HTTPS default.
+        # 2. A mixed server with BOTH an exact name AND a regex in server_name that drops HTTPS must preserve the
+        #    exact HTTPS host scope AND poison overlapping HTTPS siblings for the unrepresentable regex under --tls-only.
+        regex_mixed_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name app.example.test ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location / { proxy_pass http://wild.internal:8080; }
+                }
+            }
+        """
+        rx_res, rx_rep, _ = nginx(regex_mixed_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, rx_res.config, "/api", "app.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, rx_res.config, "/", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("nginx-ssl-conf-command", codes(rx_rep, "error"))
+
+        # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
+        #    must retain its HTTP default ownership and working HTTP catch-all route even when another server is the
+        #    HTTPS default with its own routes.
         def_conf = """
             http {
                 server {
@@ -1252,14 +1281,18 @@ class NginxFrontendScopeTest(unittest.TestCase):
                     server_name other.example.test;
                     ssl_certificate /etc/synthetic/server.crt;
                     ssl_certificate_key /etc/synthetic/server.key;
+                    location /other/ { proxy_pass http://other.internal:8080; }
                 }
             }
         """
         d_res, d_rep, _ = nginx(def_conf)
         self.assertEqual(one_proxy(self, d_res.config, "/")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(proxies(d_res.config, "/other"), [])
         self.assertEqual(d_res.frontend_protocols, "http")
         self.assertIn("nginx-ssl-conf-command", codes(d_rep, "error"))
+        self.assertIn("frontend-https-disabled", codes(d_rep, "error"))
         self.assertNotIn("nginx-unreachable-server", codes(d_rep))
+        self.assertNotIn("nginx-default-server-conflict", codes(d_rep))
 
     def test_legacy_ssl_on_sibling_does_not_flip_ssl_off_default_socket(self):
         # On a shared socket, an ssl off default server keeps the socket plaintext even if a sibling inherits ssl on.

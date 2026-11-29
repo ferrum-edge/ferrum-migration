@@ -195,31 +195,48 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[st
             in_run_block = False
             if stripped.startswith("- "):
                 step_indent = indent
-                current_step = {"has_if": False, "has_continue_on_error": False, "run_lines": []}
+                current_step = {"has_if": False, "has_continue_on_error": False, "shell": None,
+                                "run_style": None, "run_lines": []}
                 steps.append(current_step)
                 rest = stripped[2:].lstrip(" ")
                 if rest.startswith("if:"):
                     current_step["has_if"] = True
                 elif rest.startswith("continue-on-error:"):
                     current_step["has_continue_on_error"] = True
+                elif rest.startswith("shell:"):
+                    current_step["shell"] = rest[6:].strip().strip("'\"")
                 elif rest.startswith("run:"):
                     val = rest[4:].strip()
-                    if val in ("|", "|-", "|+", ">", ">-", ">+"):
+                    if val in ("|", "|-", "|+"):
                         in_run_block = True
                         run_indent = indent + 2
+                        current_step["run_style"] = "literal"
+                    elif val in (">", ">-", ">+"):
+                        in_run_block = True
+                        run_indent = indent + 2
+                        current_step["run_style"] = "folded"
                     elif val:
+                        current_step["run_style"] = "inline"
                         current_step["run_lines"].append(val)  # type: ignore[union-attr]
             elif current_step is not None and indent > step_indent:
                 if stripped.startswith("if:"):
                     current_step["has_if"] = True
                 elif stripped.startswith("continue-on-error:"):
                     current_step["has_continue_on_error"] = True
+                elif stripped.startswith("shell:"):
+                    current_step["shell"] = stripped[6:].strip().strip("'\"")
                 elif stripped.startswith("run:"):
                     val = stripped[4:].strip()
-                    if val in ("|", "|-", "|+", ">", ">-", ">+"):
+                    if val in ("|", "|-", "|+"):
                         in_run_block = True
                         run_indent = indent
+                        current_step["run_style"] = "literal"
+                    elif val in (">", ">-", ">+"):
+                        in_run_block = True
+                        run_indent = indent
+                        current_step["run_style"] = "folded"
                     elif val:
+                        current_step["run_style"] = "inline"
                         current_step["run_lines"].append(val)  # type: ignore[union-attr]
     return env, steps
 
@@ -272,14 +289,20 @@ _FETCH_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_SRC=\$src_dir"\s+>>\s+"\$
 
 
 def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
-    """Require a dedicated, unconditional, fail-fast step whose verifier exit code controls step success."""
+    """Require a dedicated, unconditional, fail-fast literal Bash step whose verifier exit code controls success."""
     if step.get("has_if") or step.get("has_continue_on_error"):
+        return False
+    if step.get("run_style") != "literal":
+        return False
+    shell = step.get("shell")
+    if shell is not None and shell != "bash":
         return False
     run_lines: list[str] = list(step.get("run_lines") or [])  # type: ignore[arg-type]
     if not run_lines:
         return False
     saw_set_e = False
     saw_src_dir = False
+    saw_export = False
     set_e_before_cmd = False
     cmd_index = -1
     for idx, line in enumerate(run_lines):
@@ -297,9 +320,10 @@ def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
         elif _FETCH_STEP_EXPORT.fullmatch(line):
             if cmd_index < 0:
                 return False
+            saw_export = True
         else:
             return False
-    if cmd_index < 0:
+    if cmd_index < 0 or not saw_export:
         return False
     # If anything runs after fetch-edge-source (e.g. writing GITHUB_ENV), set -e must already be active before it.
     if cmd_index < len(run_lines) - 1 and not set_e_before_cmd:

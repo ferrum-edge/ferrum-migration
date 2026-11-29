@@ -1418,6 +1418,27 @@ class KongV3HardeningTest(unittest.TestCase):
                 self.assert_placeholder_503(res.config, "/r1")
                 self.assertIn("route-refused", codes(rep, "error"))
 
+        # Nested route plugins carrying an explicit `service` reference must also preserve Route+Service precedence
+        # over a route-only plugin regardless of declaration order.
+        nested_rs = {"name": "request-termination", "service": {"name": "s1"}, "config": {"status_code": 418}}
+        nested_r = {"name": "request-termination", "config": {"status_code": 410}}
+        for label, nested_plugins in (
+            ("nested route+service before route-only", [nested_rs, nested_r]),
+            ("nested route-only before route+service", [nested_r, nested_rs]),
+        ):
+            with self.subTest(label):
+                doc = {
+                    "_format_version": "3.0",
+                    "services": [{
+                        "name": "s1",
+                        "url": "http://s1.internal:8080",
+                        "routes": [{"name": "r1", "paths": ["/r1/"], "plugins": nested_plugins}],
+                    }],
+                }
+                res, _rep, _ = migrate("kong", yaml.safe_dump(doc))
+                proxy = one_proxy(self, res.config, "/r1")
+                self.assertEqual(plugin(self, res.config, proxy, "request_termination")["config"]["status_code"], 418)
+
 
 if __name__ == "__main__":
     unittest.main()

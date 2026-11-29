@@ -226,6 +226,7 @@ class _Nginx:
         self.zones: dict[str, dict] = {}
         self.body_sizes: list[tuple[RouteSpec, int]] = []
         self.catch_all_routes: dict[int, list[RouteSpec]] = {}
+        self.dropped_tls_servers: set[int] = set()
         self.redirect_servers: list[tuple[str, dict, dict, list[RouteSpec]]] = []
         self.listener_server_counts: dict[tuple[int, bool], int] = {}
 
@@ -625,7 +626,7 @@ class _Nginx:
                               "mode; the server is skipped.", "Move it to the main TLS port or migrate it manually.")
             return
         hosts, host_problem = _server_hosts(info["names"])
-        source_hosts = [] if host_problem else list(hosts)
+        source_hosts, source_host_problem = _representable_server_hosts(info["names"])
         server_if = [d for d in server.block or [] if d.name == "if"]
         has_ssl_conf_cmd = self._has_effective_ssl_conf_command(info, listens, settings.main_https_port)
         pre_plain = [listen for listen in listens
@@ -651,6 +652,7 @@ class _Nginx:
                 # this server over TLS without its custom OpenSSL parameters (fail closed).
                 on_tls = False
                 dropped_tls_for_ssl_conf = True
+                self.dropped_tls_servers.add(info["index"])
                 self.report.error("nginx-ssl-conf-command", ref,
                                   "ssl_conf_command sets custom OpenSSL TLS parameters (such as minimum protocol or "
                                   "cipher restrictions) that cannot be proven equivalent to Ferrum's default TLS "
@@ -747,7 +749,8 @@ class _Nginx:
                 "server_label": info["label"], "server_ref": ref, "extra": bool(host_problem),
                 "client_cas": client_cas, "client_ca_problem": client_ca_problem,
                 "on_plain": on_plain, "on_tls": on_tls, "source_on_tls": source_on_tls}
-        dropped_tls_named_hosts = source_hosts if (dropped_tls_for_ssl_conf and is_default and source_hosts) else []
+        dropped_tls_exact = source_hosts if (dropped_tls_for_ssl_conf and (is_default or host_problem) and source_hosts) else []
+        dropped_tls_extra = bool(dropped_tls_for_ssl_conf and source_host_problem)
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
         for condition in server_if:
             if _is_https_redirect_if(condition, literal_redirect_host):
@@ -775,8 +778,9 @@ class _Nginx:
                 self.plan.host_scopes.append(
                     HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
                 )
-            elif dropped_tls_named_hosts:
-                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_named_hosts, [route])
+            if dropped_tls_exact or dropped_tls_extra:
+                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact,
+                                                         dropped_tls_extra, [route])
             return
         locations = [d for d in server.block or [] if d.name == "location"]
         if not locations:
@@ -784,9 +788,9 @@ class _Nginx:
                 self.plan.host_scopes.append(
                     HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
                 )
-            elif dropped_tls_named_hosts:
+            if dropped_tls_exact:
                 self.plan.host_scopes.append(
-                    HostScope(ref + " (https)", list(dropped_tls_named_hosts), None, protocols=frozenset({"https"}))
+                    HostScope(ref + " (https)", list(dropped_tls_exact), None, protocols=frozenset({"https"}))
                 )
             self.report.warning("nginx-no-locations", ref, "Server has no locations (static files); skipped.")
             return
@@ -811,26 +815,43 @@ class _Nginx:
             self.plan.host_scopes.append(
                 HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
             )
-        elif dropped_tls_named_hosts:
-            self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_named_hosts, routes)
+        if dropped_tls_exact or dropped_tls_extra:
+            self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact,
+                                                     dropped_tls_extra, routes)
 
-    def _emit_dropped_tls_host_placeholders(self, ref: str, label: str, hosts: list[str],
-                                            routes: list[RouteSpec]) -> None:
-        """Preserve HTTPS hostname ownership when a mixed server kept HTTP as catch-all but dropped HTTPS."""
-        for src in routes:
-            tls_route = RouteSpec(
-                ref=src.ref + " (https)",
-                name=f"{label}-https-{src.path or 'host'}",
-                hosts=list(hosts),
-                kind=src.kind,
-                path=src.path,
-                requires_tls=True,
-                protocols=frozenset({"https"}),
-                report_prefix_siblings=src.report_prefix_siblings,
-            )
-            tls_route.refuse("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
-            self.plan.routes.append(tls_route)
-        self.plan.host_scopes.append(HostScope(ref + " (https)", list(hosts), None, protocols=frozenset({"https"})))
+    def _emit_dropped_tls_host_placeholders(self, ref: str, label: str, exact_hosts: list[str],
+                                            has_unrepresentable: bool, routes: list[RouteSpec]) -> None:
+        """Preserve HTTPS hostname ownership (and poison unrepresentable regex hosts) when HTTPS was dropped."""
+        if exact_hosts:
+            for src in routes:
+                tls_route = RouteSpec(
+                    ref=src.ref + " (https)",
+                    name=f"{label}-https-{src.path or 'host'}",
+                    hosts=list(exact_hosts),
+                    kind=src.kind,
+                    path=src.path,
+                    requires_tls=True,
+                    protocols=frozenset({"https"}),
+                    report_prefix_siblings=src.report_prefix_siblings,
+                )
+                tls_route.refuse("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
+                self.plan.routes.append(tls_route)
+            self.plan.host_scopes.append(HostScope(ref + " (https)", list(exact_hosts), None,
+                                                   protocols=frozenset({"https"})))
+        if has_unrepresentable:
+            for src in routes:
+                extra_route = RouteSpec(
+                    ref=src.ref + " (https unrepresentable host)",
+                    name=f"{label}-https-extra-{src.path or 'host'}",
+                    hosts=None,
+                    kind=src.kind,
+                    path=src.path,
+                    requires_tls=True,
+                    protocols=frozenset({"https"}),
+                    extra_conditions=True,
+                )
+                extra_route.refuse("server_name is not representable on dropped HTTPS listener")
+                self.plan.routes.append(extra_route)
 
     def _note_catch_all(self, info: dict, base: dict, routes: list[RouteSpec]) -> None:
         """Remember port-agnostic catch-all routes per server (checked for conflicting defaults in run())."""
@@ -949,6 +970,16 @@ class _Nginx:
                     del self.catch_all_routes[idx]
         if len(self.catch_all_routes) < 2:
             return
+        if any(idx in self.dropped_tls_servers for idx in self.catch_all_routes):
+            per_server_protos = [
+                {p for r in routes if not r.skip for p in (r.protocols or ())}
+                for routes in self.catch_all_routes.values()
+            ]
+            if (all(len(p) == 1 for p in per_server_protos)
+                    and len({next(iter(p)) for p in per_server_protos}) == len(per_server_protos)):
+                # Strictly disjoint single-listener defaults (e.g., HTTP-only after dropping HTTPS for
+                # ssl_conf_command vs HTTPS-only): the emitter opens at most one of the two listeners.
+                return
         for routes in self.catch_all_routes.values():
             for route in routes:
                 route.refuse("another server is the default server on the other main listener; Ferrum's port-agnostic "
@@ -1548,20 +1579,29 @@ def _parse_listen(args: list[str]) -> dict | None:
             "http3": "quic" in flags, "proxy_protocol": "proxy_protocol" in flags}
 
 
-def _server_hosts(names: list[str]) -> tuple[list[str], str | None]:
+def _representable_server_hosts(names: list[str]) -> tuple[list[str], str | None]:
+    """Return all representable host names plus the first unrepresentable-name problem, if any."""
     hosts: list[str] = []
+    problem: str | None = None
     for name in names:
         if name in ("_", ""):
             continue
         if name.startswith("~"):
-            return [], "regex server_name"
+            problem = problem or "regex server_name"
+            continue
         if name.startswith("."):
             hosts.extend([name[1:], "*" + name])
         elif name.endswith(".*") or ("*" in name and not name.startswith("*.")):
-            return [], "trailing or embedded wildcard"
+            problem = problem or "trailing or embedded wildcard"
+            continue
         else:
             hosts.append(name)
-    return hosts, None
+    return hosts, problem
+
+
+def _server_hosts(names: list[str]) -> tuple[list[str], str | None]:
+    hosts, problem = _representable_server_hosts(names)
+    return ([], problem) if problem is not None else (hosts, None)
 
 
 def _is_https_redirect(args: list[str], literal_redirect_host: str | None = None) -> bool:
