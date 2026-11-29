@@ -38,26 +38,49 @@ def read_input(path: str, limits: Limits) -> str:
     if path == "-":
         data = sys.stdin.buffer.read(limits.max_input_bytes + 1)
     elif os.name == "posix":
-        # Pre-check before open() so device open handlers are never invoked in steady state,
-        # then open non-blocking without acquiring a controlling terminal and re-check fstat(fd)
-        # to close the stat-to-open TOCTOU window.
-        try:
-            pre = os.stat(path)
-        except OSError:
-            raise InputError("input file cannot be read") from None
-        if not stat.S_ISREG(pre.st_mode):
-            raise InputError("input must be a regular file")
-        flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-                 | getattr(os, "O_NOCTTY", 0))
+        o_path = getattr(os, "O_PATH", 0)
+        read_flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+                      | getattr(os, "O_NOCTTY", 0))
+        path_fd = -1
         fd = -1
         try:
-            fd = os.open(path, flags)
-        except OSError:
-            raise InputError("input file cannot be read") from None
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise InputError("input must be a regular file")
+            if o_path:
+                # Acquire a metadata-only descriptor first (does not invoke device open handlers
+                # or block on FIFOs), validate S_ISREG, then reopen that exact validated inode
+                # via /proc/self/fd/<fd> so a concurrent pathname swap cannot redirect open() to
+                # a special file.
+                try:
+                    path_fd = os.open(path, o_path | getattr(os, "O_CLOEXEC", 0))
+                except OSError:
+                    raise InputError("input file cannot be read") from None
+                path_info = os.fstat(path_fd)
+                if not stat.S_ISREG(path_info.st_mode):
+                    raise InputError("input must be a regular file")
+                try:
+                    fd = os.open(f"/proc/self/fd/{path_fd}", read_flags)
+                except OSError:
+                    raise InputError("input file cannot be read") from None
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino):
+                    raise InputError("input must be a regular file")
+            else:
+                # On POSIX platforms without O_PATH (e.g. macOS/BSD), pre-check via stat() so
+                # special files are rejected before open() in steady state, then open with
+                # O_NONBLOCK | O_NOCTTY and re-validate fstat(fd). A residual race remains if
+                # an attacker swaps the path to a device node between stat() and open().
+                try:
+                    pre = os.stat(path)
+                except OSError:
+                    raise InputError("input file cannot be read") from None
+                if not stat.S_ISREG(pre.st_mode):
+                    raise InputError("input must be a regular file")
+                try:
+                    fd = os.open(path, read_flags)
+                except OSError:
+                    raise InputError("input file cannot be read") from None
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise InputError("input must be a regular file")
             handle = os.fdopen(fd, "rb")
             fd = -1
             with handle:
@@ -67,11 +90,12 @@ def read_input(path: str, limits: Limits) -> str:
         except OSError:
             raise InputError("input file cannot be read") from None
         finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            for open_fd in (fd, path_fd):
+                if open_fd >= 0:
+                    try:
+                        os.close(open_fd)
+                    except OSError:
+                        pass
     else:
         try:
             info = os.stat(path)

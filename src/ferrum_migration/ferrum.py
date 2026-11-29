@@ -756,6 +756,20 @@ def _hosts_merge_in_slot(a: list[str], b: list[str], *, host_only: bool) -> bool
     return False
 
 
+def _poison_key(route: RouteSpec) -> tuple:
+    """Equivalence key for unrepresentable routes in ``_poison`` (same match envelope -> identical overlap)."""
+    return (
+        None if route.hosts is None else tuple(sorted(route.hosts)),
+        route.kind,
+        route.path if route.path_ok else None,
+        route.listen_port,
+        _effective_protocols(route),
+        tuple(sorted(route.methods)) if route.methods else None,
+        route.path_ok,
+        route.case_insensitive,
+    )
+
+
 def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
     """Refuse routes that could receive traffic the source sent to an unrepresentable route.
 
@@ -763,17 +777,26 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
     representable, a placeholder is emitted for it, and Ferrum sends every
     request in that envelope to the placeholder unless the other route is
     more specific. Only such more-specific (or ambiguous) routes are refused.
+    Equivalent unrepresentable routes are aggregated by match envelope so
+    overlap checks and recorded refusal reasons stay bounded.
     """
     opened = FRONTEND_MODES[mode]
-    unrepresentable = [
-        r for r in routes
-        if not r.skip and r.refusals and r.extra_conditions
-        and ((protos := _effective_protocols(r)) is None or bool(opened & protos))
-    ]
-    for bad in unrepresentable:
+    grouped: dict[tuple, list[RouteSpec]] = {}
+    for r in routes:
+        if (not r.skip and r.refusals and r.extra_conditions
+                and ((protos := _effective_protocols(r)) is None or bool(opened & protos))):
+            grouped.setdefault(_poison_key(r), []).append(r)
+    for members in grouped.values():
+        bad = members[0]
+        bad_label = (
+            bad.ref if len(members) == 1
+            else f"{bad.ref} (and {len(members) - 1} equivalent unrepresentable route(s))"
+        )
         envelope_ok = bad.hosts is not None and bad.path_ok
         for other in routes:
             if other is bad or other.skip:
+                continue
+            if other.hosts is None and other.refusals and other.extra_conditions:
                 continue
             if not matching.route_overlaps(bad, other):
                 continue
@@ -783,7 +806,7 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
                 if bad.kind == other.kind and bad.path == other.path and bad.listen_port == other.listen_port \
                         and _hosts_merge_in_slot(bad.hosts or [], other.hosts, host_only=bad.kind == "hostonly"):
                     continue  # identical slot and same conflict component: conflict resolution merges them
-            other.refuse(f"its match overlaps {bad.ref}, whose match conditions Ferrum cannot express")
+            other.refuse(f"its match overlaps {bad_label}, whose match conditions Ferrum cannot express")
 
 
 def _poison_case_variants(plan: Plan, routes: list[RouteSpec], mode: str = "both") -> None:

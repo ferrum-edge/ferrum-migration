@@ -332,6 +332,76 @@ class RepoConsistencyTest(unittest.TestCase):
                 "          FERRUM_EDGE_SRC: /tmp/unverified\n"
                 "        run: python -m unittest\n"
             )
+        elif step_mode == "quoted_env_fetch":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                '        "env":\n'
+                "          FERRUM_EDGE_VERSION: v0.9.99\n"
+                f"          FERRUM_EDGE_COMMIT: {'c' * 40}\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "quoted_env_other":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+                "      - name: Test\n"
+                "        'env':\n"
+                "          FERRUM_EDGE_SRC: /tmp/unverified\n"
+                "        run: python -m unittest\n"
+            )
+        elif step_mode == "spaced_env_colon":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        env :\n"
+                "          FERRUM_EDGE_VERSION: v0.9.99\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "multiline_flow_env":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+                "      - name: Test\n"
+                "        env: {\n"
+                "          FERRUM_EDGE_SRC: /tmp/unverified\n"
+                "        }\n"
+                "        run: python -m unittest\n"
+            )
+        elif step_mode == "duplicate_key":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        shell: sh\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
         elif step_mode == "disabled":
             step_yaml = (
                 "      - name: Fetch\n"
@@ -451,6 +521,11 @@ class RepoConsistencyTest(unittest.TestCase):
             "inline step-level env override": (good, good, good, "0.9.21", "v0.9.21", "step_env_inline", False),
             "fetch step custom env": (good, good, good, "0.9.21", "v0.9.21", "step_env_other_var", False),
             "other step overrides FERRUM_EDGE_SRC": (good, good, good, "0.9.21", "v0.9.21", "other_step_env_override", False),
+            "quoted env key on fetch step": (good, good, good, "0.9.21", "v0.9.21", "quoted_env_fetch", False),
+            "single-quoted env key on test step": (good, good, good, "0.9.21", "v0.9.21", "quoted_env_other", False),
+            "whitespace before colon on env key": (good, good, good, "0.9.21", "v0.9.21", "spaced_env_colon", False),
+            "multiline flow env mapping": (good, good, good, "0.9.21", "v0.9.21", "multiline_flow_env", False),
+            "duplicate YAML mapping key": (good, good, good, "0.9.21", "v0.9.21", "duplicate_key", False),
             "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
             "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
             "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),

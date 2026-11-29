@@ -229,6 +229,8 @@ class _Nginx:
         self.dropped_tls_servers: set[int] = set()
         self.redirect_servers: list[tuple[str, dict, dict, list[RouteSpec]]] = []
         self.listener_server_counts: dict[tuple[int, bool], int] = {}
+        self.all_path_unrepresentable: dict[str, list[tuple[str, str]]] = {}
+        self.bind_conflict_hosts: dict[str, list[tuple[str, list[str]]]] = {}
 
     # --------------------------------------------------------- scope merge
 
@@ -380,6 +382,7 @@ class _Nginx:
         self._elect_ports(infos)
         for info in infos:
             self._translate_server(info)
+        self._emit_all_path_unrepresentable_markers()
         if self.http_has_ssl_conf_cmd and not any(
                 listen["ssl"] for info in infos for listen in info["listens"] if not listen.get("invalid")):
             self.report.warning("nginx-ssl-conf-command", "nginx http",
@@ -610,15 +613,26 @@ class _Nginx:
             self.report.error("nginx-listen-invalid", ref, "A listen directive (unix socket or malformed) is not "
                               "migrated; the server is skipped.")
             return
-        if self.bind_conflict and any(listen["addr"] for listen in listens):
-            self.report.error("nginx-bind-address", ref, "This server listens on a specific address while others "
-                              "listen elsewhere; Ferrum binds one proxy address, which would expose it more widely. "
-                              "Skipped.")
-            return
         plain_ports = {listen["port"] for listen in listens if not listen["ssl"]}
         tls_ports = {listen["port"] for listen in listens if listen["ssl"]}
         on_plain = settings.main_http_port in plain_ports
         on_tls = settings.main_https_port in tls_ports
+        source_hosts, source_host_problem = _representable_server_hosts(info["names"])
+        if self.bind_conflict and any(listen["addr"] for listen in listens):
+            # Record virtual-server ownership on main ports before skipping so wildcard-bound
+            # sibling fallbacks on Ferrum's single bind address cannot absorb this server's traffic.
+            if on_plain or on_tls:
+                for proto, active in (("http", on_plain), ("https", on_tls)):
+                    if active:
+                        if source_hosts:
+                            self.bind_conflict_hosts.setdefault(proto, []).append((ref, list(source_hosts)))
+                        self._record_all_path_unrepresentable(
+                            proto, ref, "address-specific listener cannot be isolated from Ferrum's single bind address"
+                        )
+            self.report.error("nginx-bind-address", ref, "This server listens on a specific address while others "
+                              "listen elsewhere; Ferrum binds one proxy address, which would expose it more widely. "
+                              "Skipped.")
+            return
         source_on_tls = on_tls
         listen_port = None
         if on_plain or on_tls:
@@ -638,7 +652,6 @@ class _Nginx:
                               "mode; the server is skipped.", "Move it to the main TLS port or migrate it manually.")
             return
         hosts, host_problem = _server_hosts(info["names"])
-        source_hosts, source_host_problem = _representable_server_hosts(info["names"])
         server_if = [d for d in server.block or [] if d.name == "if"]
         has_ssl_conf_cmd = self._has_effective_ssl_conf_command(info, listens, settings.main_https_port)
         pre_plain = [listen for listen in listens
@@ -768,7 +781,15 @@ class _Nginx:
                 and source_hosts)
             else []
         )
-        dropped_tls_extra = bool((dropped_tls_for_ssl_conf or ssl_conf_refuse) and source_host_problem)
+        if source_host_problem:
+            # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
+            # server_name owns matching hostnames across ALL paths ('/') on every active protocol.
+            if on_plain:
+                self._record_all_path_unrepresentable("http", ref, "server_name is not representable on HTTP listener")
+            if on_tls or dropped_tls_for_ssl_conf or ssl_conf_refuse:
+                self._record_all_path_unrepresentable(
+                    "https", ref, "server_name is not representable on affected HTTPS listener"
+                )
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
         for condition in server_if:
             if _is_https_redirect_if(condition, literal_redirect_host):
@@ -796,9 +817,8 @@ class _Nginx:
                 self.plan.host_scopes.append(
                     HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
                 )
-            if dropped_tls_exact or dropped_tls_extra:
-                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact,
-                                                         dropped_tls_extra, [route])
+            if dropped_tls_exact:
+                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, [route])
             return
         locations = [d for d in server.block or [] if d.name == "location"]
         if not locations:
@@ -806,9 +826,8 @@ class _Nginx:
                 self.plan.host_scopes.append(
                     HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
                 )
-            if dropped_tls_exact or dropped_tls_extra:
-                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact,
-                                                         dropped_tls_extra, [])
+            if dropped_tls_exact:
+                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, [])
             self.report.warning("nginx-no-locations", ref, "Server has no locations (static files); skipped.")
             return
         routes = []
@@ -832,44 +851,75 @@ class _Nginx:
             self.plan.host_scopes.append(
                 HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
             )
-        if dropped_tls_exact or dropped_tls_extra:
-            self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact,
-                                                     dropped_tls_extra, routes)
+        if dropped_tls_exact:
+            self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact, routes)
 
-    def _emit_dropped_tls_host_placeholders(self, ref: str, label: str, exact_hosts: list[str],
-                                            has_unrepresentable: bool, routes: list[RouteSpec]) -> None:
-        """Preserve HTTPS hostname ownership (and poison unrepresentable regex hosts) when HTTPS was dropped."""
-        if exact_hosts:
-            for src in routes:
-                tls_route = RouteSpec(
-                    ref=src.ref + " (https)",
-                    name=f"{label}-https-{src.path or 'host'}",
-                    hosts=list(exact_hosts),
-                    kind=src.kind,
-                    path=src.path,
-                    requires_tls=True,
-                    protocols=frozenset({"https"}),
-                    report_prefix_siblings=src.report_prefix_siblings,
+    def _record_all_path_unrepresentable(self, protocol: str, ref: str, reason: str) -> None:
+        self.all_path_unrepresentable.setdefault(protocol, []).append((ref, reason))
+
+    def _emit_all_path_unrepresentable_markers(self) -> None:
+        """Emit at most one aggregated all-path refusal marker per protocol for unrepresentable virtual servers."""
+        for protocol in ("http", "https"):
+            bc_entries = self.bind_conflict_hosts.get(protocol)
+            if bc_entries:
+                bc_hosts = sorted({host for _, host_list in bc_entries for host in host_list})
+                first_bc_ref = bc_entries[0][0]
+                bc_label = (
+                    first_bc_ref if len(bc_entries) == 1
+                    else f"{first_bc_ref} and {len(bc_entries) - 1} other address-specific server(s)"
                 )
-                tls_route.refuse("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
-                self.plan.routes.append(tls_route)
-            self.plan.host_scopes.append(HostScope(ref + " (https)", list(exact_hosts), None,
-                                                   protocols=frozenset({"https"})))
-        if has_unrepresentable:
-            # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
-            # server_name on a dropped HTTPS server owns that hostname across ALL paths ('/').
-            extra_route = RouteSpec(
-                ref=ref + " (https unrepresentable host)",
-                name=f"{label}-https-extra-root",
+                for route in self.plan.routes:
+                    if route.skip or route.listen_port is not None or not route.hosts:
+                        continue
+                    rprotos = route.protocols if route.protocols is not None else frozenset({"http", "https"})
+                    if protocol not in rprotos:
+                        continue
+                    if matching.hosts_overlap(route.hosts, bc_hosts):
+                        route.refuse(
+                            f"its hosts overlap {bc_label}, whose address-specific listener cannot be isolated "
+                            "from Ferrum's single bind address"
+                        )
+            entries = self.all_path_unrepresentable.get(protocol)
+            if not entries:
+                continue
+            first_ref, reason = entries[0]
+            count = len(entries)
+            marker_ref = (
+                f"{first_ref} ({protocol} unrepresentable host)"
+                if count == 1
+                else f"{first_ref} and {count - 1} other server(s) ({protocol} unrepresentable host)"
+            )
+            marker = RouteSpec(
+                ref=marker_ref,
+                name=f"nginx-{protocol}-unrepresentable-root",
                 hosts=None,
                 kind="prefix",
                 path="/",
-                requires_tls=True,
-                protocols=frozenset({"https"}),
+                requires_tls=(protocol == "https"),
+                protocols=frozenset({protocol}),
                 extra_conditions=True,
             )
-            extra_route.refuse("server_name is not representable on affected HTTPS listener")
-            self.plan.routes.append(extra_route)
+            marker.refuse(reason)
+            self.plan.routes.append(marker)
+
+    def _emit_dropped_tls_host_placeholders(self, ref: str, label: str, exact_hosts: list[str],
+                                            routes: list[RouteSpec]) -> None:
+        """Preserve HTTPS hostname ownership for exact hosts when HTTPS was dropped or refused."""
+        for src in routes:
+            tls_route = RouteSpec(
+                ref=src.ref + " (https)",
+                name=f"{label}-https-{src.path or 'host'}",
+                hosts=list(exact_hosts),
+                kind=src.kind,
+                path=src.path,
+                requires_tls=True,
+                protocols=frozenset({"https"}),
+                report_prefix_siblings=src.report_prefix_siblings,
+            )
+            tls_route.refuse("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
+            self.plan.routes.append(tls_route)
+        self.plan.host_scopes.append(HostScope(ref + " (https)", list(exact_hosts), None,
+                                               protocols=frozenset({"https"})))
 
     def _note_catch_all(self, info: dict, base: dict, routes: list[RouteSpec]) -> None:
         """Remember port-agnostic catch-all routes per server (checked for conflicting defaults in run())."""

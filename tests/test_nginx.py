@@ -1318,6 +1318,146 @@ class NginxFrontendScopeTest(unittest.TestCase):
                     "ferrum-migration/status"], "refused")
                 self.assertIn("nginx-ssl-conf-command", codes(h_rep, "error"))
 
+    def test_bind_conflict_and_http_only_regex_refuse_sibling_fallbacks_and_scale_linearly(self):
+        from unittest import mock
+        from ferrum_migration import ferrum, matching
+        from ferrum_migration.model import RouteSpec
+
+        # 1. Address-specific server on main HTTPS port (127.0.0.1:443) must poison wildcard-bound sibling /outside/.
+        bind_conf = """
+            http {
+                server {
+                    listen 127.0.0.1:443 ssl;
+                    server_name ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://api.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name other.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+            }
+        """
+        b_res, b_rep, _ = nginx(bind_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, b_res.config, "/outside")["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn("nginx-bind-address", codes(b_rep, "error"))
+
+        # Exact-host address-specific server overlapping a non-default wildcard sibling must refuse that wildcard too.
+        bind_wild_conf = """
+            http {
+                server {
+                    listen 127.0.0.1:443 ssl;
+                    server_name secret.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /secret/ { proxy_pass http://secret.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name fallback.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location / { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        bw_res, _bw_rep, _ = nginx(bind_wild_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, bw_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(proxies(bw_res.config, host="secret.example.test"), [])
+
+        # 2. Mixed HTTP+HTTPS regex server whose HTTPS side is dropped for ssl_conf_command (leaving HTTP-only output)
+        #    must still refuse an HTTP fallback /outside/ outside its narrow /api/ location.
+        http_only_rx_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://api.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name other.example.test;
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+            }
+        """
+        h_res, _h_rep, _ = nginx(http_only_rx_conf)
+        self.assertEqual(h_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, h_res.config, "/outside")["labels"]["ferrum-migration/status"], "refused")
+
+        # 3. Scaling: 64 locationless regex servers + 1 fallback must stay bounded (not O(N^2) overlap checks).
+        counts = []
+        for n in (16, 32, 64):
+            blocks = [
+                f"""server {{
+                    listen 443 ssl;
+                    server_name ~^svc-{i}\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                }}"""
+                for i in range(n)
+            ]
+            blocks.append("""server {
+                listen 443 ssl default_server;
+                server_name fallback.example.test;
+                ssl_certificate /etc/synthetic/server.crt;
+                ssl_certificate_key /etc/synthetic/server.key;
+                location /outside/ { proxy_pass http://outside.internal:8080; }
+            }""")
+            conf = "http {\n" + "\n".join(blocks) + "\n}\n"
+            calls = 0
+            real_overlaps = matching.route_overlaps
+
+            def counting_overlaps(a, b):
+                nonlocal calls
+                calls += 1
+                return real_overlaps(a, b)
+
+            with mock.patch.object(matching, "route_overlaps", side_effect=counting_overlaps):
+                s_res, _s_rep, _ = nginx(conf, tls_only=True)
+            self.assertEqual(one_proxy(self, s_res.config, "/outside")["labels"]["ferrum-migration/status"], "refused")
+            counts.append(calls)
+        self.assertLessEqual(counts[-1], 10, f"expected bounded overlap checks, got {counts}")
+
+        # Direct _poison() scaling: 64 equivalent unrepresentable markers -> 1 overlap check & 1 refusal reason.
+        fallback = RouteSpec(ref="fallback", name="fallback", hosts=[], kind="prefix", path="/outside",
+                             protocols=frozenset({"https"}))
+        markers = [
+            RouteSpec(ref=f"m-{i}", name=f"m-{i}", hosts=None, kind="prefix", path="/",
+                      protocols=frozenset({"https"}), extra_conditions=True, refusals=["unrepresentable"])
+            for i in range(64)
+        ]
+        direct_calls = 0
+        real_overlaps = matching.route_overlaps
+
+        def count_direct(a, b):
+            nonlocal direct_calls
+            direct_calls += 1
+            return real_overlaps(a, b)
+
+        with mock.patch.object(matching, "route_overlaps", side_effect=count_direct):
+            ferrum._poison(markers + [fallback], mode="https")
+        self.assertEqual(direct_calls, 1)
+        self.assertEqual(len(fallback.refusals), 1)
+
         # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
         #    must retain its HTTP default ownership and working HTTP catch-all route even when another server is the
         #    HTTPS default with its own routes.

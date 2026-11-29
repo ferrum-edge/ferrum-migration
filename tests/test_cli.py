@@ -527,6 +527,43 @@ class CliTest(unittest.TestCase):
         self.assertIn("--resources-format json", err)
         self.assertFalse(os.path.exists(out_ev))
 
+    def test_nonregular_destination_rejected_in_preflight_and_gitignore_published_first(self):
+        from unittest import mock
+        from ferrum_migration import writer
+
+        # 1. Existing directory at migration-report.json must be rejected in preflight even under --force
+        #    so credential-bearing resources.yaml is never written.
+        out = self.out_dir("dir-target")
+        os.makedirs(out, mode=0o700)
+        os.chmod(out, 0o700)
+        os.mkdir(os.path.join(out, "migration-report.json"))
+        code, _out, err = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong", "--out", out,
+                                  "--force", "--include-secrets")
+        self.assertEqual(code, 5)
+        self.assertIn("not a regular file", err)
+        self.assertFalse(os.path.exists(os.path.join(out, "resources.yaml")))
+        self.assertFalse(os.path.exists(os.path.join(out, ".gitignore")))
+
+        # 2. When plaintext credentials are emitted, .gitignore must be scheduled and written BEFORE resources.yaml
+        #    so even a mid-write failure on a later file never leaves credentials without the ignore guard.
+        out2 = self.out_dir("order-check")
+        published_order: list[str] = []
+        real_write_one = writer._write_one_dir_fd
+
+        def failing_after_resources(dir_fd, name, content, force):
+            published_order.append(name)
+            if name == "migration-report.json":
+                raise writer.OutputError("simulated mid-write failure")
+            return real_write_one(dir_fd, name, content, force)
+
+        if os.name == "posix" and os.open in os.supports_dir_fd:
+            with mock.patch.object(writer, "_write_one_dir_fd", side_effect=failing_after_resources):
+                code2, _out2, _err2 = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                              "--out", out2, "--include-secrets")
+            self.assertEqual(code2, 5)
+            self.assertEqual(published_order[0], ".gitignore")
+            self.assertTrue(os.path.exists(os.path.join(out2, ".gitignore")))
+
 
 if __name__ == "__main__":
     unittest.main()

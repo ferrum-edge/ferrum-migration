@@ -285,6 +285,8 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
         if existing is not None:
             if stat.S_ISLNK(existing.st_mode):
                 raise OutputError(f"{name} in the output directory is a symlink; refusing to write")
+            if not stat.S_ISREG(existing.st_mode):
+                raise OutputError(f"{name} in the output directory is not a regular file; refusing to write")
             if not force:
                 raise OutputError(f"{name} already exists in the output directory (use --force to replace)")
     written = []

@@ -219,14 +219,14 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
             _print_text(report, summary)
         return exit_code
 
-    files = {
-        resources_name: _dump_resources(result.config, args.resources_format, args.platform),
-        "ferrum.conf": profile,
-        "migration-report.json": json.dumps(report.to_json_obj(summary, steps), indent=2) + "\n",
-        "migration-report.md": report.to_markdown(summary, steps),
-    }
+    files: dict[str, str] = {}
     if result.secrets_emitted:
+        # Publish .gitignore first so any mid-write failure never leaves plaintext credentials without an ignore guard.
         files[".gitignore"] = "# Generated: this directory contains plaintext credentials.\n*\n"
+    files[resources_name] = _dump_resources(result.config, args.resources_format, args.platform)
+    files["ferrum.conf"] = profile
+    files["migration-report.json"] = json.dumps(report.to_json_obj(summary, steps), indent=2) + "\n"
+    files["migration-report.md"] = report.to_markdown(summary, steps)
     # A resources file of the other format left by an earlier run would be stale and ambiguous: Ferrum's spec
     # discovery prefers ./resources.yaml over ./resources.json. It is never replaced or deleted, not even with --force.
     other_format = RESOURCES_YAML if resources_name == RESOURCES_JSON else RESOURCES_JSON

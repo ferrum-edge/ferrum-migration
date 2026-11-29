@@ -49,7 +49,7 @@ Exit codes `0` through `5` are part of the `1.x` stability contract:
 | `2` | Usage error (invalid CLI arguments or scoped flag used with wrong platform). |
 | `3` | Input rejected (syntax, duplicate keys, size/node/depth/alias limits, unsupported shape, unrepresentable `ferrum.conf` value); nothing written. |
 | `4` | Output written (or printed by `check`), but review is required: error-level caveats are present (or warnings when `--strict` is set). |
-| `5` | Output could not be written safely (existing files without `--force`, conflicting `resources.yaml`/`resources.json`, symlinked target, non-private directory with `--include-secrets`, or Ferrum resource size/event cap exceeded). |
+| `5` | Output could not be written safely (existing files without `--force`, conflicting `resources.yaml`/`resources.json`, symlinked or non-regular target, non-private directory with `--include-secrets`, I/O error during write, or Ferrum resource size/event cap exceeded). Preflight checks run before any file is written, but a mid-write I/O or rename failure can leave already-published files behind (when plaintext credentials are emitted, `.gitignore` is published before the resources file). |
 
 ### Output files
 

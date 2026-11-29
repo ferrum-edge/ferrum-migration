@@ -1439,6 +1439,34 @@ class KongV3HardeningTest(unittest.TestCase):
                 proxy = one_proxy(self, res.config, "/r1")
                 self.assertEqual(plugin(self, res.config, proxy, "request_termination")["config"]["status_code"], 418)
 
+    def test_service_filter_chains_classified_once_across_many_routes(self):
+        from unittest import mock
+        from ferrum_migration.sources import kong as kong_mod
+
+        doc = {
+            "_format_version": "3.0",
+            "services": [{
+                "name": "s1",
+                "url": "http://s1.internal:8080",
+                "filter_chains": [{"name": f"fc-{i}", "enabled": False, "filters": [{"name": "wasm"}]} for i in range(64)],
+                "routes": [{"name": f"r-{i}", "paths": [f"/r-{i}/"]} for i in range(64)],
+            }],
+        }
+        calls = 0
+        real_fn = kong_mod._active_filter_chains
+
+        def counting_fn(raw):
+            nonlocal calls
+            if isinstance(raw, list) and len(raw) == 64:
+                calls += 1
+            return real_fn(raw)
+
+        with mock.patch.object(kong_mod, "_active_filter_chains", side_effect=counting_fn):
+            res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+        self.assertEqual(calls, 1)
+        self.assertFalse(rep.has_errors)
+        self.assertEqual(res.stats["migrated_routes"], 64)
+
 
 if __name__ == "__main__":
     unittest.main()

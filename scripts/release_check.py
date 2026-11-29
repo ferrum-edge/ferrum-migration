@@ -138,134 +138,56 @@ def check_pyproject_classifiers(version: str, root: Path = ROOT) -> None:
         raise ReleaseError(f"{PYPROJECT}: " + "; ".join(problems))
 
 
-def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[str, object]]]:
-    """Extract the ``ferrum-runtime`` job's ``env`` map and structured ``steps`` without PyYAML."""
-    lines = ci_text.splitlines()
-    job_start = None
-    job_indent = 0
-    for idx, line in enumerate(lines):
-        match = re.match(r"^(\s+)ferrum-runtime:\s*(?:#.*)?$", line)
-        if match:
-            job_start = idx + 1
-            job_indent = len(match.group(1))
-            break
-    if job_start is None:
-        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job not found")
-    job_lines: list[str] = []
-    for line in lines[job_start:]:
-        stripped = line.lstrip(" ")
-        if stripped and not stripped.startswith("#"):
-            indent = len(line) - len(stripped)
-            if indent <= job_indent:
-                break
-        job_lines.append(line)
+def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Parse ``.github/workflows/ci.yml`` as YAML (rejecting duplicate/merge keys) and return ``ferrum-runtime`` env & steps."""
+    try:
+        import yaml
+        from yaml.nodes import MappingNode
+    except ImportError as exc:
+        raise ReleaseError("PyYAML is required to validate .github/workflows/ci.yml") from exc
 
-    env: dict[str, str] = {}
-    steps: list[dict[str, object]] = []
-    section: str | None = None
-    section_indent = 0
-    current_step: dict[str, object] | None = None
-    step_indent = 0
-    in_run_block = False
-    run_indent = 0
-    in_step_env = False
-    step_env_indent = 0
-    for line in job_lines:
-        stripped = line.lstrip(" ")
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(stripped)
-        if indent == job_indent + 2 and re.match(r"^[A-Za-z0-9_-]+:", stripped):
-            section = stripped.split(":", 1)[0]
-            section_indent = indent
-            current_step = None
-            in_run_block = False
-            in_step_env = False
-            continue
-        if section == "env" and indent > section_indent:
-            kv = re.match(r"^([A-Z0-9_]+):\s*(.+?)\s*$", stripped)
-            if kv:
-                val = kv.group(2)
-                if "#" in val:
-                    val = val.split("#", 1)[0].strip()
-                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                    val = val[1:-1]
-                env[kv.group(1)] = val
-        elif section == "steps" and indent > section_indent:
-            if in_run_block and indent > run_indent and current_step is not None:
-                current_step["run_lines"].append(stripped)  # type: ignore[union-attr]
-                continue
-            in_run_block = False
-            if in_step_env and indent > step_env_indent and current_step is not None:
-                kv = re.match(r"""^['"]?([A-Za-z0-9_]+)['"]?\s*:""", stripped)
-                if kv:
-                    current_step["env_keys"].add(kv.group(1))  # type: ignore[union-attr]
-                continue
-            in_step_env = False
-            if stripped.startswith("- "):
-                step_indent = indent
-                current_step = {"has_if": False, "has_continue_on_error": False, "has_env": False,
-                                "env_keys": set(), "shell": None, "run_style": None, "run_lines": []}
-                steps.append(current_step)
-                rest = stripped[2:].lstrip(" ")
-                if rest.startswith("if:"):
-                    current_step["has_if"] = True
-                elif rest.startswith("continue-on-error:"):
-                    current_step["has_continue_on_error"] = True
-                elif rest.startswith("env:"):
-                    current_step["has_env"] = True
-                    inline_env = rest[4:].strip()
-                    if not inline_env or inline_env.startswith("#"):
-                        in_step_env = True
-                        step_env_indent = indent + 2
-                    else:
-                        for match in re.finditer(r"""['"]?([A-Za-z0-9_]+)['"]?\s*:""", inline_env):
-                            current_step["env_keys"].add(match.group(1))  # type: ignore[union-attr]
-                elif rest.startswith("shell:"):
-                    current_step["shell"] = rest[6:].strip().strip("'\"")
-                elif rest.startswith("run:"):
-                    val = rest[4:].strip()
-                    if val in ("|", "|-", "|+"):
-                        in_run_block = True
-                        run_indent = indent + 2
-                        current_step["run_style"] = "literal"
-                    elif val in (">", ">-", ">+"):
-                        in_run_block = True
-                        run_indent = indent + 2
-                        current_step["run_style"] = "folded"
-                    elif val:
-                        current_step["run_style"] = "inline"
-                        current_step["run_lines"].append(val)  # type: ignore[union-attr]
-            elif current_step is not None and indent > step_indent:
-                if stripped.startswith("if:"):
-                    current_step["has_if"] = True
-                elif stripped.startswith("continue-on-error:"):
-                    current_step["has_continue_on_error"] = True
-                elif stripped.startswith("env:"):
-                    current_step["has_env"] = True
-                    inline_env = stripped[4:].strip()
-                    if not inline_env or inline_env.startswith("#"):
-                        in_step_env = True
-                        step_env_indent = indent
-                    else:
-                        for match in re.finditer(r"""['"]?([A-Za-z0-9_]+)['"]?\s*:""", inline_env):
-                            current_step["env_keys"].add(match.group(1))  # type: ignore[union-attr]
-                elif stripped.startswith("shell:"):
-                    current_step["shell"] = stripped[6:].strip().strip("'\"")
-                elif stripped.startswith("run:"):
-                    val = stripped[4:].strip()
-                    if val in ("|", "|-", "|+"):
-                        in_run_block = True
-                        run_indent = indent
-                        current_step["run_style"] = "literal"
-                    elif val in (">", ">-", ">+"):
-                        in_run_block = True
-                        run_indent = indent
-                        current_step["run_style"] = "folded"
-                    elif val:
-                        current_step["run_style"] = "inline"
-                        current_step["run_lines"].append(val)  # type: ignore[union-attr]
-    return env, steps
+    class _StrictWorkflowLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            if not isinstance(node, MappingNode):
+                raise ReleaseError(f"{CI_WORKFLOW}: expected a YAML mapping")
+            seen: set[object] = set()
+            for key_node, _ in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge" or (
+                        key_node.value == "<<" and getattr(key_node, "style", None) is None):
+                    raise ReleaseError(f"{CI_WORKFLOW}: YAML merge keys ('<<') are not allowed")
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    if key in seen:
+                        raise ReleaseError(f"{CI_WORKFLOW}: duplicate YAML mapping key {key!r}")
+                    seen.add(key)
+                except TypeError:
+                    raise ReleaseError(f"{CI_WORKFLOW}: unhashable YAML mapping key") from None
+            return super().construct_mapping(node, deep=deep)
+
+    try:
+        doc = yaml.load(ci_text, Loader=_StrictWorkflowLoader)
+    except ReleaseError:
+        raise
+    except yaml.YAMLError as exc:
+        raise ReleaseError(f"{CI_WORKFLOW}: invalid YAML: {exc}") from None
+    if not isinstance(doc, dict):
+        raise ReleaseError(f"{CI_WORKFLOW}: top-level document must be a mapping")
+    jobs = doc.get("jobs")
+    if not isinstance(jobs, dict) or not isinstance(jobs.get("ferrum-runtime"), dict):
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job not found")
+    job = jobs["ferrum-runtime"]
+    raw_env = job.get("env")
+    if not isinstance(raw_env, dict):
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must be a mapping")
+    wf_env = doc.get("env")
+    if isinstance(wf_env, dict) and "FERRUM_EDGE_SRC" in wf_env:
+        raise ReleaseError(f"{CI_WORKFLOW}: workflow env must not pre-set FERRUM_EDGE_SRC")
+    if "FERRUM_EDGE_SRC" in raw_env:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must not pre-set FERRUM_EDGE_SRC")
+    raw_steps = job.get("steps")
+    if not isinstance(raw_steps, list) or not all(isinstance(step, dict) for step in raw_steps):
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime steps must be a list of mappings")
+    return raw_env, raw_steps
 
 
 def fetch_edge_source(dest: Path, tag: str, commit: str, repo: str = EDGE_REPO_URL) -> str:
@@ -316,14 +238,15 @@ _FETCH_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_SRC=\$src_dir"\s+>>\s+"\$
 
 
 def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
-    """Require a dedicated, unconditional, fail-fast literal Bash step whose verifier exit code controls success."""
-    if step.get("has_if") or step.get("has_continue_on_error") or step.get("has_env"):
-        return False
-    if step.get("run_style") != "literal":
+    """Require a dedicated, unconditional, fail-fast Bash step whose verifier exit code controls success."""
+    if "if" in step or "continue-on-error" in step or "env" in step:
         return False
     if step.get("shell") != "bash":
         return False
-    run_lines: list[str] = list(step.get("run_lines") or [])  # type: ignore[arg-type]
+    raw_run = step.get("run")
+    if not isinstance(raw_run, str):
+        return False
+    run_lines = [line.strip() for line in raw_run.splitlines() if line.strip() and not line.lstrip().startswith("#")]
     if not run_lines:
         return False
     saw_set_e = False
@@ -357,8 +280,8 @@ def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
     return True
 
 
-def check_reference_commits(root: Path = ROOT) -> str:
-    """Require Ferrum Edge commit and release version pins to agree across package, harness and CI."""
+def check_reference_commits(root: Path = ROOT, *, check_ci: bool = True) -> str:
+    """Require Ferrum Edge commit and release version pins to agree across package, harness and (optionally) CI."""
     pkg_commit = _read_string_literal(root / INIT, "FERRUM_EDGE_REFERENCE_COMMIT", INIT)
     if not COMMIT_RE.fullmatch(pkg_commit):
         raise ReleaseError(f"{INIT}: FERRUM_EDGE_REFERENCE_COMMIT {pkg_commit!r} is not a 40-hex commit id")
@@ -371,6 +294,8 @@ def check_reference_commits(root: Path = ROOT) -> str:
     expected_version = _read_string_literal(root / HARNESS_FERRUM, "EXPECTED_FERRUM_VERSION", HARNESS_FERRUM)
     if not VERSION_RE.fullmatch(expected_version):
         raise ReleaseError(f"{HARNESS_FERRUM}: EXPECTED_FERRUM_VERSION {expected_version!r} is not X.Y.Z")
+    if not check_ci:
+        return pkg_commit
     expected_tag = f"v{expected_version}"
 
     ci_text = (root / CI_WORKFLOW).read_text(encoding="utf-8")
@@ -383,13 +308,18 @@ def check_reference_commits(root: Path = ROOT) -> str:
     if ci_commit != pkg_commit:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_COMMIT ({ci_commit!r}) does not match "
                            f"{INIT} ({pkg_commit!r})")
+    protected = {"FERRUM_EDGE_VERSION", "FERRUM_EDGE_COMMIT", "FERRUM_EDGE_SRC"}
     for step in steps:
-        step_env_keys = step.get("env_keys") or set()
-        overridden = sorted(step_env_keys & {"FERRUM_EDGE_VERSION", "FERRUM_EDGE_COMMIT", "FERRUM_EDGE_SRC"})  # type: ignore[operator]
-        if overridden:
-            raise ReleaseError(
-                f"{CI_WORKFLOW}: ferrum-runtime step must not override {', '.join(overridden)} in step env"
-            )
+        if "env" in step:
+            step_env = step["env"]
+            if step_env is not None and not isinstance(step_env, dict):
+                raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime step env must be a mapping")
+            if isinstance(step_env, dict):
+                overridden = sorted(k for k in step_env if k in protected)
+                if overridden:
+                    raise ReleaseError(
+                        f"{CI_WORKFLOW}: ferrum-runtime step must not override {', '.join(overridden)} in step env"
+                    )
     if not any(_step_invokes_fetch_edge_source(step) for step in steps):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional step running "
                            'scripts/release_check.py fetch-edge-source with --tag "$FERRUM_EDGE_VERSION" '
@@ -642,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "tag":
             check_tag(args.tag, version)
             check_pyproject_classifiers(version)
-            check_reference_commits()
+            check_reference_commits(check_ci=False)
             print(version)
         elif args.command == "notes":
             if args.version != version:
@@ -651,7 +581,7 @@ def main(argv: list[str] | None = None) -> int:
                                 encoding="utf-8")
         elif args.command == "dist":
             check_pyproject_classifiers(version)
-            check_reference_commits()
+            check_reference_commits(check_ci=False)
             for name in check_dists(args.dir, version):
                 print(f"ok: {name}")
         elif args.command == "release-assets":

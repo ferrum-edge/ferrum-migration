@@ -152,6 +152,7 @@ class _Kong:
         self.global_cors_refusal: str | None = None
         self.has_global_termination: bool = False
         self.filter_chain_services: set[str] = set()
+        self.service_inline_filter_chains: set[str] = set()
         self.filter_chain_routes: set[int] = set()
 
     # ------------------------------------------------------------ indexing
@@ -234,6 +235,9 @@ class _Kong:
                 raise InputError("duplicate Kong service name/id")
             self.services.append((key, service))
             self.service_map[key] = service
+            svc_fc_active, _svc_fc_bad = _active_filter_chains(service.get("filter_chains"))
+            if svc_fc_active:
+                self.service_inline_filter_chains.add(key)
             if isinstance(service.get("name"), str):
                 self.service_by_name.setdefault(service["name"], []).append(key)
             if isinstance(service.get("id"), str):
@@ -1312,10 +1316,7 @@ class _Kong:
             hosts, methods, paths = hosts or [], methods or [], paths or []
         plugins, termination, plugin_refusals = self._effective_plugins(index, service_key, frozenset(protocols))
         route_fc_active, _route_fc_bad = _active_filter_chains(route.get("filter_chains"))
-        svc_fc_active, _svc_fc_bad = (
-            _active_filter_chains(self.service_map[service_key].get("filter_chains"))
-            if service_key is not None else (False, False)
-        )
+        svc_fc_active = service_key is not None and service_key in self.service_inline_filter_chains
         has_route_fc = route_fc_active or index in self.filter_chain_routes
         has_service_fc = service_key is not None and (svc_fc_active or service_key in self.filter_chain_services)
         if has_route_fc:
