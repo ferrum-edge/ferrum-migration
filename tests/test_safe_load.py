@@ -102,6 +102,120 @@ class SafeLoadTest(unittest.TestCase):
                 handle.write("﻿a: 1\n".encode("utf-8"))
             self.assertEqual(read_input(path, Limits()), "a: 1\n")
 
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "mkfifo"), "POSIX FIFOs")
+    def test_read_input_rejects_fifo_nonblocking_and_allows_regular_symlink(self):
+        import threading
+        from unittest import mock
+
+        def run_bounded(fn, timeout=5.0):
+            outcome = {}
+
+            def worker():
+                try:
+                    outcome["result"] = fn()
+                except BaseException as exc:  # noqa: BLE001
+                    outcome["exc"] = exc
+
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            thread.join(timeout)
+            self.assertFalse(thread.is_alive(), "read_input blocked on FIFO")
+            if "exc" in outcome:
+                raise outcome["exc"]
+            return outcome.get("result")
+
+        with tempfile.TemporaryDirectory() as directory:
+            fifo = os.path.join(directory, "pipe.yaml")
+            os.mkfifo(fifo)
+            with self.assertRaisesRegex(InputError, "regular file"):
+                run_bounded(lambda: read_input(fifo, Limits()))
+            fifo_link = os.path.join(directory, "pipe-link.yaml")
+            os.symlink(fifo, fifo_link)
+            with self.assertRaisesRegex(InputError, "regular file"):
+                run_bounded(lambda: read_input(fifo_link, Limits()))
+            real = os.path.join(directory, "real.yaml")
+            with open(real, "wb") as handle:
+                handle.write(b"a: 1\n")
+            reg_link = os.path.join(directory, "link.yaml")
+            os.symlink(real, reg_link)
+            self.assertEqual(read_input(reg_link, Limits()), "a: 1\n")
+            # Simulate a stat->open TOCTOU swap from regular file to FIFO on non-O_PATH platforms:
+            # open(O_NONBLOCK|O_NOCTTY) + fstat must still reject without blocking.
+            real_stat = os.stat(real)
+            with mock.patch.object(os, "O_PATH", 0, create=True), \
+                 mock.patch("ferrum_migration.safe_load.os.stat", return_value=real_stat):
+                with self.assertRaisesRegex(InputError, "regular file"):
+                    run_bounded(lambda: read_input(fifo, Limits()))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX O_PATH descriptor validation")
+    def test_read_input_uses_o_path_before_opening_for_read(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            real = os.path.join(directory, "real.yaml")
+            with open(real, "wb") as handle:
+                handle.write(b"a: 1\n")
+            fake_o_path = getattr(os, "O_PATH", 0) or 0x200000
+            opened_calls: list[tuple[str, int]] = []
+            real_open = os.open
+
+            def fake_open_dir(path, flags, *args, **kwargs):
+                opened_calls.append((path, flags))
+                if flags & fake_o_path:
+                    # Simulate O_PATH opening a directory metadata fd without invoking O_RDONLY on a special file.
+                    return real_open(directory, os.O_RDONLY)
+                raise AssertionError("O_RDONLY open must not be called for non-regular O_PATH fd")
+
+            with mock.patch.object(os, "O_PATH", fake_o_path, create=True), \
+                 mock.patch("ferrum_migration.safe_load.os.open", side_effect=fake_open_dir):
+                with self.assertRaisesRegex(InputError, "regular file"):
+                    read_input(real, Limits())
+            self.assertEqual(len(opened_calls), 1)
+            self.assertTrue(opened_calls[0][1] & fake_o_path)
+
+            # Regular file: O_PATH fd -> fstat(S_ISREG) -> reopen /proc/self/fd/<path_fd> -> matching inode succeeds.
+            opened_calls.clear()
+
+            def fake_open_reg(path, flags, *args, **kwargs):
+                opened_calls.append((path, flags))
+                if flags & fake_o_path:
+                    return real_open(real, os.O_RDONLY)
+                if path.startswith("/proc/self/fd/"):
+                    return real_open(real, flags & ~fake_o_path)
+                raise AssertionError(f"unexpected open path: {path}")
+
+            with mock.patch.object(os, "O_PATH", fake_o_path, create=True), \
+                 mock.patch("ferrum_migration.safe_load.os.open", side_effect=fake_open_reg):
+                self.assertEqual(read_input(real, Limits()), "a: 1\n")
+            self.assertEqual(len(opened_calls), 2)
+            self.assertTrue(opened_calls[1][0].startswith("/proc/self/fd/"))
+
+            # Swapped inode between O_PATH fstat and /proc/self/fd reopen must be rejected.
+            other = os.path.join(directory, "other.yaml")
+            with open(other, "wb") as handle:
+                handle.write(b"b: 2\n")
+
+            def fake_open_swap(path, flags, *args, **kwargs):
+                if flags & fake_o_path:
+                    return real_open(real, os.O_RDONLY)
+                return real_open(other, flags & ~fake_o_path)
+
+            with mock.patch.object(os, "O_PATH", fake_o_path, create=True), \
+                 mock.patch("ferrum_migration.safe_load.os.open", side_effect=fake_open_swap):
+                with self.assertRaisesRegex(InputError, "regular file"):
+                    read_input(real, Limits())
+
+            # Missing /proc/self/fd (e.g. procfs-less chroot) must fail closed with an actionable stdin hint.
+            def fake_open_no_proc(path, flags, *args, **kwargs):
+                if flags & fake_o_path:
+                    return real_open(real, os.O_RDONLY)
+                raise FileNotFoundError(2, "No such file or directory", path)
+
+            with mock.patch.object(os, "O_PATH", fake_o_path, create=True), \
+                 mock.patch("ferrum_migration.safe_load.os.open", side_effect=fake_open_no_proc):
+                with self.assertRaisesRegex(InputError, r"/proc/self/fd.*stdin"):
+                    read_input(real, Limits())
+
 
 class RedactionTest(unittest.TestCase):
     def test_quoted_spans_withheld(self):

@@ -25,17 +25,23 @@
 """
 
 import copy
+import json
 import os
 import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import yaml
 
-from helpers import ROOT, migrate, read_fixture
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR not in sys.path:
+    sys.path.insert(0, _TESTS_DIR)
+
+from helpers import ROOT, fixture_path, migrate, read_fixture
 
 from ferrum_migration import FERRUM_EDGE_REFERENCE_COMMIT
 from ferrum_migration.envprofile import KNOWN_SETTINGS, render
@@ -102,7 +108,12 @@ def outputs():
         yield platform, parts, result, plan
 
 
-@unittest.skipUnless(ferrum_src() is not None, "Ferrum Edge source not available (set FERRUM_EDGE_SRC)")
+def require_ferrum_src() -> bool:
+    return bool(os.environ.get("FERRUM_EDGE_REQUIRE_SRC"))
+
+
+@unittest.skipUnless(ferrum_src() is not None or require_ferrum_src(),
+                     "Ferrum Edge source not available (set FERRUM_EDGE_SRC)")
 class FerrumSourceSchemaTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -274,6 +285,39 @@ class SyntheticCaPolicyTest(unittest.TestCase):
             if saved is not None:
                 os.environ["FERRUM_EDGE_REQUIRE_SYNTHETIC_CA"] = saved
 
+    def test_require_src_flag_fails_when_source_missing(self):
+        saved_req = os.environ.pop("FERRUM_EDGE_REQUIRE_SRC", None)
+        saved_src = os.environ.pop("FERRUM_EDGE_SRC", None)
+        try:
+            os.environ["FERRUM_EDGE_SRC"] = ""
+            os.environ["FERRUM_EDGE_REQUIRE_SRC"] = "1"
+            self.assertTrue(require_ferrum_src())
+            with self.assertRaises(AssertionError):
+                FerrumSourceSchemaTest.setUpClass()
+        finally:
+            os.environ.pop("FERRUM_EDGE_REQUIRE_SRC", None)
+            os.environ.pop("FERRUM_EDGE_SRC", None)
+            if saved_req is not None:
+                os.environ["FERRUM_EDGE_REQUIRE_SRC"] = saved_req
+            if saved_src is not None:
+                os.environ["FERRUM_EDGE_SRC"] = saved_src
+
+    def test_require_bin_flag_fails_when_binary_missing(self):
+        saved_req = os.environ.get("FERRUM_EDGE_REQUIRE_BIN")
+        saved_bin = os.environ.get("FERRUM_EDGE_BIN")
+        try:
+            os.environ["FERRUM_EDGE_REQUIRE_BIN"] = "1"
+            os.environ.pop("FERRUM_EDGE_BIN", None)
+            with self.assertRaises(AssertionError):
+                FerrumBinaryValidateTest.setUpClass()
+        finally:
+            os.environ.pop("FERRUM_EDGE_REQUIRE_BIN", None)
+            os.environ.pop("FERRUM_EDGE_BIN", None)
+            if saved_req is not None:
+                os.environ["FERRUM_EDGE_REQUIRE_BIN"] = saved_req
+            if saved_bin is not None:
+                os.environ["FERRUM_EDGE_BIN"] = saved_bin
+
 
 def with_synthetic_tls_files(config: dict, files: dict) -> dict:
     """Copy of ``config`` whose backend TLS file fields point at the synthetic files."""
@@ -286,12 +330,26 @@ def with_synthetic_tls_files(config: dict, files: dict) -> dict:
     return patched
 
 
-@unittest.skipUnless(os.environ.get("FERRUM_EDGE_BIN"), "set FERRUM_EDGE_BIN to a ferrum-edge binary")
 class FerrumBinaryValidateTest(unittest.TestCase):
-    def validate(self, binary: str, directory: str, config: dict, basic_auth: bool):
-        path = os.path.join(directory, "resources.yaml")
-        with open(path, "w", encoding="utf-8") as handle:
-            yaml.safe_dump(config, handle, sort_keys=False)
+    @classmethod
+    def setUpClass(cls) -> None:
+        binary = os.environ.get("FERRUM_EDGE_BIN", "").strip()
+        if not binary or not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+            if os.environ.get("FERRUM_EDGE_REQUIRE_BIN") == "1":
+                raise AssertionError(
+                    "FERRUM_EDGE_REQUIRE_BIN=1 but FERRUM_EDGE_BIN is missing or not executable"
+                )
+            raise unittest.SkipTest("set FERRUM_EDGE_BIN to a ferrum-edge binary")
+    def validate(self, binary: str, directory: str, config: dict, basic_auth: bool, fmt: str = "yaml"):
+        if fmt == "json":
+            path = os.path.join(directory, "resources.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(config, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+        else:
+            path = os.path.join(directory, "resources.yaml")
+            with open(path, "w", encoding="utf-8") as handle:
+                yaml.safe_dump(config, handle, sort_keys=False)
         env = {"PATH": os.environ.get("PATH", ""), "HOME": directory}
         if basic_auth:
             env["FERRUM_BASIC_AUTH_HMAC_SECRET"] = secrets.token_hex(32)
@@ -301,18 +359,50 @@ class FerrumBinaryValidateTest(unittest.TestCase):
     def test_fixture_outputs_pass_ferrum_validate(self):
         binary = os.environ["FERRUM_EDGE_BIN"]
         for _platform, parts, result, _plan in outputs():
-            with self.subTest(fixture="/".join(parts)), tempfile.TemporaryDirectory() as directory:
-                config = result.config
-                if operator_tls_files(config):
-                    files = make_synthetic_ca(directory)
-                    if files is None:
-                        message = ("fixture names operator-supplied backend TLS files; openssl is needed to create "
-                                   "a synthetic CA for admission testing")
-                        missing_synthetic_ca(self, message)
-                    config = with_synthetic_tls_files(config, files)
-                completed = self.validate(binary, directory, config, result.basic_auth_used)
-                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-                self.assertIn("Validation passed", completed.stdout)
+            for fmt in ("yaml", "json"):
+                with self.subTest(fixture="/".join(parts), fmt=fmt), tempfile.TemporaryDirectory() as directory:
+                    config = result.config
+                    if operator_tls_files(config):
+                        files = make_synthetic_ca(directory)
+                        if files is None:
+                            message = ("fixture names operator-supplied backend TLS files; openssl is needed to create "
+                                       "a synthetic CA for admission testing")
+                            missing_synthetic_ca(self, message)
+                        config = with_synthetic_tls_files(config, files)
+                    completed = self.validate(binary, directory, config, result.basic_auth_used, fmt=fmt)
+                    self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                    self.assertIn("Validation passed", completed.stdout)
+
+    def test_cli_convert_resources_format_json_passes_ferrum_validate(self):
+        """End-to-end CLI check: ``convert --resources-format json`` emits resources.json + ferrum.conf Edge admits."""
+        import contextlib
+        import io
+        from ferrum_migration.cli import main as cli_main
+
+        binary = os.environ["FERRUM_EDGE_BIN"]
+        with tempfile.TemporaryDirectory() as directory:
+            out = os.path.join(directory, "out")
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                code = cli_main(["convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                 "--out", out, "--resources-format", "json"])
+            self.assertEqual(code, 4, stderr_buf.getvalue() + stdout_buf.getvalue())
+            resources_json = os.path.join(out, "resources.json")
+            ferrum_conf = os.path.join(out, "ferrum.conf")
+            self.assertTrue(os.path.isfile(resources_json))
+            self.assertFalse(os.path.exists(os.path.join(out, "resources.yaml")))
+            self.assertTrue(os.path.isfile(ferrum_conf))
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": directory,
+                "FERRUM_BASIC_AUTH_HMAC_SECRET": secrets.token_hex(32),
+            }
+            completed = subprocess.run(
+                [binary, "validate", "--settings", ferrum_conf, "--spec", resources_json],
+                cwd=out, env=env, capture_output=True, text=True, timeout=300, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+            self.assertIn("Validation passed", completed.stdout)
 
     def test_repeated_source_names_pass_ferrum_validate(self):
         """Admission regression: one route and one host scope projected twice must not repeat proxy names.
@@ -700,6 +790,145 @@ class FerrumBinaryValidateTest(unittest.TestCase):
             completed = self.validate(binary, directory, result.config, result.basic_auth_used)
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             self.assertIn("Validation passed", completed.stdout)
+
+    def test_split_mixed_default_with_https_redirect_serves_fallback_over_loopback_https(self):
+        import http.client
+        import http.server
+        import secrets
+        import socket
+        import ssl
+        import threading
+        import time
+
+        binary = os.environ["FERRUM_EDGE_BIN"]
+
+        def _make_stub(body: bytes):
+            class _Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args):
+                    pass
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+            thr = threading.Thread(target=srv.serve_forever, daemon=True)
+            thr.start()
+            return srv, srv.server_address[1]
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        first_srv, first_port = _make_stub(b"first-backend")
+        def_srv, def_port = _make_stub(b"fallback-backend")
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                ca = make_synthetic_ca(directory)
+                if ca is None:
+                    missing_synthetic_ca(self, "openssl unavailable for synthetic frontend TLS cert")
+                conf = f"""
+                http {{
+                    server {{
+                        listen 80 default_server;
+                        server_name _;
+                        location /httpdef/ {{ proxy_pass http://127.0.0.1:{first_port}; }}
+                    }}
+                    server {{
+                        listen 443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate {ca['cert']};
+                        ssl_certificate_key {ca['key']};
+                        location /a/ {{ proxy_pass http://127.0.0.1:{first_port}; }}
+                    }}
+                    server {{
+                        listen 80;
+                        listen 443 ssl default_server;
+                        server_name dup.example.test;
+                        ssl_certificate {ca['cert']};
+                        ssl_certificate_key {ca['key']};
+                        if ($scheme = http) {{ return 301 https://$host$request_uri; }}
+                        location /fallback/ {{ proxy_pass http://127.0.0.1:{def_port}; }}
+                    }}
+                }}
+                """
+                result, _report, _plan = migrate("nginx", conf, fmt="nginx", tls_only=True)
+                completed = self.validate(binary, directory, result.config, result.basic_auth_used)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
+                spec_path = os.path.join(directory, "resources.yaml")
+                https_port = _free_port()
+                admin_port = _free_port()
+                env = dict(os.environ)
+                env.update({
+                    "FERRUM_PROXY_HTTP_PORT": "0",
+                    "FERRUM_PROXY_HTTPS_PORT": str(https_port),
+                    "FERRUM_ADMIN_HTTP_PORT": str(admin_port),
+                    "FERRUM_ADMIN_HTTPS_PORT": "0",
+                    "FERRUM_PROXY_BIND_ADDRESS": "127.0.0.1",
+                    "FERRUM_ADMIN_BIND_ADDRESS": "127.0.0.1",
+                    "FERRUM_FRONTEND_TLS_CERT_PATH": ca["cert"],
+                    "FERRUM_FRONTEND_TLS_KEY_PATH": ca["key"],
+                    "FERRUM_ACCEPT_THREADS": "1",
+                    "FERRUM_POOL_WARMUP_ENABLED": "false",
+                    "FERRUM_SHUTDOWN_DRAIN_SECONDS": "0",
+                    "FERRUM_TLS_MANAGED_STORE_PATH": os.path.join(directory, "managed-tls"),
+                    "FERRUM_METRICS_BEARER_TOKEN": "loopback-" + secrets.token_hex(16),
+                    "FERRUM_ADMIN_JWT_SECRET": "loopback-" + secrets.token_hex(16),
+                    "FERRUM_ADMIN_JWT_ISSUER": "ferrum-test",
+                })
+                proc = subprocess.Popen(
+                    [binary, "run", "-m", "file", "-c", spec_path],
+                    cwd=directory,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    ctx = ssl._create_unverified_context()
+                    deadline = time.monotonic() + 15.0
+                    ready = False
+                    while time.monotonic() < deadline:
+                        if proc.poll() is not None:
+                            out, err = proc.communicate(timeout=2)
+                            self.fail(f"ferrum-edge exited early ({proc.returncode}): {out}\n{err}")
+                        try:
+                            with socket.create_connection(("127.0.0.1", https_port), timeout=0.5):
+                                ready = True
+                                break
+                        except OSError:
+                            time.sleep(0.1)
+                    self.assertTrue(ready, "ferrum-edge HTTPS listener did not become ready")
+
+                    def _get(host: str, path: str) -> tuple[int, bytes]:
+                        conn = http.client.HTTPSConnection("127.0.0.1", https_port, context=ctx, timeout=5)
+                        try:
+                            conn.request("GET", path, headers={"Host": host})
+                            resp = conn.getresponse()
+                            return resp.status, resp.read()
+                        finally:
+                            conn.close()
+
+                    self.assertEqual(_get("dup.example.test", "/a/"), (200, b"first-backend"))
+                    self.assertEqual(_get("unknown.example.test", "/fallback/"), (200, b"fallback-backend"))
+                    status_404, _body_404 = _get("dup.example.test", "/fallback/")
+                    self.assertEqual(status_404, 404)
+                finally:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+        finally:
+            first_srv.shutdown()
+            first_srv.server_close()
+            def_srv.shutdown()
+            def_srv.server_close()
 
 
 if __name__ == "__main__":

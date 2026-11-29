@@ -1051,5 +1051,487 @@ class KongExtendedPluginsAndConsumersTest(unittest.TestCase):
         self.assertIn("kong-correlation-id", codes(dc_rep, "warning"))
 
 
+class KongV3HardeningTest(unittest.TestCase):
+    def assert_placeholder_503(self, config, path):
+        proxy = one_proxy(self, config, path)
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertNotIn("upstream_id", proxy)
+        attached = plugins_of(self.config if hasattr(self, "config") else config, proxy)
+        self.assertEqual([(p["plugin_name"], p["config"]["status_code"]) for p in attached],
+                         [("request_termination", 503)])
+
+    def test_plugin_with_partials_fails_closed_to_503_placeholder(self):
+        text = textwrap.dedent("""
+            _format_version: "3.0"
+            partials:
+              - name: shared-redis
+                type: redis-ce
+                config: {host: redis.internal, port: 6379}
+            services:
+              - name: svc-partial
+                url: http://svc.internal:8080
+                plugins:
+                  - name: rate-limiting
+                    config: {minute: 60}
+                    partials: [{id: shared-redis}]
+                routes:
+                  - name: r-svc-partial
+                    paths: [/svc-partial/]
+              - name: svc-mixed
+                url: http://svc.internal:8080
+                routes:
+                  - name: r-route-partial
+                    paths: [/route-partial/]
+                    plugins:
+                      - name: key-auth
+                        partials: [{id: shared-auth}]
+                  - name: r-ok
+                    paths: [/ok/]
+        """)
+        result, report, _ = migrate("kong", text)
+        self.assert_placeholder_503(result.config, "/svc-partial")
+        self.assert_placeholder_503(result.config, "/route-partial")
+        self.assertEqual(one_proxy(self, result.config, "/ok")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-plugin-partials", codes(report, "error"))
+        self.assertIn("route-refused", codes(report, "error"))
+        self.assertIn("kong-entity-unsupported", codes(report, "error"))
+        refusals = " ".join(c.message for c in report.caveats if c.code == "route-refused")
+        self.assertIn("Kong 3.x partials", refusals)
+
+    def test_global_plugin_with_partials_refuses_all_routes(self):
+        text = textwrap.dedent("""
+            _format_version: "3.0"
+            plugins:
+              - name: rate-limiting
+                config: {minute: 60}
+                partials: [{id: shared-redis}]
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - name: r
+                    paths: [/api/]
+        """)
+        result, report, _ = migrate("kong", text)
+        self.assert_placeholder_503(result.config, "/api")
+        self.assertIn("kong-plugin-refused", codes(report, "error"))
+        self.assertEqual(result.stats["migrated_routes"], 0)
+
+    def test_service_and_route_filter_chains_fail_closed_to_503_placeholder(self):
+        text = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: svc-fc
+                url: http://svc-fc.internal:8080
+                filter_chains:
+                  - name: wasm-auth
+                    filters: [{name: auth-filter}]
+                routes:
+                  - name: r-svc-fc
+                    paths: [/svc-fc/]
+              - name: svc-ok
+                url: http://svc-ok.internal:8080
+                routes:
+                  - name: r-route-fc
+                    paths: [/route-fc/]
+                    filter_chains:
+                      - name: wasm-route
+                        filters: [{name: route-filter}]
+                  - name: r-clean
+                    paths: [/clean/]
+        """)
+        result, report, _ = migrate("kong", text)
+        self.assert_placeholder_503(result.config, "/svc-fc")
+        self.assert_placeholder_503(result.config, "/route-fc")
+        self.assertEqual(one_proxy(self, result.config, "/clean")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-filter-chain-unsupported", codes(report, "error"))
+        self.assertIn("route-refused", codes(report, "error"))
+
+    def test_top_level_filter_chains_fail_closed(self):
+        scoped = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s1
+                url: http://s1.internal:8080
+                routes: [{name: r1, paths: [/r1/]}]
+              - name: s2
+                url: http://s2.internal:8080
+                routes:
+                  - {name: r2, paths: [/r2/]}
+                  - {name: r3, paths: [/r3/]}
+            filter_chains:
+              - name: fc-s1
+                service: s1
+                filters: [{name: wasm1}]
+              - name: fc-r2
+                route: r2
+                filters: [{name: wasm2}]
+        """)
+        result, report, _ = migrate("kong", scoped)
+        self.assert_placeholder_503(result.config, "/r1")
+        self.assert_placeholder_503(result.config, "/r2")
+        self.assertEqual(one_proxy(self, result.config, "/r3")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-filter-chain-unsupported", codes(report, "error"))
+        self.assertNotIn("kong-entity-unsupported", codes(report, "error"))
+
+        global_fc = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s1
+                url: http://s1.internal:8080
+                routes: [{name: r1, paths: [/r1/]}]
+            filter_chains:
+              - name: fc-global
+                filters: [{name: wasm-global}]
+        """)
+        g_res, g_rep, _ = migrate("kong", global_fc)
+        self.assert_placeholder_503(g_res.config, "/r1")
+        self.assertIn("kong-filter-chain-unsupported", codes(g_rep, "error"))
+
+    def test_dynamic_plugin_ordering_refuses_all_active_plugins(self):
+        text = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - name: r-ordered
+                    paths: [/ordered/]
+                    plugins:
+                      - name: key-auth
+                        ordering:
+                          before:
+                            access: [rate-limiting]
+                  - name: r-obs-ordered
+                    paths: [/obs/]
+                    plugins:
+                      - name: zipkin
+                        ordering:
+                          after:
+                            access: [key-auth]
+                      - name: key-auth
+                  - name: r-empty-ordering
+                    paths: [/empty/]
+                    plugins:
+                      - name: key-auth
+                        ordering: {before: {}, after: {}}
+        """)
+        result, report, _ = migrate("kong", text)
+        self.assert_placeholder_503(result.config, "/ordered")
+        self.assert_placeholder_503(result.config, "/obs")
+        self.assertEqual(one_proxy(self, result.config, "/empty")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-plugin-ordering", codes(report, "error"))
+        self.assertNotIn("kong-plugin-ordering", codes(report, "warning"))
+
+    def test_dbless_plugins_partials_fail_closed(self):
+        text = textwrap.dedent("""
+            _format_version: "3.0"
+            partials:
+              - id: p-redis
+                name: shared-redis
+                type: redis-ce
+                config: {host: redis.internal, port: 6379}
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - name: r-linked
+                    paths: [/linked/]
+                    plugins:
+                      - id: pl-rate-1
+                        name: rate-limiting
+                        config: {minute: 60}
+                  - name: r-clean
+                    paths: [/clean/]
+            plugins_partials:
+              - plugin: pl-rate-1
+                partial: p-redis
+                path: config.redis
+        """)
+        result, report, _ = migrate("kong", text)
+        self.assert_placeholder_503(result.config, "/linked")
+        self.assertEqual(one_proxy(self, result.config, "/clean")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-plugin-partials", codes(report, "error"))
+        self.assertIn("route-refused", codes(report, "error"))
+
+        unresolved = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes: [{name: r1, paths: [/r1/]}]
+            plugins_partials:
+              - plugin: missing-plugin-id
+                partial: p-redis
+        """)
+        u_res, u_rep, _ = migrate("kong", unresolved)
+        self.assert_placeholder_503(u_res.config, "/r1")
+        self.assertIn("kong-plugin-partials", codes(u_rep, "error"))
+
+        falsy_bad = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes: [{name: r1, paths: [/r1/]}]
+            plugins_partials: ""
+        """)
+        fb_res, fb_rep, _ = migrate("kong", falsy_bad)
+        self.assert_placeholder_503(fb_res.config, "/r1")
+        self.assertIn("kong-plugin-partials", codes(fb_rep, "error"))
+
+    def test_filter_chains_typed_refs_disabled_and_malformed_shapes(self):
+        # Explicit {id: shared-val} must match route-b (whose id is shared-val), NOT route-a (whose name is shared-val).
+        typed_ref = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - id: id-a
+                    name: shared-val
+                    paths: [/a/]
+                  - id: shared-val
+                    name: route-b
+                    paths: [/b/]
+                  - name: route-disabled-fc
+                    paths: [/disabled/]
+                    filter_chains:
+                      - name: off-fc
+                        enabled: false
+                        filters: [{name: wasm-off}]
+            filter_chains:
+              - name: fc-by-id
+                route: {id: shared-val}
+                filters: [{name: wasm-auth}]
+              - name: fc-top-disabled
+                enabled: false
+                route: {name: shared-val}
+                filters: [{name: wasm-off}]
+        """)
+        res, rep, _ = migrate("kong", typed_ref)
+        self.assertEqual(one_proxy(self, res.config, "/a")["labels"]["ferrum-migration/status"], "migrated")
+        self.assert_placeholder_503(res.config, "/b")
+        self.assertEqual(one_proxy(self, res.config, "/disabled")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-filter-chain-unsupported", codes(rep, "error"))
+
+        # Malformed falsy top-level filter_chains ("") and multiple unresolved entries fail closed with one global refusal.
+        for bad_fc in ('""', "[{route: missing-1}, {route: missing-2}]"):
+            with self.subTest(bad_fc=bad_fc):
+                bad_text = textwrap.dedent(f"""
+                    _format_version: "3.0"
+                    services:
+                      - name: s
+                        url: http://s.internal:8080
+                        routes: [{{name: r1, paths: [/r1/]}}]
+                    filter_chains: {bad_fc}
+                """)
+                b_res, b_rep, b_plan = migrate("kong", bad_text)
+                self.assert_placeholder_503(b_res.config, "/r1")
+                self.assertIn("kong-filter-chain-unsupported", codes(b_rep, "error"))
+                self.assertEqual(len(b_plan.global_refusals), 1)
+
+    def test_flattened_id_vs_name_collision_binds_routes_plugins_and_filter_chains_strictly(self):
+        # Service A has name="shared-svc"; Service B has id="shared-svc" and a Wasm filter chain + partial plugin.
+        # Top-level route referencing service: {id: shared-svc} must bind to Service B (and be refused), NOT Service A.
+        text = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - id: svc-a-id
+                name: shared-svc
+                url: http://a.internal:8080
+              - id: shared-svc
+                name: svc-b
+                url: http://b.internal:8080
+            routes:
+              - id: r-a-id
+                name: shared-route
+                service: {name: shared-svc}
+                paths: [/a/]
+              - id: shared-route
+                name: r-b
+                service: {id: shared-svc}
+                paths: [/b/]
+            filter_chains:
+              - name: fc-b
+                service: {id: shared-svc}
+                filters: [{name: wasm-b}]
+            plugins:
+              - name: key-auth
+                route: {id: shared-route}
+                ordering:
+                  before:
+                    access: [rate-limiting]
+        """)
+        res, rep, _ = migrate("kong", text)
+        self.assertEqual(one_proxy(self, res.config, "/a")["labels"]["ferrum-migration/status"], "migrated")
+        self.assert_placeholder_503(res.config, "/b")
+        self.assertIn("kong-filter-chain-unsupported", codes(rep, "error"))
+        self.assertIn("kong-plugin-ordering", codes(rep, "error"))
+
+        # Ambiguous untyped string ref on a top-level plugin matching both Service A (by name) and Service B (by id)
+        # must fail closed globally.
+        ambig = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - id: svc-a-id
+                name: shared-svc
+                url: http://a.internal:8080
+                routes: [{name: r-a, paths: [/a/]}]
+              - id: shared-svc
+                name: svc-b
+                url: http://b.internal:8080
+                routes: [{name: r-b, paths: [/b/]}]
+            plugins:
+              - name: rate-limiting
+                service: shared-svc
+                partials: [{id: p-redis}]
+        """)
+        a_res, a_rep, _ = migrate("kong", ambig)
+        self.assert_placeholder_503(a_res.config, "/a")
+        self.assert_placeholder_503(a_res.config, "/b")
+        self.assertIn("kong-plugin-orphan", codes(a_rep, "error"))
+
+    def test_route_plus_service_plugin_beats_route_only_in_both_declaration_orders(self):
+        route_service_plugin = {
+            "name": "rate-limiting",
+            "route": {"name": "r1"},
+            "service": {"name": "s1"},
+            "config": {"minute": 60},
+            "partials": [{"id": "shared-redis"}],
+        }
+        route_only_plugin = {
+            "name": "rate-limiting",
+            "route": {"name": "r1"},
+            "config": {"minute": 100},
+        }
+        for label, plugins in (
+            ("route+service before route-only", [route_service_plugin, route_only_plugin]),
+            ("route-only before route+service", [route_only_plugin, route_service_plugin]),
+        ):
+            with self.subTest(label):
+                doc = {
+                    "_format_version": "3.0",
+                    "services": [{"name": "s1", "url": "http://s1.internal:8080"}],
+                    "routes": [{"name": "r1", "service": {"name": "s1"}, "paths": ["/r1/"]}],
+                    "plugins": plugins,
+                }
+                res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+                self.assert_placeholder_503(res.config, "/r1")
+                self.assertIn("kong-plugin-partials", codes(rep, "error"))
+                self.assertIn("route-refused", codes(rep, "error"))
+
+        # Nested route plugins carrying an explicit `service` reference must also preserve Route+Service precedence
+        # over a route-only plugin regardless of declaration order.
+        nested_rs = {"name": "request-termination", "service": {"name": "s1"}, "config": {"status_code": 418}}
+        nested_r = {"name": "request-termination", "config": {"status_code": 410}}
+        for label, nested_plugins in (
+            ("nested route+service before route-only", [nested_rs, nested_r]),
+            ("nested route-only before route+service", [nested_r, nested_rs]),
+        ):
+            with self.subTest(label):
+                doc = {
+                    "_format_version": "3.0",
+                    "services": [{
+                        "name": "s1",
+                        "url": "http://s1.internal:8080",
+                        "routes": [{"name": "r1", "paths": ["/r1/"], "plugins": nested_plugins}],
+                    }],
+                }
+                res, _rep, _ = migrate("kong", yaml.safe_dump(doc))
+                proxy = one_proxy(self, res.config, "/r1")
+                self.assertEqual(plugin(self, res.config, proxy, "request_termination")["config"]["status_code"], 418)
+
+    def test_service_filter_chains_classified_once_across_many_routes(self):
+        from unittest import mock
+        from ferrum_migration.sources import kong as kong_mod
+
+        doc = {
+            "_format_version": "3.0",
+            "services": [{
+                "name": "s1",
+                "url": "http://s1.internal:8080",
+                "filter_chains": [{"name": f"fc-{i}", "enabled": False, "filters": [{"name": "wasm"}]} for i in range(64)],
+                "routes": [{"name": f"r-{i}", "paths": [f"/r-{i}/"]} for i in range(64)],
+            }],
+        }
+        calls = 0
+        real_fn = kong_mod._active_filter_chains
+
+        def counting_fn(raw):
+            nonlocal calls
+            if isinstance(raw, list) and len(raw) == 64:
+                calls += 1
+            return real_fn(raw)
+
+        with mock.patch.object(kong_mod, "_active_filter_chains", side_effect=counting_fn):
+            res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+        self.assertEqual(calls, 1)
+        self.assertFalse(rep.has_errors)
+        self.assertEqual(res.stats["migrated_routes"], 64)
+
+    def test_consumer_scoped_deck_partials_emit_dedicated_code_and_quarantine(self):
+        doc = {
+            "_format_version": "3.0",
+            "partials": [{
+                "name": "shared-redis",
+                "type": "redis-ce",
+                "config": {"host": "redis.internal", "port": 6379},
+            }],
+            "services": [{
+                "name": "s1",
+                "url": "http://s1.internal:8080",
+                "routes": [{"name": "r1", "paths": ["/r1/"]}],
+            }],
+            "consumers": [{
+                "username": "alice",
+                "keyauth_credentials": [{"key": "alice-secret-key-0123456789"}],
+                "plugins": [{
+                    "name": "rate-limiting",
+                    "config": {"minute": 60},
+                    "partials": [{"name": "shared-redis"}],
+                }],
+            }],
+        }
+        res, rep, _ = migrate("kong", yaml.safe_dump(doc), include_secrets=True)
+        self.assertIn("kong-plugin-partials", codes(rep, "error"))
+        self.assertIn("kong-consumer-quarantined", codes(rep, "error"))
+        self.assertEqual(res.secrets_emitted, 0)
+        self.assertEqual(len(res.config["consumers"]), 1)
+        self.assertNotIn("credentials", res.config["consumers"][0])
+        self.assertNotIn("alice-secret-key", yaml.safe_dump(res.config))
+
+    def test_malformed_top_level_plugin_route_and_service_refs_fail_closed(self):
+        for label, scope_field, bad_ref in (
+            ("route list", "route", []),
+            ("route non-str id", "route", {"id": False}),
+            ("service list", "service", []),
+            ("service non-str id", "service", {"id": False}),
+        ):
+            with self.subTest(label):
+                doc = {
+                    "_format_version": "3.0",
+                    "services": [{
+                        "name": "s1",
+                        "url": "http://s1.internal:8080",
+                        "routes": [{"name": "r1", "paths": ["/r1/"]}],
+                    }],
+                    "plugins": [{"name": "key-auth", scope_field: bad_ref}],
+                }
+                res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+                self.assert_placeholder_503(res.config, "/r1")
+                self.assertIn("kong-plugin-orphan", codes(rep, "error"))
+
+    def test_ambiguous_untyped_ref_resolution_is_constant_time(self):
+        from ferrum_migration.sources.kong import _Kong
+
+        many = list(range(500))
+        self.assertIsNone(_Kong._unique_ref_match("dup", {"dup": many}, {}))
+        self.assertIsNone(_Kong._unique_ref_match("dup", {"dup": [1]}, {"dup": [2]}))
+        # Same entity referenced in both by_id and by_name resolves uniquely in O(1).
+        self.assertEqual(_Kong._unique_ref_match("same", {"same": [7]}, {"same": [7]}), 7)
+        self.assertIsNone(_Kong._unique_ref_match("missing", {"other": [1]}, {}))
+
+
 if __name__ == "__main__":
     unittest.main()

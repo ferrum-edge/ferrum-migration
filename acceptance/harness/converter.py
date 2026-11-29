@@ -12,6 +12,7 @@ contract used to cross-check the report.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -236,7 +237,9 @@ def run_converter(
         raise TemplateError(
             "case passes converter assertion(s) the converter profile has no assertion_argv for: " + ", ".join(missing)
         )
-    outdir.mkdir(parents=True, exist_ok=True)
+    outdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix" and include_secrets:
+        os.chmod(outdir, 0o700)
     values = {
         "python": sys.executable,
         "source": str(source),

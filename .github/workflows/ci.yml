@@ -48,6 +48,9 @@ jobs:
       - name: Byte-compile
         run: python -m compileall -q src tests acceptance scripts
 
+      - name: Check repository metadata and reference commit sync
+        run: python scripts/release_check.py repo
+
       - name: Unit, fail-closed, CLI and load tests
         run: python -m unittest discover -s tests -v
 
@@ -117,6 +120,7 @@ jobs:
     timeout-minutes: 30
     env:
       FERRUM_EDGE_VERSION: v0.9.21
+      FERRUM_EDGE_COMMIT: f9915358c8032214f4034a17c28cdf72d14006c3
       FERRUM_EDGE_ASSET: ferrum-edge-linux-x86_64
       # SHA-256 of ferrum-edge-linux-x86_64 in the v0.9.21 release, cross-checked against the
       # GitHub release asset metadata and the release's published checksum file.
@@ -142,38 +146,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! printf '%s' "$FERRUM_EDGE_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
-            echo "::error::FERRUM_EDGE_SHA256 is not pinned to a 64-hex digest of ${FERRUM_EDGE_ASSET} ${FERRUM_EDGE_VERSION}"
-            exit 1
-          fi
-          dir="$RUNNER_TEMP/ferrum-edge"
-          mkdir -p "$dir"
-          cd "$dir"
-          base="https://github.com/ferrum-edge/ferrum-edge/releases/download/${FERRUM_EDGE_VERSION}"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$FERRUM_EDGE_ASSET" "$base/$FERRUM_EDGE_ASSET"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$FERRUM_EDGE_ASSET.sha256" "$base/$FERRUM_EDGE_ASSET.sha256"
-          sha256sum -c "$FERRUM_EDGE_ASSET.sha256"
-          echo "$FERRUM_EDGE_SHA256  $FERRUM_EDGE_ASSET" | sha256sum -c -
-          chmod 0755 "$FERRUM_EDGE_ASSET"
-          ./"$FERRUM_EDGE_ASSET" version --json
-          echo "FERRUM_EDGE_BIN=$dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"
+          bin_dir="$RUNNER_TEMP/ferrum-edge"
+          python scripts/release_check.py fetch-edge-binary --dest "$bin_dir" --version "$FERRUM_EDGE_VERSION" --asset "$FERRUM_EDGE_ASSET" --sha256 "$FERRUM_EDGE_SHA256"
+          echo "FERRUM_EDGE_BIN=$bin_dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"
 
       - name: Fetch pinned ferrum-edge v0.9.21 source for schema checks
         shell: bash
         run: |
           set -euo pipefail
           src_dir="$RUNNER_TEMP/ferrum-edge-src"
-          mkdir -p "$src_dir"
-          git -C "$src_dir" init -q
-          git -C "$src_dir" fetch --depth 1 https://github.com/ferrum-edge/ferrum-edge.git f9915358c8032214f4034a17c28cdf72d14006c3
-          git -C "$src_dir" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$src_dir" rev-parse HEAD)" = "f9915358c8032214f4034a17c28cdf72d14006c3"
+          python scripts/release_check.py fetch-edge-source --dest "$src_dir" --tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"
           echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"
 
       - name: Converter output passes ferrum-edge validate (synthetic CA for operator-CA fixtures)
+        shell: bash
         env:
+          FERRUM_EDGE_REQUIRE_BIN: "1"
+          FERRUM_EDGE_REQUIRE_SRC: "1"
           FERRUM_EDGE_REQUIRE_SYNTHETIC_CA: "1"
-        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
+        run: python -m unittest tests/test_ferrum_reference.py -v
 
       - name: Runtime smoke gate (one working migration per source, loopback)
         run: >-

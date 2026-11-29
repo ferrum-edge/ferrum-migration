@@ -243,10 +243,172 @@ class CliTest(unittest.TestCase):
         self.assertIn("plaintext credential", stderr)
         self.assertNotIn("test-only-key-alice-0001", stderr)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions")
+    def test_include_secrets_refuses_group_or_world_accessible_output_dir(self):
+        for mode in (0o755, 0o750, 0o705):
+            with self.subTest(mode=oct(mode)):
+                out = self.out_dir(f"shared-{mode:o}")
+                os.mkdir(out)
+                os.chmod(out, mode)
+                code, _stdout, stderr = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                                "--out", out, "--include-secrets")
+                self.assertEqual(code, 5)
+                self.assertIn("group- or world-accessible", stderr)
+                self.assertEqual(os.listdir(out), [])
+        # Tightening the existing directory to 0700 allows writing secrets.
+        priv = self.out_dir("private-existing")
+        os.mkdir(priv)
+        os.chmod(priv, 0o700)
+        code, _stdout, _stderr = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                         "--out", priv, "--include-secrets")
+        self.assertEqual(code, 4)
+        self.assertIn("resources.yaml", os.listdir(priv))
+        # Without --include-secrets, an existing 0755 directory remains allowed.
+        pub = self.out_dir("public-no-secrets")
+        os.mkdir(pub)
+        os.chmod(pub, 0o755)
+        code, _stdout, _stderr = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx",
+                                         "--out", pub)
+        self.assertEqual(code, 0)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ACLs")
+    def test_include_secrets_refuses_extended_acl_on_0700_output_dir(self):
+        import subprocess
+        import sys
+        from unittest import mock
+
+        acl_mock_dir = self.out_dir("acl-mock")
+        os.mkdir(acl_mock_dir)
+        os.chmod(acl_mock_dir, 0o700)
+        with mock.patch("ferrum_migration.writer._has_extended_acl", return_value=True):
+            code, _stdout, stderr = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                            "--out", acl_mock_dir, "--include-secrets")
+        self.assertEqual(code, 5)
+        self.assertIn("extended ACL", stderr)
+        self.assertEqual(os.listdir(acl_mock_dir), [])
+
+        if sys.platform == "darwin":
+            mac_dir = self.out_dir("mac-acl")
+            os.mkdir(mac_dir)
+            os.chmod(mac_dir, 0o700)
+            added = subprocess.run(["chmod", "+a", "everyone allow list", mac_dir], capture_output=True, check=False)
+            if added.returncode == 0:
+                code, _stdout, stderr = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                                "--out", mac_dir, "--include-secrets")
+                self.assertEqual(code, 5)
+                self.assertIn("extended ACL", stderr)
+                self.assertEqual(os.listdir(mac_dir), [])
+
+    def test_linux_acl_xattr_detection_covers_posix_nfsv4_and_smb(self):
+        import errno
+        from unittest import mock
+        from ferrum_migration import writer
+
+        no_data = OSError(getattr(errno, "ENODATA", errno.ENOENT), "no data")
+        with mock.patch.object(writer.sys, "platform", "linux"):
+            for listed in ("system.posix_acl_access", "system.posix_acl_default", "system.nfs4_acl",
+                           "system.nfs4_dacl", "system.smb3_acl", "system.cifs_acl"):
+                with self.subTest(listed=listed), \
+                        mock.patch.object(writer.os, "listxattr", return_value=[listed], create=True):
+                    self.assertTrue(writer._has_extended_acl(0))
+            for probed in ("system.posix_acl_default", "system.nfs4_acl", "system.nfs4_dacl", "system.nfs4_sacl",
+                           "system.smb3_acl", "system.cifs_acl", "system.cifs_ntsd", "system.smb3_ntsd_full"):
+                with self.subTest(probed=probed), \
+                        mock.patch.object(writer.os, "listxattr", return_value=[], create=True), \
+                        mock.patch.object(writer.os, "getxattr",
+                                          side_effect=lambda _fd, attr, target=probed: b"acl" if attr == target else (_ for _ in ()).throw(no_data),
+                                          create=True):
+                    self.assertTrue(writer._has_extended_acl(0))
+            with mock.patch.object(writer.os, "listxattr", return_value=[], create=True), \
+                    mock.patch.object(writer.os, "getxattr", side_effect=OSError(errno.EACCES, "denied"), create=True):
+                self.assertTrue(writer._has_extended_acl(0))
+            with mock.patch.object(writer.os, "listxattr", return_value=["user.comment"], create=True), \
+                    mock.patch.object(writer.os, "getxattr", side_effect=no_data, create=True):
+                self.assertFalse(writer._has_extended_acl(0))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX dir_fd locking and no-clobber")
+    def test_concurrent_conversions_serialize_and_no_clobber_without_force(self):
+        import errno
+        import threading
+        from unittest import mock
+        from ferrum_migration import writer
+        from ferrum_migration.errors import OutputError
+        from ferrum_migration.writer import _write_one_dir_fd, open_output_dir, write_output_files
+
+        # 1. Atomic no-clobber without --force: if target exists when publishing, existing file is never overwritten.
+        no_clobber_dir = self.out_dir("no-clobber")
+        with open_output_dir(no_clobber_dir) as (_d, dir_fd):
+            self.assertIsNotNone(dir_fd)
+            _write_one_dir_fd(dir_fd, "resources.yaml", "original\n", force=False)
+            with self.assertRaisesRegex(OutputError, "already exists"):
+                _write_one_dir_fd(dir_fd, "resources.yaml", "overwritten\n", force=False)
+        self.assertEqual(self.read(no_clobber_dir, "resources.yaml"), "original\n")
+
+        # 2. Unsupported flock or unsupported hard-link no-clobber fails closed instead of falling back unsafely.
+        fallback_dir = self.out_dir("fallback-fail-closed")
+        os.mkdir(fallback_dir, 0o700)
+        with mock.patch.object(writer.fcntl, "flock", side_effect=OSError(errno.EOPNOTSUPP, "no flock")):
+            with self.assertRaisesRegex(OutputError, "locked safely"):
+                write_output_files(fallback_dir, {"resources.yaml": "a\n"}, force=False)
+        self.assertEqual(os.listdir(fallback_dir), [])
+        with mock.patch.object(writer.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no hardlink")):
+            with self.assertRaisesRegex(OutputError, "no-clobber"):
+                write_output_files(fallback_dir, {"resources.yaml": "a\n"}, force=False)
+        self.assertEqual(os.listdir(fallback_dir), [])
+
+        # 3. Concurrent yaml + json publications targeting the same directory serialize via flock so exactly one
+        # succeeds and resources.yaml + resources.json never coexist.
+
+        shared_dir = self.out_dir("concurrent")
+        os.mkdir(shared_dir, 0o700)
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def worker(fmt):
+            res_name = "resources.json" if fmt == "json" else "resources.yaml"
+            other_name = "resources.yaml" if fmt == "json" else "resources.json"
+            barrier.wait()
+            try:
+                write_output_files(shared_dir, {res_name: f"fmt={fmt}\n", "ferrum.conf": f"fmt={fmt}\n"},
+                                   force=False, forbidden=(other_name,))
+                results[fmt] = "ok"
+            except OutputError:
+                results[fmt] = "refused"
+
+        t1 = threading.Thread(target=worker, args=("yaml",))
+        t2 = threading.Thread(target=worker, args=("json",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+        self.assertEqual(sorted(results.values()), ["ok", "refused"])
+        present = set(os.listdir(shared_dir))
+        self.assertFalse({"resources.yaml", "resources.json"} <= present)
+        winner = "yaml" if results["yaml"] == "ok" else "json"
+        self.assertEqual(self.read(shared_dir, "ferrum.conf"), f"fmt={winner}\n")
+
+    def test_internal_error_distinguishes_pre_write_and_post_write(self):
+        from unittest import mock
+
+        out_pre = self.out_dir("err-pre")
+        with mock.patch("ferrum_migration.cli.emit", side_effect=RuntimeError("boom")):
+            code, _out, err = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out_pre)
+        self.assertEqual(code, 1)
+        self.assertIn("no output was written", err)
+        self.assertNotIn("boom", err)
+
+        out_post = self.out_dir("err-post")
+        with mock.patch("ferrum_migration.cli._print_text", side_effect=RuntimeError("boom")):
+            code, _out, err = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out_post)
+        self.assertEqual(code, 1)
+        self.assertIn("output may be incomplete", err)
+        self.assertNotIn("boom", err)
+
     def test_check_prints_report_without_writing(self):
         code, stdout, _ = run_cli("check", fixture_path("envoy", "envoy.yaml"), "--from", "envoy", "--json")
         self.assertEqual(code, 4)
         report = json.loads(stdout)
+        self.assertEqual(report["schema_version"], "1")
         self.assertIn("route-refused", {c["code"] for c in report["caveats"]})
         self.assertEqual(os.listdir(self.temp.name), [])
 
@@ -364,6 +526,209 @@ class CliTest(unittest.TestCase):
         self.assertIn("10-event YAML limit", err)
         self.assertIn("--resources-format json", err)
         self.assertFalse(os.path.exists(out_ev))
+
+    def test_nonregular_destination_rejected_in_preflight_and_gitignore_published_first(self):
+        from unittest import mock
+        from ferrum_migration import writer
+
+        # 1. Existing directory at migration-report.json must be rejected in preflight even under --force
+        #    so credential-bearing resources.yaml is never written.
+        out = self.out_dir("dir-target")
+        os.makedirs(out, mode=0o700)
+        os.chmod(out, 0o700)
+        os.mkdir(os.path.join(out, "migration-report.json"))
+        code, _out, err = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong", "--out", out,
+                                  "--force", "--include-secrets")
+        self.assertEqual(code, 5)
+        self.assertIn("not a regular file", err)
+        self.assertFalse(os.path.exists(os.path.join(out, "resources.yaml")))
+        self.assertFalse(os.path.exists(os.path.join(out, ".gitignore")))
+
+        # 2. When plaintext credentials are emitted, .gitignore must be scheduled and written BEFORE resources.yaml
+        #    so even a mid-write failure on a later file never leaves credentials without the ignore guard.
+        out2 = self.out_dir("order-check")
+        published_order: list[str] = []
+        real_write_one = writer._write_one_dir_fd
+
+        def failing_after_resources(dir_fd, name, content, force):
+            published_order.append(name)
+            if name == "migration-report.json":
+                raise writer.OutputError("simulated mid-write failure")
+            return real_write_one(dir_fd, name, content, force)
+
+        if os.name == "posix" and os.open in os.supports_dir_fd:
+            with mock.patch.object(writer, "_write_one_dir_fd", side_effect=failing_after_resources):
+                code2, _out2, _err2 = run_cli("convert", fixture_path("kong", "kong.yaml"), "--from", "kong",
+                                              "--out", out2, "--include-secrets")
+            self.assertEqual(code2, 5)
+            self.assertEqual(published_order[0], ".gitignore")
+            self.assertTrue(os.path.exists(os.path.join(out2, ".gitignore")))
+
+        # 3. KeyboardInterrupt during acquisition (immediately after temp open) or mid-write before publication
+        #    must clean up unpublished temp files and close descriptors (no leftover secrets).
+        out3 = self.out_dir("interrupt-cleanup")
+        os.makedirs(out3, mode=0o700)
+        os.chmod(out3, 0o700)
+        with mock.patch("ferrum_migration.writer.os.fsync", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                writer.write_output_files(out3, {"resources.yaml": "secret-body\n"}, force=False, require_private=True)
+        leftover = [entry for entry in os.listdir(out3) if entry.startswith(".ferrum-migration-")]
+        self.assertEqual(leftover, [])
+        self.assertFalse(os.path.exists(os.path.join(out3, "resources.yaml")))
+
+        if os.name == "posix" and os.open in os.supports_dir_fd:
+            import signal
+            out4 = self.out_dir("interrupt-acquire")
+            os.makedirs(out4, mode=0o700)
+            os.chmod(out4, 0o700)
+            opened_temp_fds: list[int] = []
+            real_open = os.open
+
+            def open_then_sigint(path, flags, *args, **kwargs):
+                res_fd = real_open(path, flags, *args, **kwargs)
+                if isinstance(path, str) and path.startswith(".ferrum-migration-"):
+                    opened_temp_fds.append(res_fd)
+                    # Deliver a real SIGINT right after os.open returns, before fd assignment completes.
+                    os.kill(os.getpid(), signal.SIGINT)
+                return res_fd
+
+            dir_fd = real_open(out4, os.O_RDONLY)
+            try:
+                with mock.patch("ferrum_migration.writer.os.open", side_effect=open_then_sigint):
+                    with self.assertRaises(KeyboardInterrupt):
+                        writer._write_one_dir_fd(dir_fd, "resources.yaml", "secret-body\n", force=False)
+            finally:
+                os.close(dir_fd)
+            self.assertEqual([e for e in os.listdir(out4) if e.startswith(".ferrum-migration-")], [])
+            self.assertEqual(len(opened_temp_fds), 1)
+            with self.assertRaises(OSError):
+                os.fstat(opened_temp_fds[0])  # descriptor must already be closed
+
+            # 4. Real SIGINT at os.fdopen handoff must close the stream/fd BEFORE returning (while exc is live).
+            import errno as _errno
+            out5 = self.out_dir("interrupt-fdopen")
+            os.makedirs(out5, mode=0o700)
+            os.chmod(out5, 0o700)
+            handed_fds: list[int] = []
+            real_fdopen = os.fdopen
+
+            def fdopen_then_sigint(fd_arg, *args, **kwargs):
+                stream = real_fdopen(fd_arg, *args, **kwargs)
+                handed_fds.append(fd_arg)
+                os.kill(os.getpid(), signal.SIGINT)
+                return stream
+
+            dir_fd5 = real_open(out5, os.O_RDONLY)
+            try:
+                with mock.patch("ferrum_migration.writer.os.fdopen", side_effect=fdopen_then_sigint):
+                    try:
+                        writer._write_one_dir_fd(dir_fd5, "resources.yaml", "secret-body\n", force=False)
+                        self.fail("expected KeyboardInterrupt")
+                    except KeyboardInterrupt as exc:
+                        self.assertIsNotNone(exc)
+                        self.assertEqual(len(handed_fds), 1)
+                        # Descriptor MUST already be closed while the exception traceback is still live.
+                        with self.assertRaises(OSError) as fd_cm:
+                            os.fstat(handed_fds[0])
+                        self.assertEqual(fd_cm.exception.errno, _errno.EBADF)
+            finally:
+                os.close(dir_fd5)
+            self.assertEqual([e for e in os.listdir(out5) if e.startswith(".ferrum-migration-")], [])
+
+            # 5. Real SIGINT at directory os.open in open_output_dir must close dir_fd while exc is still live.
+            out6 = self.out_dir("interrupt-dir-open")
+            os.makedirs(out6, mode=0o700)
+            os.chmod(out6, 0o700)
+            opened_dir_fds: list[int] = []
+
+            def dir_open_then_sigint(path, flags, *args, **kwargs):
+                res_fd = real_open(path, flags, *args, **kwargs)
+                opened_dir_fds.append(res_fd)
+                os.kill(os.getpid(), signal.SIGINT)
+                return res_fd
+
+            with mock.patch.object(writer, "_supports_posix_dir_fd", return_value=True), \
+                    mock.patch("ferrum_migration.writer.os.open", side_effect=dir_open_then_sigint):
+                try:
+                    with writer.open_output_dir(out6, require_private=True):
+                        self.fail("expected KeyboardInterrupt")
+                except KeyboardInterrupt as exc:
+                    self.assertIsNotNone(exc)
+                    self.assertEqual(len(opened_dir_fds), 1)
+                    with self.assertRaises(OSError) as dir_cm:
+                        os.fstat(opened_dir_fds[0])
+                    self.assertEqual(dir_cm.exception.errno, _errno.EBADF)
+
+            # 6. Real SIGINT during a temp-file EEXIST collision MUST NOT unlink the pre-existing file.
+            out7 = self.out_dir("interrupt-eexist-collision")
+            os.makedirs(out7, mode=0o700)
+            os.chmod(out7, 0o700)
+            fixed_hex = "a" * 24
+            preexisting = os.path.join(out7, f".ferrum-migration-{fixed_hex}")
+            with open(preexisting, "w", encoding="utf-8") as fh:
+                fh.write("do-not-delete")
+
+            def eexist_then_sigint(path, flags, *args, **kwargs):
+                os.kill(os.getpid(), signal.SIGINT)
+                return real_open(path, flags, *args, **kwargs)
+
+            dir_fd7 = real_open(out7, os.O_RDONLY)
+            try:
+                with mock.patch("ferrum_migration.writer.secrets.token_hex", return_value=fixed_hex), \
+                        mock.patch("ferrum_migration.writer.os.open", side_effect=eexist_then_sigint):
+                    with self.assertRaises(KeyboardInterrupt):
+                        writer._write_one_dir_fd(dir_fd7, "resources.yaml", "secret-body\n", force=False)
+            finally:
+                os.close(dir_fd7)
+            self.assertTrue(os.path.exists(preexisting))
+            with open(preexisting, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "do-not-delete")
+
+            # 7. safe_load.read_input must not leak descriptors on live SIGINT at os.open or os.fdopen.
+            from ferrum_migration import safe_load
+            from ferrum_migration.limits import Limits
+            in_file = os.path.join(out7, "sample.yaml")
+            with open(in_file, "w", encoding="utf-8") as fh:
+                fh.write("key: value\n")
+
+            opened_in_fds: list[int] = []
+
+            def read_open_then_sigint(path, flags, *args, **kwargs):
+                res_fd = real_open(path, flags, *args, **kwargs)
+                opened_in_fds.append(res_fd)
+                os.kill(os.getpid(), signal.SIGINT)
+                return res_fd
+
+            with mock.patch("ferrum_migration.safe_load.os.open", side_effect=read_open_then_sigint):
+                try:
+                    safe_load.read_input(in_file, Limits())
+                    self.fail("expected KeyboardInterrupt")
+                except KeyboardInterrupt as exc:
+                    self.assertIsNotNone(exc)
+                    self.assertTrue(opened_in_fds)
+                    for fd_item in opened_in_fds:
+                        with self.assertRaises(OSError) as in_cm:
+                            os.fstat(fd_item)
+                        self.assertEqual(in_cm.exception.errno, _errno.EBADF)
+
+            handed_in_fds: list[int] = []
+
+            def read_fdopen_then_sigint(fd_arg, *args, **kwargs):
+                stream = real_fdopen(fd_arg, *args, **kwargs)
+                handed_in_fds.append(fd_arg)
+                os.kill(os.getpid(), signal.SIGINT)
+                return stream
+
+            with mock.patch("ferrum_migration.safe_load.os.fdopen", side_effect=read_fdopen_then_sigint):
+                try:
+                    safe_load.read_input(in_file, Limits())
+                    self.fail("expected KeyboardInterrupt")
+                except KeyboardInterrupt as exc:
+                    self.assertIsNotNone(exc)
+                    self.assertEqual(len(handed_in_fds), 1)
+                    with self.assertRaises(OSError) as in_fd_cm:
+                        os.fstat(handed_in_fds[0])
+                    self.assertEqual(in_fd_cm.exception.errno, _errno.EBADF)
 
 
 if __name__ == "__main__":

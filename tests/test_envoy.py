@@ -210,18 +210,31 @@ class EnvoyFrontendScopeTest(unittest.TestCase):
         plain_host = None if plain_domains == ("*",) else plain_domains[0]
         self.assertNotIn("envoy-frontend-scope-conflict", codes(report))
         if tls_only:
-            self.assertEqual(self.status(result, "/plain", plain_host), "refused")
+            if plain_host == "app.example.test":
+                # Disabled plaintext route on a host owned by HTTPS is refused in the report and omitted so it does
+                # not override the active HTTPS scope's 404 closure on /plain.
+                self.assertEqual(proxies(result.config, "/plain", plain_host), [])
+                self.assertEqual(self.status(result, None, "app.example.test"), "scope-default")
+            else:
+                self.assertEqual(self.status(result, "/plain", plain_host), "refused")
             self.assertEqual(self.status(result, "/secure", "app.example.test"), "migrated")
             self.assertEqual(live_routes(result.config), [("/secure", ["app.example.test"])])
             self.assertIn("frontend-protocol-scope", codes(report, "error"))
+            self.assertIn("route-refused", codes(report, "error"))
             self.assertEqual(plan.settings.client_ca_paths, [self.CA])
             assert_listener_contract(self, plan, result, "https", http_port=0, https_port=8443,
                                      cert_pair=self.CERT, client_ca=self.CA)
         else:
             self.assertEqual(self.status(result, "/plain", plain_host), "migrated")
-            self.assertEqual(self.status(result, "/secure", "app.example.test"), "refused")
+            if plain_host in ("app.example.test", None):
+                # Active HTTP listener owns app.example.test (directly or via catch-all), so the disabled HTTPS
+                # /secure route is refused in the report and omitted rather than turning HTTP /secure into 503.
+                self.assertEqual(proxies(result.config, "/secure", "app.example.test"), [])
+            else:
+                self.assertEqual(self.status(result, "/secure", "app.example.test"), "refused")
             self.assertEqual(live_routes(result.config), [("/plain", [plain_host] if plain_host else [])])
             self.assertIn("frontend-https-disabled", codes(report, "error"))
+            self.assertIn("route-refused", codes(report, "error"))
             self.assertEqual(plan.settings.client_ca_paths, [])
             assert_listener_contract(self, plan, result, "http", http_port=8080, https_port=0)
 
@@ -1383,8 +1396,12 @@ class EnvoyHardeningTest(unittest.TestCase):
         ]
         pr_res, pr_rep, _ = migrate("envoy", yaml.safe_dump(port_redir))
         self.assertNotIn("envoy-https-redirect", codes(pr_rep, "info"))
-        self.assertEqual(one_proxy(self, pr_res.config, "/", "app.example.test")["labels"][
-            "ferrum-migration/status"], "refused")
+        self.assertIn("route-refused", codes(pr_rep, "error"))
+        # Plaintext listener is disabled on the HTTPS-only profile, so its root placeholder is pruned rather than
+        # overriding the HTTPS virtual host's 404 scope-default closure.
+        self.assertEqual(proxies(pr_res.config, "/", "app.example.test"), [])
+        self.assertEqual(one_proxy(self, pr_res.config, None, "app.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
         # port_redirect: 0 (proto3 unset) folds cleanly alongside live HTTPS, whereas an active buffer filter
         # (which can locally return 413 before the redirect) prevents folding.
         zero_redir = copy.deepcopy(port_redir)
@@ -1403,8 +1420,9 @@ class EnvoyHardeningTest(unittest.TestCase):
         ]
         br_res, br_rep, _ = migrate("envoy", yaml.safe_dump(buf_redir))
         self.assertNotIn("envoy-https-redirect", codes(br_rep, "info"))
+        self.assertIn("route-refused", codes(br_rep, "error"))
         self.assertEqual(one_proxy(self, br_res.config, None, "app.example.test")["labels"][
-            "ferrum-migration/status"], "refused")
+            "ferrum-migration/status"], "scope-default")
         # Active buffer filter (including wrapped {value: N}) also refuses static redirects and direct_response routes.
         buf_static = minimal_bootstrap({"path": "/old"})
         bshcm = buf_static["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
@@ -1512,6 +1530,38 @@ class EnvoyHardeningTest(unittest.TestCase):
                 self.assertEqual(proxies(res.config, "=/extra"), [])
                 root_p = one_proxy(self, res.config, "/")
                 self.assertEqual(root_p["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_poison_key_distinguishes_prefix_semantics_in_both_route_orders(self):
+        # Two header-conditional /api routes (one path_separated_prefix, one string prefix) followed by exact /apix:
+        # putting the segment-prefix route first must NEVER collapse the string-prefix route into it and leave /apix live.
+        seg_route = {
+            "name": "seg-hdr",
+            "match": {"path_separated_prefix": "/api", "headers": [{"name": "x-env", "exact_match": "a"}]},
+            "route": {"cluster": "c"},
+        }
+        str_route = {
+            "name": "str-hdr",
+            "match": {"prefix": "/api", "headers": [{"name": "x-env", "exact_match": "b"}]},
+            "route": {"cluster": "c"},
+        }
+        exact_apix = {
+            "name": "exact-apix",
+            "match": {"path": "/apix"},
+            "route": {"cluster": "c"},
+        }
+        for label, routes in (
+            ("segment-before-string", [seg_route, str_route, exact_apix]),
+            ("string-before-segment", [str_route, seg_route, exact_apix]),
+        ):
+            with self.subTest(label):
+                doc = minimal_bootstrap({"prefix": "/"})
+                hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+                hcm["route_config"]["virtual_hosts"][0]["routes"] = routes
+                res, _rep, _ = migrate("envoy", yaml.safe_dump(doc))
+                self.assertEqual(
+                    one_proxy(self, res.config, "=/apix")["labels"]["ferrum-migration/status"],
+                    "refused",
+                )
 
 
 if __name__ == "__main__":

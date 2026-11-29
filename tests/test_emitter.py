@@ -78,18 +78,21 @@ class EmitterTest(unittest.TestCase):
         self.assertNotIn("frontend-protocol-scope", codes(report))
 
         # A route the source served over plaintext only. Default: it stays live and HTTPS is disabled, so it is never
-        # served over HTTPS. --tls-only: it is refused instead of being exposed on the HTTPS listener.
+        # served over HTTPS (and the HTTPS-only catch-all is omitted so it does not turn HTTP /s into 503 instead of
+        # 404). --tls-only: the plaintext-only catch-all is refused in the report and omitted from the HTTPS listener.
         def mixed():
             return [route("s", "/s", requires_tls=True, protocols=HTTPS), route("p", "/p", protocols=PLAINTEXT)]
 
         result, report = run(mixed())
-        self.assertEqual(statuses(result), {"/s": "refused", "/p": "migrated"})
+        self.assertEqual(statuses(result), {"/p": "migrated"})
         self.assertEqual(result.frontend_protocols, "http")
         self.assertIn("frontend-https-disabled", codes(report, "error"))
+        self.assertIn("route-refused", codes(report, "error"))
         result, report = run(mixed(), tls_only=True)
-        self.assertEqual(statuses(result), {"/s": "migrated", "/p": "refused"})
+        self.assertEqual(statuses(result), {"/s": "migrated"})
         self.assertEqual(result.frontend_protocols, "https")
         self.assertIn("frontend-protocol-scope", codes(report, "error"))
+        self.assertIn("route-refused", codes(report, "error"))
 
     def test_backend_tls_verification_policy(self):
         tls = TlsSpec(verify=False)
@@ -670,6 +673,8 @@ class MatchingTest(unittest.TestCase):
                       EmitOptions(include_secrets=True), report)
         by_name = {c["username"]: c for c in result.config["consumers"]}
         self.assertEqual(sorted(by_name), ["alice", "carol", "dave"])
+        self.assertEqual(result.stats["consumers"], 3)
+        self.assertEqual(result.stats["consumers"], result.config["resource_counts"]["consumers"])
         self.assertNotIn("credentials", by_name["alice"])
         self.assertNotIn("credentials", by_name["carol"])
         self.assertIn("credentials", by_name["dave"])
@@ -677,6 +682,21 @@ class MatchingTest(unittest.TestCase):
         self.assertIn("consumer-quarantined", {c.code for c in report.caveats})
         self.assertIn("consumer-identity-conflict", {c.code for c in report.caveats})
         self.assertIn("keyauth-limit", {c.code for c in report.caveats})
+
+    def test_summary_consumers_matches_emitted_when_consumers_skipped(self):
+        from ferrum_migration.model import ConsumerSpec
+        valid = ConsumerSpec(ref="c-ok", key="c-ok", username="alice")
+        invalid_username = ConsumerSpec(ref="c-bad", key="c-bad", username="bad\nname")
+        conflict_a = ConsumerSpec(ref="c-dup-a", key="c-dup-a", username="dup")
+        conflict_b = ConsumerSpec(ref="c-dup-b", key="c-dup-b", username="bob", custom_id="dup")
+        report = Report("test", "synthetic")
+        result = emit(Plan(platform="test", consumers=[valid, invalid_username, conflict_a, conflict_b]),
+                      EmitOptions(), report)
+        self.assertEqual([c["username"] for c in result.config["consumers"]], ["alice"])
+        self.assertEqual(result.stats["consumers"], 1)
+        self.assertEqual(result.config["resource_counts"]["consumers"], 1)
+        self.assertIn("consumer-invalid", {c.code for c in report.caveats})
+        self.assertIn("consumer-identity-conflict", {c.code for c in report.caveats})
 
     def test_conflict_merging_over_100_hosts_chunks_without_colliding_with_sibling(self):
         hosts_a = ["shared.example.test"] + [f"a{i}.example.test" for i in range(60)]

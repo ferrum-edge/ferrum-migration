@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .. import matching, util
 from ..errors import InputError
 from ..limits import Limits
-from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from .common import (SourceContext, check_route_budget, choose_main_port, compression_config, header_name_ok,
                      header_value_ok, is_sensitive_header, literal_value, replaced_prefix_backend_path,
@@ -160,7 +160,7 @@ SAFE_IGNORED = {
     "gzip_vary",
     "gzip_buffers", "open_file_cache", "open_file_cache_valid", "open_file_cache_min_uses",
     "open_file_cache_errors", "reset_timedout_connection", "index", "absolute_redirect", "port_in_redirect",
-    "server_name_in_redirect", "chunked_transfer_encoding", "merge_slashes", "proxy_ignore_client_abort",
+    "server_name_in_redirect", "chunked_transfer_encoding", "proxy_ignore_client_abort",
     "proxy_socket_keepalive", "keepalive_disable", "lingering_close", "lingering_time", "lingering_timeout",
     "output_buffers", "postpone_output", "aio", "directio", "proxy_next_upstream_tries",
     "proxy_next_upstream_timeout", "real_ip_recursive", "variables_hash_max_size", "variables_hash_bucket_size",
@@ -168,7 +168,7 @@ SAFE_IGNORED = {
     "grpc_buffer_size", "proxy_headers_hash_max_size", "proxy_headers_hash_bucket_size",
     "client_body_temp_path", "fastcgi_temp_path", "uwsgi_temp_path", "scgi_temp_path", "sendfile_max_chunk",
     "log_subrequest", "open_log_file_cache", "limit_req_status", "limit_req_log_level", "ssl_password_file",
-    "ssl_conf_command", "http2_max_concurrent_streams", "client_body_in_file_only",
+    "http2_max_concurrent_streams", "client_body_in_file_only",
     # main-context directives that may appear in a bare snippet file
     "events", "worker_processes", "pid", "user", "worker_rlimit_nofile", "daemon", "master_process",
     "worker_cpu_affinity", "worker_priority", "pcre_jit", "timer_resolution", "lock_file", "working_directory",
@@ -184,7 +184,7 @@ DEFINITIONS = {"map", "geo", "split_clients", "limit_conn_zone", "proxy_cache_pa
                "log_not_found", "underscores_in_headers", "ignore_invalid_headers"}
 STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc_pass", "return", "if",
               "ssl_certificate", "ssl_certificate_key", "ssl_client_certificate", "ssl_verify_client",
-              "ssl_crl", "ssl_ocsp", "ssl_reject_handshake",
+              "ssl_crl", "ssl_ocsp", "ssl_reject_handshake", "ssl_conf_command",
               "set_real_ip_from", "real_ip_header", "http2", "http3", "quic", "ssl", "include", "satisfy",
               "client_max_body_size", "proxy_connect_timeout", "proxy_read_timeout", "proxy_send_timeout",
               "grpc_connect_timeout", "grpc_read_timeout", "grpc_send_timeout", "auth_basic",
@@ -226,8 +226,23 @@ class _Nginx:
         self.zones: dict[str, dict] = {}
         self.body_sizes: list[tuple[RouteSpec, int]] = []
         self.catch_all_routes: dict[int, list[RouteSpec]] = {}
+        self.dropped_tls_servers: set[int] = set()
         self.redirect_servers: list[tuple[str, dict, dict, list[RouteSpec]]] = []
         self.listener_server_counts: dict[tuple[int, bool], int] = {}
+        self.all_path_unrepresentable: dict[str, list[tuple[str, str]]] = {}
+        self.collapsed_bind_protocols: dict[str, list[str]] = {}
+        self.owned_hosts_by_proto: dict[str, HostOwnershipIndex] = {
+            "http": HostOwnershipIndex(),
+            "https": HostOwnershipIndex(),
+        }
+        self.first_host_owner: dict[tuple[str, tuple, str], tuple[int, str, bool]] = {}
+        self.reserved_socket_hosts: dict[tuple[str, tuple, str], tuple[int, str, bool]] = {}
+        self.accepted_hosts_by_socket: dict[tuple[int, int, bool], list[str]] = {}
+        self.https_routes_by_server: dict[int, list[RouteSpec]] = {}
+        self.https_server_coverage: dict[int, tuple[bool, tuple[str, ...]]] = {}
+        self.https_scope_hosts_by_server: dict[int, list[str]] = {}
+        self.effective_bind_family: str = "v4"
+        self.effective_listener_keys: set[tuple[int, bool]] = set()
 
     # --------------------------------------------------------- scope merge
 
@@ -303,6 +318,12 @@ class _Nginx:
                 child.gzip_http_version = args[0]
             elif name == "satisfy" and args and args[0] == "any":
                 child.problems.append("satisfy any (OR of access and auth) has no Ferrum equivalent")
+            elif name == "merge_slashes":
+                if not args or args[0].lower() != "on":
+                    self.report.warning("nginx-merge-slashes", ref,
+                                        "merge_slashes off is not migrated: Ferrum Edge rejects consecutive slashes "
+                                        "(//) with HTTP 400 regardless of NGINX's merge_slashes setting; review routes "
+                                        "that rely on raw consecutive slashes.")
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
                 continue
             elif name in COSMETIC_IGNORED:
@@ -334,6 +355,24 @@ class _Nginx:
                 raise InputError("location blocks must be inside a server block")
             http = top
         self.http_directives = http
+        self.http_legacy_ssl = False
+        self.http_has_ssl_conf_cmd = False
+        self.http_http3_enabled = True
+        for directive in http:
+            if directive.name == "ssl" and directive.args:
+                val = directive.args[0].lower()
+                if val == "on":
+                    self.http_legacy_ssl = True
+                elif val == "off":
+                    self.http_legacy_ssl = False
+            elif directive.name == "http3" and directive.args:
+                val = directive.args[0].lower()
+                if val == "on":
+                    self.http_http3_enabled = True
+                elif val == "off":
+                    self.http_http3_enabled = False
+            elif directive.name == "ssl_conf_command":
+                self.http_has_ssl_conf_cmd = True
         self.http_scope = self.apply(_Scope(), [d for d in http if d.name not in ("server",)], "nginx http")
         servers = []
         real_ip_header: str | None = None
@@ -360,11 +399,18 @@ class _Nginx:
         self._merge_shared_tls_sockets(infos)
         self.infos = infos
         self._elect_ports(infos)
+        self._precompute_accepted_socket_hosts(infos)
         for info in infos:
             self._translate_server(info)
+        self._emit_all_path_unrepresentable_markers()
+        if self.http_has_ssl_conf_cmd and not any(
+                listen["ssl"] for info in infos for listen in info["listens"] if not listen.get("invalid")):
+            self.report.warning("nginx-ssl-conf-command", "nginx http",
+                                "ssl_conf_command is not migrated (no TLS server uses it in this input).")
         self._apply_ssl_reject_handshake(infos)
         self._resolve_https_redirects()
         self._refuse_conflicting_defaults()
+        self._finalize_http3_suggestion(infos)
         # Each route records the main listeners its server was served on (RouteSpec.protocols). The emitter keeps a
         # plaintext-only server's routes off Ferrum's HTTPS listener (and vice versa) for every host name.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
@@ -456,7 +502,9 @@ class _Nginx:
     def _server_info(self, server: Directive, index: int) -> dict:
         listens = []
         names: list[str] = []
-        ssl_on = False
+        ssl_on = self.http_legacy_ssl
+        http3_enabled = self.http_http3_enabled
+        has_own_ssl_conf_cmd = False
         for directive in server.block or []:
             if directive.name == "listen" and directive.args:
                 parsed = _parse_listen(directive.args)
@@ -466,94 +514,441 @@ class _Nginx:
                     listens.append(parsed)
             elif directive.name == "server_name":
                 names.extend(directive.args)
-            elif directive.name == "ssl" and directive.args == ["on"]:
-                ssl_on = True
+            elif directive.name == "ssl" and directive.args:
+                val = directive.args[0].lower()
+                if val == "on":
+                    ssl_on = True
+                elif val == "off":
+                    ssl_on = False
+            elif directive.name == "http3" and directive.args:
+                val = directive.args[0].lower()
+                if val == "on":
+                    http3_enabled = True
+                elif val == "off":
+                    http3_enabled = False
+            elif directive.name == "ssl_conf_command":
+                has_own_ssl_conf_cmd = True
         if not listens:
             listens = [{"addr": None, "port": 80, "family": "v4", "ssl": False, "default": False, "flags": set()}]
-        if ssl_on:
-            for listen in listens:
-                listen["ssl"] = True
         label = names[0] if names and names[0] not in ("_", "") else "default"
         return {"directive": server, "listens": listens, "names": names, "index": index,
+                "legacy_ssl": ssl_on, "http3_enabled": http3_enabled,
+                "has_own_ssl_conf_cmd": has_own_ssl_conf_cmd,
                 "ref": f"nginx server '{safe_label(label, 64)}' (line {server.line})", "label": label}
 
     def _merge_shared_tls_sockets(self, infos: list[dict]) -> None:
-        """NGINX marks a shared (addr, port, family, transport) socket as TLS if any server on that exact socket sets ``ssl``."""
-        tls_sockets = {
-            (listen["addr"], listen["port"], listen.get("family", "v4"), bool(listen.get("http3")))
-            for info in infos for listen in info["listens"]
-            if not listen.get("invalid") and listen["ssl"]
-        }
-        if not tls_sockets:
-            return
-        for info in infos:
-            for listen in info["listens"]:
-                if listen.get("invalid") or listen["ssl"]:
-                    continue
-                if (listen["addr"], listen["port"], listen.get("family", "v4"), bool(listen.get("http3"))) in tls_sockets:
-                    listen["ssl"] = True
-
-    def _elect_ports(self, infos: list[dict]) -> None:
-        plain: dict[int, int] = {}
-        tls: dict[int, int] = {}
+        """Classify shared sockets according to NGINX: ``listen ... ssl`` (any server), ``ssl on``, and ``ipv6only=off``."""
+        socket_explicit_default: dict[tuple, int] = {}
+        socket_first: dict[tuple, int] = {}
+        socket_listen_ssl: set[tuple] = set()
+        socket_dual_stack: set[tuple] = set()
+        by_index = {info["index"]: info for info in infos}
         for info in infos:
             for listen in info["listens"]:
                 if listen.get("invalid"):
                     continue
-                bucket = tls if listen["ssl"] else plain
-                bucket[listen["port"]] = bucket.get(listen["port"], 0) + 1
-        settings = self.plan.settings
-        settings.main_http_port = choose_main_port(plain)
-        settings.main_https_port = choose_main_port(tls)
-        explicit = {}
+                key = (listen["addr"], listen["port"], listen.get("family", "v4"), bool(listen.get("http3")))
+                socket_first.setdefault(key, info["index"])
+                if listen.get("default"):
+                    socket_explicit_default[key] = info["index"]
+                if listen["ssl"]:
+                    socket_listen_ssl.add(key)
+                if listen.get("dual_stack"):
+                    socket_dual_stack.add(key)
+        socket_default = {key: socket_explicit_default.get(key, first_idx) for key, first_idx in socket_first.items()}
+        tls_sockets = set(socket_listen_ssl)
+        for key, def_idx in socket_default.items():
+            if by_index[def_idx].get("legacy_ssl"):
+                tls_sockets.add(key)
+        self.socket_default_server = socket_default
         for info in infos:
             for listen in info["listens"]:
-                if not listen.get("invalid") and listen["default"]:
-                    explicit[(listen["port"], listen["ssl"])] = info["index"]
+                if listen.get("invalid"):
+                    continue
+                key = (listen["addr"], listen["port"], listen.get("family", "v4"), bool(listen.get("http3")))
+                listen["ssl"] = key in tls_sockets
+                if key in socket_dual_stack:
+                    listen["dual_stack"] = True
+
+    def _elect_ports(self, infos: list[dict]) -> None:
+        settings = self.plan.settings
+        # Choose bind family, bind_address, and bind_conflict from the SAME retained TCP listener set so
+        # omitted QUIC-only or foreign-family listeners never disqualify a valid single-address TCP bind.
+        tcp_listens = [
+            listen
+            for info in infos
+            for listen in info["listens"]
+            if not listen.get("invalid") and (not listen["ssl"] or not listen.get("http3"))
+        ]
+        v4_tcp = [listen for listen in tcp_listens if _listen_matches_family(listen, "v4")]
+        v6_tcp = [listen for listen in tcp_listens if listen.get("family", "v4") == "v6"]
+        v6_addrs = {listen.get("addr") for listen in v6_tcp}
+        v6_specific = {addr for addr in v6_addrs if addr}
+        if not v4_tcp and v6_specific and None not in v6_addrs and len(v6_specific) == 1:
+            self.effective_bind_family = "v6"
+        else:
+            self.effective_bind_family = "v4"
+        eff_tcp = [listen for listen in tcp_listens if _listen_matches_family(listen, self.effective_bind_family)]
+        eff_addrs = {listen.get("addr") for listen in eff_tcp}
+        eff_specific = {addr for addr in eff_addrs if addr}
+        if eff_specific and None not in eff_addrs and len(eff_specific) == 1:
+            settings.bind_address = next(iter(eff_specific))
+            self.bind_conflict = False
+        elif eff_addrs:
+            self.bind_conflict = bool(eff_specific) and (None in eff_addrs or len(eff_specific) > 1)
+        else:
+            self.bind_conflict = False
+
+        # Elect main HTTP and HTTPS ports from effective-family TCP listeners first so QUIC-only
+        # or foreign-family listeners never outvote a usable TCP listener on Ferrum's bind family.
+        plain_eff: dict[int, int] = {}
+        plain_all: dict[int, int] = {}
+        tls_tcp_eff: dict[int, int] = {}
+        tls_tcp_all: dict[int, int] = {}
+        tls_all: dict[int, int] = {}
+        for info in infos:
+            for listen in info["listens"]:
+                if listen.get("invalid"):
+                    continue
+                is_eff_family = _listen_matches_family(listen, self.effective_bind_family)
+                if listen["ssl"]:
+                    tls_all[listen["port"]] = tls_all.get(listen["port"], 0) + 1
+                    if not listen.get("http3"):
+                        tls_tcp_all[listen["port"]] = tls_tcp_all.get(listen["port"], 0) + 1
+                        if is_eff_family:
+                            tls_tcp_eff[listen["port"]] = tls_tcp_eff.get(listen["port"], 0) + 1
+                else:
+                    plain_all[listen["port"]] = plain_all.get(listen["port"], 0) + 1
+                    if is_eff_family:
+                        plain_eff[listen["port"]] = plain_eff.get(listen["port"], 0) + 1
+        settings.main_http_port = choose_main_port(plain_eff or plain_all)
+        settings.main_https_port = choose_main_port(tls_tcp_eff or tls_tcp_all or tls_all)
+
+        explicit: dict[tuple[int, bool], int] = {}
         first: dict[tuple[int, bool], int] = {}
         counts: dict[tuple[int, bool], int] = {}
+        effective_keys: set[tuple[int, bool]] = set()
+        # Prefer listens matching Ferrum's effective bind address family AND TCP transport (not QUIC-only)
+        # so an IPv6-only or QUIC-only default never overwrites TCP IPv4 default ownership.
         for info in infos:
             seen_keys: set[tuple[int, bool]] = set()
             for listen in info["listens"]:
-                if not listen.get("invalid"):
-                    key = (listen["port"], listen["ssl"])
-                    first.setdefault(key, info["index"])
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        counts[key] = counts.get(key, 0) + 1
+                if listen.get("invalid"):
+                    continue
+                if not _listen_matches_family(listen, self.effective_bind_family):
+                    continue
+                if listen["ssl"] and listen.get("http3"):
+                    continue
+                key = (listen["port"], listen["ssl"])
+                effective_keys.add(key)
+                if listen["default"]:
+                    explicit[key] = info["index"]
+                first.setdefault(key, info["index"])
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    counts[key] = counts.get(key, 0) + 1
+        self.effective_listener_keys = effective_keys
+        # Fall back to any family/transport only for ports that have no compatible listeners at all.
+        for info in infos:
+            seen_keys_fb: set[tuple[int, bool]] = set()
+            for listen in info["listens"]:
+                if listen.get("invalid"):
+                    continue
+                key = (listen["port"], listen["ssl"])
+                if key in effective_keys:
+                    continue
+                if listen["default"] and key not in explicit:
+                    explicit[key] = info["index"]
+                first.setdefault(key, info["index"])
+                if key not in seen_keys_fb:
+                    seen_keys_fb.add(key)
+                    counts[key] = counts.get(key, 0) + 1
         self.default_server = {key: explicit.get(key, index) for key, index in first.items()}
         self.listener_server_counts = counts
-        addresses = {listen.get("addr") for info in infos for listen in info["listens"] if not listen.get("invalid")}
-        specific = {addr for addr in addresses if addr}
-        if specific and None not in addresses and len(specific) == 1:
-            settings.bind_address = next(iter(specific))
-        self.bind_conflict = bool(specific) and (None in addresses or len(specific) > 1)
-        if any(listen.get("http3") for info in infos for listen in info["listens"] if not listen.get("invalid")):
-            settings.http3 = True
+        by_index = {info["index"]: info for info in infos}
+        self.tls_sockets_with_default_ssl_conf = {
+            sock_key for sock_key, def_idx in getattr(self, "socket_default_server", {}).items()
+            if by_index[def_idx].get("has_own_ssl_conf_cmd")
+        }
+        self.tls_ports_with_default_ssl_conf = {
+            port for (port, is_ssl), def_idx in self.default_server.items()
+            if is_ssl and by_index[def_idx].get("has_own_ssl_conf_cmd")
+        }
         if any(listen.get("proxy_protocol") for info in infos for listen in info["listens"]
                if not listen.get("invalid")):
             settings.proxy_protocol = True
             self.report.warning("nginx-proxy-protocol", "nginx listen", "PROXY protocol listeners are only suggested in "
                                 "ferrum.conf; configure Ferrum's frontend PROXY protocol and trusted CIDRs.")
 
+    def _precompute_accepted_socket_hosts(self, infos: list[dict]) -> None:
+        """Simulate NGINX token-order ``ngx_hash_add_key`` acceptance on elected TCP sockets only."""
+        settings = self.plan.settings
+        elected_keys: set[tuple[int, bool]] = set()
+        if settings.main_http_port is not None:
+            elected_keys.add((settings.main_http_port, False))
+        if settings.main_https_port is not None:
+            elected_keys.add((settings.main_https_port, True))
+        if not elected_keys:
+            self.accepted_hosts_by_socket = {}
+            return
+        reserved: dict[tuple[int, bool, str | None, str, str], int] = {}
+        accepted: dict[tuple[int, int, bool], list[str]] = {}
+        for info in infos:
+            valid = [l for l in info["listens"] if not l.get("invalid")]
+            eff = [
+                l for l in valid
+                if _listen_matches_family(l, self.effective_bind_family)
+                and (not l["ssl"] or not l.get("http3"))
+                and (l["port"], l["ssl"]) in elected_keys
+            ]
+            if not eff:
+                continue
+            by_port_ssl: dict[tuple[int, bool], list[tuple[str | None, str]]] = {}
+            for l in eff:
+                by_port_ssl.setdefault((l["port"], l["ssl"]), []).append((l["addr"], self.effective_bind_family))
+            for (port, is_ssl), raw_socks in by_port_ssl.items():
+                # Only omit a server from an elected socket's accepted-name index if THAT elected socket itself
+                # collapses via a bind-address conflict (off-port specific binds keep their main-port ownership
+                # and emit main-port guards, so default classification must see the exact same accepted names).
+                if self.bind_conflict and any(addr for addr, _fam in raw_socks):
+                    continue
+                socks = list(dict.fromkeys(raw_socks))
+                live: list[str] = []
+                live_keys: set[str] = set()
+                for raw_name in info["names"]:
+                    unit, _prob = _expand_name_unit(raw_name)
+                    if not unit:
+                        continue
+                    if len(unit) == 1:
+                        h = unit[0].lower()
+                        if h in live_keys:
+                            continue
+                        if any((port, is_ssl, addr, fam, h) in reserved for addr, fam in socks):
+                            continue
+                        for addr, fam in socks:
+                            reserved[(port, is_ssl, addr, fam, h)] = info["index"]
+                        live.append(unit[0])
+                        live_keys.add(h)
+                    else:
+                        apex, wc = unit[0].lower(), unit[1].lower()
+                        if any((port, is_ssl, addr, fam, apex) in reserved for addr, fam in socks):
+                            continue
+                        if any((port, is_ssl, addr, fam, wc) in reserved for addr, fam in socks):
+                            for addr, fam in socks:
+                                reserved[(port, is_ssl, addr, fam, apex)] = info["index"]
+                            continue
+                        for addr, fam in socks:
+                            reserved[(port, is_ssl, addr, fam, apex)] = info["index"]
+                            reserved[(port, is_ssl, addr, fam, wc)] = info["index"]
+                        live.extend(unit)
+                        live_keys.update((apex, wc))
+                accepted[(info["index"], port, is_ssl)] = live
+        self.accepted_hosts_by_socket = accepted
+
+    def _finalize_http3_suggestion(self, infos: list[dict]) -> None:
+        """Suggest ``FERRUM_ENABLE_HTTP3=true`` only when QUIC matches bind, host, and default ownership."""
+        settings = self.plan.settings
+        port = settings.main_https_port
+        if port is None:
+            settings.http3 = False
+            return
+        retained = [
+            idx for idx, rlist in self.https_routes_by_server.items()
+            if any(not r.skip and not r.refusals and not r.synthetic_marker and "https" in (r.protocols or ())
+                   for r in rlist)
+        ]
+        if not retained:
+            settings.http3 = False
+            return
+        retained_set = set(retained)
+        # Include every server that contributed an effective TCP HTTPS HostScope (including servers with no
+        # location blocks or skipped-server guards) because Ferrum's shared route table closes those hosts on
+        # UDP/HTTP/3 too, whereas NGINX routes them to the QUIC default if they lack a matching QUIC listener.
+        active_https_servers = retained_set | set(self.https_scope_hosts_by_server)
+        by_index = {info["index"]: info for info in infos}
+        # First select the single effective UDP address (O(listens), zero hostname allocations) so
+        # disqualifying address-specific UDP listeners return early without indexing discarded sockets.
+        all_udp_addrs = {
+            l["addr"]
+            for info in infos
+            for l in info["listens"]
+            if not l.get("invalid") and l["ssl"] and l.get("http3")
+            and l["port"] == port and _listen_matches_family(l, self.effective_bind_family)
+        }
+        if settings.bind_address is None:
+            # Wildcard Ferrum bind: any address-specific UDP override on the same port/family breaks global parity.
+            if any(a is not None for a in all_udp_addrs) or None not in all_udp_addrs:
+                settings.http3 = False
+                return
+            eff_udp_addr: str | None = None
+        else:
+            if settings.bind_address in all_udp_addrs:
+                eff_udp_addr = settings.bind_address
+            elif None in all_udp_addrs:
+                eff_udp_addr = None
+            else:
+                settings.http3 = False
+                return
+
+        # Collect only servers on `eff_udp_addr` and verify default/http3 parity BEFORE indexing any hostnames.
+        quic_explicit_default: int | None = None
+        quic_first: int | None = None
+        udp_servers: list[dict] = []
+        for info in infos:
+            q_listens = [
+                l for l in info["listens"]
+                if not l.get("invalid") and l["ssl"] and l.get("http3")
+                and l["port"] == port and _listen_matches_family(l, self.effective_bind_family)
+                and l["addr"] == eff_udp_addr
+            ]
+            if not q_listens:
+                continue
+            if info["index"] not in active_https_servers or not info.get("http3_enabled", True):
+                settings.http3 = False
+                return
+            if quic_first is None:
+                quic_first = info["index"]
+            if any(l.get("default") for l in q_listens):
+                quic_explicit_default = info["index"]
+            udp_servers.append(info)
+        quic_default_idx = quic_explicit_default if quic_explicit_default is not None else quic_first
+        tcp_default_idx = self.default_server.get((port, True))
+        if not udp_servers or tcp_default_idx is None or quic_default_idx != tcp_default_idx:
+            settings.http3 = False
+            return
+        udp_server_ids = {info["index"] for info in udp_servers}
+        if not active_https_servers.issubset(udp_server_ids):
+            settings.http3 = False
+            return
+
+        # Index accepted QUIC hostnames ONLY on the single effective UDP address `eff_udp_addr`.
+        quic_reserved: dict[str, int] = {}
+        quic_accepted: dict[int, set[str]] = {}
+        for info in udp_servers:
+            live_keys: set[str] = set()
+            for raw_name in info["names"]:
+                unit, _prob = _expand_name_unit(raw_name)
+                if not unit:
+                    continue
+                if len(unit) == 1:
+                    h = unit[0].lower()
+                    if h in live_keys or h in quic_reserved:
+                        continue
+                    quic_reserved[h] = info["index"]
+                    live_keys.add(h)
+                else:
+                    apex, wc = unit[0].lower(), unit[1].lower()
+                    if apex in quic_reserved:
+                        continue
+                    if wc in quic_reserved:
+                        quic_reserved[apex] = info["index"]
+                        continue
+                    quic_reserved[apex] = info["index"]
+                    quic_reserved[wc] = info["index"]
+                    live_keys.update((apex, wc))
+            quic_accepted[info["index"]] = live_keys
+
+        def _server_quic_matches(idx: int) -> bool:
+            acc = quic_accepted.get(idx, set())
+            scope_hosts = self.https_scope_hosts_by_server.get(idx, ())
+            if not all(h.lower() in acc for h in scope_hosts):
+                return False
+            if idx not in retained_set:
+                return True
+            is_catch_all, migrated_hosts = self.https_server_coverage.get(idx, (False, ()))
+            if is_catch_all:
+                return quic_default_idx == idx
+            return all(h.lower() in acc for h in migrated_hosts)
+
+        settings.http3 = all(_server_quic_matches(idx) for idx in active_https_servers)
+
+    def _has_effective_ssl_conf_command(self, info: dict, listens: list[dict], main_https_port: int | None) -> bool:
+        """True if ``ssl_conf_command`` applies to this server via ``http``, itself, or a shared TLS socket's default server."""
+        if self.http_has_ssl_conf_cmd or info.get("has_own_ssl_conf_cmd"):
+            return True
+        if main_https_port is None:
+            return False
+        if not self.tls_sockets_with_default_ssl_conf and not self.tls_ports_with_default_ssl_conf:
+            return False
+        for listen in listens:
+            if (listen.get("invalid") or not listen["ssl"] or listen["port"] != main_https_port
+                    or listen.get("http3") or not _listen_matches_family(listen, self.effective_bind_family)):
+                continue
+            sock_key = (listen["addr"], listen["port"], listen.get("family", "v4"), False)
+            if sock_key in self.tls_sockets_with_default_ssl_conf or listen["port"] in self.tls_ports_with_default_ssl_conf:
+                return True
+        return False
+
     def _translate_server(self, info: dict) -> None:
         server: Directive = info["directive"]
         ref = info["ref"]
         settings = self.plan.settings
         listens = [listen for listen in info["listens"] if not listen.get("invalid")]
-        if len(listens) != len(info["listens"]):
-            self.report.error("nginx-listen-invalid", ref, "A listen directive (unix socket or malformed) is not "
-                              "migrated; the server is skipped.")
-            return
-        if self.bind_conflict and any(listen["addr"] for listen in listens):
-            self.report.error("nginx-bind-address", ref, "This server listens on a specific address while others "
-                              "listen elsewhere; Ferrum binds one proxy address, which would expose it more widely. "
-                              "Skipped.")
-            return
         plain_ports = {listen["port"] for listen in listens if not listen["ssl"]}
         tls_ports = {listen["port"] for listen in listens if listen["ssl"]}
         on_plain = settings.main_http_port in plain_ports
         on_tls = settings.main_https_port in tls_ports
+        source_hosts, source_host_problem = _representable_server_hosts(info["names"])
+        if len(listens) != len(info["listens"]):
+            self._retain_skipped_tcp_ownership(
+                info, listens, ref, on_plain, on_tls, source_hosts, source_host_problem,
+                "server with unsupported listen directive also owned traffic on main listener",
+            )
+            self.report.error("nginx-listen-invalid", ref, "A listen directive (unix socket or malformed) is not "
+                              "migrated; the server is skipped.")
+            return
+        eff_listens = [
+            l for l in listens
+            if _listen_matches_family(l, self.effective_bind_family) and (not l["ssl"] or not l.get("http3"))
+        ]
+        if self.bind_conflict and any(listen["addr"] for listen in eff_listens):
+            # Only an address-specific bind on Ferrum's effective bind family/transport collapses that main listener;
+            # foreign-family or QUIC-only specific binds are handled by family/transport isolation below.
+            self._retain_skipped_tcp_ownership(
+                info, eff_listens, ref, on_plain, on_tls, source_hosts, source_host_problem,
+                "skipped server with bind-address conflict also owned traffic on main listener",
+            )
+            self.report.error("nginx-bind-address", ref, "This server listens on a specific address while others "
+                              "listen elsewhere; Ferrum binds one proxy address, which would expose it more widely. "
+                              "Skipped.")
+            return
+        plain_main_listens = [l for l in listens if not l["ssl"] and l["port"] == settings.main_http_port]
+        tls_main_listens = [l for l in listens if l["ssl"] and l["port"] == settings.main_https_port]
+        plain_eff = [l for l in plain_main_listens if _listen_matches_family(l, self.effective_bind_family)]
+        tls_eff = [l for l in tls_main_listens if _listen_matches_family(l, self.effective_bind_family)]
+        tls_tcp_eff = [l for l in tls_eff if not l.get("http3")]
+        tls_quic_only = bool(tls_eff) and not tls_tcp_eff
+        plain_family_ok = bool(plain_eff)
+        tls_family_ok = bool(tls_tcp_eff)
+        if on_plain and on_tls and plain_family_ok != tls_family_ok:
+            if plain_family_ok and not tls_family_ok:
+                on_tls = False
+                self.dropped_tls_servers.add(info["index"])
+                if tls_quic_only:
+                    self.report.error("nginx-quic-only", ref,
+                                      "This server's HTTPS listener uses QUIC (HTTP/3) only without a TCP HTTPS "
+                                      "listener; its HTTPS side was dropped so QUIC-only routes are not exposed over "
+                                      "TCP HTTPS (plaintext HTTP routes are kept only on HTTP).",
+                                      "Add a TCP HTTPS listener or serve QUIC-only vhosts separately.")
+                else:
+                    self.report.error("nginx-bind-address", ref,
+                                      "This server's HTTPS listener uses a different address family than Ferrum's "
+                                      "effective bind address; its HTTPS listener was dropped so routes on another "
+                                      "address family are not exposed on Ferrum's bind (plaintext HTTP routes are kept "
+                                      "only on HTTP).",
+                                      "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 "
+                                      "listeners.")
+            elif tls_family_ok and not plain_family_ok:
+                on_plain = False
+                self.dropped_tls_servers.add(info["index"])
+                self.report.error("nginx-bind-address", ref,
+                                  "This server's plaintext HTTP listener uses a different address family than "
+                                  "Ferrum's effective bind address; its plaintext listener was dropped so routes on "
+                                  "another address family are not exposed on Ferrum's bind (HTTPS routes are kept "
+                                  "only on HTTPS).",
+                                  "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 "
+                                  "listeners.")
+        source_on_tls = on_tls
         listen_port = None
         if on_plain or on_tls:
             requires_tls = not on_plain
@@ -568,27 +963,153 @@ class _Nginx:
                              "on the main ports. Ferrum cannot isolate a port-scoped route from the main routes, so "
                              "its routes are not migrated (see extra-listener-refused).")
         else:
-            self.report.error("nginx-tls-port", ref, "TLS on a non-main port cannot be scoped reliably in Ferrum file "
-                              "mode; the server is skipped.", "Move it to the main TLS port or migrate it manually.")
+            any_eff_tcp_tls = any(
+                l["ssl"] and not l.get("http3") and _listen_matches_family(l, self.effective_bind_family)
+                for l in listens
+            )
+            if any_eff_tcp_tls:
+                self.report.error("nginx-tls-port", ref, "TLS on a non-main port cannot be scoped reliably in Ferrum "
+                                  "file mode; the server is skipped.",
+                                  "Move it to the main TLS port or migrate it manually.")
+            else:
+                has_foreign_tcp_tls = any(
+                    l["ssl"] and not l.get("http3") and not _listen_matches_family(l, self.effective_bind_family)
+                    for l in listens
+                )
+                has_retained_quic_tls = any(
+                    l["ssl"] and l.get("http3") and _listen_matches_family(l, self.effective_bind_family)
+                    for l in listens
+                )
+                has_foreign_quic_tls = any(
+                    l["ssl"] and l.get("http3") and not _listen_matches_family(l, self.effective_bind_family)
+                    for l in listens
+                )
+                if has_foreign_tcp_tls and has_retained_quic_tls:
+                    self.report.error("nginx-bind-address", ref,
+                                      "This server's TCP TLS listener is on a different address family than Ferrum's "
+                                      "effective bind address, while the retained address family has only QUIC; skipped.",
+                                      "Bind Ferrum explicitly to the matching address family or add a matching-family "
+                                      "TCP TLS listener on the main HTTPS port.")
+                    self.report.error("nginx-quic-only", ref,
+                                      "On Ferrum's retained address family this server has only a QUIC (HTTP/3) "
+                                      "listener without TCP HTTPS (its TCP TLS listener is on another address family); "
+                                      "skipped.",
+                                      "Add a TCP HTTPS listener on the retained address family or serve QUIC-only "
+                                      "vhosts from a separate instance.")
+                else:
+                    if has_foreign_tcp_tls or has_foreign_quic_tls:
+                        self.report.error("nginx-bind-address", ref,
+                                          "This server listens on an address family that does not match Ferrum's "
+                                          "effective bind address; skipped.",
+                                          "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 "
+                                          "listeners.")
+                    if has_retained_quic_tls or has_foreign_quic_tls:
+                        self.report.error("nginx-quic-only", ref,
+                                          "This server uses QUIC (HTTP/3) without a matching TCP HTTPS listener; "
+                                          "skipped.",
+                                          "Add a TCP HTTPS listener or serve QUIC-only vhosts from a separate "
+                                          "instance.")
             return
-        # Default ownership is decided on the listeners Ferrum actually serves this server on. Ports dropped above
-        # (extra plaintext/TLS ports) must not make it a catch-all on the main ports, where another server may be
-        # the default.
+        hosts, host_problem = _server_hosts(info["names"])
+        server_if = [d for d in server.block or [] if d.name == "if"]
+        has_ssl_conf_cmd = self._has_effective_ssl_conf_command(info, listens, settings.main_https_port)
+        pre_plain = [listen for listen in listens
+                     if not listen["ssl"] and listen["port"] == settings.main_http_port] if on_plain else []
+        pre_plain_explicit = any(listen.get("default") for listen in pre_plain)
+        pre_plain_shared = any(
+            self.default_server.get((listen["port"], False)) == info["index"]
+            and self.listener_server_counts.get((listen["port"], False), 0) > 1
+            for listen in pre_plain
+        )
+        pre_literal_host = (
+            hosts[0].lower()
+            if (not host_problem and not pre_plain_explicit and not pre_plain_shared
+                and len(hosts) == 1 and not hosts[0].startswith("*."))
+            else None
+        )
+        redirects_to_https = bool(tls_ports) and any(_is_https_redirect_if(c, pre_literal_host) for c in server_if)
+        dropped_tls_for_ssl_conf = False
+        ssl_conf_refuse = False
+        if on_tls and has_ssl_conf_cmd:
+            if on_plain and not redirects_to_https:
+                # Preserve working plaintext HTTP routes while dropping HTTPS so Ferrum never serves
+                # this server over TLS without its custom OpenSSL parameters (fail closed).
+                on_tls = False
+                dropped_tls_for_ssl_conf = True
+                self.dropped_tls_servers.add(info["index"])
+                self.report.error("nginx-ssl-conf-command", ref,
+                                  "ssl_conf_command sets custom OpenSSL TLS parameters (such as minimum protocol or "
+                                  "cipher restrictions) that cannot be proven equivalent to Ferrum's default TLS "
+                                  "listener. This server's HTTPS listener was dropped (fail closed); plaintext HTTP "
+                                  "routes are kept only on HTTP.",
+                                  "Configure Ferrum's global frontend TLS policy settings explicitly and serve HTTPS "
+                                  "after verifying TLS parity.")
+            else:
+                ssl_conf_refuse = True
+                self.report.error("nginx-ssl-conf-command", ref,
+                                  "ssl_conf_command sets custom OpenSSL TLS parameters (such as minimum protocol or "
+                                  "cipher restrictions) that cannot be proven equivalent to Ferrum's default TLS "
+                                  "listener. Affected HTTPS routes were refused (fail closed).",
+                                  "Configure Ferrum's global frontend TLS policy settings explicitly and recreate the "
+                                  "affected routes after verifying TLS parity.")
+        elif not on_tls and info.get("has_own_ssl_conf_cmd"):
+            self.report.warning("nginx-ssl-conf-command", ref,
+                                "ssl_conf_command has no effect on a plaintext-only server and is not migrated.")
+        # Default ownership is decided on the retained listeners matching Ferrum's effective bind address family.
+        # A server listening ONLY on another address family (e.g. IPv6-only `[::]:80` when Ferrum binds IPv4)
+        # cannot be safely widened onto Ferrum's bind address and must fail closed without taking default ownership.
         if on_plain or on_tls:
             selected = [listen for listen in listens
-                        if (not listen["ssl"] and listen["port"] == settings.main_http_port)
-                        or (listen["ssl"] and listen["port"] == settings.main_https_port)]
+                        if (on_plain and not listen["ssl"] and listen["port"] == settings.main_http_port)
+                        or (on_tls and listen["ssl"] and listen["port"] == settings.main_https_port)]
         else:
             selected = [listen for listen in listens if not listen["ssl"] and listen["port"] == listen_port]
-        ownership = {self.default_server.get((listen["port"], listen["ssl"])) == info["index"] for listen in selected}
+        family_widened = bool(selected) and not any(
+            _listen_matches_family(listen, self.effective_bind_family) for listen in selected
+        )
+        quic_only_server = bool(on_tls and tls_quic_only and not on_plain)
+        effective_selected = [
+            listen for listen in selected
+            if _listen_matches_family(listen, self.effective_bind_family) and (not listen["ssl"] or not listen.get("http3"))
+        ]
+        if (self.effective_bind_family == "v4"
+                and any(listen.get("dual_stack") for listen in effective_selected)):
+            self.report.warning("nginx-dual-stack-ipv6", ref,
+                                "This server uses a dual-stack listener (ipv6only=off) accepting both IPv4 and IPv6; "
+                                "Ferrum's IPv4 bind preserves IPv4 routing only and does not preserve IPv6 coverage.",
+                                "Run a separate IPv6 frontend or dual-stack front proxy if IPv6 clients must also "
+                                "reach this server.")
+        # Exclude foreign-family and QUIC-only servers completely from an effective listener's conflict/HostScope set
+        # when compatible TCP listeners exist on that port, while preserving the diagnostic.
+        effective_listener_exists = (
+            (on_plain and (settings.main_http_port, False) in self.effective_listener_keys)
+            or (on_tls and (settings.main_https_port, True) in self.effective_listener_keys)
+        )
+        if family_widened and effective_listener_exists:
+            self.report.error("nginx-bind-address", ref,
+                              "This server listens only on an address family that does not match Ferrum's effective "
+                              "bind address; omitted from the effective listener so it cannot widen exposure or "
+                              "conflict with matching-family routes.",
+                              "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 listeners.")
+            return
+        if quic_only_server and effective_listener_exists:
+            self.report.error("nginx-quic-only", ref,
+                              "This server listens on QUIC (HTTP/3) only without a TCP HTTPS listener; omitted from "
+                              "the TCP HTTPS listener so QUIC-only routes are neither exposed over TCP nor able to "
+                              "replace valid TCP HTTPS routes.",
+                              "Add a TCP HTTPS listener or serve QUIC-only vhosts from a separate instance.")
+            return
+        ownership = (
+            {self.default_server.get((listen["port"], listen["ssl"])) == info["index"] for listen in effective_selected}
+            if effective_selected else {False}
+        )
         is_default = ownership == {True}
-        hosts, host_problem = _server_hosts(info["names"])
-        explicit_default = any(listen.get("default") for listen in selected)
+        explicit_default = any(listen.get("default") for listen in effective_selected)
         plain_shared_default = any(
             not listen["ssl"]
             and self.default_server.get((listen["port"], False)) == info["index"]
             and self.listener_server_counts.get((listen["port"], False), 0) > 1
-            for listen in selected
+            for listen in effective_selected
         )
         literal_redirect_host = (
             hosts[0].lower()
@@ -596,17 +1117,10 @@ class _Nginx:
                 and len(hosts) == 1 and not hosts[0].startswith("*."))
             else None
         )
-        if ownership == {True, False}:
-            # Ferrum serves the same port-agnostic routes on every selected listener, so a catch-all would also take
-            # unknown host names from the listener where another server is the default.
-            self.report.error("nginx-default-server-listener", ref,
-                              "This server is the default server on some of the listeners Ferrum serves it on, but "
-                              "not on others. Ferrum cannot scope a catch-all route to one of them, so it is migrated "
-                              "for its own server_name hosts only; requests for unknown host names, which NGINX sent "
-                              "to it on one listener, are not routed to it (fail closed).",
-                              "Give each listener its own default server in the source (or serve them from separate "
-                              "Ferrum frontends), then convert again.")
-        if is_default and hosts and not host_problem and self._names_covered_elsewhere(info, selected, hosts):
+        # Defer the partial-listener default caveat until after per-protocol alias shadowing / fallback split
+        # so the report reflects the actual emitted listener and fallback.
+        partial_listener_default = ownership == {True, False}
+        if is_default and hosts and not host_problem and self._names_covered_elsewhere(info, effective_selected, hosts):
             # NGINX picks this server for its own names (exact beats wildcard, longer wildcard beats shorter) and
             # only falls back to it for unknown names. As a Ferrum catch-all, its own names would go to the other
             # server's exact/wildcard tier instead. Keep the named tier; the fallback role is not migrated.
@@ -621,6 +1135,30 @@ class _Nginx:
         elif is_default:
             hosts, host_problem = [], None
             self.report.info("nginx-default-server", ref, "Default server: its routes are catch-all (any Host).")
+        elif partial_listener_default and hosts == [] and not host_problem:
+            # Server has `server_name _;` (no real named hosts) and owns the default fallback on ONLY ONE
+            # main listener: project its catch-all strictly onto the listener that owns it rather than dropping it.
+            owns_https_def = (
+                on_tls and settings.main_https_port is not None
+                and self.default_server.get((settings.main_https_port, True)) == info["index"]
+            )
+            owns_http_def = (
+                on_plain and settings.main_http_port is not None
+                and self.default_server.get((settings.main_http_port, False)) == info["index"]
+            )
+            if owns_https_def and not owns_http_def:
+                on_plain = False
+                requires_tls = True
+                self.dropped_tls_servers.add(info["index"])
+            elif owns_http_def and not owns_https_def:
+                on_tls = False
+                source_on_tls = False
+                requires_tls = False
+                self.dropped_tls_servers.add(info["index"])
+            else:
+                self.report.info("nginx-unreachable-server", ref, "Server name only matches no real host and the "
+                                 "server is not a default server; skipped.")
+                return
         elif hosts == [] and not host_problem:
             self.report.info("nginx-unreachable-server", ref, "Server name only matches no real host and the server "
                              "is not a default server; skipped.")
@@ -628,12 +1166,30 @@ class _Nginx:
         if host_problem:
             self.report.error("nginx-server-name", ref, f"server_name not representable ({host_problem}).")
         scope = self.apply(self.http_scope, [d for d in server.block or [] if d.name != "location"], ref)
-        for directive in server.block or []:
-            if directive.name == "ssl_certificate" and directive.args:
-                cert = directive.args[0]
-                key = next((d.args[0] for d in server.block or [] if d.name == "ssl_certificate_key" and d.args), None)
-                if key and "$" not in cert and "$" not in key:
-                    settings.frontend_cert_pairs.append((cert, key))
+        family_widened_reason: str | None = None
+        if family_widened:
+            self.report.error("nginx-bind-address", ref,
+                              "This server listens only on an address family that does not match Ferrum's effective "
+                              "bind address; migrating it would widen its network exposure. Affected routes were "
+                              "refused (fail closed).",
+                              "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 listeners.")
+            family_widened_reason = "address-family-scoped listener would be widened onto Ferrum's bind address"
+        elif quic_only_server:
+            self.report.error("nginx-quic-only", ref,
+                              "This server listens on QUIC (HTTP/3) only without a TCP HTTPS listener; Ferrum serves "
+                              "HTTPS routes over TCP as well, so QUIC-only routes cannot be isolated and were refused "
+                              "(fail closed).",
+                              "Add a TCP HTTPS listener or serve QUIC-only vhosts from a separate instance.")
+            family_widened_reason = "QUIC-only listener cannot be isolated from Ferrum's TCP HTTPS listener"
+        if ssl_conf_refuse:
+            scope.problems.append("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
+        if not dropped_tls_for_ssl_conf:
+            for directive in server.block or []:
+                if directive.name == "ssl_certificate" and directive.args:
+                    cert = directive.args[0]
+                    key = next((d.args[0] for d in server.block or [] if d.name == "ssl_certificate_key" and d.args), None)
+                    if key and "$" not in cert and "$" not in key:
+                        settings.frontend_cert_pairs.append((cert, key))
         client_cas, client_ca_problem = self._client_trust(server, ref, on_tls)
         reject_hs = self._tls_setting(server, "ssl_reject_handshake") if on_tls else None
         if reject_hs is not None and reject_hs != "off":
@@ -645,18 +1201,228 @@ class _Nginx:
             scope.problems.append("ssl_reject_handshake cannot be reproduced by Ferrum's HTTPS listener")
         base = {"hosts": None if host_problem else hosts, "literal_redirect_host": literal_redirect_host,
                 "listen_port": listen_port, "requires_tls": requires_tls,
-                "server_label": info["label"], "server_ref": ref, "extra": bool(host_problem),
+                "server_label": info["label"], "server_ref": ref, "server_index": info["index"],
+                "opened_protocol_refusal": family_widened_reason,
+                "extra": bool(host_problem),
                 "client_cas": client_cas, "client_ca_problem": client_ca_problem,
-                "on_plain": on_plain, "on_tls": on_tls}
+                "on_plain": on_plain, "on_tls": on_tls, "source_on_tls": source_on_tls}
+        # Resolve per-socket atomic server_name ownership (BEFORE expanding `.example.test` shorthand independently)
+        # for BOTH HTTP and HTTPS so shadowed aliases on HTTPS (on HTTPS-only OR mixed HTTP+HTTPS servers) are
+        # resolved before creating routes, placeholders, or host scopes.
+        effective_plain_sockets = [
+            (l["addr"], l["port"], self.effective_bind_family, False) for l in plain_eff
+        ]
+        effective_tls_sockets = [
+            (l["addr"], l["port"], self.effective_bind_family, False) for l in tls_tcp_eff
+        ]
+        https_live_hosts, https_shadowed_clean, https_shadowed_affected, https_rejected_unit_hosts = (
+            self._resolve_socket_aliases(
+                "https", effective_tls_sockets, info["names"], info["index"], ref,
+                bool(dropped_tls_for_ssl_conf or ssl_conf_refuse),
+            )
+            if (source_on_tls and effective_tls_sockets)
+            else (list(source_hosts), set(), set(), set())
+        )
+        http_live_hosts, http_shadowed_clean, _http_shadowed_affected, http_rejected_unit_hosts = (
+            self._resolve_socket_aliases(
+                "http", effective_plain_sockets, info["names"], info["index"], ref, False,
+            )
+            if (on_plain and effective_plain_sockets)
+            else (list(source_hosts), set(), set(), set())
+        )
+        # If a non-default mixed HTTP+HTTPS server has ALL of its HTTPS aliases shadowed by an earlier clean HTTPS
+        # owner, drop its HTTPS side completely (including ssl_conf_refuse / HTTPS redirect promotion) so it stays
+        # HTTP-only and never forwards or poisons the earlier clean HTTPS owner under --tls-only.
+        # If this server owns the HTTPS default_server fallback, preserve its HTTPS fallback even when its named
+        # aliases were shadowed on HTTPS.
+        is_https_default = (
+            settings.main_https_port is not None
+            and self.default_server.get((settings.main_https_port, True)) == info["index"]
+        )
+        is_http_default = (
+            settings.main_http_port is not None
+            and self.default_server.get((settings.main_http_port, False)) == info["index"]
+        )
+        # Secondary per-protocol projection `(base_overrides, is_https)` when a dual-protocol server has
+        # distinct accepted alias sets (or a per-protocol default fallback) on HTTP vs HTTPS.
+        secondary_projection: tuple[dict, bool] | None = None
+        if (on_plain and source_on_tls and effective_tls_sockets and source_hosts
+                and not is_https_default
+                and not https_live_hosts and https_shadowed_clean and not https_shadowed_affected
+                and not source_host_problem):
+            on_tls = False
+            source_on_tls = False
+            dropped_tls_for_ssl_conf = False
+            if ssl_conf_refuse:
+                ssl_conf_refuse = False
+                scope.problems = [p for p in scope.problems if "ssl_conf_command" not in p]
+            base["on_tls"] = False
+            base["source_on_tls"] = False
+            base["requires_tls"] = False
+            self.dropped_tls_servers.add(info["index"])
+        dropped_tls_exact = (
+            list(https_live_hosts)
+            if ((dropped_tls_for_ssl_conf or (ssl_conf_refuse and host_problem)) and https_live_hosts)
+            else []
+        )
+        # Suppress aliases shadowed by an earlier clean owner (and shorthand `.example.test` units rejected as a unit
+        # by NGINX when the apex/wildcard collided) BEFORE emitting routes or HostScopes.
+        if base["hosts"]:
+            deduped_hosts: list[str] = []
+            seen_host_keys: set[str] = set()
+            for h in base["hosts"]:
+                hk = h.lower()
+                if hk not in seen_host_keys:
+                    seen_host_keys.add(hk)
+                    deduped_hosts.append(h)
+            base["hosts"] = deduped_hosts
+            if not on_plain and on_tls:
+                blocked = https_shadowed_clean | https_rejected_unit_hosts
+                if blocked:
+                    remaining_hosts = [h for h in base["hosts"] if h.lower() not in blocked]
+                    if not remaining_hosts:
+                        self.report.warning("nginx-duplicate-server-name", ref,
+                                            "All HTTPS server_name entries on this server are shadowed by an earlier "
+                                            "server block on the same socket; skipped.")
+                        return
+                    base["hosts"] = remaining_hosts
+            elif on_plain and not on_tls:
+                blocked = http_shadowed_clean | http_rejected_unit_hosts
+                if blocked:
+                    remaining_hosts = [h for h in base["hosts"] if h.lower() not in blocked]
+                    if not remaining_hosts:
+                        self.report.warning("nginx-duplicate-server-name", ref,
+                                            "All HTTP server_name entries on this server are shadowed by an earlier "
+                                            "server block on the same socket; skipped.")
+                        return
+                    base["hosts"] = remaining_hosts
+            elif on_plain and on_tls:
+                # Dual-protocol server: compute accepted aliases independently per listener so an alias
+                # shadowed on one protocol (e.g. HTTP) is NEVER dropped from the other protocol (e.g. HTTPS),
+                # where dropping it would let traffic fall through to an unrelated default backend.
+                http_blocked = http_shadowed_clean | http_rejected_unit_hosts
+                https_blocked = https_shadowed_clean | https_rejected_unit_hosts
+                remaining_http = [h for h in base["hosts"] if h.lower() not in http_blocked]
+                remaining_https = [h for h in base["hosts"] if h.lower() not in https_blocked]
+                if remaining_http == remaining_https:
+                    if not remaining_http:
+                        if is_https_default and not ssl_conf_refuse and not dropped_tls_for_ssl_conf:
+                            on_plain = False
+                            base["on_plain"] = False
+                            base["requires_tls"] = True
+                            base["hosts"] = []
+                            self.dropped_tls_servers.add(info["index"])
+                        elif is_http_default:
+                            on_tls = False
+                            source_on_tls = False
+                            base["on_tls"] = False
+                            base["source_on_tls"] = False
+                            base["requires_tls"] = False
+                            base["hosts"] = []
+                            self.dropped_tls_servers.add(info["index"])
+                        else:
+                            self.report.warning("nginx-duplicate-server-name", ref,
+                                                "All server_name entries on this server are shadowed by an earlier "
+                                                "server block on the same socket; skipped.")
+                            return
+                    elif len(remaining_http) < len(base["hosts"]):
+                        self.report.warning("nginx-duplicate-server-name", ref,
+                                            "One or more server_name entries on this server are shadowed by an earlier "
+                                            "server block on the same socket and were dropped.")
+                        base["hosts"] = remaining_http
+                elif remaining_http and remaining_https:
+                    # Distinct non-empty accepted alias sets on HTTP vs HTTPS: emit each protocol's own
+                    # projection and HostScope so --tls-only preserves all HTTPS aliases and HTTP preserves all
+                    # unshadowed HTTP aliases without cross-protocol leakage.
+                    on_tls = False
+                    source_on_tls = False
+                    base["on_tls"] = False
+                    base["source_on_tls"] = False
+                    base["requires_tls"] = False
+                    base["hosts"] = remaining_http
+                    self.dropped_tls_servers.add(info["index"])
+                    secondary_projection = (
+                        {"hosts": remaining_https, "on_plain": False, "on_tls": True,
+                         "source_on_tls": True, "requires_tls": True},
+                        True,
+                    )
+                    self.report.warning("nginx-duplicate-server-name", ref,
+                                        "One or more server_name entries on this server are shadowed on one listener "
+                                        "by an earlier server block; HTTP and HTTPS aliases were projected separately.")
+                elif remaining_http and not remaining_https:
+                    on_tls = False
+                    source_on_tls = False
+                    base["on_tls"] = False
+                    base["source_on_tls"] = False
+                    base["requires_tls"] = False
+                    base["hosts"] = remaining_http
+                    self.dropped_tls_servers.add(info["index"])
+                    if is_https_default and not ssl_conf_refuse and not dropped_tls_for_ssl_conf:
+                        secondary_projection = (
+                            {"hosts": [], "on_plain": False, "on_tls": True,
+                             "source_on_tls": True, "requires_tls": True},
+                            True,
+                        )
+                elif remaining_https and not remaining_http:
+                    on_plain = False
+                    base["on_plain"] = False
+                    base["requires_tls"] = True
+                    base["hosts"] = remaining_https
+                    self.dropped_tls_servers.add(info["index"])
+                    if is_http_default:
+                        secondary_projection = (
+                            {"hosts": [], "on_plain": True, "on_tls": False,
+                             "source_on_tls": False, "requires_tls": False},
+                            False,
+                        )
+        if partial_listener_default:
+            fallback_proto = "https" if is_https_default else "http"
+            named_proto = "http" if is_https_default else "https"
+            has_fallback_projection = (
+                base["hosts"] == []
+                or (secondary_projection is not None and secondary_projection[0]["hosts"] == [])
+            )
+            self.plan.deferred_listener_defaults.append(
+                (ref, fallback_proto, named_proto, info["index"], has_fallback_projection)
+            )
+        if source_host_problem:
+            # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
+            # server_name owns both its regex matches and any UNSHADOWED representable aliases across ALL paths ('/')
+            # on every active protocol. Dynamic $hostname resolves to an unknown exact name at runtime, so it
+            # conservatively claims all named hosts as well.
+            has_dynamic_hostname = any(not name.startswith("~") and "$" in name for name in info["names"])
+            if on_plain:
+                self._record_all_path_unrepresentable("http", ref, "server_name is not representable on HTTP listener")
+                if has_dynamic_hostname:
+                    self.owned_hosts_by_proto["http"].mark_unindexable(ref)
+                elif http_live_hosts:
+                    self.owned_hosts_by_proto["http"].add(ref, http_live_hosts)
+            if on_tls or dropped_tls_for_ssl_conf or ssl_conf_refuse:
+                self._record_all_path_unrepresentable(
+                    "https", ref, "server_name is not representable on affected HTTPS listener"
+                )
+                if has_dynamic_hostname:
+                    self.owned_hosts_by_proto["https"].mark_unindexable(ref)
+                elif https_live_hosts:
+                    self.owned_hosts_by_proto["https"].add(ref, https_live_hosts)
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
-        server_if = [d for d in server.block or [] if d.name == "if"]
+        https_fb_problems = list(scope.problems)
+        http_fb_problems = list(scope.problems)
         for condition in server_if:
-            if _is_https_redirect_if(condition, literal_redirect_host):
-                if tls_ports:
+            if _is_https_redirect_if(condition, literal_redirect_host) and tls_ports:
+                # On any HTTP-only projection (`http_fb_problems` or a demoted HTTP-only `base`),
+                # `if ($scheme = http)` cannot be enforced without HTTPS — refuse the HTTP projection while
+                # keeping the HTTPS projection (`https_fb_problems`) unrefused since `$scheme = http` is a no-op on HTTPS.
+                http_fb_problems.append("an 'if' block is not supported")
+                if on_tls or dropped_tls_for_ssl_conf or ssl_conf_refuse:
                     base["requires_tls"] = True
                     settings.https_redirect_seen = True
                     continue
+                scope.problems.append("an 'if' block is not supported")
+                continue
             scope.problems.append("an 'if' block is not supported")
+            https_fb_problems.append("an 'if' block is not supported")
+            http_fb_problems.append("an 'if' block is not supported")
         if server_return is not None:
             ret_kind, ret_path = ("hostonly", None) if base["hosts"] else ("prefix", "/")
             if _is_https_redirect(server_return.args, literal_redirect_host) and not tls_ports:
@@ -671,18 +1437,43 @@ class _Nginx:
             for problem in scope.problems:
                 route.refuse(problem)
             self.plan.routes.append(route)
+            if base["on_tls"]:
+                self.https_routes_by_server.setdefault(info["index"], []).append(route)
+                self.https_server_coverage[info["index"]] = (base["hosts"] == [], tuple(base["hosts"] or ()))
             self._note_catch_all(info, base, [route])
             if base["hosts"]:
-                self.plan.host_scopes.append(
-                    HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
-                )
+                self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
+            if dropped_tls_exact:
+                self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, [route])
+            if secondary_projection is not None:
+                sec_overrides, sec_tls = secondary_projection
+                sec_base = dict(base, **sec_overrides)
+                sec_kind, sec_path = ("hostonly", None) if sec_base["hosts"] else ("prefix", "/")
+                sec_route = self._new_route(sec_base, sec_path, sec_kind, ref + " return")
+                self._apply_return(sec_route, server_return.args)
+                for problem in (https_fb_problems if sec_tls else http_fb_problems):
+                    sec_route.refuse(problem)
+                self.plan.routes.append(sec_route)
+                if sec_tls:
+                    self.https_routes_by_server.setdefault(info["index"], []).append(sec_route)
+                    self.https_server_coverage[info["index"]] = (sec_base["hosts"] == [], tuple(sec_base["hosts"] or ()))
+                self._note_catch_all(info, sec_base, [sec_route])
+                if sec_base["hosts"]:
+                    self._add_host_scope(info["index"], ref, sec_base["hosts"], listen_port,
+                                         self._base_scope_protocols(sec_base))
             return
         locations = [d for d in server.block or [] if d.name == "location"]
         if not locations:
             if base["hosts"]:
-                self.plan.host_scopes.append(
-                    HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
-                )
+                self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
+            if secondary_projection is not None:
+                sec_overrides, _sec_tls = secondary_projection
+                sec_base = dict(base, **sec_overrides)
+                if sec_base["hosts"]:
+                    self._add_host_scope(info["index"], ref, sec_base["hosts"], listen_port,
+                                         self._base_scope_protocols(sec_base))
+            if dropped_tls_exact:
+                self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, [])
             self.report.warning("nginx-no-locations", ref, "Server has no locations (static files); skipped.")
             return
         routes = []
@@ -701,11 +1492,263 @@ class _Nginx:
                     route.refuse("HTTP-to-HTTPS redirect location mixed with non-redirect locations")
         _check_precedence(routes)
         self.plan.routes.extend(routes)
+        if base["on_tls"]:
+            self.https_routes_by_server.setdefault(info["index"], []).extend(routes)
+            self.https_server_coverage[info["index"]] = (base["hosts"] == [], tuple(base["hosts"] or ()))
         self._note_catch_all(info, base, routes)
         if base["hosts"]:
-            self.plan.host_scopes.append(
-                HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
+            self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
+        if dropped_tls_exact:
+            self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, routes)
+        if secondary_projection is not None:
+            sec_overrides, sec_tls = secondary_projection
+            sec_base = dict(base, **sec_overrides)
+            sec_scope = replace(scope, problems=list(https_fb_problems if sec_tls else http_fb_problems))
+            sec_routes = []
+            for location in locations:
+                sec_route = self._location(location, sec_scope, sec_base, allow_https_redirect=False)
+                if sec_route is not None:
+                    sec_routes.append(sec_route)
+            if sec_routes:
+                _check_precedence(sec_routes)
+                self.plan.routes.extend(sec_routes)
+                if sec_tls:
+                    self.https_routes_by_server.setdefault(info["index"], []).extend(sec_routes)
+                    self.https_server_coverage[info["index"]] = (sec_base["hosts"] == [], tuple(sec_base["hosts"] or ()))
+                self._note_catch_all(info, sec_base, sec_routes)
+            if sec_base["hosts"]:
+                self._add_host_scope(info["index"], ref, sec_base["hosts"], listen_port,
+                                     self._base_scope_protocols(sec_base))
+
+    def _retain_skipped_tcp_ownership(self, info: dict, listens: list[dict], ref: str,
+                                      on_plain: bool, on_tls: bool,
+                                      source_hosts: list[str], source_host_problem: bool,
+                                      fallback_reason: str) -> None:
+        """Retain main-port ownership for a server skipped due to invalid listens or bind-address conflict."""
+        settings = self.plan.settings
+        has_dynamic_hostname = any(not name.startswith("~") and "$" in name for name in info["names"])
+        for proto, port, is_ssl, active in (
+            ("http", settings.main_http_port, False, on_plain),
+            ("https", settings.main_https_port, True, on_tls),
+        ):
+            if not active:
+                continue
+            matching_eff = [
+                listen for listen in listens
+                if listen["ssl"] == is_ssl and listen["port"] == port
+                and _listen_matches_family(listen, self.effective_bind_family)
+                and (not is_ssl or not listen.get("http3"))
+            ]
+            if not matching_eff:
+                continue
+            if self.bind_conflict and any(listen["addr"] for listen in matching_eff):
+                self.collapsed_bind_protocols.setdefault(proto, []).append(ref)
+            else:
+                eff_sockets = [
+                    (listen["addr"], listen["port"], self.effective_bind_family, False)
+                    for listen in matching_eff
+                ]
+                accepted_hosts, _sc, _sa, _rej = self._resolve_socket_aliases(
+                    proto, eff_sockets, info["names"], info["index"], ref, True,
+                )
+                if has_dynamic_hostname:
+                    self.owned_hosts_by_proto[proto].mark_unindexable(ref)
+                if accepted_hosts:
+                    self.owned_hosts_by_proto[proto].add(ref, accepted_hosts)
+                    self._add_host_scope(info["index"], ref, accepted_hosts, None, frozenset({proto}))
+                if (source_host_problem or not source_hosts
+                        or self.default_server.get((port, is_ssl)) == info["index"]):
+                    self._record_all_path_unrepresentable(proto, ref, fallback_reason)
+
+    def _resolve_socket_aliases(self, proto: str, sockets: list[tuple], raw_names: list[str],
+                                server_index: int, ref: str, owner_affected: bool,
+                                ) -> tuple[list[str], set[str], set[str], set[str]]:
+        """Resolve server_name ownership per socket in exact token order (matching NGINX ``ngx_hash_add_key``).
+
+        Returns ``(live_hosts, shadowed_by_clean, shadowed_by_affected, rejected_unit_hosts)``.
+        Matches NGINX 1.28.0 ``ngx_hash.c`` semantics:
+        * Collisions are checked in token order, including within a single server (so
+          ``server_name example.test .example.test`` keeps ``example.test`` and ignores the shorthand
+          rather than emitting ``*.example.test``).
+        * For ``.example.test``, NGINX inserts the exact apex ``example.test`` into the exact-name hash
+          BEFORE checking ``*.example.test`` in the wildcard-head hash. If ``example.test`` already exists,
+          the shorthand is rejected immediately without reserving ``*.example.test``. If ``example.test``
+          was free but ``*.example.test`` already exists, the shorthand is rejected as a whole while
+          ``example.test`` remains reserved against later servers (tracked in ``reserved_socket_hosts``
+          separately from live aliases in ``first_host_owner``).
+        """
+        sockets = list(dict.fromkeys(sockets))
+        live_hosts: list[str] = []
+        live_keys: set[str] = set()
+        shadowed_clean: set[str] = set()
+        shadowed_affected: set[str] = set()
+        rejected_unit_hosts: set[str] = set()
+        for raw_name in raw_names:
+            unit, _prob = _expand_name_unit(raw_name)
+            if not unit:
+                continue
+            if len(unit) == 1:
+                host = unit[0]
+                h = host.lower()
+                if h in live_keys:
+                    continue
+                collided_clean = False
+                collided_affected = False
+                for sock_key in sockets:
+                    existing = self.reserved_socket_hosts.get((proto, sock_key, h))
+                    if existing is not None:
+                        if existing[2]:
+                            collided_affected = True
+                        else:
+                            collided_clean = True
+                if collided_clean or collided_affected:
+                    if collided_affected:
+                        shadowed_affected.add(h)
+                    else:
+                        shadowed_clean.add(h)
+                    continue
+                for sock_key in sockets:
+                    self.reserved_socket_hosts[(proto, sock_key, h)] = (server_index, ref, owner_affected)
+                    self.first_host_owner[(proto, sock_key, h)] = (server_index, ref, owner_affected)
+                live_hosts.append(host)
+                live_keys.add(h)
+                continue
+
+            # Shorthand `.example.test` unit -> [apex, *.example.test]
+            apex_host, wc_host = unit[0], unit[1]
+            apex, wc = apex_host.lower(), wc_host.lower()
+            # Step 1: check exact apex in reserved_socket_hosts FIRST (including earlier tokens in same server).
+            apex_collided_clean = False
+            apex_collided_affected = False
+            for sock_key in sockets:
+                existing = self.reserved_socket_hosts.get((proto, sock_key, apex))
+                if existing is not None:
+                    if existing[2]:
+                        apex_collided_affected = True
+                    else:
+                        apex_collided_clean = True
+            if apex_collided_clean or apex_collided_affected:
+                # Shorthand rejected immediately; do NOT reserve `wc` (`*.example.test`), and never emit `wc`
+                # unless it was already legitimately claimed live earlier in this same server.
+                for k in (apex, wc):
+                    if k not in live_keys:
+                        rejected_unit_hosts.add(k)
+                        if apex_collided_affected:
+                            shadowed_affected.add(k)
+                        else:
+                            shadowed_clean.add(k)
+                continue
+
+            # Step 2: reserve exact apex in `reserved_socket_hosts` (NOT live yet), then check wildcard-head `wc`.
+            wc_collided_clean = False
+            wc_collided_affected = False
+            for sock_key in sockets:
+                existing_wc = self.reserved_socket_hosts.get((proto, sock_key, wc))
+                if existing_wc is not None:
+                    if existing_wc[2]:
+                        wc_collided_affected = True
+                    else:
+                        wc_collided_clean = True
+            if wc_collided_clean or wc_collided_affected:
+                # Reserve `apex` without making it live (exact ngx_hash.c behavior: later servers claiming
+                # `example.test` see the reservation and are also rejected, while this server gets neither).
+                for sock_key in sockets:
+                    self.reserved_socket_hosts[(proto, sock_key, apex)] = (server_index, ref, False)
+                for k in (apex, wc):
+                    if k not in live_keys:
+                        rejected_unit_hosts.add(k)
+                        if wc_collided_affected:
+                            shadowed_affected.add(k)
+                        else:
+                            shadowed_clean.add(k)
+                continue
+
+            # Step 3: both apex and wildcard succeeded -> record live ownership for both.
+            for sock_key in sockets:
+                self.reserved_socket_hosts[(proto, sock_key, apex)] = (server_index, ref, owner_affected)
+                self.reserved_socket_hosts[(proto, sock_key, wc)] = (server_index, ref, owner_affected)
+                self.first_host_owner[(proto, sock_key, apex)] = (server_index, ref, owner_affected)
+                self.first_host_owner[(proto, sock_key, wc)] = (server_index, ref, owner_affected)
+            live_hosts.extend(unit)
+            live_keys.update((apex, wc))
+        # A later token in the same server (e.g. `server_name example.test .example.test *.example.test`)
+        # can legitimately accept an alias that an earlier rejected shorthand left unreserved; never drop
+        # accepted live keys because of an earlier rejected shorthand.
+        rejected_unit_hosts -= live_keys
+        shadowed_clean -= live_keys
+        shadowed_affected -= live_keys
+        return live_hosts, shadowed_clean, shadowed_affected, rejected_unit_hosts
+
+    def _record_all_path_unrepresentable(self, protocol: str, ref: str, reason: str) -> None:
+        self.all_path_unrepresentable.setdefault(protocol, []).append((ref, reason))
+
+    def _emit_all_path_unrepresentable_markers(self) -> None:
+        """Attach protocol-scoped ownership indices to Plan (applied after frontend selection) and emit markers."""
+        for protocol in ("http", "https"):
+            collapsed_refs = self.collapsed_bind_protocols.get(protocol)
+            if collapsed_refs:
+                self.plan.collapsed_protocols[protocol] = list(collapsed_refs)
+            owned_index = self.owned_hosts_by_proto[protocol]
+            if owned_index.refs:
+                self.plan.owned_hosts_by_proto[protocol] = owned_index
+            if protocol == "https":
+                affected_dups: dict[str, tuple[int, str]] = {}
+                for (entry_proto, _sock_key, host), (owner_idx, owner_ref, affected) in self.first_host_owner.items():
+                    if entry_proto == "https" and affected:
+                        prev = affected_dups.get(host)
+                        if prev is None or owner_idx < prev[0]:
+                            affected_dups[host] = (owner_idx, owner_ref)
+                if affected_dups:
+                    self.plan.duplicate_hosts_by_proto["https"] = affected_dups
+            entries = self.all_path_unrepresentable.get(protocol)
+            if not entries:
+                continue
+            first_ref, reason = entries[0]
+            count = len(entries)
+            marker_ref = (
+                f"{first_ref} ({protocol} unrepresentable host)"
+                if count == 1
+                else f"{first_ref} and {count - 1} other server(s) ({protocol} unrepresentable host)"
             )
+            marker = RouteSpec(
+                ref=marker_ref,
+                name=f"nginx-{protocol}-unrepresentable-root",
+                hosts=None,
+                kind="prefix",
+                path="/",
+                requires_tls=(protocol == "https"),
+                protocols=frozenset({protocol}),
+                extra_conditions=True,
+                synthetic_marker=True,
+            )
+            marker.refuse(reason)
+            self.plan.routes.append(marker)
+
+    def _add_host_scope(self, server_index: int, ref: str, hosts: list[str],
+                        listen_port: int | None, protocols: frozenset[str] | None) -> None:
+        """Append a HostScope and register every effective HTTPS HostScope for HTTP/3 parity checks."""
+        self.plan.host_scopes.append(HostScope(ref, list(hosts), listen_port, protocols=protocols))
+        if listen_port is None and (protocols is None or "https" in protocols):
+            self.https_scope_hosts_by_server.setdefault(server_index, []).extend(hosts)
+
+    def _emit_dropped_tls_host_placeholders(self, server_index: int, ref: str, label: str, exact_hosts: list[str],
+                                            routes: list[RouteSpec]) -> None:
+        """Preserve HTTPS hostname ownership for exact hosts when HTTPS was dropped or refused."""
+        for src in routes:
+            tls_route = RouteSpec(
+                ref=src.ref + " (https)",
+                name=f"{label}-https-{src.path or 'host'}",
+                hosts=list(exact_hosts),
+                kind=src.kind,
+                path=src.path,
+                requires_tls=True,
+                protocols=frozenset({"https"}),
+                report_prefix_siblings=src.report_prefix_siblings,
+                synthetic_marker=True,
+            )
+            tls_route.refuse("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
+            self.plan.routes.append(tls_route)
+        self._add_host_scope(server_index, ref + " (https)", exact_hosts, None, frozenset({"https"}))
 
     def _note_catch_all(self, info: dict, base: dict, routes: list[RouteSpec]) -> None:
         """Remember port-agnostic catch-all routes per server (checked for conflicting defaults in run())."""
@@ -758,9 +1801,8 @@ class _Nginx:
             self.plan.routes.extend(routes)
             self._note_catch_all(info, base, routes)
             if base["hosts"]:
-                self.plan.host_scopes.append(
-                    HostScope(ref, list(base["hosts"]), base["listen_port"], protocols=self._base_scope_protocols(base))
-                )
+                self._add_host_scope(info["index"], ref, base["hosts"], base["listen_port"],
+                                     self._base_scope_protocols(base))
 
     def _apply_ssl_reject_handshake(self, infos: list[dict]) -> None:
         """If any server on the main TLS listener enables ssl_reject_handshake, refuse every HTTPS route."""
@@ -769,7 +1811,14 @@ class _Nginx:
             return
         rejecting = []
         for info in infos:
-            on_main_tls = any(not l.get("invalid") and l["ssl"] and l["port"] == port for l in info["listens"])
+            on_main_tls = any(
+                not l.get("invalid")
+                and l["ssl"]
+                and not l.get("http3")
+                and _listen_matches_family(l, self.effective_bind_family)
+                and l["port"] == port
+                for l in info["listens"]
+            )
             if not on_main_tls:
                 continue
             setting = self._tls_setting(info["directive"], "ssl_reject_handshake")
@@ -824,6 +1873,16 @@ class _Nginx:
                     del self.catch_all_routes[idx]
         if len(self.catch_all_routes) < 2:
             return
+        if any(idx in self.dropped_tls_servers for idx in self.catch_all_routes):
+            per_server_protos = [
+                {p for r in routes if not r.skip for p in (r.protocols or ())}
+                for routes in self.catch_all_routes.values()
+            ]
+            if (all(len(p) == 1 for p in per_server_protos)
+                    and len({next(iter(p)) for p in per_server_protos}) == len(per_server_protos)):
+                # Strictly disjoint single-listener defaults (e.g., HTTP-only after dropping HTTPS for
+                # ssl_conf_command vs HTTPS-only): the emitter opens at most one of the two listeners.
+                return
         for routes in self.catch_all_routes.values():
             for route in routes:
                 route.refuse("another server is the default server on the other main listener; Ferrum's port-agnostic "
@@ -837,19 +1896,38 @@ class _Nginx:
                           "Ferrum frontends, then convert again.")
 
     def _names_covered_elsewhere(self, info: dict, listens: list[dict], hosts: list[str]) -> bool:
-        """Whether another server sharing a listen socket has a server name equal to or covering one of ``hosts``."""
-        sockets = {(listen["port"], listen["ssl"]) for listen in listens}
+        """Whether another server sharing an effective listen socket has an accepted name covering one of ``hosts``."""
+        sockets = {
+            (listen["port"], listen["ssl"])
+            for listen in listens
+            if _listen_matches_family(listen, self.effective_bind_family)
+            and (not listen["ssl"] or not listen.get("http3"))
+        }
+        if not sockets:
+            return False
         for other in self.infos:
             if other is info:
                 continue
-            other_sockets = {(listen["port"], listen["ssl"]) for listen in other["listens"] if not listen.get("invalid")}
-            if not sockets & other_sockets:
+            other_sockets = {
+                (listen["port"], listen["ssl"])
+                for listen in other["listens"]
+                if not listen.get("invalid")
+                and _listen_matches_family(listen, self.effective_bind_family)
+                and (not listen["ssl"] or not listen.get("http3"))
+            }
+            shared = sockets & other_sockets
+            if not shared:
                 continue
-            other_hosts, other_problem = _server_hosts(other["names"])
+            _, other_problem = _server_hosts(other["names"])
             if other_problem:
                 continue
-            if any(matching.host_cover(outer, name) for outer in other_hosts for name in hosts):
-                return True
+            for port, is_ssl in shared:
+                other_hosts = self.accepted_hosts_by_socket.get((other["index"], port, is_ssl), [])
+                if not other_hosts:
+                    continue
+                own_hosts = self.accepted_hosts_by_socket.get((info["index"], port, is_ssl), hosts)
+                if any(matching.host_cover(outer, name) for outer in other_hosts for name in own_hosts):
+                    return True
         return False
 
     def _base_protocols(self, base: dict) -> frozenset[str]:
@@ -863,17 +1941,19 @@ class _Nginx:
         return frozenset(protocols)
 
     def _base_scope_protocols(self, base: dict) -> frozenset[str]:
-        """Main listeners on which NGINX owns this server_name (including redirect-only HTTP listeners)."""
+        """Main listeners on which NGINX owns this server_name (including redirect-only HTTP and dropped TLS)."""
         protocols = set()
         if base["listen_port"] is None:
             if base["on_plain"]:
                 protocols.add("http")
-            if base["on_tls"]:
+            if base["on_tls"] or base.get("source_on_tls"):
                 protocols.add("https")
         return frozenset(protocols)
 
     def _new_route(self, base: dict, path: str, kind: str, ref: str) -> RouteSpec:
         route = RouteSpec(ref=ref, name=f"{base['server_label']}-{path}")
+        route.source_server_index = base.get("server_index")
+        route.opened_protocol_refusal = base.get("opened_protocol_refusal")
         route.hosts = None if base["hosts"] is None else list(base["hosts"])
         route.kind, route.path = kind, path
         route.listen_port = base["listen_port"]
@@ -1418,25 +2498,52 @@ def _parse_listen(args: list[str]) -> dict | None:
     family = "v6" if target.startswith("[") else "v4"
     if addr in ("*", "0.0.0.0", "::", ""):
         addr = None
-    return {"addr": addr, "port": port, "family": family, "ssl": "ssl" in flags or "quic" in flags,
-            "default": "default_server" in flags or "default" in flags, "flags": flags,
-            "http3": "quic" in flags, "proxy_protocol": "proxy_protocol" in flags}
+    lowered_flags = {flag.lower() for flag in flags}
+    dual_stack = family == "v6" and addr is None and "ipv6only=off" in lowered_flags
+    return {"addr": addr, "port": port, "family": family, "dual_stack": dual_stack,
+            "ssl": "ssl" in lowered_flags or "quic" in lowered_flags,
+            "default": "default_server" in lowered_flags or "default" in lowered_flags, "flags": flags,
+            "http3": "quic" in lowered_flags, "proxy_protocol": "proxy_protocol" in lowered_flags}
+
+
+def _listen_matches_family(listen: dict, family: str) -> bool:
+    """Whether ``listen`` accepts connections on ``family`` (dual-stack ``ipv6only=off`` accepts both v4 and v6)."""
+    if listen.get("dual_stack"):
+        return True
+    return listen.get("family", "v4") == family
+
+
+def _expand_name_unit(name: str) -> tuple[list[str], str | None]:
+    """Expand one raw NGINX ``server_name`` token into its atomic host unit plus any unrepresentable-name problem."""
+    if name in ("_", ""):
+        return [], None
+    if name.startswith("~"):
+        return [], "regex server_name"
+    if "$" in name:
+        return [], "dynamic $hostname server_name"
+    if name.startswith("."):
+        return [name[1:], "*" + name], None
+    if name.endswith(".*") or ("*" in name and not name.startswith("*.")):
+        return [], "trailing or embedded wildcard"
+    return [name], None
+
+
+def _representable_server_hosts(names: list[str]) -> tuple[list[str], str | None]:
+    """Return all representable host names plus the first unrepresentable-name problem, if any."""
+    hosts: list[str] = []
+    problem: str | None = None
+    for name in names:
+        unit, unit_problem = _expand_name_unit(name)
+        if unit_problem is not None:
+            problem = problem or unit_problem
+        else:
+            hosts.extend(unit)
+    return hosts, problem
 
 
 def _server_hosts(names: list[str]) -> tuple[list[str], str | None]:
-    hosts: list[str] = []
-    for name in names:
-        if name in ("_", ""):
-            continue
-        if name.startswith("~"):
-            return [], "regex server_name"
-        if name.startswith("."):
-            hosts.extend([name[1:], "*" + name])
-        elif name.endswith(".*") or ("*" in name and not name.startswith("*.")):
-            return [], "trailing or embedded wildcard"
-        else:
-            hosts.append(name)
-    return hosts, None
+    hosts, problem = _representable_server_hosts(names)
+    return ([], problem) if problem is not None else (hosts, None)
 
 
 def _is_https_redirect(args: list[str], literal_redirect_host: str | None = None) -> bool:

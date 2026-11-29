@@ -167,6 +167,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
         scope for scope in plan.host_scopes
         if scope.protocols is None or bool(opened & scope.protocols)
     ]
+    _apply_protocol_ownership_refusals(plan, routes, mode)
     _poison(routes, mode)
     _poison_case_variants(plan, routes, mode)
     _resolve_frontend_client_ca(plan, routes, report, mode)
@@ -191,6 +192,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _assert_no_listener_scoped_proxies(config)
     _assert_unique_proxy_names(config)
     _report_routes(routes, report)
+    _report_deferred_listener_defaults(plan, candidates, mode, report)
     _report_timeout_semantics(plan, routes, report)
     stats = builder.stats(routes, candidates)
     stats["tls_only"] = tls_only
@@ -247,6 +249,7 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
         route.https_redirect_fold = None
         route.refuse("HTTP-to-HTTPS redirect cannot be folded away because no live HTTPS route survived validation")
         _validate_route(route, plan, options, report)
+    _apply_protocol_ownership_refusals(plan, routes, mode)
     _poison(routes, mode)
     _poison_case_variants(plan, routes, mode)
     rebuilt = _build_candidates(routes)
@@ -657,7 +660,16 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
             mode = "http"
             plaintext_only = sum(1 for route in remaining if "https" not in _effective_protocols(route))
             dual = len(remaining) - plaintext_only
-            if _source_https_activity(plan, present):
+            http_port = plan.settings.main_http_port or 8000
+            https_port = plan.settings.main_https_port or 8443
+            if (plan.settings.main_https_port or _source_https_activity(plan, present)) and http_port == https_port:
+                report.error("frontend-port-conflict", "frontend listeners",
+                             f"The source binds both plaintext HTTP and HTTPS on port {http_port}. Ferrum cannot "
+                             "open both listeners on the same port and bind address, so the profile disables the "
+                             "HTTPS listener (FERRUM_PROXY_HTTPS_PORT=0).",
+                             "Serve the plaintext and HTTPS listeners on distinct ports or from separate Ferrum "
+                             "instances, then convert again.")
+            elif _source_https_activity(plan, present):
                 scope_note = (
                     f" ({len(asymmetric_scope_hosts)} host scope(s) also existed on only one listener)"
                     if asymmetric_scope_hosts else ""
@@ -680,6 +692,67 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
                             "would open on its default port as soon as frontend TLS material is configured.")
     plan.settings.frontend_protocols = mode
     return mode
+
+
+def _report_deferred_listener_defaults(plan: Plan, candidates: list, mode: str, report: Report) -> None:
+    """Emit default-server caveats based on the final emitted candidates and selected frontend mode."""
+    for ref, fallback_proto, named_proto, sidx, has_fallback_projection in plan.deferred_listener_defaults:
+        has_live_fallback = any(
+            not c.placeholder and c.kind_label in ("migrated", "terminated")
+            and c.route is not None and not c.route.refusals
+            and c.route.source_server_index == sidx and not c.hosts
+            for c in candidates
+        )
+        has_live_named = any(
+            not c.placeholder and c.kind_label in ("migrated", "terminated")
+            and c.route is not None and not c.route.refusals
+            and c.route.source_server_index == sidx and bool(c.hosts)
+            for c in candidates
+        )
+        if has_fallback_projection and mode == fallback_proto:
+            if has_live_fallback:
+                report.info(
+                    "nginx-default-server",
+                    ref,
+                    f"Default server on {fallback_proto.upper()}: its routes are catch-all (any Host) on the emitted "
+                    f"{fallback_proto.upper()} listener.",
+                )
+        elif mode == named_proto:
+            if has_live_named:
+                report.error(
+                    "nginx-default-server-listener",
+                    ref,
+                    f"This server is the default server on {fallback_proto.upper()} only; on the emitted "
+                    f"{named_proto.upper()} listener it is migrated for its own server_name hosts only, and requests "
+                    "for unknown host names are not routed to it (fail closed).",
+                    "Give each listener its own default server in the source (or serve them from separate "
+                    "Ferrum frontends, or re-run with --tls-only for the HTTPS fallback), then convert again.",
+                )
+            else:
+                report.error(
+                    "nginx-default-server-listener",
+                    ref,
+                    f"This server is the default server on {fallback_proto.upper()} only; on the emitted "
+                    f"{named_proto.upper()} listener its fallback role is not migrated and no named routes survived "
+                    "(fail closed).",
+                    "Give each listener its own default server in the source (or serve them from separate "
+                    "Ferrum frontends, or re-run with --tls-only for the HTTPS fallback), then convert again.",
+                )
+        else:
+            detail = (
+                "it is migrated for its own server_name hosts only; requests for unknown host names, which NGINX sent "
+                "to it on one listener, are not routed to it (fail closed)."
+                if has_live_named else
+                "its fallback role is not migrated and no named routes survived (fail closed)."
+            )
+            report.error(
+                "nginx-default-server-listener",
+                ref,
+                "This server is the default server on some of the listeners Ferrum serves it on, but "
+                f"not on others. Ferrum cannot scope a catch-all route to one of them, so {detail}",
+                "Give each listener its own default server in the source (or serve them from separate "
+                "Ferrum frontends), then convert again.",
+            )
 
 
 def _resolve_frontend_client_ca(plan: Plan, routes: list[RouteSpec], report: Report, mode: str = "both") -> None:
@@ -756,6 +829,87 @@ def _hosts_merge_in_slot(a: list[str], b: list[str], *, host_only: bool) -> bool
     return False
 
 
+def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode: str = "both") -> None:
+    """Apply protocol-scoped listener/host ownership refusals only for listeners the emitted profile opens."""
+    opened = FRONTEND_MODES[mode]
+    for route in routes:
+        if route.skip or route.synthetic_marker or not route.opened_protocol_refusal:
+            continue
+        rprotos = _effective_protocols(route)
+        if rprotos is None or bool(opened & rprotos):
+            route.refuse(route.opened_protocol_refusal)
+    for protocol in ("http", "https"):
+        if protocol not in opened:
+            continue
+        collapsed_refs = plan.collapsed_protocols.get(protocol)
+        if collapsed_refs:
+            collapsed_label = (
+                collapsed_refs[0] if len(collapsed_refs) == 1
+                else f"{collapsed_refs[0]} and {len(collapsed_refs) - 1} other address-specific server(s)"
+            )
+            for route in routes:
+                if route.skip or route.synthetic_marker or route.listen_port is not None:
+                    continue
+                rprotos = _effective_protocols(route)
+                if rprotos is None or protocol in rprotos:
+                    route.refuse(
+                        f"listener shares port with {collapsed_label}, whose address-specific listener "
+                        "cannot be isolated from Ferrum's single bind address"
+                    )
+        owned_index = plan.owned_hosts_by_proto.get(protocol)
+        if owned_index and owned_index.refs:
+            owned_label = owned_index.label()
+            for route in routes:
+                if route.skip or route.synthetic_marker or route.listen_port is not None or not route.hosts or route.refusals:
+                    continue
+                rprotos = _effective_protocols(route)
+                if rprotos is not None and protocol not in rprotos:
+                    continue
+                if owned_index.overlaps(route.hosts):
+                    route.refuse(
+                        f"its hosts overlap {owned_label}, whose virtual-server ownership cannot be preserved"
+                    )
+        dup_hosts = plan.duplicate_hosts_by_proto.get(protocol)
+        if dup_hosts:
+            for route in routes:
+                if route.skip or route.synthetic_marker or route.listen_port is not None or not route.hosts or route.refusals:
+                    continue
+                rprotos = _effective_protocols(route)
+                if rprotos is not None and protocol not in rprotos:
+                    continue
+                for host in route.hosts:
+                    owner = dup_hosts.get(host.lower())
+                    if owner is not None:
+                        owner_idx, owner_ref = owner
+                        if route.source_server_index is None or route.source_server_index > owner_idx:
+                            route.refuse(
+                                f"duplicate virtual host '{host}' was already claimed on {protocol} by {owner_ref}"
+                            )
+                            break
+
+
+def _poison_key(route: RouteSpec) -> tuple:
+    """Equivalence key for unrepresentable routes in ``_poison`` (same match envelope -> identical overlap)."""
+    return (
+        None if route.hosts is None else tuple(sorted(route.hosts)),
+        route.kind,
+        route.path if route.path_ok else None,
+        getattr(route, "prefix_semantics", "string"),
+        route.listen_port,
+        _effective_protocols(route),
+        tuple(sorted(route.methods)) if route.methods else None,
+        route.path_ok,
+        route.case_insensitive,
+    )
+
+
+def _is_all_path_unrepresentable(route: RouteSpec) -> bool:
+    """True when ``route`` is a ``hosts=None`` marker matching every path, method, and port."""
+    if route.hosts is not None or route.methods is not None or route.listen_port is not None:
+        return False
+    return (not route.path_ok) or route.kind == "hostonly" or (route.kind == "prefix" and route.path == "/")
+
+
 def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
     """Refuse routes that could receive traffic the source sent to an unrepresentable route.
 
@@ -763,17 +917,60 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
     representable, a placeholder is emitted for it, and Ferrum sends every
     request in that envelope to the placeholder unless the other route is
     more specific. Only such more-specific (or ambiguous) routes are refused.
+    Equivalent unrepresentable routes are aggregated by match envelope, and
+    narrower ``hosts=None`` routes covered by a maximal surviving all-path
+    marker are subsumed, so overlap checks and recorded refusal reasons stay
+    bounded without mutual-subsumption cycles.
     """
     opened = FRONTEND_MODES[mode]
-    unrepresentable = [
-        r for r in routes
-        if not r.skip and r.refusals and r.extra_conditions
-        and ((protos := _effective_protocols(r)) is None or bool(opened & protos))
+    grouped: dict[tuple, list[RouteSpec]] = {}
+    for r in routes:
+        if (not r.skip and r.refusals and r.extra_conditions
+                and ((protos := _effective_protocols(r)) is None or bool(opened & protos))):
+            grouped.setdefault(_poison_key(r), []).append(r)
+    all_path_candidates = [
+        (key, _effective_protocols(members[0]))
+        for key, members in grouped.items()
+        if _is_all_path_unrepresentable(members[0])
     ]
-    for bad in unrepresentable:
+    # Pick one deterministic survivor per maximal protocol coverage set (broadest first) so two
+    # distinct all-path keys with equal coverage can never subsume each other.
+    all_path_candidates.sort(key=lambda item: (0 if item[1] is None else 1, -(len(item[1]) if item[1] is not None else 0)))
+    survivors: list[tuple[tuple, frozenset[str] | None]] = []
+    for key, m_protos in all_path_candidates:
+        covered = any(
+            s_protos is None or (m_protos is not None and m_protos <= s_protos)
+            for _sk, s_protos in survivors
+        )
+        if not covered:
+            survivors.append((key, m_protos))
+    survivor_keys = {sk for sk, _ in survivors}
+    active_groups: dict[tuple, tuple[RouteSpec, int]] = {}
+    subsumed_into: dict[tuple, int] = {}
+    for key, members in grouped.items():
+        rep = members[0]
+        if key not in survivor_keys and rep.hosts is None:
+            rep_protos = _effective_protocols(rep)
+            subsumer = next(
+                (sk for sk, s_protos in survivors
+                 if s_protos is None or (rep_protos is not None and rep_protos <= s_protos)),
+                None,
+            )
+            if subsumer is not None:
+                subsumed_into[subsumer] = subsumed_into.get(subsumer, 0) + len(members)
+                continue
+        active_groups[key] = (rep, len(members))
+    for key, (bad, count) in active_groups.items():
+        total = count + subsumed_into.get(key, 0)
+        bad_label = (
+            bad.ref if total == 1
+            else f"{bad.ref} (and {total - 1} equivalent unrepresentable route(s))"
+        )
         envelope_ok = bad.hosts is not None and bad.path_ok
         for other in routes:
             if other is bad or other.skip:
+                continue
+            if other.hosts is None and other.refusals and other.extra_conditions:
                 continue
             if not matching.route_overlaps(bad, other):
                 continue
@@ -783,7 +980,7 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
                 if bad.kind == other.kind and bad.path == other.path and bad.listen_port == other.listen_port \
                         and _hosts_merge_in_slot(bad.hosts or [], other.hosts, host_only=bad.kind == "hostonly"):
                     continue  # identical slot and same conflict component: conflict resolution merges them
-            other.refuse(f"its match overlaps {bad.ref}, whose match conditions Ferrum cannot express")
+            other.refuse(f"its match overlaps {bad_label}, whose match conditions Ferrum cannot express")
 
 
 def _poison_case_variants(plan: Plan, routes: list[RouteSpec], mode: str = "both") -> None:
@@ -933,7 +1130,7 @@ def _drop_off_protocol_slot_conflicts(plan: Plan, candidates: list[_Cand], mode:
                 for h in cand.hosts:
                     if h.startswith("*."):
                         wmap.setdefault(h[1:], set()).add(p)
-    if not has_any_on_protocol:
+    if not has_any_on_protocol and not plan.host_scopes:
         return candidates
     for scope in plan.host_scopes:
         sh = _scope_hosts(scope)
@@ -1045,12 +1242,69 @@ def _drop_off_protocol_slot_conflicts(plan: Plan, candidates: list[_Cand], mode:
             return lit_idx is not None and lit_idx.has_lower_tier_overlap(port, unscoped_hosts)
         return _has_lower_descendant(port, unscoped_hosts, r, p)
 
+    def _host_eclipses_active_scope(port: int | None, host: str, *, host_only: bool) -> bool:
+        """Whether a scope-eclipsing off-protocol placeholder for ``host`` can override an active HostScope's 404."""
+        ports = (port,) if port is None else (port, None)
+        if host.startswith("*."):
+            suffix = host[1:]
+            for p in ports:
+                wmap = on_protocol_scope_idx.wild.get(p)
+                if wmap and suffix in wmap:
+                    return True
+                # Ferrum evaluates all matching wildcard path routes before any wildcard host-only closure, so
+                # both broader and narrower off-protocol wildcards can eclipse an active wildcard scope's 404.
+                wpar = on_protocol_scope_idx.wild_by_parent.get(p)
+                if wpar and suffix in wpar:
+                    return True
+                if wmap:
+                    dot = suffix.find(".", 1)
+                    while dot != -1:
+                        if suffix[dot:] in wmap:
+                            return True
+                        dot = suffix.find(".", dot + 1)
+                if host_only:
+                    ex_suf = on_protocol_scope_idx.exact_by_suffix.get(p)
+                    if ex_suf and suffix in ex_suf:
+                        return True
+            return False
+        for p in ports:
+            emap = on_protocol_scope_idx.exact.get(p)
+            if emap and host in emap:
+                return True
+            # Exact-tier placeholders run ahead of wildcard-tier scope-default closures.
+            wmap = on_protocol_scope_idx.wild.get(p)
+            if wmap:
+                dot = host.find(".")
+                while dot != -1:
+                    if host[dot:] in wmap:
+                        return True
+                    dot = host.find(".", dot + 1)
+        return False
+
+    def _has_active_catchall(port: int | None) -> bool:
+        return bool(live_any_idx.catchall.get(port) or (port is not None and live_any_idx.catchall.get(None)))
+
     kept: list[_Cand] = []
     dropped_routes: list[RouteSpec] = []
     for cand in candidates:
         if cand.placeholder:
             protos = _effective_protocols(cand.route)
             if protos is not None and not (opened & protos):
+                if _has_active_catchall(cand.listen_port):
+                    dropped_routes.append(cand.route)
+                    continue
+                if cand.hosts:
+                    host_only = cand.listen_path is None
+                    kept_hosts = [
+                        h for h in cand.hosts
+                        if not _host_eclipses_active_scope(cand.listen_port, h, host_only=host_only)
+                    ]
+                    if not kept_hosts:
+                        dropped_routes.append(cand.route)
+                        continue
+                    if len(kept_hosts) < len(cand.hosts):
+                        cand = _Cand(cand.route, cand.placeholder, kept_hosts, cand.listen_path, cand.listen_port,
+                                     cand.termination, list(cand.guards), cand.kind_label)
                 idx = on_protocol_by_path.get(cand.listen_path)
                 same_slot = idx is not None and idx.has_conflict(
                     cand.listen_port, cand.hosts, path_slot=cand.listen_path is not None
@@ -2584,6 +2838,7 @@ class _Builder:
         self.upstream_id_by_key: dict[str, str] = {}
         self.basic_auth_used = False
         self.secrets_emitted = 0
+        self.emitted_consumers = 0
         self.guard_count = 0
 
     def labels(self, ref: str, status: str | None = None) -> dict[str, str]:
@@ -2602,6 +2857,7 @@ class _Builder:
         self._scope_outlier_detection(upstreams, proxies)
         self._report_kubernetes_discovery(upstreams, proxies)
         consumers = self._build_consumers()
+        self.emitted_consumers = len(consumers)
         return {
             "version": "1",
             "resource_counts": {
@@ -2990,7 +3246,7 @@ class _Builder:
         return credentials
 
     def stats(self, routes: list[RouteSpec], candidates: list[_Cand]) -> dict[str, Any]:
-        source_routes = [r for r in routes if not r.skip]
+        source_routes = [r for r in routes if not r.skip and not r.synthetic_marker]
         scoped_prefix_guards = sum(1 for c in candidates if c.kind_label == "prefix-guard")
         return {
             "source_routes": len(source_routes),
@@ -3000,10 +3256,10 @@ class _Builder:
             "synthetic_404_routes": sum(1 for c in candidates
                                         if c.kind_label in ("scope-default", "exact-guard", "prefix-guard")),
             "prefix_guards": self.guard_count + scoped_prefix_guards,
-            "skipped_source_routes": sum(1 for r in routes if r.skip),
+            "skipped_source_routes": sum(1 for r in routes if r.skip and not r.synthetic_marker),
             "proxies": len(candidates),
             "upstreams": len(self.upstream_id_by_key),
-            "consumers": len(self.plan.consumers),
+            "consumers": self.emitted_consumers,
             "plugin_configs": len(self.plugin_configs),
             "credentials_emitted": self.secrets_emitted,
         }
@@ -3011,7 +3267,7 @@ class _Builder:
 
 def _report_routes(routes: list[RouteSpec], report: Report) -> None:
     for route in routes:
-        if route.skip:
+        if route.skip or route.synthetic_marker:
             continue
         if route.refusals:
             outcome = ("A fail-closed placeholder answering HTTP 503 was emitted for its match."

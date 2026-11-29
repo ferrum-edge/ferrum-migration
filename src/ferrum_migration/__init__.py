@@ -16,4 +16,8 @@ __version__ = "0.1.0"
 #: inventory the mappings were verified against.
 FERRUM_EDGE_REFERENCE_COMMIT = "f9915358c8032214f4034a17c28cdf72d14006c3"
 
-__all__ = ["__version__", "FERRUM_EDGE_REFERENCE_COMMIT"]
+#: Schema version of ``migration-report.json`` (and ``ferrum-migrate check --json``).
+#: Additive changes stay within schema version ``"1"``; breaking layout changes bump it.
+REPORT_SCHEMA_VERSION = "1"
+
+__all__ = ["__version__", "FERRUM_EDGE_REFERENCE_COMMIT", "REPORT_SCHEMA_VERSION"]

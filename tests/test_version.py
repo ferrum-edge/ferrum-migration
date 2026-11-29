@@ -13,7 +13,7 @@ import unittest
 from helpers import ROOT, fixture_path
 
 import ferrum_migration
-from ferrum_migration import FERRUM_EDGE_REFERENCE_COMMIT, __version__
+from ferrum_migration import FERRUM_EDGE_REFERENCE_COMMIT, REPORT_SCHEMA_VERSION, __version__
 from ferrum_migration.cli import main
 
 STRICT_VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -78,6 +78,8 @@ class VersionSurfacesTest(unittest.TestCase):
                     return handle.read()
 
             report = json.loads(read("migration-report.json"))
+            self.assertEqual(report["schema_version"], "1")
+            self.assertEqual(report["schema_version"], REPORT_SCHEMA_VERSION)
             self.assertEqual(report["tool_version"], __version__)
             self.assertEqual(report["ferrum_edge_reference_commit"], FERRUM_EDGE_REFERENCE_COMMIT)
             self.assertIn(f"- Tool: ferrum-migration {__version__} ", read("migration-report.md"))

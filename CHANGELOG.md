@@ -57,9 +57,45 @@ change report codes, exit codes, CLI flags and output layout (see
   the cluster CA through its outbound trust store.
 - An outlier detector is kept only when no other route, including a weighted split that
   contains its destination, uses that destination.
+- `migration-report.json` (and `ferrum-migrate check --json`) now includes
+  `"schema_version": "1"` (`ferrum_migration.REPORT_SCHEMA_VERSION`).
+- Draft `1.x` compatibility and support contract in `docs/compatibility.md`.
+- CodeQL static analysis workflow (`.github/workflows/codeql.yml`) for `python` and `actions`.
+- `scripts/release_check.py repo` check verifying `pyproject.toml` Development Status
+  classifiers match the package major version (`5 - Production/Stable` required for `>= 1`,
+  preview classifiers only on `0.x`) and Ferrum Edge commit and release tag pins agree across
+  `src/ferrum_migration/__init__.py`, `acceptance/harness/__init__.py`,
+  `acceptance/harness/ferrum.py` and `.github/workflows/ci.yml` (which also verifies the
+  fetched Edge release tag resolves to the pinned commit).
+- Ferrum Edge fixture admission tests now validate both YAML and JSON resources, plus an
+  end-to-end CLI `convert --resources-format json` run (`--settings ferrum.conf --spec
+  resources.json`), with `ferrum-edge validate`.
 
 ### Changed
 
+- Kong 3.x plugins referencing `partials` (both decK nested `partials` and DB-less top-level
+  `plugins_partials`), dynamic plugin `ordering` on any active plugin, and active or malformed
+  service/route/top-level `filter_chains` (with strict typed `id`/`name` resolution, honoring
+  explicit `enabled: false`) now fail closed to HTTP 503 placeholders
+  (`kong-filter-chain-unsupported`, `kong-plugin-ordering`, `kong-plugin-partials`).
+- `migration-report.json` `summary.consumers` now reports the actual emitted consumer
+  count matching `resources.yaml` when consumers are skipped (`consumer-invalid` or
+  `consumer-identity-conflict`).
+- `safe_load.read_input` pre-checks `stat` before opening on POSIX with
+  `O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY` and re-verifies `S_ISREG` via `os.fstat`.
+- On POSIX, `writer.py` binds directory validation, an exclusive `flock` across preflight
+  and publication, and atomic writes (`linkat` no-clobber without `--force`) to one verified
+  directory descriptor (`dir_fd`), and `convert --include-secrets` refuses output directories
+  that are not owned by the current user, have group/world permissions (`mode & 0o077 != 0`),
+  or carry extended filesystem ACLs (macOS extended ACLs, Linux POSIX/NFSv4/RichACLs; exit
+  code `5`).
+- NGINX now honors `ssl on`/`ssl off` inherited from `http {}`, refuses HTTPS-only routes
+  (and drops the HTTPS listener on mixed HTTP+HTTPS servers while preserving HTTP) when
+  `ssl_conf_command` is present (`nginx-ssl-conf-command`), and warns on `merge_slashes off`
+  (`nginx-merge-slashes`) noting that Ferrum Edge rejects consecutive slashes (`//`) with
+  HTTP 400.
+- `.github/workflows/release.yml` appends `(preview)` to the GitHub release title only
+  for `0.x` versions.
 - The version has one source, `ferrum_migration.__version__`; `pyproject.toml`
   reads it as a dynamic version.
 - README logo and badge header.

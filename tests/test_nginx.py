@@ -502,10 +502,14 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 # return 444 on the default server (both listeners) becomes a live catch-all 403 termination.
                 self.assertEqual(self.status(result, "/"), "terminated")
                 if tls_only:
-                    self.assertEqual(self.status(result, "/plain", "app.example.test"), "refused")
+                    # Plaintext-only /plain is refused in the report and pruned so it does not override the active
+                    # HTTPS host scope's 404 closure on /plain/.
+                    self.assertEqual(proxies(result.config, "/plain", "app.example.test"), [])
+                    self.assertEqual(self.status(result, None, "app.example.test"), "scope-default")
                     self.assertEqual(self.status(result, "/secure", "app.example.test"), "migrated")
                     self.assertEqual(live_routes(result.config), [("/secure", ["app.example.test"])])
                     self.assertIn("frontend-protocol-scope", codes(report, "error"))
+                    self.assertIn("route-refused", codes(report, "error"))
                     # The one client CA now also applies to the default server's 403 over HTTPS (stricter).
                     self.assertEqual(plan.settings.client_ca_paths, [self.CA])
                     self.assertIn("frontend-client-ca-shared", codes(report, "warning"))
@@ -514,9 +518,11 @@ class NginxFrontendScopeTest(unittest.TestCase):
                                              client_ca=self.CA)
                 else:
                     self.assertEqual(self.status(result, "/plain", "app.example.test"), "migrated")
-                    self.assertEqual(self.status(result, "/secure", "app.example.test"), "refused")
+                    self.assertEqual(proxies(result.config, "/secure", "app.example.test"), [])
+                    self.assertEqual(self.status(result, None, "app.example.test"), "scope-default")
                     self.assertEqual(live_routes(result.config), [("/plain", ["app.example.test"])])
                     self.assertIn("frontend-https-disabled", codes(report, "error"))
+                    self.assertIn("route-refused", codes(report, "error"))
                     self.assertEqual(plan.settings.client_ca_paths, [])
                     assert_listener_contract(self, plan, result, "http", http_port=80, https_port=0)
 
@@ -1044,6 +1050,2913 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertNotIn("frontend-https-disabled", codes(sym_rep))
         self.assertEqual(one_proxy(self, sym_res.config, None, "plainonly.example.test")["labels"][
             "ferrum-migration/status"], "scope-default")
+
+    def test_merge_slashes_off_warns_and_ssl_conf_command_refuses_https(self):
+        res_tls, rep_tls, _ = nginx("""
+            http {
+                merge_slashes off;
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384;
+                    location /api/ { proxy_pass http://a.internal:8080; }
+                }
+            }
+        """)
+        proxy = one_proxy(self, res_tls.config, "/api")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(plugin(self, res_tls.config, proxy, "request_termination")["config"]["status_code"], 503)
+        self.assertIn("nginx-merge-slashes", codes(rep_tls, "warning"))
+        self.assertIn("HTTP 400", " ".join(c.message for c in rep_tls.caveats if c.code == "nginx-merge-slashes"))
+        self.assertIn("nginx-ssl-conf-command", codes(rep_tls, "error"))
+        self.assertIn("route-refused", codes(rep_tls, "error"))
+
+        # Plaintext server with merge_slashes off still migrates with warning; merge_slashes on does not warn.
+        res_plain, rep_plain, _ = nginx("""
+            http {
+                merge_slashes off;
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /api/ { proxy_pass http://a.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res_plain.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("nginx-merge-slashes", codes(rep_plain, "warning"))
+        self.assertFalse(rep_plain.has_errors)
+
+        res_on, rep_on, _ = nginx("""
+            http {
+                merge_slashes on;
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /api/ { proxy_pass http://a.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res_on.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("nginx-merge-slashes", codes(rep_on))
+        self.assertNotIn("nginx-ssl-conf-command", codes(rep_on))
+
+    def test_inherited_http_ssl_on_classifies_server_as_tls_and_enforces_ssl_conf_command(self):
+        # Single server inheriting `ssl on;` from http {} must be classified as TLS and refused on ssl_conf_command.
+        single_res, single_rep, _ = nginx("""
+            http {
+                ssl on;
+                ssl_conf_command MinProtocol TLSv1.3;
+                server {
+                    listen 443;
+                    server_name tls.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /secure/ { proxy_pass http://s.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, single_res.config, "/secure")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("nginx-ssl-conf-command", codes(single_rep, "error"))
+
+        # With explicit default servers, a server inheriting `ssl on` is refused while one setting `ssl off` stays
+        # plaintext and migrated.
+        res, rep, _ = nginx("""
+            http {
+                ssl on;
+                ssl_conf_command MinProtocol TLSv1.3;
+                server {
+                    listen 80 default_server;
+                    ssl off;
+                    return 444;
+                }
+                server {
+                    listen 443 default_server;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    return 444;
+                }
+                server {
+                    listen 443;
+                    server_name tls.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /secure/ { proxy_pass http://s.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    ssl off;
+                    server_name plain.example.test;
+                    location /plain/ { proxy_pass http://p.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res.config, "/secure", "tls.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, res.config, "/plain", "plain.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertEqual(res.frontend_protocols, "http")
+        self.assertIn("nginx-ssl-conf-command", codes(rep, "error"))
+
+    def test_mixed_listener_ssl_conf_command_keeps_http_and_drops_https(self):
+        conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name mixed.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384;
+                    location /api/ { proxy_pass http://a.internal:8080; }
+                }
+            }
+        """
+        # Default mode: HTTPS is dropped (not served with weakened TLS), HTTP remains migrated, error reported.
+        res_http, rep_http, _ = nginx(conf)
+        self.assertEqual(one_proxy(self, res_http.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(res_http.frontend_protocols, "http")
+        self.assertIn("nginx-ssl-conf-command", codes(rep_http, "error"))
+        # --tls-only mode: route must NOT be served over HTTPS (refused fail-closed as 503 placeholder).
+        res_tls, rep_tls, _ = nginx(conf, tls_only=True)
+        self.assertEqual(one_proxy(self, res_tls.config, "/api")["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn("nginx-ssl-conf-command", codes(rep_tls, "error"))
+        self.assertIn("frontend-protocol-scope", codes(rep_tls, "error"))
+
+    def test_default_server_ssl_conf_command_refuses_shared_socket_sibling(self):
+        res, rep, _ = nginx("""
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name default.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /def/ { proxy_pass http://d.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name sibling.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /sib/ { proxy_pass http://s.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res.config, "/sib", "sibling.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("nginx-ssl-conf-command", codes(rep, "error"))
+
+    def test_mixed_server_dropped_https_keeps_https_scope_and_http_default_ownership(self):
+        # 1. Under --tls-only, a mixed server with ssl_conf_command must keep its HTTPS host scope & placeholder
+        #    so app.example.test never falls through to a live *.example.test wildcard server.
+        wildcard_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location / { proxy_pass http://wild.internal:8080; }
+                }
+            }
+        """
+        w_res, w_rep, _ = nginx(wildcard_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, w_res.config, "/api", "app.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        closures = [p for p in proxies(w_res.config, host="app.example.test") if "listen_path" not in p]
+        self.assertEqual(len(closures), 1)
+        self.assertIn("nginx-ssl-conf-command", codes(w_rep, "error"))
+        # Synthetic HTTPS placeholder copy must not inflate source_routes or refused_routes while still counting
+        # as an emitted fail-closed placeholder (2 source locations total, both refused under tls_only).
+        self.assertEqual(w_res.stats["source_routes"], 2)
+        self.assertEqual(w_res.stats["refused_routes"], 2)
+        self.assertEqual(w_res.stats["fail_closed_placeholders"], 2)
+
+        # 2. A mixed server with BOTH an exact name AND a regex in server_name that drops HTTPS must preserve the
+        #    exact HTTPS host scope AND poison overlapping HTTPS siblings for the unrepresentable regex under --tls-only.
+        regex_mixed_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name app.example.test ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location / { proxy_pass http://wild.internal:8080; }
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+            }
+        """
+        rx_res, rx_rep, _ = nginx(regex_mixed_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, rx_res.config, "/api", "app.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, rx_res.config, "/", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, rx_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("nginx-ssl-conf-command", codes(rx_rep, "error"))
+
+        # Even a location-less mixed server with a regex server_name poisons sibling HTTPS routes across all paths.
+        rx_noloc_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name other.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+            }
+        """
+        rx_noloc_res, _rx_noloc_rep, _ = nginx(rx_noloc_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, rx_noloc_res.config, "/outside")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # An HTTPS-only server with ssl_conf_command + regex server_name must likewise poison sibling HTTPS routes
+        # across all paths (both when it has only /api/ and when it has no locations).
+        for label, loc_block in (("narrow-location", "location /api/ { proxy_pass http://api.internal:8080; }"),
+                                 ("no-locations", "")):
+            with self.subTest(https_only_regex=label):
+                https_rx_conf = f"""
+                    http {{
+                        server {{
+                            listen 443 ssl;
+                            server_name app.example.test ~^api-[0-9]+\\.example\\.test$;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            ssl_conf_command MinProtocol TLSv1.3;
+                            {loc_block}
+                        }}
+                        server {{
+                            listen 443 ssl default_server;
+                            server_name other.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /outside/ {{ proxy_pass http://outside.internal:8080; }}
+                        }}
+                    }}
+                """
+                h_res, h_rep, _ = nginx(https_rx_conf, tls_only=True)
+                self.assertEqual(one_proxy(self, h_res.config, "/outside")["labels"][
+                    "ferrum-migration/status"], "refused")
+                self.assertIn("nginx-ssl-conf-command", codes(h_rep, "error"))
+
+    def test_bind_conflict_and_http_only_regex_refuse_sibling_fallbacks_and_scale_linearly(self):
+        from unittest import mock
+        from ferrum_migration import ferrum, matching
+        from ferrum_migration.model import RouteSpec
+
+        # 1. Address-specific server on main HTTPS port (127.0.0.1:443) must poison wildcard-bound sibling /outside/.
+        bind_conf = """
+            http {
+                server {
+                    listen 127.0.0.1:443 ssl;
+                    server_name ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://api.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name other.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+            }
+        """
+        b_res, b_rep, _ = nginx(bind_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, b_res.config, "/outside")["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn("nginx-bind-address", codes(b_rep, "error"))
+
+        # Exact-host address-specific server overlapping a non-default wildcard sibling must refuse that wildcard too.
+        bind_wild_conf = """
+            http {
+                server {
+                    listen 127.0.0.1:443 ssl;
+                    server_name secret.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /secret/ { proxy_pass http://secret.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name fallback.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location / { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        bw_res, _bw_rep, _ = nginx(bind_wild_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, bw_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(proxies(bw_res.config, host="secret.example.test"), [])
+
+        # 2. Mixed HTTP+HTTPS regex server whose HTTPS side is dropped for ssl_conf_command (leaving HTTP-only output)
+        #    must still refuse an HTTP fallback /outside/ outside its narrow /api/ location.
+        http_only_rx_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://api.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name other.example.test;
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+            }
+        """
+        h_res, _h_rep, _ = nginx(http_only_rx_conf)
+        self.assertEqual(h_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, h_res.config, "/outside")["labels"]["ferrum-migration/status"], "refused")
+
+        # 3. Scaling: 64 locationless regex servers + 1 fallback must stay bounded (not O(N^2) overlap checks).
+        counts = []
+        for n in (16, 32, 64):
+            blocks = [
+                f"""server {{
+                    listen 443 ssl;
+                    server_name ~^svc-{i}\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                }}"""
+                for i in range(n)
+            ]
+            blocks.append("""server {
+                listen 443 ssl default_server;
+                server_name fallback.example.test;
+                ssl_certificate /etc/synthetic/server.crt;
+                ssl_certificate_key /etc/synthetic/server.key;
+                location /outside/ { proxy_pass http://outside.internal:8080; }
+            }""")
+            conf = "http {\n" + "\n".join(blocks) + "\n}\n"
+            calls = 0
+            real_overlaps = matching.route_overlaps
+
+            def counting_overlaps(a, b):
+                nonlocal calls
+                calls += 1
+                return real_overlaps(a, b)
+
+            with mock.patch.object(matching, "route_overlaps", side_effect=counting_overlaps):
+                s_res, _s_rep, _ = nginx(conf, tls_only=True)
+            self.assertEqual(one_proxy(self, s_res.config, "/outside")["labels"]["ferrum-migration/status"], "refused")
+            counts.append(calls)
+        self.assertLessEqual(counts[-1], 10, f"expected bounded overlap checks, got {counts}")
+
+        # Direct _poison() scaling: 64 equivalent unrepresentable markers -> 1 overlap check & 1 refusal reason.
+        fallback = RouteSpec(ref="fallback", name="fallback", hosts=[], kind="prefix", path="/outside",
+                             protocols=frozenset({"https"}))
+        markers = [
+            RouteSpec(ref=f"m-{i}", name=f"m-{i}", hosts=None, kind="prefix", path="/",
+                      protocols=frozenset({"https"}), extra_conditions=True, refusals=["unrepresentable"])
+            for i in range(64)
+        ]
+        direct_calls = 0
+        real_overlaps = matching.route_overlaps
+
+        def count_direct(a, b):
+            nonlocal direct_calls
+            direct_calls += 1
+            return real_overlaps(a, b)
+
+        with mock.patch.object(matching, "route_overlaps", side_effect=count_direct):
+            ferrum._poison(markers + [fallback], mode="https")
+        self.assertEqual(direct_calls, 1)
+        self.assertEqual(len(fallback.refusals), 1)
+
+    def test_exact_alias_with_regex_bind_default_unix_socket_scaling_and_marker_stats(self):
+        from unittest import mock
+        from ferrum_migration import matching
+
+        # 1. Exact alias alongside a regex server_name must block a live *.example.test sibling on /outside/.
+        alias_rx_conf = """
+            http {
+                server {
+                    listen 80;
+                    server_name private.example.test ~^api-[0-9]+\\.example\\.test$;
+                    location /api/ { proxy_pass http://priv.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location /outside/ { proxy_pass http://wild.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name fallback.other.test;
+                    location / { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        a_res, _a_rep, _ = nginx(alias_rx_conf)
+        self.assertEqual(one_proxy(self, a_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 2. A skipped 127.0.0.1:80 default server (returning 404) must also refuse a named wildcard-bound sibling
+        #    on port 80, because NGINX selects destination address before Host header.
+        bind_named_conf = """
+            http {
+                server {
+                    listen 127.0.0.1:80 default_server;
+                    server_name _;
+                    return 404;
+                }
+                server {
+                    listen 80;
+                    server_name public.example.test;
+                    location / { proxy_pass http://pub.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name other.example.test;
+                    location /other/ { proxy_pass http://other.internal:8080; }
+                }
+            }
+        """
+        bn_res, bn_rep, _ = nginx(bind_named_conf)
+        self.assertEqual(one_proxy(self, bn_res.config, "/", "public.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("nginx-bind-address", codes(bn_rep, "error"))
+
+        # 3. Server with a Unix socket AND a valid TCP listen 80 must retain its TCP ownership before skipping.
+        unix_tcp_conf = """
+            http {
+                server {
+                    listen unix:/run/app.sock;
+                    listen 80;
+                    server_name private.example.test;
+                    location /secret/ { proxy_pass http://sec.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location /outside/ { proxy_pass http://wild.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name def.other.test;
+                    location / { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        u_res, u_rep, _ = nginx(unix_tcp_conf)
+        self.assertIn("nginx-listen-invalid", codes(u_rep, "error"))
+        self.assertEqual(one_proxy(self, u_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 4. Synthetic ownership markers must NOT inflate source_routes or refused_routes for a locationless server.
+        noloc_rx_conf = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name ~^only-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                }
+            }
+        """
+        nl_res, _nl_rep, _ = nginx(noloc_rx_conf, tls_only=True)
+        self.assertEqual(nl_res.stats["source_routes"], 0)
+        self.assertEqual(nl_res.stats["refused_routes"], 0)
+
+        # 5. Scaling with populated locations AND many named exact/wildcard + catch-all sibling routes across
+        #    increasing sizes (16, 32, 64): measure BOTH route_overlaps AND ownership lookup work (_parent_suffixes
+        #    and hosts_overlap) to prove linear scaling, plus independent length/dot boundary unit tests.
+        from ferrum_migration.model import HostOwnershipIndex, MAX_INDEXED_HOST_DOTS, MAX_INDEXED_HOST_LEN
+
+        # Independent boundary tests for HostOwnershipIndex length (255) and dot-count (127) caps.
+        idx_ok_len = HostOwnershipIndex()
+        idx_ok_len.add("ok", ["a" * MAX_INDEXED_HOST_LEN])
+        self.assertFalse(idx_ok_len.has_unindexable)
+        idx_over_len = HostOwnershipIndex()
+        idx_over_len.add("over", ["a" * (MAX_INDEXED_HOST_LEN + 1)])
+        self.assertTrue(idx_over_len.has_unindexable)
+        self.assertTrue(idx_over_len.overlaps(["any.example.test"]))
+
+        # Dot-count boundary isolated strictly below the 255-char length limit (128 <= 255 and 129 <= 255).
+        ok_dots_host = "." * MAX_INDEXED_HOST_DOTS + "x"
+        over_dots_host = "." * (MAX_INDEXED_HOST_DOTS + 1) + "x"
+        self.assertLessEqual(len(over_dots_host), MAX_INDEXED_HOST_LEN)
+        idx_ok_dots = HostOwnershipIndex()
+        idx_ok_dots.add("ok", [ok_dots_host])
+        self.assertFalse(idx_ok_dots.has_unindexable)
+        idx_over_dots = HostOwnershipIndex()
+        idx_over_dots.add("over", [over_dots_host])
+        self.assertTrue(idx_over_dots.has_unindexable)
+        self.assertTrue(idx_over_dots.overlaps(["any.example.test"]))
+
+        overlap_counts = []
+        suffix_counts = []
+        for n in (16, 32, 64):
+            rx_servers = [
+                f"""server {{
+                    listen 443 ssl;
+                    server_name priv-{i}.example.test ~^svc-{i}\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /loc-{i}/ {{ proxy_pass http://svc{i}.internal:8080; }}
+                }}"""
+                for i in range(n)
+            ]
+            for i in range(n):
+                host = f"*.sub-{i}.other.test" if i % 2 else f"named-{i}.other.test"
+                rx_servers.append(f"""server {{
+                    listen 443 ssl;
+                    server_name {host};
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /named-{i}/ {{ proxy_pass http://named{i}.internal:8080; }}
+                }}""")
+            fb_locs = "\n".join(f"location /fb-{i}/ {{ proxy_pass http://fb{i}.internal:8080; }}" for i in range(n))
+            rx_servers.append(f"""server {{
+                listen 443 ssl default_server;
+                server_name fallback.other.test;
+                ssl_certificate /etc/synthetic/server.crt;
+                ssl_certificate_key /etc/synthetic/server.key;
+                {fb_locs}
+            }}""")
+            overlap_calls = 0
+            suffix_calls = 0
+            real_overlaps = matching.route_overlaps
+            real_parent_suffixes = HostOwnershipIndex._parent_suffixes
+
+            def count_overlaps(a, b):
+                nonlocal overlap_calls
+                overlap_calls += 1
+                return real_overlaps(a, b)
+
+            def count_suffixes(name):
+                nonlocal suffix_calls
+                suffix_calls += 1
+                return real_parent_suffixes(name)
+
+            with mock.patch.object(matching, "route_overlaps", side_effect=count_overlaps), \
+                 mock.patch.object(HostOwnershipIndex, "_parent_suffixes", staticmethod(count_suffixes)):
+                pop_res, _pop_rep, _ = nginx("http {\n" + "\n".join(rx_servers) + "\n}\n", tls_only=True)
+            self.assertEqual(one_proxy(self, pop_res.config, "/fb-0")["labels"]["ferrum-migration/status"], "refused")
+            self.assertEqual(one_proxy(self, pop_res.config, "/named-0", "named-0.other.test")["labels"][
+                "ferrum-migration/status"], "migrated")
+            overlap_counts.append(overlap_calls)
+            suffix_counts.append(suffix_calls)
+        # 4x input growth (16 -> 64) must stay linear (<= 5x), never quadratic (~16x).
+        self.assertLessEqual(overlap_counts[-1], overlap_counts[0] * 5, f"nonlinear overlaps: {overlap_counts}")
+        self.assertLessEqual(suffix_counts[-1], suffix_counts[0] * 5, f"nonlinear ownership lookups: {suffix_counts}")
+
+        # 6. Distinct all-path groups with the same protocol (source path_ok=False PCRE lookahead + synthetic '/')
+        #    must NOT mutually subsume each other and leave the default '/' fallback live.
+        pcre_rx_conf = """
+            http {
+                server {
+                    listen 80;
+                    server_name ~^api-[0-9]+\\.example\\.test$;
+                    location ~ ^/(?!admin) { proxy_pass http://api.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name fallback.other.test;
+                    location / { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        pcre_res, _pcre_rep, _ = nginx(pcre_rx_conf)
+        self.assertEqual(one_proxy(self, pcre_res.config, "/")["labels"]["ferrum-migration/status"], "refused")
+
+        # 7. HTTPS-only regex server with exact alias (with a SEPARATE clean TLS default server so *.example.test
+        #    is otherwise eligible for HTTPS) must refuse *.example.test ONLY when HTTPS is open, NOT when closed.
+        from ferrum_migration import ferrum
+        closed_https_conf = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name tlsdef.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tlsdef/ { proxy_pass http://tlsdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name private.example.test ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /api/ { proxy_pass http://priv.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /outside/ { proxy_pass http://wild.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name plain.other.test;
+                    location /plain/ { proxy_pass http://plain.internal:8080; }
+                }
+            }
+        """
+        # Confirm *.example.test is genuinely eligible for HTTPS when ownership refusals are bypassed.
+        with mock.patch.object(ferrum, "_apply_protocol_ownership_refusals"):
+            bypass_res, _bp_rep, _ = nginx(closed_https_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, bypass_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+
+        http_only_res, _ho_rep, _ = nginx(closed_https_conf)
+        self.assertEqual(http_only_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, http_only_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        https_open_res, https_open_rep, _ = nginx(closed_https_conf, tls_only=True)
+        self.assertEqual(https_open_res.frontend_protocols, "https")
+        self.assertEqual(one_proxy(self, https_open_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertTrue(any("virtual-server ownership cannot be preserved" in c.message for c in https_open_rep.caveats))
+
+        # Equivalent open/closed pair for collapsed_protocols (127.0.0.1:443 collapses HTTPS only, never HTTP-only output).
+        collapsed_https_conf = """
+            http {
+                server {
+                    listen 127.0.0.1:443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    return 404;
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dual.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /dual/ { proxy_pass http://dual.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name plain.other.test;
+                    location /plain/ { proxy_pass http://plain.internal:8080; }
+                }
+            }
+        """
+        col_http_res, _ch_rep, _ = nginx(collapsed_https_conf)
+        self.assertEqual(col_http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, col_http_res.config, "/dual", "dual.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        col_https_res, col_https_rep, _ = nginx(collapsed_https_conf, tls_only=True)
+        self.assertEqual(col_https_res.frontend_protocols, "https")
+        self.assertEqual(one_proxy(self, col_https_res.config, "/dual", "dual.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertTrue(any("address-specific listener" in c.message for c in col_https_rep.caveats))
+
+        # 8. Specific bind on an EXTRA port (127.0.0.1:8080) alongside wildcard listen 80 must NOT collapse port 80
+        #    for unrelated named routes; only the skipped server's own hosts/default ownership is retained.
+        extra_bind_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name def.other.test;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 127.0.0.1:8080;
+                    server_name skipped.example.test;
+                    location /skip/ { proxy_pass http://skip.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name unrelated.other.test;
+                    location /ok/ { proxy_pass http://ok.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location /wild/ { proxy_pass http://wild.internal:8080; }
+                }
+            }
+        """
+        eb_res, eb_rep, _ = nginx(extra_bind_conf)
+        self.assertIn("nginx-bind-address", codes(eb_rep, "error"))
+        self.assertEqual(one_proxy(self, eb_res.config, "/ok", "unrelated.other.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertEqual(one_proxy(self, eb_res.config, "/wild", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 9. Oversized dot-heavy server_name token must not allocate quadratic suffixes and stays fail-closed.
+        oversized_host = "a." * 2000 + "example.test"
+        oversized_conf = f"""
+            http {{
+                server {{
+                    listen 80;
+                    server_name {oversized_host} ~^rx\\.example\\.test$;
+                    location /api/ {{ proxy_pass http://api.internal:8080; }}
+                }}
+                server {{
+                    listen 80;
+                    server_name sibling.other.test;
+                    location /ok/ {{ proxy_pass http://ok.internal:8080; }}
+                }}
+                server {{
+                    listen 80 default_server;
+                    server_name def.other.test;
+                    location / {{ proxy_pass http://def.internal:8080; }}
+                }}
+            }}
+        """
+        ov_res, _ov_rep, ov_plan = nginx(oversized_conf)
+        self.assertTrue(ov_plan.owned_hosts_by_proto["http"].has_unindexable)
+        self.assertEqual(one_proxy(self, ov_res.config, "/ok", "sibling.other.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 10. server_name $hostname (unresolved runtime exact owner) must refuse both named siblings and catch-all,
+        #     both on normal servers and on skipped servers retaining a valid main TCP listener.
+        for label, extra_listen in (("normal", ""), ("unix-skipped", "listen unix:/run/host.sock;")):
+            with self.subTest(dollar_hostname=label):
+                dh_conf = f"""
+                    http {{
+                        server {{
+                            {extra_listen}
+                            listen 80;
+                            server_name $hostname;
+                            location /host/ {{ proxy_pass http://host.internal:8080; }}
+                        }}
+                        server {{
+                            listen 80;
+                            server_name app.example.test;
+                            location /app/ {{ proxy_pass http://app.internal:8080; }}
+                        }}
+                        server {{
+                            listen 80 default_server;
+                            server_name def.other.test;
+                            location / {{ proxy_pass http://def.internal:8080; }}
+                        }}
+                    }}
+                """
+                dh_res, _dh_rep, _ = nginx(dh_conf)
+                self.assertEqual(one_proxy(self, dh_res.config, "/app", "app.example.test")["labels"][
+                    "ferrum-migration/status"], "refused")
+                self.assertEqual(one_proxy(self, dh_res.config, "/")["labels"][
+                    "ferrum-migration/status"], "refused")
+
+        # 11. Dropping HTTPS for ssl_conf_command on the first server must refuse a later duplicate virtual host
+        #     with the same exact server_name on a different path (/b/).
+        dup_tls_conf = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://b.internal:8080; }
+                }
+            }
+        """
+        dup_res, _dup_rep, _ = nginx(dup_tls_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, dup_res.config, "/a", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, dup_res.config, "/b", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # Reverse order: clean first owner MUST stay migrated even when a later duplicate carries ssl_conf_command.
+        dup_rev_conf = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /b/ { proxy_pass http://b.internal:8080; }
+                }
+            }
+        """
+        dup_rev_res, _dup_rev_rep, _ = nginx(dup_rev_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, dup_rev_res.config, "/a", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        # Shadowed later duplicate on HTTPS is suppressed and never forwards to b.internal.
+        self.assertEqual(proxies(dup_rev_res.config, "/b", "dup.example.test"), [])
+        self.assertNotIn("b.internal", json.dumps(dup_rev_res.config))
+
+        # 12. Separate IPv4 default (return 404) and IPv6-only default (proxy_pass): IPv6-only server must NOT
+        #     migrate as a live catch-all onto Ferrum's default IPv4 bind.
+        v4_v6_defaults_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    return 404;
+                }
+                server {
+                    listen [::]:80 default_server;
+                    server_name v6only.example.test;
+                    location / { proxy_pass http://v6.internal:8080; }
+                }
+            }
+        """
+        v6_res, v6_rep, _ = nginx(v4_v6_defaults_conf)
+        self.assertIn("nginx-bind-address", codes(v6_rep, "error"))
+        # IPv4 default (return 404) stays intact on IPv4 while IPv6-only server is completely omitted.
+        self.assertEqual(one_proxy(self, v6_res.config, "/")["labels"]["ferrum-migration/status"], "terminated")
+        # IPv6-only backend and host must never be migrated onto Ferrum's IPv4 bind.
+        self.assertNotIn("v6.internal", json.dumps(v6_res.config))
+        self.assertNotIn("v6only.example.test", json.dumps(v6_res.config))
+
+        # 13. Split-family server (IPv4 HTTP listen 80 + IPv6-only HTTPS listen [::]:443 ssl):
+        #     HTTP migrates cleanly on IPv4 in default mode without claiming HTTPS, and under --tls-only
+        #     the IPv6-only HTTPS side must NEVER stay live on Ferrum's IPv4 HTTPS listener.
+        split_fam_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen [::]:443 ssl;
+                    server_name split.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://split.internal:8080; }
+                }
+            }
+        """
+        sf_default_res, sf_default_rep, _ = nginx(split_fam_conf)
+        self.assertIn("nginx-bind-address", codes(sf_default_rep, "error"))
+        self.assertEqual(sf_default_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, sf_default_res.config, "/app")["labels"]["ferrum-migration/status"], "migrated")
+
+        sf_tls_res, sf_tls_rep, _ = nginx(split_fam_conf, tls_only=True)
+        self.assertIn("nginx-bind-address", codes(sf_tls_rep, "error"))
+        self.assertEqual(one_proxy(self, sf_tls_res.config, "/app")["labels"]["ferrum-migration/status"], "refused")
+        self.assertNotIn("split.internal", json.dumps(sf_tls_res.config))
+
+        # 14. Identical-path HTTPS duplicates in both declaration orders (clean first vs affected first,
+        #     including HTTPS-only and mixed later affected duplicates) and cross-family IPv6/IPv4 duplicate.
+        for label, second_listens in (("https-only-dup", "listen 443 ssl;"),
+                                      ("mixed-dup", "listen 80; listen 443 ssl;")):
+            with self.subTest(same_path_clean_first=label):
+                same_clean_first = f"""
+                    http {{
+                        server {{
+                            listen 443 ssl default_server;
+                            server_name def.other.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /def/ {{ proxy_pass http://def.internal:8080; }}
+                        }}
+                        server {{
+                            listen 443 ssl;
+                            server_name dup.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /same/ {{ proxy_pass http://first.internal:8080; }}
+                        }}
+                        server {{
+                            {second_listens}
+                            server_name dup.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            ssl_conf_command MinProtocol TLSv1.3;
+                            location /same/ {{ proxy_pass http://second.internal:8080; }}
+                        }}
+                    }}
+                """
+                scf_res, _scf_rep, _ = nginx(same_clean_first, tls_only=True)
+                p = one_proxy(self, scf_res.config, "/same", "dup.example.test")
+                self.assertEqual(p["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p["backend_host"], "first.internal")
+
+        same_affected_first = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /same/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /same/ { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        saf_res, _saf_rep, _ = nginx(same_affected_first, tls_only=True)
+        self.assertEqual(one_proxy(self, saf_res.config, "/same", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # Earlier clean IPv6-only declaration must NOT mask the first IPv4 affected owner and let a later IPv4 dup live.
+        cross_family_dup = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen [::]:443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /v6/ { proxy_pass http://v6.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://b.internal:8080; }
+                }
+            }
+        """
+        cfd_res, _cfd_rep, _ = nginx(cross_family_dup, tls_only=True)
+        self.assertEqual(one_proxy(self, cfd_res.config, "/b", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
+        #    must retain its HTTP default ownership and working HTTP catch-all route even when another server is the
+        #    HTTPS default with its own routes.
+        def_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    listen 443 ssl;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location / { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name other.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /other/ { proxy_pass http://other.internal:8080; }
+                }
+            }
+        """
+        d_res, d_rep, _ = nginx(def_conf)
+        self.assertEqual(one_proxy(self, d_res.config, "/")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(proxies(d_res.config, "/other"), [])
+        self.assertEqual(d_res.frontend_protocols, "http")
+        self.assertIn("nginx-ssl-conf-command", codes(d_rep, "error"))
+        self.assertIn("frontend-https-disabled", codes(d_rep, "error"))
+        self.assertNotIn("nginx-unreachable-server", codes(d_rep))
+        self.assertNotIn("nginx-default-server-conflict", codes(d_rep))
+
+    def test_legacy_ssl_on_sibling_does_not_flip_ssl_off_default_socket(self):
+        # On a shared socket, an ssl off default server keeps the socket plaintext even if a sibling inherits ssl on.
+        res, rep, _ = nginx("""
+            http {
+                ssl on;
+                server {
+                    listen 80 default_server;
+                    ssl off;
+                    server_name def.example.test;
+                    location /def/ { proxy_pass http://d.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name sib.example.test;
+                    location /sib/ { proxy_pass http://s.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, res.config, "/sib", "sib.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertFalse(rep.has_errors)
+
+    def test_round12_mixed_shadowing_dot_shorthand_quic_family_and_regex_isolation(self):
+        # 1. Mixed HTTP+HTTPS later duplicate shadowed on HTTPS:
+        #    (a) Different path (/b/): under --tls-only, /b/ must NOT forward on HTTPS.
+        #    (b) Identical path (/same/) with ssl_conf_command + HTTP->HTTPS redirect: under --tls-only,
+        #        the earlier clean HTTPS owner's /same/ must remain migrated to first.internal!
+        default_tls = """
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+        """
+        mixed_diff_path = f"""
+            http {{
+                {default_tls}
+                server {{
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ {{ proxy_pass http://first.internal:8080; }}
+                }}
+                server {{
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ {{ proxy_pass http://second.internal:8080; }}
+                }}
+            }}
+        """
+        md_res, _md_rep, _ = nginx(mixed_diff_path, tls_only=True)
+        p_a = one_proxy(self, md_res.config, "/a", "dup.example.test")
+        self.assertEqual(p_a["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_a["backend_host"], "first.internal")
+        # Later mixed duplicate was demoted to HTTP-only, so under --tls-only /b/ is refused in the report and pruned
+        # so it neither forwards to second.internal nor overrides first's HTTPS 404 closure on /b/.
+        self.assertIn("route-refused", codes(_md_rep, "error"))
+        self.assertEqual(proxies(md_res.config, "/b", "dup.example.test"), [])
+        self.assertEqual(one_proxy(self, md_res.config, None, "dup.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+        self.assertNotIn("second.internal", json.dumps(md_res.config))
+
+        mixed_redirect_same_path = f"""
+            http {{
+                {default_tls}
+                server {{
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /same/ {{ proxy_pass http://first.internal:8080; }}
+                }}
+                server {{
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    if ($scheme = http) {{ return 301 https://$host$request_uri; }}
+                    location /same/ {{ proxy_pass http://second.internal:8080; }}
+                }}
+            }}
+        """
+        mr_res, _mr_rep, _ = nginx(mixed_redirect_same_path, tls_only=True)
+        p_same = one_proxy(self, mr_res.config, "/same", "dup.example.test")
+        self.assertEqual(p_same["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_same["backend_host"], "first.internal")
+        self.assertNotIn("second.internal", json.dumps(mr_res.config))
+        # In default mode (HTTP+HTTPS), second.internal must still never be served live over plaintext HTTP.
+        mr_def_res, _mr_def_rep, _ = nginx(mixed_redirect_same_path)
+        self.assertNotIn("second.internal", json.dumps(mr_def_res.config))
+
+        # 2. `.example.test` shorthand resolved as an atomic unit before expansion in both declaration orders:
+        #    (a) `example.test` first, `.example.test` second -> NGINX rejects `.example.test` as a unit,
+        #        so NEITHER `example.test` NOR `*.example.test` goes to second.internal.
+        dot_second = f"""
+            http {{
+                {default_tls}
+                server {{
+                    listen 443 ssl;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ {{ proxy_pass http://first.internal:8080; }}
+                }}
+                server {{
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ {{ proxy_pass http://second.internal:8080; }}
+                }}
+            }}
+        """
+        ds_res, ds_rep, _ = nginx(dot_second, tls_only=True)
+        self.assertEqual(one_proxy(self, ds_res.config, "/a", "example.test")["backend_host"], "first.internal")
+        self.assertEqual(proxies(ds_res.config, "/b"), [])
+        self.assertNotIn("*.example.test", json.dumps(ds_res.config))
+        self.assertNotIn("second.internal", json.dumps(ds_res.config))
+        self.assertIn("nginx-duplicate-server-name", codes(ds_rep, "warning"))
+
+        #    (b) `.example.test` first, `example.test` and `*.example.test` second -> first owner keeps both
+        #        apex and subdomain; neither later duplicate leaks.
+        dot_first = f"""
+            http {{
+                {default_tls}
+                server {{
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ {{ proxy_pass http://first.internal:8080; }}
+                }}
+                server {{
+                    listen 443 ssl;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ {{ proxy_pass http://second.internal:8080; }}
+                }}
+                server {{
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /c/ {{ proxy_pass http://third.internal:8080; }}
+                }}
+            }}
+        """
+        df_res, _df_rep, _ = nginx(dot_first, tls_only=True)
+        p_apex = one_proxy(self, df_res.config, "/a", "example.test")
+        p_sub = one_proxy(self, df_res.config, "/a", "*.example.test")
+        self.assertEqual(p_apex["backend_host"], "first.internal")
+        self.assertEqual(p_sub["backend_host"], "first.internal")
+        self.assertNotIn("second.internal", json.dumps(df_res.config))
+        self.assertNotIn("third.internal", json.dumps(df_res.config))
+
+        # 3. Separate `listen 443 ssl` and `listen 443 quic` sharing a hostname (both declaration orders):
+        #    TCP HTTPS route stays migrated; QUIC-only route is refused (503) and never exposed over TCP HTTPS.
+        for quic_first in (False, True):
+            with self.subTest(quic_first=quic_first):
+                tcp_blk = """
+                    server {
+                        listen 443 ssl;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                    }
+                """
+                quic_blk = """
+                    server {
+                        listen 443 quic;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /quic/ { proxy_pass http://quic.internal:8080; }
+                    }
+                """
+                q_conf = f"http {{ {(quic_blk + tcp_blk) if quic_first else (tcp_blk + quic_blk)} }}"
+                q_res, q_rep, q_plan = nginx(q_conf, tls_only=True)
+                self.assertIn("nginx-quic-only", codes(q_rep, "error"))
+                self.assertNotIn("nginx-default-server-named", codes(q_rep))
+                p_tcp = one_proxy(self, q_res.config, "/tcp")
+                self.assertEqual(p_tcp["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_tcp["backend_host"], "tcp.internal")
+                self.assertEqual(proxies(q_res.config, "/quic"), [])
+                self.assertNotIn("quic.internal", json.dumps(q_res.config))
+                self.assertFalse(q_plan.settings.http3)
+
+        # 4. Foreign-family IPv6-only HTTPS sharing IDENTICAL host and path with clean IPv4 HTTPS (both orders):
+        #    IPv4 route stays migrated; IPv6-only route is excluded with nginx-bind-address diagnostic.
+        for v6_first in (False, True):
+            with self.subTest(v6_first=v6_first):
+                v4_blk = """
+                    server {
+                        listen 443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://v4.internal:8080; }
+                    }
+                """
+                v6_blk = """
+                    server {
+                        listen [::]:443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://v6.internal:8080; }
+                    }
+                """
+                fam_conf = f"http {{ {(v6_blk + v4_blk) if v6_first else (v4_blk + v6_blk)} }}"
+                fam_res, fam_rep, _ = nginx(fam_conf, tls_only=True)
+                self.assertIn("nginx-bind-address", codes(fam_rep, "error"))
+                self.assertNotIn("nginx-default-server-named", codes(fam_rep))
+                p_v4 = one_proxy(self, fam_res.config, "/same")
+                self.assertEqual(p_v4["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_v4["backend_host"], "v4.internal")
+                self.assertNotIn("v6.internal", json.dumps(fam_res.config))
+
+        # 5. Split-family default (IPv4 HTTP default + IPv6-only HTTPS) alongside separate IPv4 HTTPS default:
+        #    disjoint single-listener defaults must NOT be falsely refused by default-server conflict check.
+        split_defaults = """
+            http {
+                server {
+                    listen 80 default_server;
+                    listen [::]:443 ssl;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /b/ { proxy_pass http://httpsdef.internal:8080; }
+                }
+            }
+        """
+        sd_http_res, sd_http_rep, _ = nginx(split_defaults)
+        self.assertEqual(sd_http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, sd_http_res.config, "/a")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("nginx-default-server-conflict", codes(sd_http_rep))
+
+        sd_tls_res, sd_tls_rep, _ = nginx(split_defaults, tls_only=True)
+        self.assertEqual(sd_tls_res.frontend_protocols, "https")
+        self.assertEqual(one_proxy(self, sd_tls_res.config, "/b")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("nginx-default-server-conflict", codes(sd_tls_rep))
+
+        # 6. Later affected vhost with shadowed exact alias + regex must NOT poison earlier clean exact owner.
+        regex_later = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name def.other.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /same/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test ~^rx\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                    location /same/ { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        rl_res, _rl_rep, _ = nginx(regex_later, tls_only=True)
+        p_clean = one_proxy(self, rl_res.config, "/same", "dup.example.test")
+        self.assertEqual(p_clean["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_clean["backend_host"], "first.internal")
+        # Catch-all fallback for unmatched/regex hosts is still refused (fail closed).
+        self.assertEqual(one_proxy(self, rl_res.config, "/def")["labels"]["ferrum-migration/status"], "refused")
+        self.assertNotIn("def.internal", json.dumps(rl_res.config))
+        self.assertNotIn("second.internal", json.dumps(rl_res.config))
+
+    def test_round13_ngx_hash_token_order_quic_port_election_and_foreign_family_isolation(self):
+        # 1a. Within-server `server_name example.test .example.test;` in one non-default server:
+        #     NGINX 1.28.0 inserts `example.test`, then rejects `.example.test` on exact-hash collision
+        #     so subdomains go to the default server and `*.example.test` MUST NOT be emitted as a live alias.
+        within_server_dot = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name example.test .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        ws_res, _ws_rep, _ = nginx(within_server_dot, tls_only=True)
+        p_app = one_proxy(self, ws_res.config, "/app", "example.test")
+        self.assertEqual(p_app["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_app["backend_host"], "app.internal")
+        self.assertEqual(p_app["hosts"], ["example.test"])
+        self.assertNotIn("*.example.test", json.dumps(ws_res.config))
+
+        # 1b. Separate servers `*.example.test`, `.example.test`, then `example.test`:
+        #     NGINX reserves `example.test` when attempting `.example.test` BEFORE failing on `*.example.test`,
+        #     so BOTH Server 2 AND Server 3 are rejected (apex falls through to default, NOT Server 3!).
+        three_server_reserve = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /wc/ { proxy_pass http://wc.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /dot/ { proxy_pass http://dot.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /apex/ { proxy_pass http://apex.internal:8080; }
+                }
+            }
+        """
+        ts_res, _ts_rep, _ = nginx(three_server_reserve, tls_only=True)
+        p_wc = one_proxy(self, ts_res.config, "/wc", "*.example.test")
+        self.assertEqual(p_wc["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_wc["backend_host"], "wc.internal")
+        self.assertNotIn("dot.internal", json.dumps(ts_res.config))
+        self.assertNotIn("apex.internal", json.dumps(ts_res.config))
+        self.assertEqual(proxies(ts_res.config, "/apex", "example.test"), [])
+
+        # 2a. Separate `listen 443 ssl` and `listen 443 quic` sharing IDENTICAL host and path (both orders):
+        #     TCP HTTPS route stays migrated; QUIC-only server is omitted with nginx-quic-only diagnostic.
+        for quic_first in (False, True):
+            with self.subTest(quic_same_path_first=quic_first):
+                def_blk = """
+                    server {
+                        listen 443 ssl default_server;
+                        server_name _;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /def/ { proxy_pass http://def.internal:8080; }
+                    }
+                """
+                tcp_blk = """
+                    server {
+                        listen 443 ssl;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://tcp.internal:8080; }
+                    }
+                """
+                quic_blk = """
+                    server {
+                        listen 443 quic;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://quic.internal:8080; }
+                    }
+                """
+                q_conf = f"http {{ {def_blk} {(quic_blk + tcp_blk) if quic_first else (tcp_blk + quic_blk)} }}"
+                q_res, q_rep, q_plan = nginx(q_conf, tls_only=True)
+                self.assertIn("nginx-quic-only", codes(q_rep, "error"))
+                self.assertNotIn("nginx-default-server-named", codes(q_rep))
+                p_same = one_proxy(self, q_res.config, "/same", "app.example.test")
+                self.assertEqual(p_same["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_same["backend_host"], "tcp.internal")
+                self.assertNotIn("quic.internal", json.dumps(q_res.config))
+                self.assertFalse(q_plan.settings.http3)
+
+        # 2b. QUIC listeners on 8443 must NOT outvote usable TCP HTTPS port 443 during port election.
+        quic_vote_conf = """
+            http {
+                server {
+                    listen 8443 quic;
+                    server_name q1.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /q1/ { proxy_pass http://q1.internal:8080; }
+                }
+                server {
+                    listen 8443 quic;
+                    server_name q2.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /q2/ { proxy_pass http://q2.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                }
+            }
+        """
+        qv_res, _qv_rep, qv_plan = nginx(quic_vote_conf, tls_only=True)
+        self.assertEqual(qv_plan.settings.main_https_port, 443)
+        self.assertEqual(one_proxy(self, qv_res.config, "/tcp")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("q1.internal", json.dumps(qv_res.config))
+        self.assertNotIn("q2.internal", json.dumps(qv_res.config))
+
+        # 3a. Specific foreign-family `[::1]:443 ssl` alongside IPv4 `listen 443 ssl` (both orders, same path):
+        #     must NOT trigger bind-conflict poisoning on IPv4; IPv4 route stays migrated with nginx-bind-address.
+        for v6_first in (False, True):
+            with self.subTest(v6_loopback_first=v6_first):
+                v4_blk = """
+                    server {
+                        listen 443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://v4.internal:8080; }
+                    }
+                """
+                v6_blk = """
+                    server {
+                        listen [::1]:443 ssl;
+                        server_name dup.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /same/ { proxy_pass http://v6.internal:8080; }
+                    }
+                """
+                lb_conf = f"http {{ {(v6_blk + v4_blk) if v6_first else (v4_blk + v6_blk)} }}"
+                lb_res, lb_rep, _ = nginx(lb_conf, tls_only=True)
+                self.assertIn("nginx-bind-address", codes(lb_rep, "error"))
+                p_v4 = one_proxy(self, lb_res.config, "/same")
+                self.assertEqual(p_v4["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_v4["backend_host"], "v4.internal")
+                self.assertNotIn("v6.internal", json.dumps(lb_res.config))
+                self.assertNotIn("nginx-default-server-named", codes(lb_rep))
+
+        # 3b. Foreign-family `[::]:443 ssl` with `ssl_reject_handshake on` must NOT refuse valid IPv4 HTTPS routes.
+        v6_reject_hs = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://v4.internal:8080; }
+                }
+                server {
+                    listen [::]:443 ssl default_server;
+                    server_name _;
+                    ssl_reject_handshake on;
+                }
+            }
+        """
+        rhs_res, rhs_rep, _ = nginx(v6_reject_hs, tls_only=True)
+        self.assertIn("nginx-bind-address", codes(rhs_rep, "error"))
+        self.assertNotIn("nginx-ssl-reject-handshake", codes(rhs_rep))
+        p_rhs = one_proxy(self, rhs_res.config, "/app")
+        self.assertEqual(p_rhs["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_rhs["backend_host"], "v4.internal")
+
+    def test_round14_shorthand_wildcard_bind_default_http3_and_offport_diagnostics(self):
+        # 1a. `server_name example.test .example.test *.example.test;` in one non-default server:
+        #     NGINX rejects `.example.test` on `example.test`, leaves `*.example.test` unreserved, and accepts the
+        #     final `*.example.test`. Both `example.test` and `*.example.test` MUST be emitted live.
+        recover_wc_conf = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name example.test .example.test *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        rw_res, _rw_rep, _ = nginx(recover_wc_conf, tls_only=True)
+        p_rw = one_proxy(self, rw_res.config, "/app", "example.test")
+        self.assertEqual(p_rw["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_rw["backend_host"], "app.internal")
+        self.assertEqual(p_rw["hosts"], ["example.test", "*.example.test"])
+
+        # 1b. Within-server `server_name *.example.test .example.test example.test;`:
+        #     `.example.test` reserves `example.test` before failing on `*.example.test`, so the trailing
+        #     `example.test` is ALSO rejected; only `*.example.test` is emitted live.
+        reserve_apex_within = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.example.test .example.test example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        raw_res, _raw_rep, _ = nginx(reserve_apex_within, tls_only=True)
+        p_raw = one_proxy(self, raw_res.config, "/app", "*.example.test")
+        self.assertEqual(p_raw["hosts"], ["*.example.test"])
+        self.assertEqual(proxies(raw_res.config, "/app", "example.test"), [])
+
+        # 2. Omitted listeners (`[::1]:443 ssl` or `443 quic`) must NOT disqualify a valid `127.0.0.1:443 ssl` bind.
+        for label, extra_listen, expected_code in (
+            ("ipv6-loopback", "listen [::1]:443 ssl;", "nginx-bind-address"),
+            ("quic-only", "listen 443 quic;", "nginx-quic-only"),
+        ):
+            with self.subTest(retained_tcp_bind=label):
+                bind_conf = f"""
+                    http {{
+                        server {{
+                            listen 127.0.0.1:443 ssl;
+                            server_name app.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /app/ {{ proxy_pass http://v4.internal:8080; }}
+                        }}
+                        server {{
+                            {extra_listen}
+                            server_name other.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /other/ {{ proxy_pass http://other.internal:8080; }}
+                        }}
+                    }}
+                """
+                b_res, b_rep, b_plan = nginx(bind_conf, tls_only=True)
+                self.assertEqual(b_plan.settings.bind_address, "127.0.0.1")
+                self.assertIn(expected_code, codes(b_rep, "error"))
+                p_b = one_proxy(self, b_res.config, "/app")
+                self.assertEqual(p_b["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(p_b["backend_host"], "v4.internal")
+                self.assertNotIn("other.internal", json.dumps(b_res.config))
+
+        # 3. Default server named `example.test` keeps its catch-all fallback when a later vhost's `.example.test`
+        #    shorthand is rejected by NGINX on exact-hash collision.
+        def_rejected_dot = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /later/ { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        drd_res, drd_rep, _ = nginx(def_rejected_dot, tls_only=True)
+        p_def = one_proxy(self, drd_res.config, "/app")
+        self.assertEqual(p_def["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_def["backend_host"], "first.internal")
+        self.assertNotIn("hosts", p_def)
+        self.assertNotIn("nginx-default-server-named", codes(drd_rep))
+        self.assertNotIn("second.internal", json.dumps(drd_res.config))
+
+        # 4. HTTP/3 suggestion honors inherited `http3 off` and is enabled ONLY when QUIC covers ALL retained HTTPS.
+        for label, h3_conf, expect_h3 in (
+            ("inherited-http3-off", """
+                http {
+                    http3 off;
+                    server {
+                        listen 443 ssl;
+                        listen 443 quic;
+                        server_name a.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /a/ { proxy_pass http://a.internal:8080; }
+                    }
+                }
+            """, False),
+            ("server-http3-off", """
+                http {
+                    server {
+                        listen 443 ssl;
+                        listen 443 quic;
+                        http3 off;
+                        server_name a.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /a/ { proxy_pass http://a.internal:8080; }
+                    }
+                }
+            """, False),
+            ("mixed-dual-and-tcp-only", """
+                http {
+                    server {
+                        listen 443 ssl;
+                        listen 443 quic;
+                        server_name a.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /a/ { proxy_pass http://a.internal:8080; }
+                    }
+                    server {
+                        listen 443 ssl;
+                        server_name b.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /b/ { proxy_pass http://b.internal:8080; }
+                    }
+                }
+            """, False),
+            ("all-retained-dual-quic", """
+                http {
+                    server {
+                        listen 443 ssl;
+                        listen 443 quic;
+                        server_name a.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /a/ { proxy_pass http://a.internal:8080; }
+                    }
+                    server {
+                        listen 443 ssl;
+                        listen 443 quic;
+                        server_name b.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /b/ { proxy_pass http://b.internal:8080; }
+                    }
+                }
+            """, True),
+        ):
+            with self.subTest(http3_coverage=label):
+                _h_res, _h_rep, h_plan = nginx(h3_conf, tls_only=True)
+                self.assertEqual(h_plan.settings.http3, expect_h3)
+
+        # 5. Off-port QUIC-only (`8443 quic`) and off-port foreign-family (`[::]:8443 ssl`) retain specific errors.
+        for label, off_listen, expect_code in (
+            ("offport-quic", "listen 8443 quic;", "nginx-quic-only"),
+            ("offport-v6", "listen [::]:8443 ssl;", "nginx-bind-address"),
+        ):
+            with self.subTest(offport=label):
+                off_conf = f"""
+                    http {{
+                        server {{
+                            listen 443 ssl;
+                            server_name tcp.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /tcp/ {{ proxy_pass http://tcp.internal:8080; }}
+                        }}
+                        server {{
+                            {off_listen}
+                            server_name off.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /off/ {{ proxy_pass http://off.internal:8080; }}
+                        }}
+                    }}
+                """
+                o_res, o_rep, _ = nginx(off_conf, tls_only=True)
+                self.assertIn(expect_code, codes(o_rep, "error"))
+                self.assertNotIn("nginx-tls-port", codes(o_rep))
+                self.assertEqual(one_proxy(self, o_res.config, "/tcp")["labels"]["ferrum-migration/status"], "migrated")
+                self.assertNotIn("off.internal", json.dumps(o_res.config))
+
+    def test_round15_dual_stack_unix_peer_http3_bind_mixed_offport_and_precompute_scale(self):
+        # 1. Dual-stack `listen [::]:443 ssl ipv6only=off;` accepts IPv4 in NGINX: retain the IPv4 route cleanly
+        #    and warn about unpreserved IPv6 coverage instead of refusing it as foreign-family-only.
+        dual_stack_conf = """
+            http {
+                server {
+                    listen [::]:443 ssl ipv6only=off;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        ds_res, ds_rep, _ = nginx(dual_stack_conf, tls_only=True)
+        self.assertFalse(ds_rep.has_errors)
+        self.assertIn("nginx-dual-stack-ipv6", codes(ds_rep, "warning"))
+        self.assertNotIn("nginx-bind-address", codes(ds_rep))
+        p_ds = one_proxy(self, ds_res.config, "/app")
+        self.assertEqual(p_ds["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_ds["backend_host"], "app.internal")
+
+        # 2. Skipped server (unix listener + valid TCP 443) whose `.example.test` shorthand is rejected by an
+        #    earlier `default_server` named `example.test` must NOT emit 404 HostScope guards over the default.
+        unix_peer_conf = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    return 204;
+                }
+                server {
+                    listen unix:/tmp/a.sock;
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location / { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        up_res, up_rep, _ = nginx(unix_peer_conf, tls_only=True)
+        self.assertIn("nginx-listen-invalid", codes(up_rep, "error"))
+        self.assertNotIn("nginx-default-server-named", codes(up_rep))
+        self.assertEqual(len(up_res.config["proxies"]), 1)
+        p_def = up_res.config["proxies"][0]
+        self.assertEqual(p_def["labels"]["ferrum-migration/status"], "terminated")
+        self.assertNotIn("hosts", p_def)
+        self.assertNotIn("second.internal", json.dumps(up_res.config))
+
+        # 3. HTTP/3 suggestion must NOT widen coverage for loopback-only QUIC or mismatched QUIC default ownership.
+        for label, h3_conf in (
+            ("wildcard-tcp-loopback-quic", """
+                http {
+                    server {
+                        listen 443 ssl;
+                        listen 127.0.0.1:443 quic;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /app/ { proxy_pass http://app.internal:8080; }
+                    }
+                }
+            """),
+            ("tcp-catchall-separate-quic-default-http3-off", """
+                http {
+                    server {
+                        listen 443 ssl default_server;
+                        listen 443 quic;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /app/ { proxy_pass http://app.internal:8080; }
+                    }
+                    server {
+                        listen 443 quic default_server;
+                        http3 off;
+                        server_name _;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        return 444;
+                    }
+                }
+            """),
+            ("tcp-default-differs-from-quic-default", """
+                http {
+                    server {
+                        listen 443 ssl default_server;
+                        listen 443 quic;
+                        server_name a.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /a/ { proxy_pass http://a.internal:8080; }
+                    }
+                    server {
+                        listen 443 ssl;
+                        listen 443 quic default_server;
+                        server_name b.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /b/ { proxy_pass http://b.internal:8080; }
+                    }
+                }
+            """),
+        ):
+            with self.subTest(http3_no_widening=label):
+                _res, _rep, h3_plan = nginx(h3_conf, tls_only=True)
+                self.assertFalse(h3_plan.settings.http3)
+
+        # 4. Mixed off-port listeners (`[::]:8443 ssl` + `8443 quic`) have NO listener that is BOTH TCP and
+        #    in the retained family: must emit specific bind-address + quic-only errors, NOT generic nginx-tls-port.
+        mixed_offport = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                }
+                server {
+                    listen [::]:8443 ssl;
+                    listen 8443 quic;
+                    server_name off.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /off/ { proxy_pass http://off.internal:8080; }
+                }
+            }
+        """
+        mo_res, mo_rep, _ = nginx(mixed_offport, tls_only=True)
+        self.assertIn("nginx-bind-address", codes(mo_rep, "error"))
+        self.assertIn("nginx-quic-only", codes(mo_rep, "error"))
+        self.assertNotIn("nginx-tls-port", codes(mo_rep))
+        self.assertEqual(one_proxy(self, mo_res.config, "/tcp")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("off.internal", json.dumps(mo_res.config))
+
+        # 5. Hostname precomputation stays bounded to elected TCP sockets even with 400 names x 400 off-port listens.
+        import tracemalloc
+        many_listens = "\n".join(f"listen {10000 + i} ssl;" for i in range(400))
+        many_names = " ".join(f"h{i}.example.test" for i in range(400))
+        scale_conf = f"""
+            http {{
+                server {{
+                    listen 443 ssl;
+                    server_name main.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ {{ proxy_pass http://main.internal:8080; }}
+                }}
+                server {{
+                    {many_listens}
+                    server_name {many_names};
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /off/ {{ proxy_pass http://off.internal:8080; }}
+                }}
+            }}
+        """
+        tracemalloc.start()
+        try:
+            sc_res, _sc_rep, _ = nginx(scale_conf, tls_only=True)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024 * 1024)
+        self.assertEqual(one_proxy(self, sc_res.config, "/main")["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_round16_quic_override_mixed_default_offport_bind_guard_and_http3_named_default(self):
+        # 1. Wildcard TCP+QUIC :443 plus address-specific `127.0.0.1:443 quic` with `http3 off` must NOT suggest HTTP/3.
+        quic_addr_override = """
+            http {
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 127.0.0.1:443 quic;
+                    http3 off;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://local.internal:8080; }
+                }
+            }
+        """
+        _qo_res, _qo_rep, qo_plan = nginx(quic_addr_override, tls_only=True)
+        self.assertFalse(qo_plan.settings.http3)
+
+        # 2. Earlier HTTPS vhost owning the sole name of a later mixed HTTP/HTTPS `default_server`:
+        #    under `--tls-only`, the later default's working HTTPS fallback MUST stay migrated (not 503).
+        mixed_dup_default = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        mdd_res, _mdd_rep, _ = nginx(mixed_dup_default, tls_only=True)
+        p_first = one_proxy(self, mdd_res.config, "/a", "dup.example.test")
+        self.assertEqual(p_first["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_first["backend_host"], "first.internal")
+        p_def = one_proxy(self, mdd_res.config, "/def")
+        self.assertEqual(p_def["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_def["backend_host"], "def.internal")
+        self.assertNotIn("hosts", p_def)
+
+        # 3. `*.example.test` server with `listen 443 ssl; listen 127.0.0.1:8443 ssl;` emits a port-443 wildcard
+        #    404 guard; the port-443 default named `a.example.test` MUST retain its exact `hosts=["a.example.test"]`
+        #    tier so the wildcard guard does NOT override exact `a.example.test` traffic.
+        offport_bind_wildcard = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    listen 127.0.0.1:8443 ssl;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /wc/ { proxy_pass http://wc.internal:8080; }
+                }
+            }
+        """
+        obw_res, obw_rep, _ = nginx(offport_bind_wildcard, tls_only=True)
+        self.assertIn("nginx-default-server-named", codes(obw_rep, "error"))
+        self.assertIn("nginx-bind-address", codes(obw_rep, "error"))
+        p_exact = one_proxy(self, obw_res.config, "/a", "a.example.test")
+        self.assertEqual(p_exact["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_exact["backend_host"], "a.internal")
+        self.assertEqual(p_exact["hosts"], ["a.example.test"])
+        self.assertNotIn("wc.internal", json.dumps(obw_res.config))
+
+        # 4. TCP default named `a.example.test` (emitted as named due to `*.example.test` overlap) while
+        #    `*.example.test` is the QUIC default on :443 -> source TCP and QUIC defaults differ -> http3 is False.
+        named_tcp_vs_quic_def = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    listen 443 quic;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    listen 443 quic default_server;
+                    server_name *.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /wc/ { proxy_pass http://wc.internal:8080; }
+                }
+            }
+        """
+        _ntq_res, _ntq_rep, ntq_plan = nginx(named_tcp_vs_quic_def, tls_only=True)
+        self.assertFalse(ntq_plan.settings.http3)
+
+        # 5. Mixed off-port (`[::]:8443 ssl` + `8443 quic`) emits accurate non-contradictory diagnostics.
+        mixed_offport = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                }
+                server {
+                    listen [::]:8443 ssl;
+                    listen 8443 quic;
+                    server_name off.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /off/ { proxy_pass http://off.internal:8080; }
+                }
+            }
+        """
+        _mo_res, mo_rep, _ = nginx(mixed_offport, tls_only=True)
+        msgs = {c.code: c.message for c in mo_rep.caveats if c.severity == "error"}
+        self.assertIn("nginx-bind-address", msgs)
+        self.assertIn("nginx-quic-only", msgs)
+        self.assertIn("retained address family has only QUIC", msgs["nginx-bind-address"])
+        self.assertIn("another address family", msgs["nginx-quic-only"])
+
+    def test_round17_tls_only_mixed_default_udp_scale_and_foreign_quic_diagnostics(self):
+        # 1. Mixed HTTP/HTTPS `default_server` whose sole name is owned by an earlier HTTPS vhost, alongside a
+        #    separate `listen 80 default_server`:
+        #    * Under `--tls-only`: earlier vhost's named tier `/a/` stays migrated AND the later server's
+        #      HTTPS catch-all `/fallback/` stays migrated (not 503!).
+        #    * In default mode (HTTP): HTTP default `/httpdef/` and named HTTP `/fallback/` stay migrated.
+        split_default_dup = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /fallback/ { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        tls_res, _tls_rep, _ = nginx(split_default_dup, tls_only=True)
+        self.assertEqual(tls_res.frontend_protocols, "https")
+        p_named = one_proxy(self, tls_res.config, "/a", "dup.example.test")
+        self.assertEqual(p_named["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_named["backend_host"], "first.internal")
+        p_fb = one_proxy(self, tls_res.config, "/fallback")
+        self.assertEqual(p_fb["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_fb["backend_host"], "def.internal")
+        self.assertNotIn("hosts", p_fb)
+        self.assertNotIn("httpdef.internal", json.dumps(tls_res.config))
+
+        http_res, _http_rep, _ = nginx(split_default_dup)
+        self.assertEqual(http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, http_res.config, "/httpdef")["backend_host"], "httpdef.internal")
+        self.assertEqual(one_proxy(self, http_res.config, "/fallback", "dup.example.test")["backend_host"],
+                         "def.internal")
+        self.assertNotIn("first.internal", json.dumps(http_res.config))
+
+        # 2. HTTP/3 parity selects the effective UDP address BEFORE indexing hostnames so 600 names x 600
+        #    address-specific UDP listeners return early with low peak memory.
+        import tracemalloc
+        many_udp = "\n".join(f"listen 127.0.{(i // 250) + 1}.{(i % 250) + 1}:443 quic;" for i in range(600))
+        many_names = " ".join(f"h{i}.example.test" for i in range(600))
+        udp_scale_conf = f"""
+            http {{
+                server {{
+                    listen 443 ssl;
+                    listen 443 quic;
+                    server_name main.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ {{ proxy_pass http://main.internal:8080; }}
+                }}
+                server {{
+                    {many_udp}
+                    server_name {many_names};
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /u/ {{ proxy_pass http://u.internal:8080; }}
+                }}
+            }}
+        """
+        tracemalloc.start()
+        try:
+            _us_res, _us_rep, us_plan = nginx(udp_scale_conf, tls_only=True)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertFalse(us_plan.settings.http3)
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+        # 3. Off-port foreign-family QUIC-only (`listen [::]:8443 quic;`) must NOT falsely claim a foreign-family
+        #    TCP TLS listener or a retained-family QUIC listener exist.
+        foreign_quic_offport = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                }
+                server {
+                    listen [::]:8443 quic;
+                    server_name off.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /off/ { proxy_pass http://off.internal:8080; }
+                }
+            }
+        """
+        _fq_res, fq_rep, _ = nginx(foreign_quic_offport, tls_only=True)
+        fq_msgs = {c.code: c.message for c in fq_rep.caveats if c.severity == "error"}
+        self.assertIn("nginx-bind-address", fq_msgs)
+        self.assertIn("nginx-quic-only", fq_msgs)
+        self.assertNotIn("TCP TLS listener is on a different", fq_msgs["nginx-bind-address"])
+        self.assertNotIn("retained address family has only QUIC", fq_msgs["nginx-bind-address"])
+        self.assertNotIn("TCP TLS listener is on another", fq_msgs["nginx-quic-only"])
+
+    def test_round18_redirect_split_default_http3_host_scopes_and_deferred_caveat(self):
+        # 1 & 3. Mixed HTTP/HTTPS `default_server` with `if ($scheme = http) { return 301 https://$host$request_uri; }`
+        #        whose sole name is owned by an earlier HTTPS vhost, alongside a separate `listen 80 default_server`:
+        #        * Under `--tls-only`: earlier vhost `/a/` stays migrated, HTTPS fallback `/fallback/` stays migrated
+        #          (NOT 503 from the HTTP redirect `if`), and the report emits `nginx-default-server` (NOT the
+        #          misleading `nginx-default-server-listener` claiming unknown hosts cannot reach it).
+        #        * Under default HTTP mode: HTTP default `/httpdef/` stays migrated, the mixed server's HTTP route
+        #          is refused (never serves `def.internal` over plaintext HTTP), and `nginx-default-server-listener`
+        #          accurately reports that unknown HTTP hosts are not routed to it.
+        redirect_split_default = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    if ($scheme = http) { return 301 https://$host$request_uri; }
+                    location /fallback/ { proxy_pass http://fallback.internal:8080; }
+                }
+            }
+        """
+        tls_res, tls_rep, _ = nginx(redirect_split_default, tls_only=True)
+        self.assertEqual(tls_res.frontend_protocols, "https")
+        p_a = one_proxy(self, tls_res.config, "/a", "dup.example.test")
+        self.assertEqual(p_a["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_a["backend_host"], "first.internal")
+        p_fb = one_proxy(self, tls_res.config, "/fallback")
+        self.assertEqual(p_fb["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_fb["backend_host"], "fallback.internal")
+        self.assertNotIn("hosts", p_fb)
+        self.assertNotIn("nginx-default-server-listener", codes(tls_rep))
+        self.assertIn("nginx-default-server", codes(tls_rep, "info"))
+
+        http_res, http_rep, _ = nginx(redirect_split_default)
+        self.assertEqual(http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, http_res.config, "/httpdef")["backend_host"], "httpdef.internal")
+        self.assertEqual(one_proxy(self, http_res.config, "/fallback", "dup.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertNotIn("fallback.internal", json.dumps(http_res.config))
+        self.assertIn("nginx-default-server-listener", codes(http_rep, "error"))
+
+        # Without `if ($scheme = http)`, --tls-only must also omit `nginx-default-server-listener`.
+        plain_split_default = redirect_split_default.replace(
+            "if ($scheme = http) { return 301 https://$host$request_uri; }", ""
+        )
+        _pt_res, pt_rep, _ = nginx(plain_split_default, tls_only=True)
+        self.assertNotIn("nginx-default-server-listener", codes(pt_rep))
+        self.assertIn("nginx-default-server", codes(pt_rep, "info"))
+        _ph_res, ph_rep, _ = nginx(plain_split_default)
+        self.assertIn("nginx-default-server-listener", codes(ph_rep, "error"))
+
+        # 2. HTTP/3 parity must check ALL effective TCP HTTPS HostScopes (including servers with no locations).
+        tcp_only_scope_conf = """
+            http {
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ { proxy_pass http://main.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        _ts_res, _ts_rep, ts_plan = nginx(tcp_only_scope_conf, tls_only=True)
+        self.assertFalse(ts_plan.settings.http3)
+
+        dual_scope_conf = """
+            http {
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ { proxy_pass http://main.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    server_name dual.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        _ds_res, _ds_rep, ds_plan = nginx(dual_scope_conf, tls_only=True)
+        self.assertTrue(ds_plan.settings.http3)
+
+    def test_round19_split_http_redirect_dropped_tls_http3_scope_and_final_candidate_caveat(self):
+        # 1. Reversed split HTTP default with `if ($scheme = http) { return 301 https://$host$request_uri; }`:
+        #    HTTP fallback projection MUST be refused (for both `location` and server-level `return`),
+        #    while under `--tls-only` the HTTPS named tier stays migrated.
+        for label, body, path in (
+            ("location", "location /fallback/ { proxy_pass http://fallback.internal:8080; }", "/fallback"),
+            ("return", "return 200 'secret';", "/"),
+        ):
+            with self.subTest(split_http_default_redirect=label):
+                rev_conf = f"""
+                    http {{
+                        server {{
+                            listen 80;
+                            server_name dup.example.test;
+                            location /a/ {{ proxy_pass http://first.internal:8080; }}
+                        }}
+                        server {{
+                            listen 443 ssl default_server;
+                            server_name _;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            location /tlsdef/ {{ proxy_pass http://tlsdef.internal:8080; }}
+                        }}
+                        server {{
+                            listen 80 default_server;
+                            listen 443 ssl;
+                            server_name dup.example.test;
+                            ssl_certificate /etc/synthetic/server.crt;
+                            ssl_certificate_key /etc/synthetic/server.key;
+                            if ($scheme = http) {{ return 301 https://$host$request_uri; }}
+                            {body}
+                        }}
+                    }}
+                """
+                http_res, _http_rep, _ = nginx(rev_conf)
+                self.assertEqual(http_res.frontend_protocols, "http")
+                self.assertEqual(one_proxy(self, http_res.config, path)["labels"]["ferrum-migration/status"], "refused")
+                self.assertNotIn("fallback.internal", json.dumps(http_res.config))
+
+                tls_res, _tls_rep, _ = nginx(rev_conf, tls_only=True)
+                self.assertEqual(tls_res.frontend_protocols, "https")
+                expected_path = None if label == "return" else path
+                p_https = one_proxy(self, tls_res.config, expected_path, "dup.example.test")
+                self.assertEqual(p_https["labels"]["ferrum-migration/status"],
+                                 "terminated" if label == "return" else "migrated")
+
+        # 2. HTTP/3 parity must also catch HTTPS HostScope closures created after dropping TLS (`ssl_conf_command`
+        #    on a mixed server with no locations).
+        dropped_tls_scope_conf = """
+            http {
+                server {
+                    listen 443 ssl;
+                    listen 443 quic;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ { proxy_pass http://main.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name dropped.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                }
+            }
+        """
+        _dt_res, _dt_rep, dt_plan = nginx(dropped_tls_scope_conf, tls_only=True)
+        self.assertFalse(dt_plan.settings.http3)
+
+        # 3. Deferred listener-default caveat must reflect actual surviving routes:
+        #    (a) Location-less split default under --tls-only must NOT emit `nginx-default-server` info.
+        no_loc_split = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        _nl_res, nl_rep, _ = nginx(no_loc_split, tls_only=True)
+        default_refs = [c.ref for c in nl_rep.caveats if c.code == "nginx-default-server"]
+        self.assertFalse(any("dup.example.test" in r for r in default_refs))
+
+        #    (b) In HTTP mode when the split server's named HTTP route was refused (e.g. `if ($scheme = http)`),
+        #        `nginx-default-server-listener` must NOT claim it was migrated for its own server_name hosts.
+        refused_named_http = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /a/ { proxy_pass http://first.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name dup.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    if ($scheme = http) { return 301 https://$host$request_uri; }
+                    location /fallback/ { proxy_pass http://fallback.internal:8080; }
+                }
+            }
+        """
+        _rn_res, rn_rep, _ = nginx(refused_named_http)
+        listener_msgs = [c.message for c in rn_rep.caveats if c.code == "nginx-default-server-listener"]
+        self.assertEqual(len(listener_msgs), 1)
+        self.assertIn("no named routes survived", listener_msgs[0])
+        self.assertNotIn("migrated for its own server_name hosts only", listener_msgs[0])
+
+    def test_round20_asymmetric_protocol_aliases_and_partial_default_auth_request_caveat(self):
+        # 1. Mixed server owning `a.example.test` and `b.example.test` on HTTPS while an earlier HTTP-only server
+        #    owns `a.example.test` on port 80:
+        #    * Under `--tls-only`: BOTH `a.example.test` and `b.example.test` stay on the mixed server's HTTPS route
+        #      AND its `scope-default` 404 closure covers `a.example.test` so requests for `a.example.test` NEVER
+        #      fall through to the unrelated HTTPS default backend!
+        #    * Under default HTTP mode: `a.example.test` routes to the earlier HTTP-only server while `b.example.test`
+        #      routes to the mixed server.
+        asym_alias_conf = """
+            http {
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /http-a/ { proxy_pass http://http-a.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://https-def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name a.example.test b.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://mixed.internal:8080; }
+                }
+            }
+        """
+        tls_res, _tls_rep, _ = nginx(asym_alias_conf, tls_only=True)
+        self.assertEqual(tls_res.frontend_protocols, "https")
+        p_a = one_proxy(self, tls_res.config, "/app", "a.example.test")
+        self.assertEqual(p_a["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_a["backend_host"], "mixed.internal")
+        self.assertEqual(p_a["hosts"], ["a.example.test", "b.example.test"])
+        # Scope-default 404 closure protects `a.example.test` from falling through to `https-def.internal`.
+        closures = [p for p in proxies(tls_res.config, host="a.example.test")
+                    if p["labels"]["ferrum-migration/status"] == "scope-default"]
+        self.assertEqual(len(closures), 1)
+        self.assertEqual(closures[0]["hosts"], ["a.example.test", "b.example.test"])
+
+        http_res, _http_rep, _ = nginx(asym_alias_conf)
+        self.assertEqual(http_res.frontend_protocols, "http")
+        p_b = one_proxy(self, http_res.config, "/app", "b.example.test")
+        self.assertEqual(p_b["hosts"], ["b.example.test"])
+        self.assertEqual(p_b["backend_host"], "mixed.internal")
+
+        # Same asymmetric alias scenario with a shared HTTP/HTTPS default server: both HTTP `a.example.test` and
+        # `b.example.test` migrate cleanly in default mode AND HTTPS `a.example.test`+`b.example.test` in `--tls-only`.
+        asym_shared_def = """
+            http {
+                server {
+                    listen 80 default_server;
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://shared-def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /http-a/ { proxy_pass http://http-a.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name a.example.test b.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://mixed.internal:8080; }
+                }
+            }
+        """
+        sh_http_res, _sh_http_rep, _ = nginx(asym_shared_def)
+        self.assertEqual(sh_http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, sh_http_res.config, "/http-a", "a.example.test")["backend_host"],
+                         "http-a.internal")
+        self.assertEqual(one_proxy(self, sh_http_res.config, "/app", "b.example.test")["hosts"], ["b.example.test"])
+        sh_tls_res, _sh_tls_rep, _ = nginx(asym_shared_def, tls_only=True)
+        self.assertEqual(one_proxy(self, sh_tls_res.config, "/app", "a.example.test")["hosts"],
+                         ["a.example.test", "b.example.test"])
+
+        # 2. Partial-listener default (non-split) whose named route is refused by `auth_request`:
+        #    `nginx-default-server-listener` must say `no named routes survived`, NOT that it migrated for its hosts.
+        partial_refused_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /httpdef/ { proxy_pass http://httpdef.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name app.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /secret/ {
+                        auth_request /auth;
+                        proxy_pass http://secret.internal:8080;
+                    }
+                }
+            }
+        """
+        _pr_res, pr_rep, _ = nginx(partial_refused_conf)
+        msgs = [c.message for c in pr_rep.caveats if c.code == "nginx-default-server-listener"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("no named routes survived", msgs[0])
+        self.assertNotIn("migrated for its own server_name hosts only", msgs[0])
+
+    def test_round21_unnamed_partial_default_and_root_placeholder_scope_closure(self):
+        # 1. Unnamed (`server_name _;`) dual-listener server that is default ONLY on HTTPS must not be dropped as
+        #    unreachable: under `--tls-only` its catch-all fallback stays live on HTTPS, and in default HTTP mode
+        #    it reports `nginx-default-server-listener` ("no named routes survived").
+        unnamed_https_partial = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location /http-def/ { proxy_pass http://http-def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /https-fallback/ { proxy_pass http://https-fb.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        tls_res, tls_rep, _ = nginx(unnamed_https_partial, tls_only=True)
+        assert_structurally_valid(self, tls_res.config)
+        self.assertEqual(tls_res.frontend_protocols, "https")
+        fb = one_proxy(self, tls_res.config, "/https-fallback")
+        self.assertEqual(fb["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("hosts", fb)
+        self.assertEqual(fb["backend_host"], "https-fb.internal")
+        self.assertIn("nginx-default-server", codes(tls_rep, "info"))
+        self.assertNotIn("nginx-unreachable-server", codes(tls_rep))
+
+        http_res, http_rep, _ = nginx(unnamed_https_partial)
+        assert_structurally_valid(self, http_res.config)
+        self.assertEqual(http_res.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, http_res.config, "/http-def")["labels"]["ferrum-migration/status"], "migrated")
+        listener_msgs = [c.message for c in http_rep.caveats if c.code == "nginx-default-server-listener"]
+        self.assertEqual(len(listener_msgs), 1)
+        self.assertIn("no named routes survived", listener_msgs[0])
+
+        # With an HTTP redirect default server, auto-TLS-only folds HTTP away and serves the HTTPS fallback cleanly.
+        unnamed_https_redir = unnamed_https_partial.replace(
+            "location /http-def/ { proxy_pass http://http-def.internal:8080; }",
+            "return 301 https://$host$request_uri;",
+        )
+        redir_res, redir_rep, _ = nginx(unnamed_https_redir)
+        assert_structurally_valid(self, redir_res.config)
+        self.assertEqual(redir_res.frontend_protocols, "https")
+        self.assertEqual(codes(redir_rep, "error"), set())
+        self.assertEqual(one_proxy(self, redir_res.config, "/https-fallback")["labels"]["ferrum-migration/status"],
+                         "migrated")
+
+        # Symmetric: unnamed dual-listener server that is default ONLY on HTTP.
+        unnamed_http_partial = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /https-def/ { proxy_pass http://https-def.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    listen 443 ssl;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /http-fallback/ { proxy_pass http://http-fb.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        uh_http, uh_http_rep, _ = nginx(unnamed_http_partial)
+        assert_structurally_valid(self, uh_http.config)
+        self.assertEqual(uh_http.frontend_protocols, "http")
+        hfb = one_proxy(self, uh_http.config, "/http-fallback")
+        self.assertEqual(hfb["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("hosts", hfb)
+        self.assertIn("nginx-default-server", codes(uh_http_rep, "info"))
+        uh_tls, uh_tls_rep, _ = nginx(unnamed_http_partial, tls_only=True)
+        assert_structurally_valid(self, uh_tls.config)
+        self.assertIn("nginx-default-server-listener", codes(uh_tls_rep, "error"))
+
+        # 2. HTTP-only root (`location /`) placeholder on `a.example.test` must NOT override the mixed server's
+        #    HTTPS `scope-default` 404 closure on `a.example.test/default/` under `--tls-only`.
+        root_override_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /default/ { proxy_pass http://shared-def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location / { proxy_pass http://http-a.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name a.example.test b.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://mixed.internal:8080; }
+                }
+            }
+        """
+        ro_tls, _ro_tls_rep, _ = nginx(root_override_conf, tls_only=True)
+        assert_structurally_valid(self, ro_tls.config)
+        self.assertEqual(ro_tls.frontend_protocols, "https")
+        self.assertEqual(proxies(ro_tls.config, "/", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, ro_tls.config, "/app", "a.example.test")["hosts"],
+                         ["a.example.test", "b.example.test"])
+        closures = [p for p in proxies(ro_tls.config, host="a.example.test")
+                    if p["labels"]["ferrum-migration/status"] == "scope-default"]
+        self.assertEqual(len(closures), 1)
+        self.assertEqual(closures[0]["hosts"], ["a.example.test", "b.example.test"])
+
+        ro_http, _ro_http_rep, _ = nginx(root_override_conf)
+        assert_structurally_valid(self, ro_http.config)
+        self.assertEqual(ro_http.frontend_protocols, "http")
+        self.assertEqual(one_proxy(self, ro_http.config, "/", "a.example.test")["backend_host"], "http-a.internal")
+        self.assertEqual(one_proxy(self, ro_http.config, "/app", "b.example.test")["hosts"], ["b.example.test"])
+
+        # Multi-alias HTTP-only root server (`a.example.test` owned on HTTPS, `c.example.test` unowned, no live
+        # default route): prune `a.example.test` from the `/` 503 placeholder while keeping `c.example.test` refused.
+        partial_prune_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test c.example.test;
+                    location / { proxy_pass http://http-ac.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name a.example.test b.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://mixed.internal:8080; }
+                }
+            }
+        """
+        pp_tls, _pp_tls_rep, _ = nginx(partial_prune_conf, tls_only=True)
+        assert_structurally_valid(self, pp_tls.config)
+        self.assertEqual(proxies(pp_tls.config, "/", "a.example.test"), [])
+        p_c = one_proxy(self, pp_tls.config, "/", "c.example.test")
+        self.assertEqual(p_c["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(p_c["hosts"], ["c.example.test"])
+        pp_closures = [p for p in proxies(pp_tls.config, host="a.example.test")
+                       if p["labels"]["ferrum-migration/status"] == "scope-default"]
+        self.assertEqual(len(pp_closures), 1)
+        self.assertEqual(pp_closures[0]["hosts"], ["a.example.test", "b.example.test"])
+
+    def test_round22_off_protocol_root_exact_root_and_broader_wildcard_closures(self):
+        # 1. HTTP-only root route refused during translation (`try_files $uri =404`) must not suppress the
+        #    single-host HTTPS scope's 404 closure under `--tls-only`.
+        try_files_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location / { try_files $uri =404; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        tf_res, tf_rep, _ = nginx(try_files_conf, tls_only=True)
+        assert_structurally_valid(self, tf_res.config)
+        self.assertIn("route-refused", codes(tf_rep, "error"))
+        self.assertEqual(proxies(tf_res.config, "/", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, tf_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+
+        # 2. HTTP-only exact root (`location = /`) must not override the active HTTPS scope's 404 closure at `/`.
+        exact_root_conf = try_files_conf.replace(
+            "location / { try_files $uri =404; }",
+            "location = / { proxy_pass http://http-root.internal:8080; }",
+        )
+        er_res, _er_rep, _ = nginx(exact_root_conf, tls_only=True)
+        assert_structurally_valid(self, er_res.config)
+        self.assertEqual(proxies(er_res.config, "=/", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, er_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+
+        # 3. Broader HTTP-only wildcard root (`*.example.test`) must not override a narrower active HTTPS wildcard
+        #    scope (`*.sub.example.test`) because Ferrum evaluates all wildcard path routes before wildcard closures.
+        broad_wild_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location / { proxy_pass http://http-wild.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+                server {
+                    listen 443 ssl;
+                    server_name *.sub.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://sub.internal:8080; }
+                }
+            }
+        """
+        bw_res, _bw_rep, _ = nginx(broad_wild_conf, tls_only=True)
+        assert_structurally_valid(self, bw_res.config)
+        self.assertEqual(proxies(bw_res.config, "/", "*.example.test"), [])
+        self.assertEqual(one_proxy(self, bw_res.config, None, "*.sub.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+
+        # 4. Catch-all HTTP-only root (`location /`) must not override a live HTTPS default server's 404 at `/missing`.
+        catchall_root_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location / { proxy_pass http://http-def.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://https-def.internal:8080; }
+                }
+            }
+        """
+        cr_res, _cr_rep, _ = nginx(catchall_root_conf, tls_only=True)
+        assert_structurally_valid(self, cr_res.config)
+        self.assertEqual(proxies(cr_res.config, "/"), [])
+        self.assertEqual(one_proxy(self, cr_res.config, "/def")["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_round23_locationless_https_scope_and_nonroot_off_protocol_placeholders(self):
+        # 1. Location-less HTTPS host scope with no route candidates at all still prunes an HTTP-only root
+        #    placeholder on the same host so its `scope-default` 404 closure is emitted under `--tls-only`.
+        noloc_https = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location / { try_files $uri =404; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                }
+            }
+        """
+        nl_res, nl_rep, _ = nginx(noloc_https, tls_only=True)
+        assert_structurally_valid(self, nl_res.config)
+        self.assertIn("route-refused", codes(nl_rep, "error"))
+        self.assertEqual(proxies(nl_res.config, "/", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, nl_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+
+        # 2. Non-root HTTP-only placeholders (`location = /legacy` and `location /legacy/`) must not override the
+        #    active HTTPS host scope's 404 closure (with or without an active HTTPS catch-all).
+        nonroot_conf = """
+            http {
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                }
+                server {
+                    listen 80;
+                    server_name a.example.test;
+                    location = /legacy { proxy_pass http://legacy-exact.internal:8080; }
+                    location /legacy/ { proxy_pass http://legacy-prefix.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name only-http.example.test;
+                    location = /legacy { proxy_pass http://only-http.internal:8080; }
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name _;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /def/ { proxy_pass http://https-def.internal:8080; }
+                }
+                server {
+                    listen 443 ssl;
+                    server_name a.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        nr_res, nr_rep, _ = nginx(nonroot_conf, tls_only=True)
+        assert_structurally_valid(self, nr_res.config)
+        self.assertIn("route-refused", codes(nr_rep, "error"))
+        self.assertEqual(proxies(nr_res.config, "=/legacy", "a.example.test"), [])
+        self.assertEqual(proxies(nr_res.config, "/legacy", "a.example.test"), [])
+        self.assertEqual(proxies(nr_res.config, "=/legacy", "only-http.example.test"), [])
+        self.assertEqual(one_proxy(self, nr_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+        self.assertEqual(one_proxy(self, nr_res.config, "/def")["labels"]["ferrum-migration/status"], "migrated")
+
+        # Same non-root pruning for `a.example.test` when there is NO live HTTPS catch-all route.
+        nr_nocatch_res, _nr_nocatch_rep, _ = nginx(
+            nonroot_conf.replace("location /def/ { proxy_pass http://https-def.internal:8080; }", ""),
+            tls_only=True,
+        )
+        assert_structurally_valid(self, nr_nocatch_res.config)
+        self.assertEqual(proxies(nr_nocatch_res.config, "=/legacy", "a.example.test"), [])
+        self.assertEqual(proxies(nr_nocatch_res.config, "/legacy", "a.example.test"), [])
+        self.assertEqual(one_proxy(self, nr_nocatch_res.config, None, "a.example.test")["labels"][
+            "ferrum-migration/status"], "scope-default")
+        # Unowned HTTP-only host `only-http.example.test` keeps its fail-closed 503 when no HTTPS catch-all exists.
+        self.assertEqual(one_proxy(self, nr_nocatch_res.config, "=/legacy", "only-http.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
 
 
 if __name__ == "__main__":

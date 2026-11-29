@@ -42,7 +42,8 @@ COSMETIC_PLUGINS = {
 }
 KNOWN_TOP_LEVEL = {"_format_version", "_transform", "_info", "_workspace", "_konnect", "services", "routes",
                    "upstreams", "consumers", "plugins", "certificates", "ca_certificates", "snis", "vaults",
-                   "acls", "consumer_groups", "consumer_group_consumers", "consumer_group_plugins"}
+                   "acls", "consumer_groups", "consumer_group_consumers", "consumer_group_plugins", "filter_chains",
+                   "plugins_partials"}
 _REGEX_HINT = re.compile(r"[\\^$*+?()\[\]{}|]")
 _KEY_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 # Ferrum authentication plugins this translator can emit (from key-auth, basic-auth and jwt).
@@ -66,6 +67,41 @@ def _ref_key(value: Any) -> str | None:
     return None
 
 
+def _active_filter_chains(raw_chains: Any) -> tuple[bool, bool]:
+    """Return ``(has_active_or_malformed, malformed)`` for a nested ``filter_chains`` field."""
+    if raw_chains is None:
+        return False, False
+    if not isinstance(raw_chains, list):
+        return True, True
+    active = False
+    for entry in raw_chains:
+        if not isinstance(entry, dict):
+            return True, True
+        if entry.get("enabled") is False:
+            continue
+        active = True
+    return active, False
+
+
+def _has_dynamic_ordering(raw_ordering: Any) -> bool:
+    if not raw_ordering:
+        return False
+    if not isinstance(raw_ordering, dict):
+        return True
+    for key, value in raw_ordering.items():
+        if key not in ("before", "after"):
+            if value:
+                return True
+            continue
+        if not value:
+            continue
+        if not isinstance(value, dict):
+            return True
+        if any(bool(v) for v in value.values()):
+            return True
+    return False
+
+
 class _Plugin:
     __slots__ = ("raw", "name", "level", "owner")
 
@@ -84,12 +120,19 @@ class _Kong:
         self.plan = Plan(platform=PLATFORM)
         self.services: list[tuple[str, dict]] = []
         self.service_map: dict[str, dict] = {}
-        self.service_index: dict[str, str] = {}
+        self.service_by_id: dict[str, list[str]] = {}
+        self.service_by_name: dict[str, list[str]] = {}
         self.routes: list[tuple[dict, str | None, str]] = []
-        self.route_index: dict[str, int] = {}
+        self.route_by_id: dict[str, list[int]] = {}
+        self.route_by_name: dict[str, list[int]] = {}
         self.upstreams: dict[str, dict] = {}
         self.plugins: list[_Plugin] = []
         self.plugins_by_owner: dict[tuple[str, str | None], list[_Plugin]] = {}
+        self.plugins_by_id: dict[str, list[_Plugin]] = {}
+        self.consumer_plugin_ids: set[str] = set()
+        self.partial_linked_plugins: set[int] = set()
+        self.pending_nested_route_plugins: list[tuple[dict, int, str | None]] = []
+        self.pending_nested_service_plugins: list[tuple[dict, str]] = []
         self.consumer_quarantine: dict[str, list[str]] = {}
         self.consumer_quarantine_by_idx: dict[int, list[str]] = {}
         self.consumer_by_id: dict[str, list[int]] = {}
@@ -108,6 +151,9 @@ class _Kong:
         self.global_cors: PluginSpec | None = None
         self.global_cors_refusal: str | None = None
         self.has_global_termination: bool = False
+        self.filter_chain_services: set[str] = set()
+        self.service_inline_filter_chains: set[str] = set()
+        self.filter_chain_routes: set[int] = set()
 
     # ------------------------------------------------------------ indexing
 
@@ -157,7 +203,10 @@ class _Kong:
         consumers = self._index_consumers()
         self._index_services()
         self._index_top_routes()
+        self._index_pending_nested_plugins()
         self._index_top_plugins()
+        self._index_top_plugins_partials()
+        self._index_top_filter_chains()
         self._decide_jwt_algorithm(consumers)
         self._translate_globals()
         check_route_budget(len(self.routes), self.ctx.limits)
@@ -186,12 +235,19 @@ class _Kong:
                 raise InputError("duplicate Kong service name/id")
             self.services.append((key, service))
             self.service_map[key] = service
-            for ident in (service.get("name"), service.get("id")):
-                if isinstance(ident, str):
-                    self.service_index[ident] = key
+            svc_fc_active, _svc_fc_bad = _active_filter_chains(service.get("filter_chains"))
+            if svc_fc_active:
+                self.service_inline_filter_chains.add(key)
+            if isinstance(service.get("name"), str):
+                self.service_by_name.setdefault(service["name"], []).append(key)
+            if isinstance(service.get("id"), str):
+                self.service_by_id.setdefault(service["id"], []).append(key)
             for plugin in seq(service.get("plugins")):
                 if isinstance(plugin, dict):
-                    self._register_plugin(plugin, "service", key)
+                    if "route" in plugin and plugin.get("route") is not None:
+                        self.pending_nested_service_plugins.append((plugin, key))
+                    else:
+                        self._register_plugin(plugin, "service", key)
             for route in seq(service.get("routes")):
                 if isinstance(route, dict):
                     self._register_route(route, key)
@@ -201,20 +257,115 @@ class _Kong:
         label = route.get("name") or route.get("id") or f"route-{index + 1}"
         ref = f"kong route '{safe_label(label)}'"
         self.routes.append((route, service_key, ref))
-        for ident in (route.get("name"), route.get("id")):
-            if isinstance(ident, str):
-                self.route_index[ident] = index
+        if isinstance(route.get("name"), str):
+            self.route_by_name.setdefault(route["name"], []).append(index)
+        if isinstance(route.get("id"), str):
+            self.route_by_id.setdefault(route["id"], []).append(index)
         for plugin in seq(route.get("plugins")):
             if isinstance(plugin, dict):
-                self._register_plugin(plugin, "route", str(index))
+                if "service" in plugin and plugin.get("service") is not None:
+                    self.pending_nested_route_plugins.append((plugin, index, service_key))
+                else:
+                    self._register_plugin(plugin, "route", str(index))
+
+    def _index_pending_nested_plugins(self) -> None:
+        for plugin, route_idx, owner_service_key in self.pending_nested_route_plugins:
+            if plugin.get("consumer") is not None or plugin.get("consumer_group") is not None:
+                self._register_plugin(plugin, "consumer", None)
+                continue
+            svc_key = self._resolve_service_ref(plugin.get("service"))
+            if svc_key is not None and svc_key == owner_service_key:
+                self._register_plugin(plugin, "route_service", str(route_idx))
+            else:
+                pname = safe_label(plugin.get("name"), 40)
+                self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                  "Nested route plugin has an unknown, ambiguous or mismatched service reference; "
+                                  "every route is refused (fail closed).")
+                if plugin.get("enabled") is not False:
+                    self._add_global_refusal("a nested route plugin has an unresolvable service reference")
+        for plugin, service_key in self.pending_nested_service_plugins:
+            if plugin.get("consumer") is not None or plugin.get("consumer_group") is not None:
+                self._register_plugin(plugin, "consumer", None)
+                continue
+            route_idx = self._resolve_route_ref(plugin.get("route"))
+            if route_idx is not None and self.routes[route_idx][1] == service_key:
+                self._register_plugin(plugin, "route_service", str(route_idx))
+            else:
+                pname = safe_label(plugin.get("name"), 40)
+                self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                  "Nested service plugin has an unknown, ambiguous or mismatched route reference; "
+                                  "every route is refused (fail closed).")
+                if plugin.get("enabled") is not False:
+                    self._add_global_refusal("a nested service plugin has an unresolvable route reference")
 
     def _index_top_routes(self) -> None:
         for route in seq(self.root.get("routes")):
             if not isinstance(route, dict):
                 raise InputError("every Kong route must be a mapping")
-            service_ref = _ref_key(route.get("service"))
-            service_key = self.service_index.get(service_ref) if service_ref else None
+            has_service = "service" in route and route.get("service") is not None
+            service_key = self._resolve_service_ref(route.get("service")) if has_service else None
             self._register_route(route, service_key)
+
+    def _add_global_refusal(self, reason: str) -> None:
+        if reason not in self.plan.global_refusals:
+            self.plan.global_refusals.append(reason)
+
+    @staticmethod
+    def _unique_ref_match(ref: str, *tables: dict[str, list[Any]]) -> Any | None:
+        """Resolve an untyped string reference in O(1) without copying ambiguous candidate lists."""
+        matched: Any | None = None
+        for table in tables:
+            candidates = table.get(ref)
+            if not candidates:
+                continue
+            if len(candidates) > 1:
+                return None
+            if matched is not None and matched != candidates[0]:
+                return None
+            matched = candidates[0]
+        return matched
+
+    def _resolve_typed_ref(self, ref: Any, by_id: dict[str, list[Any]], by_name: dict[str, list[Any]]) -> Any | None:
+        """Resolve an entity reference strictly by typed dict fields (``id`` / ``name``) or unique string."""
+        if isinstance(ref, dict):
+            if any(k not in ("id", "name") for k in ref):
+                return None
+            matched: Any | None = None
+            seen_field = False
+            for field, table in (("id", by_id), ("name", by_name)):
+                val = ref.get(field)
+                if val is None:
+                    continue
+                if not isinstance(val, str):
+                    return None
+                seen_field = True
+                candidates = table.get(val, [])
+                if len(candidates) != 1:
+                    return None
+                if matched is not None and matched != candidates[0]:
+                    return None
+                matched = candidates[0]
+            return matched if seen_field else None
+        if isinstance(ref, str):
+            return self._unique_ref_match(ref, by_id, by_name)
+        return None
+
+    def _ref_matches_any(self, ref: Any, by_id: dict[str, list[Any]], by_name: dict[str, list[Any]]) -> bool:
+        if isinstance(ref, dict):
+            for field, table in (("id", by_id), ("name", by_name)):
+                val = ref.get(field)
+                if isinstance(val, str) and table.get(val):
+                    return True
+            return False
+        if isinstance(ref, str):
+            return bool(by_id.get(ref) or by_name.get(ref))
+        return False
+
+    def _resolve_service_ref(self, ref: Any) -> str | None:
+        return self._resolve_typed_ref(ref, self.service_by_id, self.service_by_name)
+
+    def _resolve_route_ref(self, ref: Any) -> int | None:
+        return self._resolve_typed_ref(ref, self.route_by_id, self.route_by_name)
 
     def _resolve_consumer_ref(self, ref: Any) -> int | None:
         """Resolve a Kong consumer reference to a unique declared consumer index, matching typed dict fields strictly."""
@@ -238,10 +389,8 @@ class _Kong:
                 matched = indices[0]
             return matched if seen_field else None
         if isinstance(ref, str):
-            matches = (set(self.consumer_by_id.get(ref, ()))
-                       | set(self.consumer_by_username.get(ref, ()))
-                       | set(self.consumer_by_custom_id.get(ref, ())))
-            return next(iter(matches)) if len(matches) == 1 else None
+            return self._unique_ref_match(ref, self.consumer_by_id, self.consumer_by_username,
+                                          self.consumer_by_custom_id)
         return None
 
     def _resolve_group_ref(self, ref: Any) -> int | None:
@@ -265,8 +414,7 @@ class _Kong:
                 matched = indices[0]
             return matched if seen_field else None
         if isinstance(ref, str):
-            matches = set(self.group_by_id.get(ref, ())) | set(self.group_by_name.get(ref, ()))
-            return next(iter(matches)) if len(matches) == 1 else None
+            return self._unique_ref_match(ref, self.group_by_id, self.group_by_name)
         return None
 
     def _matching_consumer_indices(self, ref: Any) -> set[int]:
@@ -290,7 +438,13 @@ class _Kong:
         has_consumer = "consumer" in raw and raw_consumer is not None
         has_group = "consumer_group" in raw and raw_group is not None
         if has_consumer or has_group:
+            if isinstance(raw.get("id"), str):
+                self.consumer_plugin_ids.add(raw["id"])
             pname = safe_label(raw.get("name"), 40)
+            if raw.get("enabled") is not False and self._raw_uses_partials(raw):
+                self.report.error("kong-plugin-partials", f"kong consumer plugin {pname}",
+                                  "Consumer-scoped plugin references Kong 3.x partials which are not resolved "
+                                  "offline; affected consumers are quarantined (fail closed).")
             if has_consumer:
                 cidx = self._resolve_consumer_ref(raw_consumer)
                 if cidx is not None:
@@ -323,29 +477,171 @@ class _Kong:
         plugin = _Plugin(raw, level, owner)
         self.plugins.append(plugin)
         self.plugins_by_owner.setdefault((level, owner), []).append(plugin)
+        if isinstance(raw.get("id"), str):
+            self.plugins_by_id.setdefault(raw["id"], []).append(plugin)
 
     def _index_top_plugins(self) -> None:
         for raw in seq(self.root.get("plugins")):
             if not isinstance(raw, dict):
                 raise InputError("every Kong plugin must be a mapping")
-            route_ref = _ref_key(raw.get("route"))
-            service_ref = _ref_key(raw.get("service"))
+            has_route = "route" in raw and raw.get("route") is not None
+            has_service = "service" in raw and raw.get("service") is not None
+            pname = safe_label(raw.get("name"), 40)
             if raw.get("consumer") is not None or raw.get("consumer_group") is not None:
                 self._register_plugin(raw, "consumer", None)
-            elif route_ref is not None:
-                if route_ref not in self.route_index:
-                    self.report.error("kong-plugin-orphan", f"kong plugin {safe_label(raw.get('name'), 40)}",
-                                      "Plugin references an unknown route; ignored.")
+            elif has_route and has_service:
+                route_idx = self._resolve_route_ref(raw.get("route"))
+                service_key = self._resolve_service_ref(raw.get("service"))
+                if route_idx is not None and service_key is not None and self.routes[route_idx][1] == service_key:
+                    self._register_plugin(raw, "route_service", str(route_idx))
+                else:
+                    self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                      "Plugin has an unknown, ambiguous or mismatched route/service reference; "
+                                      "every route is refused (fail closed).")
+                    if raw.get("enabled") is not False:
+                        self._add_global_refusal("a top-level plugin has an unresolvable route/service reference")
+            elif has_route:
+                route_ref = raw.get("route")
+                route_idx = self._resolve_route_ref(route_ref)
+                if route_idx is None:
+                    malformed = not self._ref_shape_valid(route_ref)
+                    ambiguous = self._ref_matches_any(route_ref, self.route_by_id, self.route_by_name)
+                    if (malformed or ambiguous) and raw.get("enabled") is not False:
+                        kind = "malformed" if malformed else "ambiguous"
+                        self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                          f"Plugin has a {kind} route reference; every route is refused "
+                                          "(fail closed).")
+                        self._add_global_refusal(f"a top-level plugin has a {kind} route reference")
+                    else:
+                        self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                          "Plugin references an unknown route; ignored.")
                     continue
-                self._register_plugin(raw, "route", str(self.route_index[route_ref]))
-            elif service_ref is not None:
-                if service_ref not in self.service_index:
-                    self.report.error("kong-plugin-orphan", f"kong plugin {safe_label(raw.get('name'), 40)}",
-                                      "Plugin references an unknown service; ignored.")
+                self._register_plugin(raw, "route", str(route_idx))
+            elif has_service:
+                service_ref = raw.get("service")
+                service_key = self._resolve_service_ref(service_ref)
+                if service_key is None:
+                    malformed = not self._ref_shape_valid(service_ref)
+                    ambiguous = self._ref_matches_any(service_ref, self.service_by_id, self.service_by_name)
+                    if (malformed or ambiguous) and raw.get("enabled") is not False:
+                        kind = "malformed" if malformed else "ambiguous"
+                        self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                          f"Plugin has a {kind} service reference; every route is refused "
+                                          "(fail closed).")
+                        self._add_global_refusal(f"a top-level plugin has a {kind} service reference")
+                    else:
+                        self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                          "Plugin references an unknown service; ignored.")
                     continue
-                self._register_plugin(raw, "service", self.service_index[service_ref])
+                self._register_plugin(raw, "service", service_key)
             else:
                 self._register_plugin(raw, "global", None)
+
+    def _index_top_plugins_partials(self) -> None:
+        if "plugins_partials" not in self.root or self.root["plugins_partials"] is None:
+            return
+        raw_links = self.root["plugins_partials"]
+        global_reason = "Kong DB-less plugins_partials cannot be resolved offline"
+        if not isinstance(raw_links, list):
+            self._add_global_refusal(global_reason)
+            self.report.error("kong-plugin-partials", "kong plugins_partials",
+                              "Top-level plugins_partials is not a list; partial-backed plugins cannot be resolved "
+                              "offline, so every route is refused (fail closed).")
+            return
+        for index, entry in enumerate(raw_links):
+            link_ref = f"kong plugins_partials #{index + 1}"
+            if not isinstance(entry, dict):
+                self._add_global_refusal(global_reason)
+                self.report.error("kong-plugin-partials", link_ref,
+                                  "Top-level plugins_partials contains a malformed entry; every route is refused "
+                                  "(fail closed).")
+                continue
+            plugin_ref = entry.get("plugin")
+            plugin_id: str | None = None
+            if isinstance(plugin_ref, str):
+                plugin_id = plugin_ref
+            elif isinstance(plugin_ref, dict) and set(plugin_ref.keys()) == {"id"} and isinstance(plugin_ref["id"], str):
+                plugin_id = plugin_ref["id"]
+            if plugin_id is not None:
+                matches = self.plugins_by_id.get(plugin_id, [])
+                if len(matches) == 1 and plugin_id not in self.consumer_plugin_ids:
+                    self.partial_linked_plugins.add(id(matches[0]))
+                    continue
+                if not matches and plugin_id in self.consumer_plugin_ids:
+                    self.report.error("kong-plugin-partials", link_ref,
+                                      "plugins_partials links a consumer-scoped plugin; affected consumer is "
+                                      "quarantined.")
+                    continue
+            self._add_global_refusal(global_reason)
+            self.report.error("kong-plugin-partials", link_ref,
+                              "Top-level plugins_partials references an unknown, ambiguous or malformed plugin; "
+                              "every route is refused (fail closed).")
+
+    def _index_top_filter_chains(self) -> None:
+        if "filter_chains" not in self.root or self.root["filter_chains"] is None:
+            return
+        raw_chains = self.root["filter_chains"]
+        global_reason = "Kong Wasm filter_chains are not supported"
+        if not isinstance(raw_chains, list):
+            self._add_global_refusal(global_reason)
+            self.report.error("kong-filter-chain-unsupported", "kong filter_chains",
+                              "Top-level filter_chains is not a list; Wasm filter chains are not supported, so every "
+                              "route is refused (fail closed).")
+            return
+        for index, entry in enumerate(raw_chains):
+            if not isinstance(entry, dict):
+                self._add_global_refusal(global_reason)
+                self.report.error("kong-filter-chain-unsupported", f"kong filter_chain #{index + 1}",
+                                  "Top-level filter_chains contains a malformed entry; every route is refused "
+                                  "(fail closed).")
+                continue
+            if entry.get("enabled") is False:
+                continue
+            fc_label = safe_label(entry.get("name") or entry.get("id") or f"filter_chain-{index + 1}", 40)
+            fc_ref = f"kong filter_chain '{fc_label}'"
+            has_route = "route" in entry and entry.get("route") is not None
+            has_service = "service" in entry and entry.get("service") is not None
+            if has_route and has_service:
+                route_idx = self._resolve_route_ref(entry.get("route"))
+                service_key = self._resolve_service_ref(entry.get("service"))
+                if route_idx is not None and service_key is not None and self.routes[route_idx][1] == service_key:
+                    self.filter_chain_routes.add(route_idx)
+                    self.report.error("kong-filter-chain-unsupported", fc_ref,
+                                      "Kong Wasm filter_chains are not supported; the attached route is refused "
+                                      "(fail closed).")
+                else:
+                    self._add_global_refusal(global_reason)
+                    self.report.error("kong-filter-chain-unsupported", fc_ref,
+                                      "Kong Wasm filter_chain has an unresolvable, ambiguous or mismatched "
+                                      "route/service reference; every route is refused (fail closed).")
+            elif has_route:
+                route_idx = self._resolve_route_ref(entry.get("route"))
+                if route_idx is not None:
+                    self.filter_chain_routes.add(route_idx)
+                    self.report.error("kong-filter-chain-unsupported", fc_ref,
+                                      "Kong Wasm filter_chains are not supported; the attached route is refused "
+                                      "(fail closed).")
+                else:
+                    self._add_global_refusal(global_reason)
+                    self.report.error("kong-filter-chain-unsupported", fc_ref,
+                                      "Kong Wasm filter_chain references an unknown, ambiguous or malformed route; "
+                                      "every route is refused (fail closed).")
+            elif has_service:
+                service_key = self._resolve_service_ref(entry.get("service"))
+                if service_key is not None:
+                    self.filter_chain_services.add(service_key)
+                    self.report.error("kong-filter-chain-unsupported", fc_ref,
+                                      "Kong Wasm filter_chains are not supported; routes on the attached service are "
+                                      "refused (fail closed).")
+                else:
+                    self._add_global_refusal(global_reason)
+                    self.report.error("kong-filter-chain-unsupported", fc_ref,
+                                      "Kong Wasm filter_chain references an unknown, ambiguous or malformed service; "
+                                      "every route is refused (fail closed).")
+            else:
+                self._add_global_refusal(global_reason)
+                self.report.error("kong-filter-chain-unsupported", fc_ref,
+                                  "Kong Wasm filter_chains are not supported; every route is refused (fail closed).")
 
     # ------------------------------------------------------------ consumers
 
@@ -363,6 +659,13 @@ class _Kong:
                 self.consumer_by_custom_id.setdefault(consumer["custom_id"], []).append(index)
             for plugin in seq(consumer.get("plugins")):
                 if isinstance(plugin, dict):
+                    if isinstance(plugin.get("id"), str):
+                        self.consumer_plugin_ids.add(plugin["id"])
+                    if plugin.get("enabled") is not False and self._raw_uses_partials(plugin):
+                        pname = safe_label(plugin.get("name"), 40)
+                        self.report.error("kong-plugin-partials", f"kong consumer plugin {pname}",
+                                          "Consumer-scoped plugin references Kong 3.x partials which are not resolved "
+                                          "offline; consumer is quarantined (fail closed).")
                     self.consumer_quarantine_by_idx.setdefault(index, []).append(
                         f"plugin {safe_label(plugin.get('name'), 40)} is scoped to this consumer and has no Ferrum "
                         "equivalent")
@@ -674,17 +977,54 @@ class _Kong:
                     self.report.error("kong-plugin-refused", ref, f"Not translatable: {outcome[1]}. Every route is "
                                       "refused because this plugin applied globally.")
 
+    @staticmethod
+    def _ref_shape_valid(ref: Any) -> bool:
+        """True if ``ref`` has a valid Kong entity reference shape (non-empty str or typed {id/name} dict)."""
+        if isinstance(ref, str):
+            return bool(ref)
+        if isinstance(ref, dict):
+            if not ref or any(k not in ("id", "name") for k in ref):
+                return False
+            seen = False
+            for field in ("id", "name"):
+                val = ref.get(field)
+                if val is None:
+                    continue
+                if not isinstance(val, str) or not val:
+                    return False
+                seen = True
+            return seen
+        return False
+
+    @staticmethod
+    def _raw_uses_partials(raw: dict) -> bool:
+        if "partials" not in raw or raw["partials"] is None:
+            return False
+        raw_partials = raw["partials"]
+        return not isinstance(raw_partials, list) or len(raw_partials) > 0
+
+    def _plugin_uses_partials(self, plugin: _Plugin) -> bool:
+        if id(plugin) in self.partial_linked_plugins:
+            return True
+        return self._raw_uses_partials(plugin.raw)
+
     def _translate_plugin(self, plugin: _Plugin, ref: str) -> tuple:
         raw = plugin.raw
         name = plugin.name
+        if self._plugin_uses_partials(plugin):
+            self.report.error("kong-plugin-partials", ref,
+                              "Plugin references Kong 3.x partials which are not resolved offline; routes using "
+                              "this plugin are refused (fail closed).")
+            return ("refuse", "plugin references Kong 3.x partials which are not resolved offline")
+        if _has_dynamic_ordering(raw.get("ordering")):
+            self.report.error("kong-plugin-ordering", ref, "Dynamic plugin ordering is not migrated; Ferrum uses "
+                              "its fixed priority order, so routes using this plugin are refused (fail closed).")
+            return ("refuse", "dynamic plugin ordering is not migrated; Ferrum uses its fixed priority order")
         config = raw.get("config") or {}
         if not isinstance(config, dict):
             return ("refuse", "plugin config is not a mapping")
         if contains_secret_reference(config):
             return ("refuse", "plugin config references a vault secret")
-        if raw.get("ordering"):
-            self.report.warning("kong-plugin-ordering", ref, "Dynamic plugin ordering is not migrated; Ferrum "
-                                "uses its fixed priority order.")
         if name in OBSERVABILITY_PLUGINS:
             self.report.info("kong-plugin-observability", ref,
                              "Observability plugin omitted; configure Ferrum logging/metrics plugins separately.")
@@ -717,6 +1057,14 @@ class _Kong:
                 if pp is not None and not pp:
                     continue
             by_name[plugin.name] = (plugin, "route")
+        for plugin in self.plugins_by_owner.get(("route_service", str(route_index)), []):
+            if plugin.raw.get("enabled") is False:
+                continue
+            if plugin.name == "correlation-id":
+                pp = _plugin_protocols(plugin.raw)
+                if pp is not None and not pp:
+                    continue
+            by_name[plugin.name] = (plugin, "route+service")
         plugins: list[PluginSpec] = []
         refusals: list[str] = []
         termination = None
@@ -731,7 +1079,9 @@ class _Kong:
                 if p_protos is not None and not p_protos:
                     continue
                 cid_suppressed = True
-                if p_protos is None or not (_CORRELATION_ID_HTTP_PROTOCOLS <= p_protos):
+                if ((p_protos is None or not (_CORRELATION_ID_HTTP_PROTOCOLS <= p_protos))
+                        and not self._plugin_uses_partials(plugin)
+                        and not _has_dynamic_ordering(plugin.raw.get("ordering"))):
                     self.report.warning("kong-correlation-id", ref,
                                         "correlation-id omitted: explicit restricted protocols on correlation-id "
                                         "have Kong subsystem/version-specific semantics and Ferrum correlation_id "
@@ -1017,6 +1367,21 @@ class _Kong:
             extra.append("hosts/methods/paths with unexpected types")
             hosts, methods, paths = hosts or [], methods or [], paths or []
         plugins, termination, plugin_refusals = self._effective_plugins(index, service_key, frozenset(protocols))
+        route_fc_active, _route_fc_bad = _active_filter_chains(route.get("filter_chains"))
+        svc_fc_active = service_key is not None and service_key in self.service_inline_filter_chains
+        has_route_fc = route_fc_active or index in self.filter_chain_routes
+        has_service_fc = service_key is not None and (svc_fc_active or service_key in self.filter_chain_services)
+        if has_route_fc:
+            plugin_refusals.append("route uses Kong filter_chains which are not supported")
+            if route_fc_active:
+                self.report.error("kong-filter-chain-unsupported", ref,
+                                  "Kong Wasm filter_chains are not supported; route refused (fail closed).")
+        if has_service_fc:
+            plugin_refusals.append("service uses Kong filter_chains which are not supported")
+            if svc_fc_active and service_key is not None:
+                self.report.error("kong-filter-chain-unsupported", f"kong service '{safe_label(service_key)}'",
+                                  "Kong Wasm filter_chains are not supported; routes on this service are refused "
+                                  "(fail closed).")
         auth_composition = None if termination is not None else self._auth_composition(plugins, ref)
         effective_names = {p.name for p in plugins} | {p.name for p in self.plan.global_plugins}
         if termination is None and (effective_names & AUTH_PLUGINS) and self.unresolved_consumer_groups:
