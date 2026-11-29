@@ -1096,6 +1096,89 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertNotIn("nginx-merge-slashes", codes(rep_on))
         self.assertNotIn("nginx-ssl-conf-command", codes(rep_on))
 
+    def test_inherited_http_ssl_on_classifies_server_as_tls_and_enforces_ssl_conf_command(self):
+        # Single server inheriting `ssl on;` from http {} must be classified as TLS and refused on ssl_conf_command.
+        single_res, single_rep, _ = nginx("""
+            http {
+                ssl on;
+                ssl_conf_command MinProtocol TLSv1.3;
+                server {
+                    listen 443;
+                    server_name tls.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /secure/ { proxy_pass http://s.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, single_res.config, "/secure")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("nginx-ssl-conf-command", codes(single_rep, "error"))
+
+        # With explicit default servers, a server inheriting `ssl on` is refused while one setting `ssl off` stays
+        # plaintext and migrated.
+        res, rep, _ = nginx("""
+            http {
+                ssl on;
+                ssl_conf_command MinProtocol TLSv1.3;
+                server {
+                    listen 80 default_server;
+                    ssl off;
+                    return 444;
+                }
+                server {
+                    listen 443 default_server;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    return 444;
+                }
+                server {
+                    listen 443;
+                    server_name tls.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /secure/ { proxy_pass http://s.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    ssl off;
+                    server_name plain.example.test;
+                    location /plain/ { proxy_pass http://p.internal:8080; }
+                }
+            }
+        """)
+        self.assertEqual(one_proxy(self, res.config, "/secure", "tls.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, res.config, "/plain", "plain.example.test")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertEqual(res.frontend_protocols, "http")
+        self.assertIn("nginx-ssl-conf-command", codes(rep, "error"))
+
+    def test_mixed_listener_ssl_conf_command_keeps_http_and_drops_https(self):
+        conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name mixed.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384;
+                    location /api/ { proxy_pass http://a.internal:8080; }
+                }
+            }
+        """
+        # Default mode: HTTPS is dropped (not served with weakened TLS), HTTP remains migrated, error reported.
+        res_http, rep_http, _ = nginx(conf)
+        self.assertEqual(one_proxy(self, res_http.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(res_http.frontend_protocols, "http")
+        self.assertIn("nginx-ssl-conf-command", codes(rep_http, "error"))
+        # --tls-only mode: route must NOT be served over HTTPS (refused fail-closed as 503 placeholder).
+        res_tls, rep_tls, _ = nginx(conf, tls_only=True)
+        self.assertEqual(one_proxy(self, res_tls.config, "/api")["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn("nginx-ssl-conf-command", codes(rep_tls, "error"))
+        self.assertIn("frontend-protocol-scope", codes(rep_tls, "error"))
+
 
 if __name__ == "__main__":
     unittest.main()

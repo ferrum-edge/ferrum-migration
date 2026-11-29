@@ -176,7 +176,7 @@ CONTROLS_ASSERTION_SCOPE = (f"ferrum-migrate: {CONTROLS_ASSERTION_FLAG} applies 
                             "Nothing was written.")
 
 
-def _run(args: argparse.Namespace) -> int:
+def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     if args.allow_insecure_backend_tls:
         print(INSECURE_TLS_REFUSAL, file=sys.stderr)
         return EXIT_USAGE
@@ -230,6 +230,8 @@ def _run(args: argparse.Namespace) -> int:
     # A resources file of the other format left by an earlier run would be stale and ambiguous: Ferrum's spec
     # discovery prefers ./resources.yaml over ./resources.json. It is never replaced or deleted, not even with --force.
     other_format = RESOURCES_YAML if resources_name == RESOURCES_JSON else RESOURCES_JSON
+    if state is not None:
+        state["write_started"] = True
     directory, _written = write_output_files(args.out, files, args.force, forbidden=(other_format,),
                                              require_private=include_secrets)
     _print_text(report, summary, details=False)
@@ -265,8 +267,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         for name in sorted(SOURCES):
             print(f"{name:8s} {DESCRIPTIONS[name]}")
         return EXIT_OK
+    state = {"write_started": False}
     try:
-        return _run(args)
+        return _run(args, state)
     except InputError as exc:
         print(f"ferrum-migrate: input rejected: {exc}", file=sys.stderr)
         return EXIT_INPUT
@@ -276,5 +279,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:  # pragma: no cover - defensive; never echo exception text (may contain input)
-        print(f"ferrum-migrate: internal error ({type(exc).__name__}); no output was written", file=sys.stderr)
+        detail = "output may be incomplete" if state["write_started"] else "no output was written"
+        print(f"ferrum-migrate: internal error ({type(exc).__name__}); {detail}", file=sys.stderr)
         return EXIT_INTERNAL

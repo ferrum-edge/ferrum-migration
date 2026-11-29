@@ -83,14 +83,17 @@ change report codes, exit codes, CLI flags and output layout (see
   `consumer-identity-conflict`).
 - `safe_load.read_input` pre-checks `stat` before opening on POSIX with
   `O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY` and re-verifies `S_ISREG` via `os.fstat`.
-- On POSIX, `writer.py` binds directory validation and atomic writes to one verified
+- On POSIX, `writer.py` binds directory validation, an exclusive `flock` across preflight
+  and publication, and atomic writes (`linkat` no-clobber without `--force`) to one verified
   directory descriptor (`dir_fd`), and `convert --include-secrets` refuses output directories
   that are not owned by the current user, have group/world permissions (`mode & 0o077 != 0`),
-  or carry extended filesystem ACLs (exit code `5`).
-- NGINX `ssl_conf_command` on HTTPS servers now refuses affected routes fail-closed
-  (`nginx-ssl-conf-command`, HTTP 503 placeholders) instead of silently weakening TLS policy,
-  and `merge_slashes off` emits a warning (`nginx-merge-slashes`) noting that Ferrum Edge
-  rejects consecutive slashes (`//`) with HTTP 400.
+  or carry extended filesystem ACLs (macOS extended ACLs, Linux POSIX/NFSv4/RichACLs; exit
+  code `5`).
+- NGINX now honors `ssl on`/`ssl off` inherited from `http {}`, refuses HTTPS-only routes
+  (and drops the HTTPS listener on mixed HTTP+HTTPS servers while preserving HTTP) when
+  `ssl_conf_command` is present (`nginx-ssl-conf-command`), and warns on `merge_slashes off`
+  (`nginx-merge-slashes`) noting that Ferrum Edge rejects consecutive slashes (`//`) with
+  HTTP 400.
 - `.github/workflows/release.yml` appends `(preview)` to the GitHub release title only
   for `0.x` versions.
 - The version has one source, `ferrum_migration.__version__`; `pyproject.toml`

@@ -244,7 +244,7 @@ class RepoConsistencyTest(unittest.TestCase):
     def _write_repo(self, root: Path, version: str, classifiers: list[str],
                     pkg_commit: str, harness_commit: str, ci_commit: str,
                     harness_edge_ver: str = "0.9.21", ci_edge_ver: str = "v0.9.21",
-                    include_tag_bind: bool = True, comment_out_ci: bool = False) -> None:
+                    step_mode: str = "valid", comment_out_ci: bool = False) -> None:
         init = root / "src" / "ferrum_migration" / "__init__.py"
         init.parent.mkdir(parents=True, exist_ok=True)
         init.write_text(f'__version__ = "{version}"\nFERRUM_EDGE_REFERENCE_COMMIT = "{pkg_commit}"\n',
@@ -257,12 +257,29 @@ class RepoConsistencyTest(unittest.TestCase):
         ci = root / ".github" / "workflows" / "ci.yml"
         ci.parent.mkdir(parents=True, exist_ok=True)
         prefix = "# " if comment_out_ci else ""
-        bind_lines = (
-            '          git -C "$src_dir" fetch --depth 1 https://github.com/ferrum-edge/ferrum-edge.git '
-            '"refs/tags/${FERRUM_EDGE_VERSION}:refs/tags/${FERRUM_EDGE_VERSION}"\n'
-            '          test "$tag_commit" = "$FERRUM_EDGE_COMMIT"\n'
-            if include_tag_bind else '          echo "no bind"\n'
-        )
+        if step_mode == "valid":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        run: |\n"
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+            )
+        elif step_mode == "disabled":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        if: false\n"
+                "        run: |\n"
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+            )
+        elif step_mode == "echo":
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        run: |\n"
+                '          echo --tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+            )
+        else:
+            step_yaml = '      - name: Fetch\n        run: echo "no bind"\n'
         ci.write_text(
             "jobs:\n"
             "  ferrum-runtime:\n"
@@ -270,9 +287,7 @@ class RepoConsistencyTest(unittest.TestCase):
             f"      {prefix}FERRUM_EDGE_VERSION: {ci_edge_ver}\n"
             f"      {prefix}FERRUM_EDGE_COMMIT: {ci_commit}\n"
             "    steps:\n"
-            "      - name: Fetch\n"
-            "        run: |\n"
-            f"{bind_lines}",
+            f"{step_yaml}",
             encoding="utf-8",
         )
         cls_lines = ", ".join(f'"{c}"' for c in classifiers)
@@ -313,12 +328,14 @@ class RepoConsistencyTest(unittest.TestCase):
         good = "a" * 40
         other = "b" * 40
         cases = {
-            "harness commit mismatch": (good, other, good, "0.9.21", "v0.9.21", True, False),
-            "ci commit mismatch": (good, good, other, "0.9.21", "v0.9.21", True, False),
-            "edge version mismatch": (good, good, good, "0.9.21", "v0.9.22", True, False),
-            "missing tag-to-commit bind": (good, good, good, "0.9.21", "v0.9.21", False, False),
-            "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", True, True),
-            "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", True, False),
+            "harness commit mismatch": (good, other, good, "0.9.21", "v0.9.21", "valid", False),
+            "ci commit mismatch": (good, good, other, "0.9.21", "v0.9.21", "valid", False),
+            "edge version mismatch": (good, good, good, "0.9.21", "v0.9.22", "valid", False),
+            "missing tag-to-commit helper": (good, good, good, "0.9.21", "v0.9.21", "missing", False),
+            "disabled if:false step": (good, good, good, "0.9.21", "v0.9.21", "disabled", False),
+            "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
+            "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
+            "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),
         }
         for label, params in cases.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as temp:
@@ -326,6 +343,43 @@ class RepoConsistencyTest(unittest.TestCase):
                 self._write_repo(root, "1.0.0", ["Development Status :: 5 - Production/Stable"], *params)
                 with self.assertRaises(ReleaseError):
                     release_check.check_reference_commits(root)
+
+    def test_fetch_edge_source_verifies_peeled_tag_commit(self):
+        import shutil
+        import subprocess
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            upstream = base / "upstream"
+            upstream.mkdir()
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.test",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.test",
+            }
+            subprocess.run(["git", "-C", str(upstream), "init", "-q"], check=True, env=env)
+            (upstream / "README.md").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "add", "README.md"], check=True, env=env)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "c1"], check=True, env=env)
+            c1 = subprocess.run(["git", "-C", str(upstream), "rev-parse", "HEAD"],
+                                capture_output=True, text=True, check=True, env=env).stdout.strip()
+            subprocess.run(["git", "-C", str(upstream), "tag", "-a", "v0.9.21", "-m", "release"], check=True, env=env)
+            (upstream / "README.md").write_text("v2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-am", "c2"], check=True, env=env)
+            c2 = subprocess.run(["git", "-C", str(upstream), "rev-parse", "HEAD"],
+                                capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+            dest_ok = base / "checkout-ok"
+            resolved = release_check.fetch_edge_source(dest_ok, "v0.9.21", c1, repo=str(upstream))
+            self.assertEqual(resolved, c1)
+            self.assertEqual((dest_ok / "README.md").read_text(encoding="utf-8"), "v1\n")
+
+            dest_bad = base / "checkout-bad"
+            with self.assertRaisesRegex(ReleaseError, "resolves to"):
+                release_check.fetch_edge_source(dest_bad, "v0.9.21", c2, repo=str(upstream))
 
 
 

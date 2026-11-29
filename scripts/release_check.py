@@ -36,6 +36,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tomllib
@@ -59,6 +60,7 @@ ENTRY_POINT = "ferrum-migrate = ferrum_migration.cli:main"
 REQUIRED_DEPENDENCY = re.compile(r"(?i)^pyyaml\b")
 STABLE_DEV_STATUS = "Development Status :: 5 - Production/Stable"
 PREVIEW_DEV_STATUSES = frozenset({"Development Status :: 3 - Alpha", "Development Status :: 4 - Beta"})
+EDGE_REPO_URL = "https://github.com/ferrum-edge/ferrum-edge.git"
 PYPI_JSON = "https://pypi.org/pypi"
 #: A changelog section containing this comment documents a version that was never tagged
 #: (a historical entry); the release workflow refuses to release it.
@@ -136,8 +138,8 @@ def check_pyproject_classifiers(version: str, root: Path = ROOT) -> None:
         raise ReleaseError(f"{PYPROJECT}: " + "; ".join(problems))
 
 
-def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[str]]:
-    """Extract the ``ferrum-runtime`` job's ``env`` map and non-comment ``steps`` lines without PyYAML."""
+def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[dict[str, object]]]:
+    """Extract the ``ferrum-runtime`` job's ``env`` map and structured ``steps`` without PyYAML."""
     lines = ci_text.splitlines()
     job_start = None
     job_indent = 0
@@ -159,9 +161,13 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[str]]:
         job_lines.append(line)
 
     env: dict[str, str] = {}
-    steps_lines: list[str] = []
+    steps: list[dict[str, object]] = []
     section: str | None = None
     section_indent = 0
+    current_step: dict[str, object] | None = None
+    step_indent = 0
+    in_run_block = False
+    run_indent = 0
     for line in job_lines:
         stripped = line.lstrip(" ")
         if not stripped or stripped.startswith("#"):
@@ -170,6 +176,8 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[str]]:
         if indent == job_indent + 2 and re.match(r"^[A-Za-z0-9_-]+:", stripped):
             section = stripped.split(":", 1)[0]
             section_indent = indent
+            current_step = None
+            in_run_block = False
             continue
         if section == "env" and indent > section_indent:
             kv = re.match(r"^([A-Z0-9_]+):\s*(.+?)\s*$", stripped)
@@ -181,8 +189,85 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, str], list[str]]:
                     val = val[1:-1]
                 env[kv.group(1)] = val
         elif section == "steps" and indent > section_indent:
-            steps_lines.append(stripped)
-    return env, steps_lines
+            if in_run_block and indent > run_indent and current_step is not None:
+                current_step["run_lines"].append(stripped)  # type: ignore[union-attr]
+                continue
+            in_run_block = False
+            if stripped.startswith("- "):
+                step_indent = indent
+                current_step = {"has_if": False, "run_lines": []}
+                steps.append(current_step)
+                rest = stripped[2:].lstrip(" ")
+                if rest.startswith("if:"):
+                    current_step["has_if"] = True
+                elif rest.startswith("run:"):
+                    val = rest[4:].strip()
+                    if val in ("|", "|-", "|+", ">", ">-", ">+"):
+                        in_run_block = True
+                        run_indent = indent + 2
+                    elif val:
+                        current_step["run_lines"].append(val)  # type: ignore[union-attr]
+            elif current_step is not None and indent > step_indent:
+                if stripped.startswith("if:"):
+                    current_step["has_if"] = True
+                elif stripped.startswith("run:"):
+                    val = stripped[4:].strip()
+                    if val in ("|", "|-", "|+", ">", ">-", ">+"):
+                        in_run_block = True
+                        run_indent = indent
+                    elif val:
+                        current_step["run_lines"].append(val)  # type: ignore[union-attr]
+    return env, steps
+
+
+def fetch_edge_source(dest: Path, tag: str, commit: str, repo: str = EDGE_REPO_URL) -> str:
+    """Fetch ``tag`` from ``repo`` into ``dest`` and require the peeled tag commit to equal ``commit``."""
+    if not TAG_RE.fullmatch(tag):
+        raise ReleaseError(f"Edge tag {tag!r} is not a strict vX.Y.Z tag")
+    if not COMMIT_RE.fullmatch(commit):
+        raise ReleaseError(f"Edge commit {commit!r} is not a 40-hex commit id")
+    dest.mkdir(parents=True, exist_ok=True)
+    for argv in (
+        ["git", "-C", str(dest), "init", "-q"],
+        ["git", "-C", str(dest), "fetch", "--depth", "1", repo, f"refs/tags/{tag}:refs/tags/{tag}"],
+    ):
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise ReleaseError(f"{' '.join(argv)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    peeled = subprocess.run(
+        ["git", "-C", str(dest), "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+        capture_output=True, text=True, check=False,
+    )
+    if peeled.returncode != 0:
+        raise ReleaseError(f"could not resolve tag {tag} to a commit: {peeled.stderr.strip()}")
+    tag_commit = peeled.stdout.strip()
+    if tag_commit != commit:
+        raise ReleaseError(f"tag {tag} resolves to {tag_commit}, expected {commit}")
+    checkout = subprocess.run(
+        ["git", "-C", str(dest), "checkout", "-q", "--detach", tag_commit],
+        capture_output=True, text=True, check=False,
+    )
+    if checkout.returncode != 0:
+        raise ReleaseError(f"git checkout failed: {checkout.stderr.strip()}")
+    head = subprocess.run(
+        ["git", "-C", str(dest), "rev-parse", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    if head.returncode != 0 or head.stdout.strip() != commit:
+        raise ReleaseError(f"checked-out HEAD {head.stdout.strip()!r} does not equal expected {commit!r}")
+    return tag_commit
+
+
+def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
+    if step.get("has_if"):
+        return False
+    for line in step.get("run_lines") or []:  # type: ignore[union-attr]
+        if re.match(
+            r"^(?:python3?(?:\s+-I)?)\s+scripts/release_check\.py\s+fetch-edge-source\b",
+            line,
+        ) and '--tag "$FERRUM_EDGE_VERSION"' in line and '--commit "$FERRUM_EDGE_COMMIT"' in line:
+            return True
+    return False
 
 
 def check_reference_commits(root: Path = ROOT) -> str:
@@ -202,7 +287,7 @@ def check_reference_commits(root: Path = ROOT) -> str:
     expected_tag = f"v{expected_version}"
 
     ci_text = (root / CI_WORKFLOW).read_text(encoding="utf-8")
-    env, steps_lines = _parse_ci_ferrum_runtime(ci_text)
+    env, steps = _parse_ci_ferrum_runtime(ci_text)
     ci_version = env.get("FERRUM_EDGE_VERSION")
     if ci_version != expected_tag:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_VERSION ({ci_version!r}) does not match "
@@ -211,10 +296,10 @@ def check_reference_commits(root: Path = ROOT) -> str:
     if ci_commit != pkg_commit:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime FERRUM_EDGE_COMMIT ({ci_commit!r}) does not match "
                            f"{INIT} ({pkg_commit!r})")
-    steps_blob = "\n".join(steps_lines)
-    if "refs/tags/${FERRUM_EDGE_VERSION}" not in steps_blob or "$FERRUM_EDGE_COMMIT" not in steps_blob:
-        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime steps must fetch refs/tags/${{FERRUM_EDGE_VERSION}} and "
-                           "verify it resolves to $FERRUM_EDGE_COMMIT")
+    if not any(_step_invokes_fetch_edge_source(step) for step in steps):
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional step running "
+                           'scripts/release_check.py fetch-edge-source with --tag "$FERRUM_EDGE_VERSION" '
+                           'and --commit "$FERRUM_EDGE_COMMIT"')
     return pkg_commit
 
 
@@ -425,6 +510,11 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("version", help="print the package version")
     sub.add_parser("repo", help="check pyproject classifiers and cross-file Ferrum Edge reference commit sync")
+    fetch = sub.add_parser("fetch-edge-source", help="fetch a tagged Ferrum Edge commit and verify tag == commit")
+    fetch.add_argument("--dest", type=Path, required=True)
+    fetch.add_argument("--tag", required=True)
+    fetch.add_argument("--commit", required=True)
+    fetch.add_argument("--repo", default=EDGE_REPO_URL)
     tag = sub.add_parser("tag", help="require a tag equal to v + the package version")
     tag.add_argument("--tag", required=True)
     notes = sub.add_parser("notes", help="write a CHANGELOG.md section body")
@@ -452,6 +542,9 @@ def main(argv: list[str] | None = None) -> int:
             check_pyproject_classifiers(version)
             commit = check_reference_commits()
             print(f"ok: version {version}, reference commit {commit[:12]}")
+        elif args.command == "fetch-edge-source":
+            resolved = fetch_edge_source(args.dest, args.tag, args.commit, args.repo)
+            print(f"ok: {args.tag} -> {resolved}")
         elif args.command == "tag":
             check_tag(args.tag, version)
             check_pyproject_classifiers(version)

@@ -3,11 +3,14 @@
 * The output directory is created with mode 0700 and must not be a symlink.
 * When ``--include-secrets`` is used on POSIX, the output directory must be
   owned by the current user, must not be group- or world-accessible
-  (``mode & 0o077 == 0``), and must carry no extended filesystem ACLs.
-* On POSIX, directory validation and all file checks/writes/renames are bound
-  to one verified directory file descriptor (``dir_fd``).
+  (``mode & 0o077 == 0``), and must carry no extended filesystem ACLs
+  (macOS extended ACLs, Linux POSIX ACLs, NFSv4 ACLs, RichACLs).
+* On POSIX, directory validation, an exclusive advisory lock (``flock``), and
+  all file checks/writes/publications are bound to one verified directory file
+  descriptor (``dir_fd``).
 * Every file is written to an exclusively created temp file (mode 0600) in the
-  same directory, fsynced and atomically renamed into place.
+  same directory, fsynced and published atomically (``linkat`` no-clobber
+  without ``--force``, ``renameat`` with ``--force``).
 * Existing files are only replaced with ``--force``; symlinked targets are refused.
 * All collisions are checked before anything is written.
 """
@@ -25,9 +28,23 @@ import sys
 import tempfile
 from collections.abc import Iterator
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
+
 from .errors import OutputError
 
-_POSIX_ACL_XATTRS = ("system.posix_acl_access", "system.posix_acl_default")
+_LINUX_ACL_XATTRS = (
+    "system.posix_acl_access",
+    "system.posix_acl_default",
+    "system.nfs4_acl",
+    "system.nfs4_dacl",
+    "system.nfs4_sacl",
+    "system.richacl",
+    "security.NTACL",
+)
+_LINUX_ACL_PREFIXES = ("system.posix_acl", "system.nfs4_", "system.richacl")
 _DARWIN_ACL_TYPE_EXTENDED = 0x00000100
 _DARWIN_LIBC = None
 
@@ -61,14 +78,26 @@ def _has_extended_acl(fd: int) -> bool:
         if err in (0, errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
             return False
         return True
+    no_attr_errnos = (getattr(errno, "ENODATA", errno.ENOENT), errno.ENOENT,
+                      errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS)
     if hasattr(os, "listxattr"):
         try:
             attrs = os.listxattr(fd)
         except OSError as exc:
-            if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOENT):
-                return False
-            return True
-        return any(attr in _POSIX_ACL_XATTRS for attr in attrs)
+            if exc.errno not in no_attr_errnos:
+                return True
+        else:
+            if any(attr in _LINUX_ACL_XATTRS or attr.startswith(_LINUX_ACL_PREFIXES) for attr in attrs):
+                return True
+    if hasattr(os, "getxattr"):
+        for attr in _LINUX_ACL_XATTRS:
+            try:
+                os.getxattr(fd, attr)
+                return True
+            except OSError as exc:
+                if exc.errno in no_attr_errnos:
+                    continue
+                return True
     return False
 
 
@@ -93,7 +122,8 @@ def _check_private_dir_fd(dir_fd: int, info: os.stat_result) -> None:
 
 
 @contextlib.contextmanager
-def open_output_dir(path: str, *, require_private: bool = False) -> Iterator[tuple[str, int | None]]:
+def open_output_dir(path: str, *, require_private: bool = False,
+                    lock: bool = False) -> Iterator[tuple[str, int | None]]:
     """Create or validate ``path`` and yield ``(abspath, dir_fd)`` bound to the verified directory on POSIX."""
     target = os.path.abspath(path)
     if os.path.lexists(target):
@@ -104,7 +134,7 @@ def open_output_dir(path: str, *, require_private: bool = False) -> Iterator[tup
             raise OutputError("the output path exists and is not a directory")
     else:
         try:
-            os.makedirs(target, mode=0o700)
+            os.makedirs(target, mode=0o700, exist_ok=True)
         except OSError:
             raise OutputError("the output directory cannot be created") from None
 
@@ -129,6 +159,12 @@ def open_output_dir(path: str, *, require_private: bool = False) -> Iterator[tup
             if exc.errno == errno.ENOTDIR:
                 raise OutputError("the output path exists and is not a directory") from None
             raise OutputError("the output directory cannot be opened safely") from None
+        if lock and fcntl is not None:
+            try:
+                fcntl.flock(dir_fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+                    raise OutputError("the output directory could not be locked safely") from None
         info = os.fstat(dir_fd)
         if not stat.S_ISDIR(info.st_mode):
             raise OutputError("the output path exists and is not a directory")
@@ -159,7 +195,7 @@ def _lstat_entry(directory: str, name: str, dir_fd: int | None) -> os.stat_resul
         raise OutputError(f"cannot inspect {name} in the output directory") from None
 
 
-def _write_one_dir_fd(dir_fd: int, name: str, content: str) -> None:
+def _write_one_dir_fd(dir_fd: int, name: str, content: str, force: bool) -> None:
     open_flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                   | getattr(os, "O_CLOEXEC", 0))
     temp_name = None
@@ -176,6 +212,7 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str) -> None:
             raise OutputError(f"failed to write {name}") from None
     if temp_name is None or fd < 0:
         raise OutputError(f"failed to write {name}")
+    published = False
     try:
         os.fchmod(fd, 0o600)
         stream = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
@@ -184,17 +221,46 @@ def _write_one_dir_fd(dir_fd: int, name: str, content: str) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        if not force and os.link in os.supports_dir_fd:
+            try:
+                os.link(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                published = True
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except FileExistsError:
+                raise OutputError(f"{name} already exists in the output directory (use --force to replace)") from None
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                    raise
+                if _lstat_entry("", name, dir_fd) is not None:
+                    raise OutputError(f"{name} already exists in the output directory (use --force to replace)") from None
+                os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                published = True
+        else:
+            os.rename(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            published = True
+    except OutputError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not published:
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
     except OSError:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            os.unlink(temp_name, dir_fd=dir_fd)
-        except OSError:
-            pass
+        if not published:
+            try:
+                os.unlink(temp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
         raise OutputError(f"failed to write {name}") from None
 
 
@@ -220,7 +286,7 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
     for name, content in files.items():
         target = os.path.join(directory, name)
         if dir_fd is not None:
-            _write_one_dir_fd(dir_fd, name, content)
+            _write_one_dir_fd(dir_fd, name, content, force)
         else:
             handle, temp_path = tempfile.mkstemp(prefix=".ferrum-migration-", dir=directory)
             try:
@@ -242,7 +308,7 @@ def write_files(directory: str, files: dict[str, str], force: bool, forbidden: t
 
 def write_output_files(path: str, files: dict[str, str], force: bool, forbidden: tuple[str, ...] = (), *,
                        require_private: bool = False) -> tuple[str, list[str]]:
-    """Open/validate the output directory once and write all ``files`` bound to that directory."""
-    with open_output_dir(path, require_private=require_private) as (directory, dir_fd):
+    """Open, lock and validate the output directory once and write all ``files`` bound to that directory."""
+    with open_output_dir(path, require_private=require_private, lock=True) as (directory, dir_fd):
         written = write_files(directory, files, force, forbidden=forbidden, dir_fd=dir_fd)
         return directory, written

@@ -467,6 +467,13 @@ class _Nginx:
         listens = []
         names: list[str] = []
         ssl_on = False
+        for directive in self.http_directives:
+            if directive.name == "ssl" and directive.args:
+                val = directive.args[0].lower()
+                if val == "on":
+                    ssl_on = True
+                elif val == "off":
+                    ssl_on = False
         for directive in server.block or []:
             if directive.name == "listen" and directive.args:
                 parsed = _parse_listen(directive.args)
@@ -476,8 +483,12 @@ class _Nginx:
                     listens.append(parsed)
             elif directive.name == "server_name":
                 names.extend(directive.args)
-            elif directive.name == "ssl" and directive.args == ["on"]:
-                ssl_on = True
+            elif directive.name == "ssl" and directive.args:
+                val = directive.args[0].lower()
+                if val == "on":
+                    ssl_on = True
+                elif val == "off":
+                    ssl_on = False
         if not listens:
             listens = [{"addr": None, "port": 80, "family": "v4", "ssl": False, "default": False, "flags": set()}]
         if ssl_on:
@@ -638,12 +649,43 @@ class _Nginx:
         if host_problem:
             self.report.error("nginx-server-name", ref, f"server_name not representable ({host_problem}).")
         scope = self.apply(self.http_scope, [d for d in server.block or [] if d.name != "location"], ref)
-        for directive in server.block or []:
-            if directive.name == "ssl_certificate" and directive.args:
-                cert = directive.args[0]
-                key = next((d.args[0] for d in server.block or [] if d.name == "ssl_certificate_key" and d.args), None)
-                if key and "$" not in cert and "$" not in key:
-                    settings.frontend_cert_pairs.append((cert, key))
+        server_if = [d for d in server.block or [] if d.name == "if"]
+        has_ssl_conf_cmd = any(d.name == "ssl_conf_command"
+                               for block in (server.block or [], self.http_directives) for d in block)
+        redirects_to_https = bool(tls_ports) and any(_is_https_redirect_if(c, literal_redirect_host)
+                                                     for c in server_if)
+        dropped_tls_for_ssl_conf = False
+        if on_tls and has_ssl_conf_cmd:
+            if on_plain and not redirects_to_https:
+                # Preserve working plaintext HTTP routes while dropping HTTPS so Ferrum never serves
+                # this server over TLS without its custom OpenSSL parameters (fail closed).
+                on_tls = False
+                dropped_tls_for_ssl_conf = True
+                self.report.error("nginx-ssl-conf-command", ref,
+                                  "ssl_conf_command sets custom OpenSSL TLS parameters (such as minimum protocol or "
+                                  "cipher restrictions) that cannot be proven equivalent to Ferrum's default TLS "
+                                  "listener. This server's HTTPS listener was dropped (fail closed); plaintext HTTP "
+                                  "routes are kept only on HTTP.",
+                                  "Configure Ferrum's global frontend TLS policy settings explicitly and serve HTTPS "
+                                  "after verifying TLS parity.")
+            else:
+                self.report.error("nginx-ssl-conf-command", ref,
+                                  "ssl_conf_command sets custom OpenSSL TLS parameters (such as minimum protocol or "
+                                  "cipher restrictions) that cannot be proven equivalent to Ferrum's default TLS "
+                                  "listener. Affected HTTPS routes were refused (fail closed).",
+                                  "Configure Ferrum's global frontend TLS policy settings explicitly and recreate the "
+                                  "affected routes after verifying TLS parity.")
+                scope.problems.append("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
+        elif not on_tls and any(d.name == "ssl_conf_command" for d in (server.block or [])):
+            self.report.warning("nginx-ssl-conf-command", ref,
+                                "ssl_conf_command has no effect on a plaintext-only server and is not migrated.")
+        if not dropped_tls_for_ssl_conf:
+            for directive in server.block or []:
+                if directive.name == "ssl_certificate" and directive.args:
+                    cert = directive.args[0]
+                    key = next((d.args[0] for d in server.block or [] if d.name == "ssl_certificate_key" and d.args), None)
+                    if key and "$" not in cert and "$" not in key:
+                        settings.frontend_cert_pairs.append((cert, key))
         client_cas, client_ca_problem = self._client_trust(server, ref, on_tls)
         reject_hs = self._tls_setting(server, "ssl_reject_handshake") if on_tls else None
         if reject_hs is not None and reject_hs != "off":
@@ -653,26 +695,12 @@ class _Nginx:
                               "Keep SNI handshake rejection on a front proxy, or review whether accepting handshakes "
                               "for unknown SNIs is acceptable before migrating.")
             scope.problems.append("ssl_reject_handshake cannot be reproduced by Ferrum's HTTPS listener")
-        has_ssl_conf_cmd = any(d.name == "ssl_conf_command"
-                               for block in (server.block or [], self.http_directives) for d in block)
-        if on_tls and has_ssl_conf_cmd:
-            self.report.error("nginx-ssl-conf-command", ref,
-                              "ssl_conf_command sets custom OpenSSL TLS parameters (such as minimum protocol or "
-                              "cipher restrictions) that cannot be proven equivalent to Ferrum's default TLS "
-                              "listener. Affected HTTPS routes were refused (fail closed).",
-                              "Configure Ferrum's global frontend TLS policy settings explicitly and recreate the "
-                              "affected routes after verifying TLS parity.")
-            scope.problems.append("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
-        elif not on_tls and any(d.name == "ssl_conf_command" for d in (server.block or [])):
-            self.report.warning("nginx-ssl-conf-command", ref,
-                                "ssl_conf_command has no effect on a plaintext-only server and is not migrated.")
         base = {"hosts": None if host_problem else hosts, "literal_redirect_host": literal_redirect_host,
                 "listen_port": listen_port, "requires_tls": requires_tls,
                 "server_label": info["label"], "server_ref": ref, "extra": bool(host_problem),
                 "client_cas": client_cas, "client_ca_problem": client_ca_problem,
                 "on_plain": on_plain, "on_tls": on_tls}
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
-        server_if = [d for d in server.block or [] if d.name == "if"]
         for condition in server_if:
             if _is_https_redirect_if(condition, literal_redirect_host):
                 if tls_ports:

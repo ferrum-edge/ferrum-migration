@@ -120,11 +120,9 @@ class _Kong:
         self.plan = Plan(platform=PLATFORM)
         self.services: list[tuple[str, dict]] = []
         self.service_map: dict[str, dict] = {}
-        self.service_index: dict[str, str] = {}
         self.service_by_id: dict[str, list[str]] = {}
         self.service_by_name: dict[str, list[str]] = {}
         self.routes: list[tuple[dict, str | None, str]] = []
-        self.route_index: dict[str, int] = {}
         self.route_by_id: dict[str, list[int]] = {}
         self.route_by_name: dict[str, list[int]] = {}
         self.upstreams: dict[str, dict] = {}
@@ -234,10 +232,8 @@ class _Kong:
             self.services.append((key, service))
             self.service_map[key] = service
             if isinstance(service.get("name"), str):
-                self.service_index[service["name"]] = key
                 self.service_by_name.setdefault(service["name"], []).append(key)
             if isinstance(service.get("id"), str):
-                self.service_index[service["id"]] = key
                 self.service_by_id.setdefault(service["id"], []).append(key)
             for plugin in seq(service.get("plugins")):
                 if isinstance(plugin, dict):
@@ -252,10 +248,8 @@ class _Kong:
         ref = f"kong route '{safe_label(label)}'"
         self.routes.append((route, service_key, ref))
         if isinstance(route.get("name"), str):
-            self.route_index[route["name"]] = index
             self.route_by_name.setdefault(route["name"], []).append(index)
         if isinstance(route.get("id"), str):
-            self.route_index[route["id"]] = index
             self.route_by_id.setdefault(route["id"], []).append(index)
         for plugin in seq(route.get("plugins")):
             if isinstance(plugin, dict):
@@ -265,8 +259,8 @@ class _Kong:
         for route in seq(self.root.get("routes")):
             if not isinstance(route, dict):
                 raise InputError("every Kong route must be a mapping")
-            service_ref = _ref_key(route.get("service"))
-            service_key = self.service_index.get(service_ref) if service_ref else None
+            has_service = "service" in route and route.get("service") is not None
+            service_key = self._resolve_service_ref(route.get("service")) if has_service else None
             self._register_route(route, service_key)
 
     def _add_global_refusal(self, reason: str) -> None:
@@ -298,6 +292,17 @@ class _Kong:
             matches = set(by_id.get(ref, ())) | set(by_name.get(ref, ()))
             return next(iter(matches)) if len(matches) == 1 else None
         return None
+
+    def _ref_matches_any(self, ref: Any, by_id: dict[str, list[Any]], by_name: dict[str, list[Any]]) -> bool:
+        if isinstance(ref, dict):
+            for field, table in (("id", by_id), ("name", by_name)):
+                val = ref.get(field)
+                if isinstance(val, str) and table.get(val):
+                    return True
+            return False
+        if isinstance(ref, str):
+            return bool(by_id.get(ref) or by_name.get(ref))
+        return False
 
     def _resolve_service_ref(self, ref: Any) -> str | None:
         return self._resolve_typed_ref(ref, self.service_by_id, self.service_by_name)
@@ -421,22 +426,50 @@ class _Kong:
         for raw in seq(self.root.get("plugins")):
             if not isinstance(raw, dict):
                 raise InputError("every Kong plugin must be a mapping")
-            route_ref = _ref_key(raw.get("route"))
-            service_ref = _ref_key(raw.get("service"))
+            has_route = "route" in raw and raw.get("route") is not None
+            has_service = "service" in raw and raw.get("service") is not None
+            pname = safe_label(raw.get("name"), 40)
             if raw.get("consumer") is not None or raw.get("consumer_group") is not None:
                 self._register_plugin(raw, "consumer", None)
-            elif route_ref is not None:
-                if route_ref not in self.route_index:
-                    self.report.error("kong-plugin-orphan", f"kong plugin {safe_label(raw.get('name'), 40)}",
-                                      "Plugin references an unknown route; ignored.")
+            elif has_route and has_service:
+                route_idx = self._resolve_route_ref(raw.get("route"))
+                service_key = self._resolve_service_ref(raw.get("service"))
+                if route_idx is not None and service_key is not None and self.routes[route_idx][1] == service_key:
+                    self._register_plugin(raw, "route", str(route_idx))
+                else:
+                    self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                      "Plugin has an unknown, ambiguous or mismatched route/service reference; "
+                                      "every route is refused (fail closed).")
+                    if raw.get("enabled") is not False:
+                        self._add_global_refusal("a top-level plugin has an unresolvable route/service reference")
+            elif has_route:
+                route_idx = self._resolve_route_ref(raw.get("route"))
+                if route_idx is None:
+                    ambiguous = self._ref_matches_any(raw.get("route"), self.route_by_id, self.route_by_name)
+                    if ambiguous and raw.get("enabled") is not False:
+                        self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                          "Plugin has an ambiguous route reference; every route is refused "
+                                          "(fail closed).")
+                        self._add_global_refusal("a top-level plugin has an ambiguous route reference")
+                    else:
+                        self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                          "Plugin references an unknown route; ignored.")
                     continue
-                self._register_plugin(raw, "route", str(self.route_index[route_ref]))
-            elif service_ref is not None:
-                if service_ref not in self.service_index:
-                    self.report.error("kong-plugin-orphan", f"kong plugin {safe_label(raw.get('name'), 40)}",
-                                      "Plugin references an unknown service; ignored.")
+                self._register_plugin(raw, "route", str(route_idx))
+            elif has_service:
+                service_key = self._resolve_service_ref(raw.get("service"))
+                if service_key is None:
+                    ambiguous = self._ref_matches_any(raw.get("service"), self.service_by_id, self.service_by_name)
+                    if ambiguous and raw.get("enabled") is not False:
+                        self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                          "Plugin has an ambiguous service reference; every route is refused "
+                                          "(fail closed).")
+                        self._add_global_refusal("a top-level plugin has an ambiguous service reference")
+                    else:
+                        self.report.error("kong-plugin-orphan", f"kong plugin {pname}",
+                                          "Plugin references an unknown service; ignored.")
                     continue
-                self._register_plugin(raw, "service", self.service_index[service_ref])
+                self._register_plugin(raw, "service", service_key)
             else:
                 self._register_plugin(raw, "global", None)
 

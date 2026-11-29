@@ -1329,6 +1329,67 @@ class KongV3HardeningTest(unittest.TestCase):
                 self.assertIn("kong-filter-chain-unsupported", codes(b_rep, "error"))
                 self.assertEqual(len(b_plan.global_refusals), 1)
 
+    def test_flattened_id_vs_name_collision_binds_routes_plugins_and_filter_chains_strictly(self):
+        # Service A has name="shared-svc"; Service B has id="shared-svc" and a Wasm filter chain + partial plugin.
+        # Top-level route referencing service: {id: shared-svc} must bind to Service B (and be refused), NOT Service A.
+        text = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - id: svc-a-id
+                name: shared-svc
+                url: http://a.internal:8080
+              - id: shared-svc
+                name: svc-b
+                url: http://b.internal:8080
+            routes:
+              - id: r-a-id
+                name: shared-route
+                service: {name: shared-svc}
+                paths: [/a/]
+              - id: shared-route
+                name: r-b
+                service: {id: shared-svc}
+                paths: [/b/]
+            filter_chains:
+              - name: fc-b
+                service: {id: shared-svc}
+                filters: [{name: wasm-b}]
+            plugins:
+              - name: key-auth
+                route: {id: shared-route}
+                ordering:
+                  before:
+                    access: [rate-limiting]
+        """)
+        res, rep, _ = migrate("kong", text)
+        self.assertEqual(one_proxy(self, res.config, "/a")["labels"]["ferrum-migration/status"], "migrated")
+        self.assert_placeholder_503(res.config, "/b")
+        self.assertIn("kong-filter-chain-unsupported", codes(rep, "error"))
+        self.assertIn("kong-plugin-ordering", codes(rep, "error"))
+
+        # Ambiguous untyped string ref on a top-level plugin matching both Service A (by name) and Service B (by id)
+        # must fail closed globally.
+        ambig = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - id: svc-a-id
+                name: shared-svc
+                url: http://a.internal:8080
+                routes: [{name: r-a, paths: [/a/]}]
+              - id: shared-svc
+                name: svc-b
+                url: http://b.internal:8080
+                routes: [{name: r-b, paths: [/b/]}]
+            plugins:
+              - name: rate-limiting
+                service: shared-svc
+                partials: [{id: p-redis}]
+        """)
+        a_res, a_rep, _ = migrate("kong", ambig)
+        self.assert_placeholder_503(a_res.config, "/a")
+        self.assert_placeholder_503(a_res.config, "/b")
+        self.assertIn("kong-plugin-orphan", codes(a_rep, "error"))
+
 
 if __name__ == "__main__":
     unittest.main()

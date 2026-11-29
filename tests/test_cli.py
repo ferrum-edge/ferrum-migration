@@ -299,6 +299,90 @@ class CliTest(unittest.TestCase):
                 self.assertIn("extended ACL", stderr)
                 self.assertEqual(os.listdir(mac_dir), [])
 
+    def test_linux_acl_xattr_detection_covers_posix_and_nfsv4(self):
+        import errno
+        from unittest import mock
+        from ferrum_migration import writer
+
+        no_data = OSError(getattr(errno, "ENODATA", errno.ENOENT), "no data")
+        with mock.patch.object(writer.sys, "platform", "linux"):
+            with mock.patch.object(writer.os, "listxattr", return_value=["system.posix_acl_access"], create=True):
+                self.assertTrue(writer._has_extended_acl(0))
+            with mock.patch.object(writer.os, "listxattr", return_value=["system.nfs4_acl"], create=True):
+                self.assertTrue(writer._has_extended_acl(0))
+            with mock.patch.object(writer.os, "listxattr", return_value=[], create=True), \
+                    mock.patch.object(writer.os, "getxattr",
+                                      side_effect=lambda _fd, attr: b"acl" if attr == "system.nfs4_acl" else (_ for _ in ()).throw(no_data),
+                                      create=True):
+                self.assertTrue(writer._has_extended_acl(0))
+            with mock.patch.object(writer.os, "listxattr", return_value=["user.comment"], create=True), \
+                    mock.patch.object(writer.os, "getxattr", side_effect=no_data, create=True):
+                self.assertFalse(writer._has_extended_acl(0))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX dir_fd locking and no-clobber")
+    def test_concurrent_conversions_serialize_and_no_clobber_without_force(self):
+        import threading
+        from ferrum_migration.errors import OutputError
+        from ferrum_migration.writer import _write_one_dir_fd, open_output_dir
+
+        # 1. Atomic no-clobber without --force: if target exists when publishing, existing file is never overwritten.
+        no_clobber_dir = self.out_dir("no-clobber")
+        with open_output_dir(no_clobber_dir) as (_d, dir_fd):
+            self.assertIsNotNone(dir_fd)
+            _write_one_dir_fd(dir_fd, "resources.yaml", "original\n", force=False)
+            with self.assertRaisesRegex(OutputError, "already exists"):
+                _write_one_dir_fd(dir_fd, "resources.yaml", "overwritten\n", force=False)
+        self.assertEqual(self.read(no_clobber_dir, "resources.yaml"), "original\n")
+
+        # 2. Concurrent yaml + json publications targeting the same directory serialize via flock so exactly one
+        # succeeds and resources.yaml + resources.json never coexist.
+        from ferrum_migration.writer import write_output_files
+
+        shared_dir = self.out_dir("concurrent")
+        os.mkdir(shared_dir, 0o700)
+        barrier = threading.Barrier(2)
+        results = {}
+
+        def worker(fmt):
+            res_name = "resources.json" if fmt == "json" else "resources.yaml"
+            other_name = "resources.yaml" if fmt == "json" else "resources.json"
+            barrier.wait()
+            try:
+                write_output_files(shared_dir, {res_name: f"fmt={fmt}\n", "ferrum.conf": f"fmt={fmt}\n"},
+                                   force=False, forbidden=(other_name,))
+                results[fmt] = "ok"
+            except OutputError:
+                results[fmt] = "refused"
+
+        t1 = threading.Thread(target=worker, args=("yaml",))
+        t2 = threading.Thread(target=worker, args=("json",))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+        self.assertEqual(sorted(results.values()), ["ok", "refused"])
+        present = set(os.listdir(shared_dir))
+        self.assertFalse({"resources.yaml", "resources.json"} <= present)
+        winner = "yaml" if results["yaml"] == "ok" else "json"
+        self.assertEqual(self.read(shared_dir, "ferrum.conf"), f"fmt={winner}\n")
+
+    def test_internal_error_distinguishes_pre_write_and_post_write(self):
+        from unittest import mock
+
+        out_pre = self.out_dir("err-pre")
+        with mock.patch("ferrum_migration.cli.emit", side_effect=RuntimeError("boom")):
+            code, _out, err = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out_pre)
+        self.assertEqual(code, 1)
+        self.assertIn("no output was written", err)
+        self.assertNotIn("boom", err)
+
+        out_post = self.out_dir("err-post")
+        with mock.patch("ferrum_migration.cli._print_text", side_effect=RuntimeError("boom")):
+            code, _out, err = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out_post)
+        self.assertEqual(code, 1)
+        self.assertIn("output may be incomplete", err)
+        self.assertNotIn("boom", err)
+
     def test_check_prints_report_without_writing(self):
         code, stdout, _ = run_cli("check", fixture_path("envoy", "envoy.yaml"), "--from", "envoy", "--json")
         self.assertEqual(code, 4)
