@@ -2804,6 +2804,176 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 self.assertEqual(one_proxy(self, o_res.config, "/tcp")["labels"]["ferrum-migration/status"], "migrated")
                 self.assertNotIn("off.internal", json.dumps(o_res.config))
 
+    def test_round15_dual_stack_unix_peer_http3_bind_mixed_offport_and_precompute_scale(self):
+        # 1. Dual-stack `listen [::]:443 ssl ipv6only=off;` accepts IPv4 in NGINX: retain the IPv4 route cleanly
+        #    and warn about unpreserved IPv6 coverage instead of refusing it as foreign-family-only.
+        dual_stack_conf = """
+            http {
+                server {
+                    listen [::]:443 ssl ipv6only=off;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /app/ { proxy_pass http://app.internal:8080; }
+                }
+            }
+        """
+        ds_res, ds_rep, _ = nginx(dual_stack_conf, tls_only=True)
+        self.assertFalse(ds_rep.has_errors)
+        self.assertIn("nginx-dual-stack-ipv6", codes(ds_rep, "warning"))
+        self.assertNotIn("nginx-bind-address", codes(ds_rep))
+        p_ds = one_proxy(self, ds_res.config, "/app")
+        self.assertEqual(p_ds["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(p_ds["backend_host"], "app.internal")
+
+        # 2. Skipped server (unix listener + valid TCP 443) whose `.example.test` shorthand is rejected by an
+        #    earlier `default_server` named `example.test` must NOT emit 404 HostScope guards over the default.
+        unix_peer_conf = """
+            http {
+                server {
+                    listen 443 ssl default_server;
+                    server_name example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    return 204;
+                }
+                server {
+                    listen unix:/tmp/a.sock;
+                    listen 443 ssl;
+                    server_name .example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location / { proxy_pass http://second.internal:8080; }
+                }
+            }
+        """
+        up_res, up_rep, _ = nginx(unix_peer_conf, tls_only=True)
+        self.assertIn("nginx-listen-invalid", codes(up_rep, "error"))
+        self.assertNotIn("nginx-default-server-named", codes(up_rep))
+        self.assertEqual(len(up_res.config["proxies"]), 1)
+        p_def = up_res.config["proxies"][0]
+        self.assertEqual(p_def["labels"]["ferrum-migration/status"], "terminated")
+        self.assertNotIn("hosts", p_def)
+        self.assertNotIn("second.internal", json.dumps(up_res.config))
+
+        # 3. HTTP/3 suggestion must NOT widen coverage for loopback-only QUIC or mismatched QUIC default ownership.
+        for label, h3_conf in (
+            ("wildcard-tcp-loopback-quic", """
+                http {
+                    server {
+                        listen 443 ssl;
+                        listen 127.0.0.1:443 quic;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /app/ { proxy_pass http://app.internal:8080; }
+                    }
+                }
+            """),
+            ("tcp-catchall-separate-quic-default-http3-off", """
+                http {
+                    server {
+                        listen 443 ssl default_server;
+                        listen 443 quic;
+                        server_name app.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /app/ { proxy_pass http://app.internal:8080; }
+                    }
+                    server {
+                        listen 443 quic default_server;
+                        http3 off;
+                        server_name _;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        return 444;
+                    }
+                }
+            """),
+            ("tcp-default-differs-from-quic-default", """
+                http {
+                    server {
+                        listen 443 ssl default_server;
+                        listen 443 quic;
+                        server_name a.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /a/ { proxy_pass http://a.internal:8080; }
+                    }
+                    server {
+                        listen 443 ssl;
+                        listen 443 quic default_server;
+                        server_name b.example.test;
+                        ssl_certificate /etc/synthetic/server.crt;
+                        ssl_certificate_key /etc/synthetic/server.key;
+                        location /b/ { proxy_pass http://b.internal:8080; }
+                    }
+                }
+            """),
+        ):
+            with self.subTest(http3_no_widening=label):
+                _res, _rep, h3_plan = nginx(h3_conf, tls_only=True)
+                self.assertFalse(h3_plan.settings.http3)
+
+        # 4. Mixed off-port listeners (`[::]:8443 ssl` + `8443 quic`) have NO listener that is BOTH TCP and
+        #    in the retained family: must emit specific bind-address + quic-only errors, NOT generic nginx-tls-port.
+        mixed_offport = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name tcp.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /tcp/ { proxy_pass http://tcp.internal:8080; }
+                }
+                server {
+                    listen [::]:8443 ssl;
+                    listen 8443 quic;
+                    server_name off.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /off/ { proxy_pass http://off.internal:8080; }
+                }
+            }
+        """
+        mo_res, mo_rep, _ = nginx(mixed_offport, tls_only=True)
+        self.assertIn("nginx-bind-address", codes(mo_rep, "error"))
+        self.assertIn("nginx-quic-only", codes(mo_rep, "error"))
+        self.assertNotIn("nginx-tls-port", codes(mo_rep))
+        self.assertEqual(one_proxy(self, mo_res.config, "/tcp")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("off.internal", json.dumps(mo_res.config))
+
+        # 5. Hostname precomputation stays bounded to elected TCP sockets even with 400 names x 400 off-port listens.
+        import tracemalloc
+        many_listens = "\n".join(f"listen {10000 + i} ssl;" for i in range(400))
+        many_names = " ".join(f"h{i}.example.test" for i in range(400))
+        scale_conf = f"""
+            http {{
+                server {{
+                    listen 443 ssl;
+                    server_name main.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /main/ {{ proxy_pass http://main.internal:8080; }}
+                }}
+                server {{
+                    {many_listens}
+                    server_name {many_names};
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /off/ {{ proxy_pass http://off.internal:8080; }}
+                }}
+            }}
+        """
+        tracemalloc.start()
+        try:
+            sc_res, _sc_rep, _ = nginx(scale_conf, tls_only=True)
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024 * 1024)
+        self.assertEqual(one_proxy(self, sc_res.config, "/main")["labels"]["ferrum-migration/status"], "migrated")
+
 
 if __name__ == "__main__":
     unittest.main()

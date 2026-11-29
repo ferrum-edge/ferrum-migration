@@ -239,6 +239,7 @@ class _Nginx:
         self.reserved_socket_hosts: dict[tuple[str, tuple, str], tuple[int, str, bool]] = {}
         self.accepted_hosts_by_socket: dict[tuple[int, int, bool], list[str]] = {}
         self.https_routes_by_server: dict[int, list[RouteSpec]] = {}
+        self.https_server_coverage: dict[int, tuple[bool, tuple[str, ...]]] = {}
         self.effective_bind_family: str = "v4"
         self.effective_listener_keys: set[tuple[int, bool]] = set()
 
@@ -535,10 +536,11 @@ class _Nginx:
                 "ref": f"nginx server '{safe_label(label, 64)}' (line {server.line})", "label": label}
 
     def _merge_shared_tls_sockets(self, infos: list[dict]) -> None:
-        """Classify shared sockets according to NGINX: ``listen ... ssl`` (any server) or default server's ``ssl on``."""
+        """Classify shared sockets according to NGINX: ``listen ... ssl`` (any server), ``ssl on``, and ``ipv6only=off``."""
         socket_explicit_default: dict[tuple, int] = {}
         socket_first: dict[tuple, int] = {}
         socket_listen_ssl: set[tuple] = set()
+        socket_dual_stack: set[tuple] = set()
         by_index = {info["index"]: info for info in infos}
         for info in infos:
             for listen in info["listens"]:
@@ -550,6 +552,8 @@ class _Nginx:
                     socket_explicit_default[key] = info["index"]
                 if listen["ssl"]:
                     socket_listen_ssl.add(key)
+                if listen.get("dual_stack"):
+                    socket_dual_stack.add(key)
         socket_default = {key: socket_explicit_default.get(key, first_idx) for key, first_idx in socket_first.items()}
         tls_sockets = set(socket_listen_ssl)
         for key, def_idx in socket_default.items():
@@ -562,6 +566,8 @@ class _Nginx:
                     continue
                 key = (listen["addr"], listen["port"], listen.get("family", "v4"), bool(listen.get("http3")))
                 listen["ssl"] = key in tls_sockets
+                if key in socket_dual_stack:
+                    listen["dual_stack"] = True
 
     def _elect_ports(self, infos: list[dict]) -> None:
         settings = self.plan.settings
@@ -573,7 +579,7 @@ class _Nginx:
             for listen in info["listens"]
             if not listen.get("invalid") and (not listen["ssl"] or not listen.get("http3"))
         ]
-        v4_tcp = [listen for listen in tcp_listens if listen.get("family", "v4") == "v4"]
+        v4_tcp = [listen for listen in tcp_listens if _listen_matches_family(listen, "v4")]
         v6_tcp = [listen for listen in tcp_listens if listen.get("family", "v4") == "v6"]
         v6_addrs = {listen.get("addr") for listen in v6_tcp}
         v6_specific = {addr for addr in v6_addrs if addr}
@@ -581,7 +587,7 @@ class _Nginx:
             self.effective_bind_family = "v6"
         else:
             self.effective_bind_family = "v4"
-        eff_tcp = [listen for listen in tcp_listens if listen.get("family", "v4") == self.effective_bind_family]
+        eff_tcp = [listen for listen in tcp_listens if _listen_matches_family(listen, self.effective_bind_family)]
         eff_addrs = {listen.get("addr") for listen in eff_tcp}
         eff_specific = {addr for addr in eff_addrs if addr}
         if eff_specific and None not in eff_addrs and len(eff_specific) == 1:
@@ -603,7 +609,7 @@ class _Nginx:
             for listen in info["listens"]:
                 if listen.get("invalid"):
                     continue
-                is_eff_family = listen.get("family", "v4") == self.effective_bind_family
+                is_eff_family = _listen_matches_family(listen, self.effective_bind_family)
                 if listen["ssl"]:
                     tls_all[listen["port"]] = tls_all.get(listen["port"], 0) + 1
                     if not listen.get("http3"):
@@ -628,7 +634,7 @@ class _Nginx:
             for listen in info["listens"]:
                 if listen.get("invalid"):
                     continue
-                if listen.get("family", "v4") != self.effective_bind_family:
+                if not _listen_matches_family(listen, self.effective_bind_family):
                     continue
                 if listen["ssl"] and listen.get("http3"):
                     continue
@@ -674,22 +680,36 @@ class _Nginx:
                                 "ferrum.conf; configure Ferrum's frontend PROXY protocol and trusted CIDRs.")
 
     def _precompute_accepted_socket_hosts(self, infos: list[dict]) -> None:
-        """Simulate NGINX token-order ``ngx_hash_add_key`` acceptance per effective TCP socket for overlap checks."""
+        """Simulate NGINX token-order ``ngx_hash_add_key`` acceptance on elected TCP sockets only."""
+        settings = self.plan.settings
+        elected_keys: set[tuple[int, bool]] = set()
+        if settings.main_http_port is not None:
+            elected_keys.add((settings.main_http_port, False))
+        if settings.main_https_port is not None:
+            elected_keys.add((settings.main_https_port, True))
+        if not elected_keys:
+            self.accepted_hosts_by_socket = {}
+            return
         reserved: dict[tuple[int, bool, str | None, str, str], int] = {}
         accepted: dict[tuple[int, int, bool], list[str]] = {}
         for info in infos:
             valid = [l for l in info["listens"] if not l.get("invalid")]
-            if len(valid) != len(info["listens"]):
-                continue
             eff = [
                 l for l in valid
-                if l.get("family", "v4") == self.effective_bind_family and (not l["ssl"] or not l.get("http3"))
+                if _listen_matches_family(l, self.effective_bind_family)
+                and (not l["ssl"] or not l.get("http3"))
+                and (l["port"], l["ssl"]) in elected_keys
             ]
-            if not eff or (self.bind_conflict and any(l["addr"] for l in eff)):
+            if not eff:
+                continue
+            if self.bind_conflict and any(
+                l["addr"] for l in valid
+                if _listen_matches_family(l, self.effective_bind_family) and (not l["ssl"] or not l.get("http3"))
+            ):
                 continue
             by_port_ssl: dict[tuple[int, bool], list[tuple[str | None, str]]] = {}
             for l in eff:
-                by_port_ssl.setdefault((l["port"], l["ssl"]), []).append((l["addr"], l.get("family", "v4")))
+                by_port_ssl.setdefault((l["port"], l["ssl"]), []).append((l["addr"], self.effective_bind_family))
             for (port, is_ssl), raw_socks in by_port_ssl.items():
                 socks = list(dict.fromkeys(raw_socks))
                 live: list[str] = []
@@ -725,9 +745,10 @@ class _Nginx:
         self.accepted_hosts_by_socket = accepted
 
     def _finalize_http3_suggestion(self, infos: list[dict]) -> None:
-        """Suggest ``FERRUM_ENABLE_HTTP3=true`` only when active QUIC covers every retained HTTPS server."""
+        """Suggest ``FERRUM_ENABLE_HTTP3=true`` only when QUIC matches bind, host, and default ownership."""
         settings = self.plan.settings
-        if settings.main_https_port is None:
+        port = settings.main_https_port
+        if port is None:
             settings.http3 = False
             return
         retained = [
@@ -738,20 +759,84 @@ class _Nginx:
         if not retained:
             settings.http3 = False
             return
+        retained_set = set(retained)
         by_index = {info["index"]: info for info in infos}
+        # Evaluate QUIC default ownership and accepted hosts on UDP sockets covering Ferrum's bind.
+        valid_udp_addrs = {None, settings.bind_address}
+        quic_explicit_default: dict[str | None, int] = {}
+        quic_first: dict[str | None, int] = {}
+        quic_reserved: dict[tuple[str | None, str], int] = {}
+        quic_accepted: dict[tuple[int, str | None], set[str]] = {}
+        quic_servers_on_addr: dict[str | None, set[int]] = {}
+        for info in infos:
+            q_listens = [
+                l for l in info["listens"]
+                if not l.get("invalid") and l["ssl"] and l.get("http3")
+                and l["port"] == port and _listen_matches_family(l, self.effective_bind_family)
+                and l["addr"] in valid_udp_addrs
+            ]
+            if not q_listens:
+                continue
+            addrs = list(dict.fromkeys(l["addr"] for l in q_listens))
+            for l in q_listens:
+                a = l["addr"]
+                quic_first.setdefault(a, info["index"])
+                if l.get("default"):
+                    quic_explicit_default[a] = info["index"]
+                quic_servers_on_addr.setdefault(a, set()).add(info["index"])
+            for a in addrs:
+                live_keys: set[str] = set()
+                for raw_name in info["names"]:
+                    unit, _prob = _expand_name_unit(raw_name)
+                    if not unit:
+                        continue
+                    if len(unit) == 1:
+                        h = unit[0].lower()
+                        if h in live_keys or (a, h) in quic_reserved:
+                            continue
+                        quic_reserved[(a, h)] = info["index"]
+                        live_keys.add(h)
+                    else:
+                        apex, wc = unit[0].lower(), unit[1].lower()
+                        if (a, apex) in quic_reserved:
+                            continue
+                        if (a, wc) in quic_reserved:
+                            quic_reserved[(a, apex)] = info["index"]
+                            continue
+                        quic_reserved[(a, apex)] = info["index"]
+                        quic_reserved[(a, wc)] = info["index"]
+                        live_keys.update((apex, wc))
+                quic_accepted[(info["index"], a)] = live_keys
+        quic_default = {a: quic_explicit_default.get(a, first_idx) for a, first_idx in quic_first.items()}
 
-        def _has_active_quic(idx: int) -> bool:
+        def _server_quic_matches(idx: int) -> bool:
             s_info = by_index[idx]
             if not s_info.get("http3_enabled", True):
                 return False
-            return any(
-                not l.get("invalid") and l["ssl"] and l.get("http3")
-                and l["port"] == settings.main_https_port
-                and l.get("family", "v4") == self.effective_bind_family
-                for l in s_info["listens"]
-            )
+            q_addrs = [
+                l["addr"] for l in s_info["listens"]
+                if not l.get("invalid") and l["ssl"] and l.get("http3")
+                and l["port"] == port and _listen_matches_family(l, self.effective_bind_family)
+                and l["addr"] in valid_udp_addrs
+            ]
+            if not q_addrs:
+                return False
+            is_catch_all, migrated_hosts = self.https_server_coverage.get(idx, (False, ()))
+            for a in dict.fromkeys(q_addrs):
+                # No unmigrated/http3-off server may share this UDP socket and diverge QUIC routing from TCP.
+                if any(other not in retained_set or not by_index[other].get("http3_enabled", True)
+                       for other in quic_servers_on_addr.get(a, ())):
+                    continue
+                if is_catch_all:
+                    if quic_default.get(a) == idx:
+                        return True
+                else:
+                    acc = quic_accepted.get((idx, a), set())
+                    if all(h.lower() in acc for h in migrated_hosts):
+                        return True
+            return False
 
-        settings.http3 = all(_has_active_quic(idx) for idx in retained)
+        settings.http3 = all(_server_quic_matches(idx) for idx in retained)
 
     def _has_effective_ssl_conf_command(self, info: dict, listens: list[dict], main_https_port: int | None) -> bool:
         """True if ``ssl_conf_command`` applies to this server via ``http``, itself, or a shared TLS socket's default server."""
@@ -763,7 +848,7 @@ class _Nginx:
             return False
         for listen in listens:
             if (listen.get("invalid") or not listen["ssl"] or listen["port"] != main_https_port
-                    or listen.get("http3") or listen.get("family", "v4") != self.effective_bind_family):
+                    or listen.get("http3") or not _listen_matches_family(listen, self.effective_bind_family)):
                 continue
             sock_key = (listen["addr"], listen["port"], listen.get("family", "v4"), False)
             if sock_key in self.tls_sockets_with_default_ssl_conf or listen["port"] in self.tls_ports_with_default_ssl_conf:
@@ -790,7 +875,7 @@ class _Nginx:
             return
         eff_listens = [
             l for l in listens
-            if l.get("family", "v4") == self.effective_bind_family and (not l["ssl"] or not l.get("http3"))
+            if _listen_matches_family(l, self.effective_bind_family) and (not l["ssl"] or not l.get("http3"))
         ]
         if self.bind_conflict and any(listen["addr"] for listen in eff_listens):
             # Only an address-specific bind on Ferrum's effective bind family/transport collapses that main listener;
@@ -805,8 +890,8 @@ class _Nginx:
             return
         plain_main_listens = [l for l in listens if not l["ssl"] and l["port"] == settings.main_http_port]
         tls_main_listens = [l for l in listens if l["ssl"] and l["port"] == settings.main_https_port]
-        plain_eff = [l for l in plain_main_listens if l.get("family", "v4") == self.effective_bind_family]
-        tls_eff = [l for l in tls_main_listens if l.get("family", "v4") == self.effective_bind_family]
+        plain_eff = [l for l in plain_main_listens if _listen_matches_family(l, self.effective_bind_family)]
+        tls_eff = [l for l in tls_main_listens if _listen_matches_family(l, self.effective_bind_family)]
         tls_tcp_eff = [l for l in tls_eff if not l.get("http3")]
         tls_quic_only = bool(tls_eff) and not tls_tcp_eff
         plain_family_ok = bool(plain_eff)
@@ -854,22 +939,25 @@ class _Nginx:
                              "on the main ports. Ferrum cannot isolate a port-scoped route from the main routes, so "
                              "its routes are not migrated (see extra-listener-refused).")
         else:
-            any_eff_family = any(l.get("family", "v4") == self.effective_bind_family for l in listens)
-            any_tcp_tls = any(l["ssl"] and not l.get("http3") for l in listens)
-            if not any_eff_family:
-                self.report.error("nginx-bind-address", ref,
-                                  "This server listens only on an address family that does not match Ferrum's "
-                                  "effective bind address; skipped.",
-                                  "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 "
-                                  "listeners.")
-            if not any_tcp_tls:
-                self.report.error("nginx-quic-only", ref,
-                                  "This server listens on QUIC (HTTP/3) only without a TCP HTTPS listener; skipped.",
-                                  "Add a TCP HTTPS listener or serve QUIC-only vhosts from a separate instance.")
-            if any_eff_family and any_tcp_tls:
+            any_eff_tcp_tls = any(
+                l["ssl"] and not l.get("http3") and _listen_matches_family(l, self.effective_bind_family)
+                for l in listens
+            )
+            if any_eff_tcp_tls:
                 self.report.error("nginx-tls-port", ref, "TLS on a non-main port cannot be scoped reliably in Ferrum "
                                   "file mode; the server is skipped.",
                                   "Move it to the main TLS port or migrate it manually.")
+            else:
+                if any(l["ssl"] and not _listen_matches_family(l, self.effective_bind_family) for l in listens):
+                    self.report.error("nginx-bind-address", ref,
+                                      "This server listens only on an address family that does not match Ferrum's "
+                                      "effective bind address; skipped.",
+                                      "Bind Ferrum explicitly to the matching address family or separate IPv4/IPv6 "
+                                      "listeners.")
+                if any(l["ssl"] and l.get("http3") for l in listens):
+                    self.report.error("nginx-quic-only", ref,
+                                      "This server listens on QUIC (HTTP/3) only without a TCP HTTPS listener; skipped.",
+                                      "Add a TCP HTTPS listener or serve QUIC-only vhosts from a separate instance.")
             return
         hosts, host_problem = _server_hosts(info["names"])
         server_if = [d for d in server.block or [] if d.name == "if"]
@@ -926,13 +1014,20 @@ class _Nginx:
         else:
             selected = [listen for listen in listens if not listen["ssl"] and listen["port"] == listen_port]
         family_widened = bool(selected) and not any(
-            listen.get("family", "v4") == self.effective_bind_family for listen in selected
+            _listen_matches_family(listen, self.effective_bind_family) for listen in selected
         )
         quic_only_server = bool(on_tls and tls_quic_only and not on_plain)
         effective_selected = [
             listen for listen in selected
-            if listen.get("family", "v4") == self.effective_bind_family and (not listen["ssl"] or not listen.get("http3"))
+            if _listen_matches_family(listen, self.effective_bind_family) and (not listen["ssl"] or not listen.get("http3"))
         ]
+        if (self.effective_bind_family == "v4"
+                and any(listen.get("dual_stack") for listen in effective_selected)):
+            self.report.warning("nginx-dual-stack-ipv6", ref,
+                                "This server uses a dual-stack listener (ipv6only=off) accepting both IPv4 and IPv6; "
+                                "Ferrum's IPv4 bind preserves IPv4 routing only and does not preserve IPv6 coverage.",
+                                "Run a separate IPv6 frontend or dual-stack front proxy if IPv6 clients must also "
+                                "reach this server.")
         # Exclude foreign-family and QUIC-only servers completely from an effective listener's conflict/HostScope set
         # when compatible TCP listeners exist on that port, while preserving the diagnostic.
         effective_listener_exists = (
@@ -1047,10 +1142,10 @@ class _Nginx:
         # for BOTH HTTP and HTTPS so shadowed aliases on HTTPS (on HTTPS-only OR mixed HTTP+HTTPS servers) are
         # resolved before creating routes, placeholders, or host scopes.
         effective_plain_sockets = [
-            (l["addr"], l["port"], l.get("family", "v4"), False) for l in plain_eff
+            (l["addr"], l["port"], self.effective_bind_family, False) for l in plain_eff
         ]
         effective_tls_sockets = [
-            (l["addr"], l["port"], l.get("family", "v4"), False) for l in tls_tcp_eff
+            (l["addr"], l["port"], self.effective_bind_family, False) for l in tls_tcp_eff
         ]
         https_live_hosts, https_shadowed_clean, https_shadowed_affected, https_rejected_unit_hosts = (
             self._resolve_socket_aliases(
@@ -1211,6 +1306,7 @@ class _Nginx:
             self.plan.routes.append(route)
             if base["on_tls"]:
                 self.https_routes_by_server.setdefault(info["index"], []).append(route)
+                self.https_server_coverage[info["index"]] = (base["hosts"] == [], tuple(base["hosts"] or ()))
             self._note_catch_all(info, base, [route])
             if base["hosts"]:
                 self.plan.host_scopes.append(
@@ -1247,6 +1343,7 @@ class _Nginx:
         self.plan.routes.extend(routes)
         if base["on_tls"]:
             self.https_routes_by_server.setdefault(info["index"], []).extend(routes)
+            self.https_server_coverage[info["index"]] = (base["hosts"] == [], tuple(base["hosts"] or ()))
         self._note_catch_all(info, base, routes)
         if base["hosts"]:
             self.plan.host_scopes.append(
@@ -1271,7 +1368,7 @@ class _Nginx:
             matching_eff = [
                 listen for listen in listens
                 if listen["ssl"] == is_ssl and listen["port"] == port
-                and listen.get("family", "v4") == self.effective_bind_family
+                and _listen_matches_family(listen, self.effective_bind_family)
                 and (not is_ssl or not listen.get("http3"))
             ]
             if not matching_eff:
@@ -1279,12 +1376,19 @@ class _Nginx:
             if self.bind_conflict and any(listen["addr"] for listen in matching_eff):
                 self.collapsed_bind_protocols.setdefault(proto, []).append(ref)
             else:
+                eff_sockets = [
+                    (listen["addr"], listen["port"], self.effective_bind_family, False)
+                    for listen in matching_eff
+                ]
+                accepted_hosts, _sc, _sa, _rej = self._resolve_socket_aliases(
+                    proto, eff_sockets, info["names"], info["index"], ref, True,
+                )
                 if has_dynamic_hostname:
                     self.owned_hosts_by_proto[proto].mark_unindexable(ref)
-                if source_hosts:
-                    self.owned_hosts_by_proto[proto].add(ref, source_hosts)
+                if accepted_hosts:
+                    self.owned_hosts_by_proto[proto].add(ref, accepted_hosts)
                     self.plan.host_scopes.append(
-                        HostScope(ref, list(source_hosts), None, protocols=frozenset({proto}))
+                        HostScope(ref, list(accepted_hosts), None, protocols=frozenset({proto}))
                     )
                 if (source_host_problem or not source_hosts
                         or self.default_server.get((port, is_ssl)) == info["index"]):
@@ -1540,7 +1644,7 @@ class _Nginx:
                 not l.get("invalid")
                 and l["ssl"]
                 and not l.get("http3")
-                and l.get("family", "v4") == self.effective_bind_family
+                and _listen_matches_family(l, self.effective_bind_family)
                 and l["port"] == port
                 for l in info["listens"]
             )
@@ -1625,7 +1729,7 @@ class _Nginx:
         sockets = {
             (listen["port"], listen["ssl"])
             for listen in listens
-            if listen.get("family", "v4") == self.effective_bind_family
+            if _listen_matches_family(listen, self.effective_bind_family)
             and (not listen["ssl"] or not listen.get("http3"))
         }
         if not sockets:
@@ -1637,7 +1741,7 @@ class _Nginx:
                 (listen["port"], listen["ssl"])
                 for listen in other["listens"]
                 if not listen.get("invalid")
-                and listen.get("family", "v4") == self.effective_bind_family
+                and _listen_matches_family(listen, self.effective_bind_family)
                 and (not listen["ssl"] or not listen.get("http3"))
             }
             shared = sockets & other_sockets
@@ -2223,9 +2327,19 @@ def _parse_listen(args: list[str]) -> dict | None:
     family = "v6" if target.startswith("[") else "v4"
     if addr in ("*", "0.0.0.0", "::", ""):
         addr = None
-    return {"addr": addr, "port": port, "family": family, "ssl": "ssl" in flags or "quic" in flags,
-            "default": "default_server" in flags or "default" in flags, "flags": flags,
-            "http3": "quic" in flags, "proxy_protocol": "proxy_protocol" in flags}
+    lowered_flags = {flag.lower() for flag in flags}
+    dual_stack = family == "v6" and addr is None and "ipv6only=off" in lowered_flags
+    return {"addr": addr, "port": port, "family": family, "dual_stack": dual_stack,
+            "ssl": "ssl" in lowered_flags or "quic" in lowered_flags,
+            "default": "default_server" in lowered_flags or "default" in lowered_flags, "flags": flags,
+            "http3": "quic" in lowered_flags, "proxy_protocol": "proxy_protocol" in lowered_flags}
+
+
+def _listen_matches_family(listen: dict, family: str) -> bool:
+    """Whether ``listen`` accepts connections on ``family`` (dual-stack ``ipv6only=off`` accepts both v4 and v6)."""
+    if listen.get("dual_stack"):
+        return True
+    return listen.get("family", "v4") == family
 
 
 def _expand_name_unit(name: str) -> tuple[list[str], str | None]:
