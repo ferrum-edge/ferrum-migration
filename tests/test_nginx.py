@@ -1252,6 +1252,7 @@ class NginxFrontendScopeTest(unittest.TestCase):
                     ssl_certificate /etc/synthetic/server.crt;
                     ssl_certificate_key /etc/synthetic/server.key;
                     location / { proxy_pass http://wild.internal:8080; }
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
                 }
             }
         """
@@ -1260,7 +1261,33 @@ class NginxFrontendScopeTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
         self.assertEqual(one_proxy(self, rx_res.config, "/", "*.example.test")["labels"][
             "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, rx_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
         self.assertIn("nginx-ssl-conf-command", codes(rx_rep, "error"))
+
+        # Even a location-less mixed server with a regex server_name poisons sibling HTTPS routes across all paths.
+        rx_noloc_conf = """
+            http {
+                server {
+                    listen 80;
+                    listen 443 ssl;
+                    server_name ~^api-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                }
+                server {
+                    listen 443 ssl default_server;
+                    server_name other.example.test;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    location /outside/ { proxy_pass http://outside.internal:8080; }
+                }
+            }
+        """
+        rx_noloc_res, _rx_noloc_rep, _ = nginx(rx_noloc_conf, tls_only=True)
+        self.assertEqual(one_proxy(self, rx_noloc_res.config, "/outside")["labels"][
+            "ferrum-migration/status"], "refused")
 
         # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
         #    must retain its HTTP default ownership and working HTTP catch-all route even when another server is the

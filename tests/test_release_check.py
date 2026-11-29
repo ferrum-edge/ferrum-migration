@@ -260,6 +260,17 @@ class RepoConsistencyTest(unittest.TestCase):
         if step_mode == "valid":
             step_yaml = (
                 "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "missing_shell":
+            step_yaml = (
+                "      - name: Fetch\n"
                 "        run: |\n"
                 "          set -euo pipefail\n"
                 '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
@@ -381,6 +392,7 @@ class RepoConsistencyTest(unittest.TestCase):
             "unreachable command after exit 0": (good, good, good, "0.9.21", "v0.9.21", "unreachable", False),
             "swallowed verifier error (|| true)": (good, good, good, "0.9.21", "v0.9.21", "swallowed_error", False),
             "folded block scalar (>)": (good, good, good, "0.9.21", "v0.9.21", "folded", False),
+            "missing explicit shell: bash": (good, good, good, "0.9.21", "v0.9.21", "missing_shell", False),
             "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
             "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
             "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),

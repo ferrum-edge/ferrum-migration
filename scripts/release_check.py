@@ -294,8 +294,7 @@ def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
         return False
     if step.get("run_style") != "literal":
         return False
-    shell = step.get("shell")
-    if shell is not None and shell != "bash":
+    if step.get("shell") != "bash":
         return False
     run_lines: list[str] = list(step.get("run_lines") or [])  # type: ignore[arg-type]
     if not run_lines:

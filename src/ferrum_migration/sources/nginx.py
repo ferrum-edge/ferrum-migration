@@ -788,10 +788,9 @@ class _Nginx:
                 self.plan.host_scopes.append(
                     HostScope(ref, list(base["hosts"]), listen_port, protocols=self._base_scope_protocols(base))
                 )
-            if dropped_tls_exact:
-                self.plan.host_scopes.append(
-                    HostScope(ref + " (https)", list(dropped_tls_exact), None, protocols=frozenset({"https"}))
-                )
+            if dropped_tls_exact or dropped_tls_extra:
+                self._emit_dropped_tls_host_placeholders(ref, info["label"], dropped_tls_exact,
+                                                         dropped_tls_extra, [])
             self.report.warning("nginx-no-locations", ref, "Server has no locations (static files); skipped.")
             return
         routes = []
@@ -839,19 +838,20 @@ class _Nginx:
             self.plan.host_scopes.append(HostScope(ref + " (https)", list(exact_hosts), None,
                                                    protocols=frozenset({"https"})))
         if has_unrepresentable:
-            for src in routes:
-                extra_route = RouteSpec(
-                    ref=src.ref + " (https unrepresentable host)",
-                    name=f"{label}-https-extra-{src.path or 'host'}",
-                    hosts=None,
-                    kind=src.kind,
-                    path=src.path,
-                    requires_tls=True,
-                    protocols=frozenset({"https"}),
-                    extra_conditions=True,
-                )
-                extra_route.refuse("server_name is not representable on dropped HTTPS listener")
-                self.plan.routes.append(extra_route)
+            # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
+            # server_name on a dropped HTTPS server owns that hostname across ALL paths ('/').
+            extra_route = RouteSpec(
+                ref=ref + " (https unrepresentable host)",
+                name=f"{label}-https-extra-root",
+                hosts=None,
+                kind="prefix",
+                path="/",
+                requires_tls=True,
+                protocols=frozenset({"https"}),
+                extra_conditions=True,
+            )
+            extra_route.refuse("server_name is not representable on dropped HTTPS listener")
+            self.plan.routes.append(extra_route)
 
     def _note_catch_all(self, info: dict, base: dict, routes: list[RouteSpec]) -> None:
         """Remember port-agnostic catch-all routes per server (checked for conflicting defaults in run())."""
