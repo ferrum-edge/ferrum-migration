@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import json
 import os
 import stat
@@ -58,7 +59,12 @@ def read_input(path: str, limits: Limits) -> str:
                     raise InputError("input must be a regular file")
                 try:
                     fd = os.open(f"/proc/self/fd/{path_fd}", read_flags)
-                except OSError:
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                        raise InputError(
+                            "input file cannot be opened safely because /proc/self/fd is unavailable; "
+                            "mount procfs or pass '-' to read from stdin"
+                        ) from None
                     raise InputError("input file cannot be read") from None
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino):

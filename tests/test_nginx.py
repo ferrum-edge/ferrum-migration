@@ -1458,6 +1458,138 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(direct_calls, 1)
         self.assertEqual(len(fallback.refusals), 1)
 
+    def test_exact_alias_with_regex_bind_default_unix_socket_scaling_and_marker_stats(self):
+        from unittest import mock
+        from ferrum_migration import matching
+
+        # 1. Exact alias alongside a regex server_name must block a live *.example.test sibling on /outside/.
+        alias_rx_conf = """
+            http {
+                server {
+                    listen 80;
+                    server_name private.example.test ~^api-[0-9]+\\.example\\.test$;
+                    location /api/ { proxy_pass http://priv.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location /outside/ { proxy_pass http://wild.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name fallback.other.test;
+                    location / { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        a_res, _a_rep, _ = nginx(alias_rx_conf)
+        self.assertEqual(one_proxy(self, a_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 2. A skipped 127.0.0.1:80 default server (returning 404) must also refuse a named wildcard-bound sibling
+        #    on port 80, because NGINX selects destination address before Host header.
+        bind_named_conf = """
+            http {
+                server {
+                    listen 127.0.0.1:80 default_server;
+                    server_name _;
+                    return 404;
+                }
+                server {
+                    listen 80;
+                    server_name public.example.test;
+                    location / { proxy_pass http://pub.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name other.example.test;
+                    location /other/ { proxy_pass http://other.internal:8080; }
+                }
+            }
+        """
+        bn_res, bn_rep, _ = nginx(bind_named_conf)
+        self.assertEqual(one_proxy(self, bn_res.config, "/", "public.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("nginx-bind-address", codes(bn_rep, "error"))
+
+        # 3. Server with a Unix socket AND a valid TCP listen 80 must retain its TCP ownership before skipping.
+        unix_tcp_conf = """
+            http {
+                server {
+                    listen unix:/run/app.sock;
+                    listen 80;
+                    server_name private.example.test;
+                    location /secret/ { proxy_pass http://sec.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location /outside/ { proxy_pass http://wild.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name def.other.test;
+                    location / { proxy_pass http://def.internal:8080; }
+                }
+            }
+        """
+        u_res, u_rep, _ = nginx(unix_tcp_conf)
+        self.assertIn("nginx-listen-invalid", codes(u_rep, "error"))
+        self.assertEqual(one_proxy(self, u_res.config, "/outside", "*.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # 4. Synthetic ownership markers must NOT inflate source_routes or refused_routes for a locationless server.
+        noloc_rx_conf = """
+            http {
+                server {
+                    listen 443 ssl;
+                    server_name ~^only-[0-9]+\\.example\\.test$;
+                    ssl_certificate /etc/synthetic/server.crt;
+                    ssl_certificate_key /etc/synthetic/server.key;
+                    ssl_conf_command MinProtocol TLSv1.3;
+                }
+            }
+        """
+        nl_res, _nl_rep, _ = nginx(noloc_rx_conf, tls_only=True)
+        self.assertEqual(nl_res.stats["source_routes"], 0)
+        self.assertEqual(nl_res.stats["refused_routes"], 0)
+
+        # 5. Scaling with populated locations AND many sibling routes (N=64): overlap checks must stay linear (O(N)),
+        #    and disjoint owned exact/wildcard host checks must not invoke quadratic hosts_overlap loops.
+        n = 64
+        rx_servers = [
+            f"""server {{
+                listen 443 ssl;
+                server_name priv-{i}.example.test ~^svc-{i}\\.example\\.test$;
+                ssl_certificate /etc/synthetic/server.crt;
+                ssl_certificate_key /etc/synthetic/server.key;
+                ssl_conf_command MinProtocol TLSv1.3;
+                location /loc-{i}/ {{ proxy_pass http://svc{i}.internal:8080; }}
+            }}"""
+            for i in range(n)
+        ]
+        fb_locs = "\n".join(f"location /fb-{i}/ {{ proxy_pass http://fb{i}.internal:8080; }}" for i in range(n))
+        rx_servers.append(f"""server {{
+            listen 443 ssl default_server;
+            server_name fallback.other.test;
+            ssl_certificate /etc/synthetic/server.crt;
+            ssl_certificate_key /etc/synthetic/server.key;
+            {fb_locs}
+        }}""")
+        overlap_calls = 0
+        real_overlaps = matching.route_overlaps
+
+        def count_overlaps(a, b):
+            nonlocal overlap_calls
+            overlap_calls += 1
+            return real_overlaps(a, b)
+
+        with mock.patch.object(matching, "route_overlaps", side_effect=count_overlaps):
+            pop_res, _pop_rep, _ = nginx("http {\n" + "\n".join(rx_servers) + "\n}\n", tls_only=True)
+        self.assertEqual(one_proxy(self, pop_res.config, "/fb-0")["labels"]["ferrum-migration/status"], "refused")
+        # 1 subsuming all-path marker * 64 fallback routes (+64 refused loc routes skipped or exact-host checks) << 64*64.
+        self.assertLessEqual(overlap_calls, n * 4, f"expected linear overlap checks, got {overlap_calls}")
+
         # 3. An HTTP-default mixed server with `server_name _;` whose HTTPS side is dropped for ssl_conf_command
         #    must retain its HTTP default ownership and working HTTP catch-all route even when another server is the
         #    HTTPS default with its own routes.

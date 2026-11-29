@@ -1513,6 +1513,38 @@ class EnvoyHardeningTest(unittest.TestCase):
                 root_p = one_proxy(self, res.config, "/")
                 self.assertEqual(root_p["labels"]["ferrum-migration/status"], "migrated")
 
+    def test_poison_key_distinguishes_prefix_semantics_in_both_route_orders(self):
+        # Two header-conditional /api routes (one path_separated_prefix, one string prefix) followed by exact /apix:
+        # putting the segment-prefix route first must NEVER collapse the string-prefix route into it and leave /apix live.
+        seg_route = {
+            "name": "seg-hdr",
+            "match": {"path_separated_prefix": "/api", "headers": [{"name": "x-env", "exact_match": "a"}]},
+            "route": {"cluster": "c"},
+        }
+        str_route = {
+            "name": "str-hdr",
+            "match": {"prefix": "/api", "headers": [{"name": "x-env", "exact_match": "b"}]},
+            "route": {"cluster": "c"},
+        }
+        exact_apix = {
+            "name": "exact-apix",
+            "match": {"path": "/apix"},
+            "route": {"cluster": "c"},
+        }
+        for label, routes in (
+            ("segment-before-string", [seg_route, str_route, exact_apix]),
+            ("string-before-segment", [str_route, seg_route, exact_apix]),
+        ):
+            with self.subTest(label):
+                doc = minimal_bootstrap({"prefix": "/"})
+                hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+                hcm["route_config"]["virtual_hosts"][0]["routes"] = routes
+                res, _rep, _ = migrate("envoy", yaml.safe_dump(doc))
+                self.assertEqual(
+                    one_proxy(self, res.config, "=/apix")["labels"]["ferrum-migration/status"],
+                    "refused",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -176,6 +176,10 @@ def _parse_ci_ferrum_runtime(ci_text: str) -> tuple[dict[str, object], list[dict
     if not isinstance(jobs, dict) or not isinstance(jobs.get("ferrum-runtime"), dict):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job not found")
     job = jobs["ferrum-runtime"]
+    if "if" in job:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job must be unconditional (no job-level 'if')")
+    if "continue-on-error" in job:
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime job must not set 'continue-on-error'")
     raw_env = job.get("env")
     if not isinstance(raw_env, dict):
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime env must be a mapping")
@@ -235,6 +239,32 @@ _FETCH_STEP_CMD = re.compile(
     r'\s+--dest\s+"\$src_dir"\s+--tag\s+"\$FERRUM_EDGE_VERSION"\s+--commit\s+"\$FERRUM_EDGE_COMMIT"$'
 )
 _FETCH_STEP_EXPORT = re.compile(r'^echo\s+"FERRUM_EDGE_SRC=\$src_dir"\s+>>\s+"\$GITHUB_ENV"$')
+_SCHEMA_STEP_CMD = re.compile(
+    r"""^python3?(?:\s+-I)?\s+-m\s+unittest\s+discover\s+-s\s+tests\s+-p\s+['"]?test_ferrum_reference\.py['"]?(?:\s+-v)?$"""
+)
+
+
+def _step_runs_schema_tests(step: dict[str, object]) -> bool:
+    """Require an unconditional, fail-fast step running test_ferrum_reference.py with FERRUM_EDGE_REQUIRE_SRC=1."""
+    if "if" in step or "continue-on-error" in step:
+        return False
+    step_env = step.get("env")
+    if not isinstance(step_env, dict):
+        return False
+    req = step_env.get("FERRUM_EDGE_REQUIRE_SRC")
+    if isinstance(req, bool) or str(req) != "1":
+        return False
+    raw_run = step.get("run")
+    if not isinstance(raw_run, str):
+        return False
+    run_lines = [line.strip() for line in raw_run.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    if not run_lines:
+        return False
+    if len(run_lines) == 1:
+        return bool(_SCHEMA_STEP_CMD.fullmatch(run_lines[0]))
+    return all(_FETCH_STEP_SET_E.fullmatch(line) for line in run_lines[:-1]) and bool(
+        _SCHEMA_STEP_CMD.fullmatch(run_lines[-1])
+    )
 
 
 def _step_invokes_fetch_edge_source(step: dict[str, object]) -> bool:
@@ -320,10 +350,14 @@ def check_reference_commits(root: Path = ROOT, *, check_ci: bool = True) -> str:
                     raise ReleaseError(
                         f"{CI_WORKFLOW}: ferrum-runtime step must not override {', '.join(overridden)} in step env"
                     )
-    if not any(_step_invokes_fetch_edge_source(step) for step in steps):
+    fetch_idx = next((idx for idx, step in enumerate(steps) if _step_invokes_fetch_edge_source(step)), None)
+    if fetch_idx is None:
         raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional step running "
                            'scripts/release_check.py fetch-edge-source with --tag "$FERRUM_EDGE_VERSION" '
                            'and --commit "$FERRUM_EDGE_COMMIT"')
+    if not any(_step_runs_schema_tests(step) for step in steps[fetch_idx + 1:]):
+        raise ReleaseError(f"{CI_WORKFLOW}: ferrum-runtime must include an unconditional schema-verification step "
+                           'after fetch-edge-source running test_ferrum_reference.py with FERRUM_EDGE_REQUIRE_SRC: "1"')
     return pkg_commit
 
 

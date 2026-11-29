@@ -762,12 +762,20 @@ def _poison_key(route: RouteSpec) -> tuple:
         None if route.hosts is None else tuple(sorted(route.hosts)),
         route.kind,
         route.path if route.path_ok else None,
+        getattr(route, "prefix_semantics", "string"),
         route.listen_port,
         _effective_protocols(route),
         tuple(sorted(route.methods)) if route.methods else None,
         route.path_ok,
         route.case_insensitive,
     )
+
+
+def _is_all_path_unrepresentable(route: RouteSpec) -> bool:
+    """True when ``route`` is a ``hosts=None`` marker matching every path, method, and port."""
+    if route.hosts is not None or route.methods is not None or route.listen_port is not None:
+        return False
+    return (not route.path_ok) or route.kind == "hostonly" or (route.kind == "prefix" and route.path == "/")
 
 
 def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
@@ -777,8 +785,9 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
     representable, a placeholder is emitted for it, and Ferrum sends every
     request in that envelope to the placeholder unless the other route is
     more specific. Only such more-specific (or ambiguous) routes are refused.
-    Equivalent unrepresentable routes are aggregated by match envelope so
-    overlap checks and recorded refusal reasons stay bounded.
+    Equivalent unrepresentable routes are aggregated by match envelope, and
+    narrower ``hosts=None`` routes covered by an all-path marker are subsumed,
+    so overlap checks and recorded refusal reasons stay bounded.
     """
     opened = FRONTEND_MODES[mode]
     grouped: dict[tuple, list[RouteSpec]] = {}
@@ -786,11 +795,31 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
         if (not r.skip and r.refusals and r.extra_conditions
                 and ((protos := _effective_protocols(r)) is None or bool(opened & protos))):
             grouped.setdefault(_poison_key(r), []).append(r)
-    for members in grouped.values():
-        bad = members[0]
+    all_path_keys = [
+        (key, _effective_protocols(members[0]))
+        for key, members in grouped.items()
+        if _is_all_path_unrepresentable(members[0])
+    ]
+    active_groups: dict[tuple, tuple[RouteSpec, int]] = {}
+    subsumed_into: dict[tuple, int] = {}
+    for key, members in grouped.items():
+        rep = members[0]
+        if rep.hosts is None:
+            rep_protos = _effective_protocols(rep)
+            subsumer = next(
+                (mk for mk, m_protos in all_path_keys
+                 if mk != key and (m_protos is None or (rep_protos is not None and rep_protos <= m_protos))),
+                None,
+            )
+            if subsumer is not None:
+                subsumed_into[subsumer] = subsumed_into.get(subsumer, 0) + len(members)
+                continue
+        active_groups[key] = (rep, len(members))
+    for key, (bad, count) in active_groups.items():
+        total = count + subsumed_into.get(key, 0)
         bad_label = (
-            bad.ref if len(members) == 1
-            else f"{bad.ref} (and {len(members) - 1} equivalent unrepresentable route(s))"
+            bad.ref if total == 1
+            else f"{bad.ref} (and {total - 1} equivalent unrepresentable route(s))"
         )
         envelope_ok = bad.hosts is not None and bad.path_ok
         for other in routes:
@@ -3015,7 +3044,7 @@ class _Builder:
         return credentials
 
     def stats(self, routes: list[RouteSpec], candidates: list[_Cand]) -> dict[str, Any]:
-        source_routes = [r for r in routes if not r.skip]
+        source_routes = [r for r in routes if not r.skip and not r.synthetic_marker]
         scoped_prefix_guards = sum(1 for c in candidates if c.kind_label == "prefix-guard")
         return {
             "source_routes": len(source_routes),
@@ -3025,7 +3054,7 @@ class _Builder:
             "synthetic_404_routes": sum(1 for c in candidates
                                         if c.kind_label in ("scope-default", "exact-guard", "prefix-guard")),
             "prefix_guards": self.guard_count + scoped_prefix_guards,
-            "skipped_source_routes": sum(1 for r in routes if r.skip),
+            "skipped_source_routes": sum(1 for r in routes if r.skip and not r.synthetic_marker),
             "proxies": len(candidates),
             "upstreams": len(self.upstream_id_by_key),
             "consumers": self.emitted_consumers,
@@ -3036,7 +3065,7 @@ class _Builder:
 
 def _report_routes(routes: list[RouteSpec], report: Report) -> None:
     for route in routes:
-        if route.skip:
+        if route.skip or route.synthetic_marker:
             continue
         if route.refusals:
             outcome = ("A fail-closed placeholder answering HTTP 503 was emitted for its match."

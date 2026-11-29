@@ -1250,6 +1250,7 @@ class KongV3HardeningTest(unittest.TestCase):
         result, report, _ = migrate("kong", text)
         self.assert_placeholder_503(result.config, "/linked")
         self.assertEqual(one_proxy(self, result.config, "/clean")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("kong-plugin-partials", codes(report, "error"))
         self.assertIn("route-refused", codes(report, "error"))
 
         unresolved = textwrap.dedent("""
@@ -1416,6 +1417,7 @@ class KongV3HardeningTest(unittest.TestCase):
                 }
                 res, rep, _ = migrate("kong", yaml.safe_dump(doc))
                 self.assert_placeholder_503(res.config, "/r1")
+                self.assertIn("kong-plugin-partials", codes(rep, "error"))
                 self.assertIn("route-refused", codes(rep, "error"))
 
         # Nested route plugins carrying an explicit `service` reference must also preserve Route+Service precedence

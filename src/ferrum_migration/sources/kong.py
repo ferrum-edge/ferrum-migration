@@ -963,6 +963,9 @@ class _Kong:
         raw = plugin.raw
         name = plugin.name
         if self._plugin_uses_partials(plugin):
+            self.report.error("kong-plugin-partials", ref,
+                              "Plugin references Kong 3.x partials which are not resolved offline; routes using "
+                              "this plugin are refused (fail closed).")
             return ("refuse", "plugin references Kong 3.x partials which are not resolved offline")
         if _has_dynamic_ordering(raw.get("ordering")):
             self.report.error("kong-plugin-ordering", ref, "Dynamic plugin ordering is not migrated; Ferrum uses "

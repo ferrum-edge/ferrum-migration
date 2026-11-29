@@ -123,7 +123,10 @@ public settings inventory.
   a Python minor version is never dropped in a patch release and is only dropped
   after upstream Python end-of-life, with notice in `CHANGELOG.md`.
 * **Operating systems:** Linux and macOS (POSIX permissions and atomic replace
-  semantics are tested in CI on both).
+  semantics are tested in CI on both). On Linux, filename input uses `O_PATH`
+  followed by `/proc/self/fd/<fd>` to prevent special-file open races; in a
+  minimal chroot or container without `/proc` mounted, pass `-` to read from
+  `stdin` instead.
 * **Runtime dependencies:** Python standard library plus `PyYAML>=6.0.1,<7`.
   `ferrum-migrate` performs no network I/O, spawns no subprocesses, and reads
   only the single configured local input file (or `stdin`).

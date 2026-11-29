@@ -257,9 +257,85 @@ class RepoConsistencyTest(unittest.TestCase):
         ci = root / ".github" / "workflows" / "ci.yml"
         ci.parent.mkdir(parents=True, exist_ok=True)
         prefix = "# " if comment_out_ci else ""
+        valid_schema_step = (
+            "      - name: Schema\n"
+            "        env:\n"
+            '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+            "        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v\n"
+        )
+        job_extra = ""
+        append_schema = True
         if step_mode == "valid":
             step_yaml = (
                 "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "job_if_false":
+            job_extra = "    if: false\n"
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "job_continue_on_error":
+            job_extra = "    continue-on-error: true\n"
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+            )
+        elif step_mode == "schema_step_disabled":
+            append_schema = False
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+                "      - name: Schema\n"
+                "        if: false\n"
+                "        env:\n"
+                '          FERRUM_EDGE_REQUIRE_SRC: "1"\n'
+                "        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v\n"
+            )
+        elif step_mode == "schema_step_missing_require":
+            append_schema = False
+            step_yaml = (
+                "      - name: Fetch\n"
+                "        shell: bash\n"
+                "        run: |\n"
+                "          set -euo pipefail\n"
+                '          src_dir="$RUNNER_TEMP/ferrum-edge-src"\n'
+                '          python scripts/release_check.py fetch-edge-source --dest "$src_dir" '
+                '--tag "$FERRUM_EDGE_VERSION" --commit "$FERRUM_EDGE_COMMIT"\n'
+                '          echo "FERRUM_EDGE_SRC=$src_dir" >> "$GITHUB_ENV"\n'
+                "      - name: Schema\n"
+                "        run: python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v\n"
+            )
+        elif step_mode == "schema_step_before_fetch":
+            append_schema = False
+            step_yaml = (
+                valid_schema_step
+                + "      - name: Fetch\n"
                 "        shell: bash\n"
                 "        run: |\n"
                 "          set -euo pipefail\n"
@@ -462,11 +538,13 @@ class RepoConsistencyTest(unittest.TestCase):
         ci.write_text(
             "jobs:\n"
             "  ferrum-runtime:\n"
+            f"{job_extra}"
             "    env:\n"
             f"      {prefix}FERRUM_EDGE_VERSION: {ci_edge_ver}\n"
             f"      {prefix}FERRUM_EDGE_COMMIT: {ci_commit}\n"
             "    steps:\n"
-            f"{step_yaml}",
+            f"{step_yaml}"
+            f"{valid_schema_step if append_schema else ''}",
             encoding="utf-8",
         )
         cls_lines = ", ".join(f'"{c}"' for c in classifiers)
@@ -526,6 +604,11 @@ class RepoConsistencyTest(unittest.TestCase):
             "whitespace before colon on env key": (good, good, good, "0.9.21", "v0.9.21", "spaced_env_colon", False),
             "multiline flow env mapping": (good, good, good, "0.9.21", "v0.9.21", "multiline_flow_env", False),
             "duplicate YAML mapping key": (good, good, good, "0.9.21", "v0.9.21", "duplicate_key", False),
+            "job-level if:false on ferrum-runtime": (good, good, good, "0.9.21", "v0.9.21", "job_if_false", False),
+            "job-level continue-on-error on ferrum-runtime": (good, good, good, "0.9.21", "v0.9.21", "job_continue_on_error", False),
+            "schema step disabled (if:false)": (good, good, good, "0.9.21", "v0.9.21", "schema_step_disabled", False),
+            "schema step missing FERRUM_EDGE_REQUIRE_SRC": (good, good, good, "0.9.21", "v0.9.21", "schema_step_missing_require", False),
+            "schema step before fetch-edge-source": (good, good, good, "0.9.21", "v0.9.21", "schema_step_before_fetch", False),
             "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
             "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
             "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),

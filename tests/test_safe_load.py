@@ -205,6 +205,17 @@ class SafeLoadTest(unittest.TestCase):
                 with self.assertRaisesRegex(InputError, "regular file"):
                     read_input(real, Limits())
 
+            # Missing /proc/self/fd (e.g. procfs-less chroot) must fail closed with an actionable stdin hint.
+            def fake_open_no_proc(path, flags, *args, **kwargs):
+                if flags & fake_o_path:
+                    return real_open(real, os.O_RDONLY)
+                raise FileNotFoundError(2, "No such file or directory", path)
+
+            with mock.patch.object(os, "O_PATH", fake_o_path, create=True), \
+                 mock.patch("ferrum_migration.safe_load.os.open", side_effect=fake_open_no_proc):
+                with self.assertRaisesRegex(InputError, r"/proc/self/fd.*stdin"):
+                    read_input(real, Limits())
+
 
 class RedactionTest(unittest.TestCase):
     def test_quoted_spans_withheld(self):

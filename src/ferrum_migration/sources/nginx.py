@@ -216,6 +216,73 @@ class _Scope:
     problems: list[str] = field(default_factory=list)
 
 
+class _HostOwnershipIndex:
+    """Linear-time exact and wildcard host overlap index for refused/skipped virtual servers."""
+
+    def __init__(self) -> None:
+        self.exact: set[str] = set()
+        self.wild_suffixes: set[str] = set()
+        self.exact_parent_suffixes: set[str] = set()
+        self.wild_parent_suffixes: set[str] = set()
+        self.refs: list[str] = []
+
+    @staticmethod
+    def _parent_suffixes(name: str) -> list[str]:
+        """Proper dot-prefixed parent suffixes of a hostname or wildcard suffix."""
+        s = name[1:] if name.startswith("*.") else name
+        out: list[str] = []
+        pos = s.find(".", 1) if s.startswith(".") else s.find(".")
+        while pos != -1:
+            out.append(s[pos:])
+            pos = s.find(".", pos + 1)
+        return out
+
+    def add(self, ref: str, hosts: list[str]) -> None:
+        if not hosts:
+            return
+        self.refs.append(ref)
+        for host in hosts:
+            h = host.lower()
+            if h.startswith("*."):
+                suffix = h[1:]
+                self.wild_suffixes.add(suffix)
+                for parent in self._parent_suffixes(suffix):
+                    self.wild_parent_suffixes.add(parent)
+            else:
+                self.exact.add(h)
+                for parent in self._parent_suffixes(h):
+                    self.exact_parent_suffixes.add(parent)
+
+    def label(self) -> str:
+        if not self.refs:
+            return ""
+        if len(self.refs) == 1:
+            return self.refs[0]
+        return f"{self.refs[0]} and {len(self.refs) - 1} other server(s)"
+
+    def overlaps(self, hosts: list[str]) -> bool:
+        if not self.refs:
+            return False
+        for host in hosts:
+            h = host.lower()
+            if h.startswith("*."):
+                suffix = h[1:]
+                if (suffix in self.wild_suffixes
+                        or suffix in self.exact_parent_suffixes
+                        or suffix in self.wild_parent_suffixes):
+                    return True
+                for parent in self._parent_suffixes(suffix):
+                    if parent in self.wild_suffixes:
+                        return True
+            else:
+                if h in self.exact:
+                    return True
+                for parent in self._parent_suffixes(h):
+                    if parent in self.wild_suffixes:
+                        return True
+        return False
+
+
 class _Nginx:
     def __init__(self, text: str, ctx: SourceContext) -> None:
         self.text = text
@@ -230,7 +297,11 @@ class _Nginx:
         self.redirect_servers: list[tuple[str, dict, dict, list[RouteSpec]]] = []
         self.listener_server_counts: dict[tuple[int, bool], int] = {}
         self.all_path_unrepresentable: dict[str, list[tuple[str, str]]] = {}
-        self.bind_conflict_hosts: dict[str, list[tuple[str, list[str]]]] = {}
+        self.collapsed_bind_protocols: dict[str, list[str]] = {}
+        self.owned_hosts_by_proto: dict[str, _HostOwnershipIndex] = {
+            "http": _HostOwnershipIndex(),
+            "https": _HostOwnershipIndex(),
+        }
 
     # --------------------------------------------------------- scope merge
 
@@ -609,26 +680,43 @@ class _Nginx:
         ref = info["ref"]
         settings = self.plan.settings
         listens = [listen for listen in info["listens"] if not listen.get("invalid")]
-        if len(listens) != len(info["listens"]):
-            self.report.error("nginx-listen-invalid", ref, "A listen directive (unix socket or malformed) is not "
-                              "migrated; the server is skipped.")
-            return
         plain_ports = {listen["port"] for listen in listens if not listen["ssl"]}
         tls_ports = {listen["port"] for listen in listens if listen["ssl"]}
         on_plain = settings.main_http_port in plain_ports
         on_tls = settings.main_https_port in tls_ports
         source_hosts, source_host_problem = _representable_server_hosts(info["names"])
-        if self.bind_conflict and any(listen["addr"] for listen in listens):
-            # Record virtual-server ownership on main ports before skipping so wildcard-bound
-            # sibling fallbacks on Ferrum's single bind address cannot absorb this server's traffic.
-            if on_plain or on_tls:
-                for proto, active in (("http", on_plain), ("https", on_tls)):
-                    if active:
-                        if source_hosts:
-                            self.bind_conflict_hosts.setdefault(proto, []).append((ref, list(source_hosts)))
-                        self._record_all_path_unrepresentable(
-                            proto, ref, "address-specific listener cannot be isolated from Ferrum's single bind address"
+        if len(listens) != len(info["listens"]):
+            # Retain ownership from any valid TCP listeners on Ferrum's main ports before skipping this server.
+            for proto, port, is_ssl, active in (
+                ("http", settings.main_http_port, False, on_plain),
+                ("https", settings.main_https_port, True, on_tls),
+            ):
+                if not active:
+                    continue
+                if self.bind_conflict and any(listen["addr"] for listen in listens
+                                              if listen["ssl"] == is_ssl and listen["port"] == port):
+                    self.collapsed_bind_protocols.setdefault(proto, []).append(ref)
+                else:
+                    if source_hosts:
+                        self.owned_hosts_by_proto[proto].add(ref, source_hosts)
+                        self.plan.host_scopes.append(
+                            HostScope(ref, list(source_hosts), None, protocols=frozenset({proto}))
                         )
+                    if (source_host_problem or not source_hosts
+                            or self.default_server.get((port, is_ssl)) == info["index"]):
+                        self._record_all_path_unrepresentable(
+                            proto, ref, "server with unsupported listen directive also owned traffic on main listener"
+                        )
+            self.report.error("nginx-listen-invalid", ref, "A listen directive (unix socket or malformed) is not "
+                              "migrated; the server is skipped.")
+            return
+        if self.bind_conflict and any(listen["addr"] for listen in listens):
+            # NGINX selects the destination address before server_name; collapsing an address-specific main-port
+            # listener onto Ferrum's single bind address means any route on that collapsed protocol could absorb
+            # traffic NGINX sent to this server.
+            for proto, active in (("http", on_plain), ("https", on_tls)):
+                if active:
+                    self.collapsed_bind_protocols.setdefault(proto, []).append(ref)
             self.report.error("nginx-bind-address", ref, "This server listens on a specific address while others "
                               "listen elsewhere; Ferrum binds one proxy address, which would expose it more widely. "
                               "Skipped.")
@@ -776,20 +864,23 @@ class _Nginx:
                 "on_plain": on_plain, "on_tls": on_tls, "source_on_tls": source_on_tls}
         dropped_tls_exact = (
             source_hosts
-            if (((dropped_tls_for_ssl_conf and (is_default or host_problem))
-                 or (ssl_conf_refuse and host_problem))
-                and source_hosts)
+            if ((dropped_tls_for_ssl_conf or (ssl_conf_refuse and host_problem)) and source_hosts)
             else []
         )
         if source_host_problem:
             # NGINX selects the virtual server before matching locations, so an unrepresentable regex/wildcard
-            # server_name owns matching hostnames across ALL paths ('/') on every active protocol.
+            # server_name owns both its regex matches and any representable aliases across ALL paths ('/') on
+            # every active protocol.
             if on_plain:
                 self._record_all_path_unrepresentable("http", ref, "server_name is not representable on HTTP listener")
+                if source_hosts:
+                    self.owned_hosts_by_proto["http"].add(ref, source_hosts)
             if on_tls or dropped_tls_for_ssl_conf or ssl_conf_refuse:
                 self._record_all_path_unrepresentable(
                     "https", ref, "server_name is not representable on affected HTTPS listener"
                 )
+                if source_hosts:
+                    self.owned_hosts_by_proto["https"].add(ref, source_hosts)
         server_return = next((d for d in server.block or [] if d.name == "return"), None)
         for condition in server_if:
             if _is_https_redirect_if(condition, literal_redirect_host):
@@ -858,26 +949,35 @@ class _Nginx:
         self.all_path_unrepresentable.setdefault(protocol, []).append((ref, reason))
 
     def _emit_all_path_unrepresentable_markers(self) -> None:
-        """Emit at most one aggregated all-path refusal marker per protocol for unrepresentable virtual servers."""
+        """Apply indexed host/listener ownership refusals and emit at most one synthetic marker per protocol."""
         for protocol in ("http", "https"):
-            bc_entries = self.bind_conflict_hosts.get(protocol)
-            if bc_entries:
-                bc_hosts = sorted({host for _, host_list in bc_entries for host in host_list})
-                first_bc_ref = bc_entries[0][0]
-                bc_label = (
-                    first_bc_ref if len(bc_entries) == 1
-                    else f"{first_bc_ref} and {len(bc_entries) - 1} other address-specific server(s)"
+            collapsed_refs = self.collapsed_bind_protocols.get(protocol)
+            if collapsed_refs:
+                collapsed_label = (
+                    collapsed_refs[0] if len(collapsed_refs) == 1
+                    else f"{collapsed_refs[0]} and {len(collapsed_refs) - 1} other address-specific server(s)"
                 )
                 for route in self.plan.routes:
-                    if route.skip or route.listen_port is not None or not route.hosts:
+                    if route.skip or route.listen_port is not None:
+                        continue
+                    rprotos = route.protocols if route.protocols is not None else frozenset({"http", "https"})
+                    if protocol in rprotos:
+                        route.refuse(
+                            f"listener shares port with {collapsed_label}, whose address-specific listener "
+                            "cannot be isolated from Ferrum's single bind address"
+                        )
+            owned_index = self.owned_hosts_by_proto[protocol]
+            if owned_index.refs:
+                owned_label = owned_index.label()
+                for route in self.plan.routes:
+                    if route.skip or route.listen_port is not None or not route.hosts or route.refusals:
                         continue
                     rprotos = route.protocols if route.protocols is not None else frozenset({"http", "https"})
                     if protocol not in rprotos:
                         continue
-                    if matching.hosts_overlap(route.hosts, bc_hosts):
+                    if owned_index.overlaps(route.hosts):
                         route.refuse(
-                            f"its hosts overlap {bc_label}, whose address-specific listener cannot be isolated "
-                            "from Ferrum's single bind address"
+                            f"its hosts overlap {owned_label}, whose virtual-server ownership cannot be preserved"
                         )
             entries = self.all_path_unrepresentable.get(protocol)
             if not entries:
@@ -898,6 +998,7 @@ class _Nginx:
                 requires_tls=(protocol == "https"),
                 protocols=frozenset({protocol}),
                 extra_conditions=True,
+                synthetic_marker=True,
             )
             marker.refuse(reason)
             self.plan.routes.append(marker)
