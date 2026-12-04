@@ -10,11 +10,11 @@ includes outside the given input and never starts or deploys anything.
 #: version, ``ferrum-migrate --version`` prints it, and reports record it as
 #: ``tool_version``. A plain ``X.Y.Z`` literal; the release workflow requires the
 #: pushed ``vX.Y.Z`` tag to equal it.
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 #: Ferrum Edge commit whose config structs, plugin validators and settings
 #: inventory the mappings were verified against.
-FERRUM_EDGE_REFERENCE_COMMIT = "f9915358c8032214f4034a17c28cdf72d14006c3"
+FERRUM_EDGE_REFERENCE_COMMIT = "a2974b9f1594de32fec3722612f899946486a8ab"
 
 #: Schema version of ``migration-report.json`` (and ``ferrum-migrate check --json``).
 #: Additive changes stay within schema version ``"1"``; breaking layout changes bump it.

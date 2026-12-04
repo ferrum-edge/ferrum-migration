@@ -1,7 +1,7 @@
 # Mappings
 
-All Ferrum facts below were checked against Ferrum Edge `v0.9.21` at
-`f9915358c8032214f4034a17c28cdf72d14006c3`: `src/config/types.rs` (`Proxy`, `Upstream`,
+All Ferrum facts below were checked against Ferrum Edge `v1.0.1` at
+`a2974b9f1594de32fec3722612f899946486a8ab`: `src/config/types.rs` (`Proxy`, `Upstream`,
 `Consumer`, `PluginConfig`, `GatewayConfig`, all `deny_unknown_fields`), the plugin
 constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 `src/router_cache.rs`, `docs/routing.md`, `docs/request_path_canonicalization.md`,
@@ -29,7 +29,7 @@ constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 | A top-level `resource_counts` seal is accepted and stripped by the file loader. | `file_loader.rs` |
 | The plaintext proxy listener is open (default 8000) unless `FERRUM_PROXY_HTTP_PORT=0`. The HTTPS proxy listener opens on its default port (8443) whenever frontend TLS material is configured, and `FERRUM_PROXY_HTTPS_PORT=0` disables it even then. Port-agnostic routes serve every open listener, so the profile opens only protocols every live route was served on in the source (`frontend-https-disabled`, `frontend-protocol-scope`). | `ferrum.conf` template, `docs/configuration.md` |
 | `ferrum-edge validate -m file -c <spec>` runs the real admission pipeline. | `docs/cli.md` |
-| `backend_read_timeout_ms` (v0.9.21) is one budget covering the wait for response headers, idle time between streamed response frames, and the total time to send a buffered client request body. No source read timeout means exactly that, so every projected timeout is an **approximation** (report warning `timeout-approximate`): the number in milliseconds carries over, the semantics do not. | Ferrum Edge v0.9.21 |
+| `backend_read_timeout_ms` (v1.0.1) is one setting applied separately to three phases: waiting for response headers, idle time between streamed response frames, and the total deadline for collecting a buffered client request body before dispatch (`backend_write_timeout_ms` separately bounds idle time while writing the request body to the backend). No source read timeout means exactly that, so every projected timeout is an **approximation** (report warning `timeout-approximate`): the number in milliseconds carries over, the semantics do not. | Ferrum Edge v1.0.1 |
 
 ## Kong Gateway (DB-less / decK)
 
@@ -245,11 +245,11 @@ source sets the `backend_path` that reproduces its own composition:
 
 ## Resolved from Ferrum Edge source
 
-Checked at Edge `39cba7bd17` (and unchanged from v0.9.21 where noted):
+Checked at Ferrum Edge `v1.0.1` (`a2974b9f1594de32fec3722612f899946486a8ab`):
 
 * `request_termination`'s `trigger.path_prefix` is a plain string prefix of the canonical request path
-  (`Trigger::PathPrefix(prefix) => ctx.path.starts_with(prefix)` in `src/plugins/request_termination.rs`,
-  unchanged since v0.9.21), which is what the prefix-sibling guards rely on.
+  (`Trigger::PathPrefix(prefix) => ctx.path.starts_with(prefix.as_str())` in `src/plugins/request_termination.rs`),
+  which is what the prefix-sibling guards rely on.
 * `backend_path` composition: see "Forwarded path composition" above. An exact listen path forwards
   `backend_path` with an empty remainder, so exact-match rewrites are exact (no warning).
 * `FERRUM_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDRs, parsed strictly: one

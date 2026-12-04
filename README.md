@@ -7,12 +7,12 @@
 <p align="center"><b>Translate your config. Move to the Edge.</b></p>
 
 <p align="center">
-  <a href="#status"><img src="https://img.shields.io/badge/status-preview%20%280.x%29-yellow" alt="Status: preview (0.x)" /></a>
+  <a href="#status"><img src="https://img.shields.io/badge/status-stable%20%281.x%29-brightgreen" alt="Status: stable (1.x)" /></a>
   <a href="https://github.com/ferrum-edge/ferrum-migration/actions/workflows/ci.yml"><img src="https://github.com/ferrum-edge/ferrum-migration/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/ferrum-edge/ferrum-migration/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue?logo=python&logoColor=white" alt="Python 3.11, 3.12, 3.13" />
   <img src="https://img.shields.io/badge/migrates%20from-Kong%20%7C%20NGINX%20%7C%20Traefik%20%7C%20Envoy%20%7C%20Istio-orange" alt="Migrates from Kong, NGINX, Traefik, Envoy, Istio" />
-  <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v0.9.21"><img src="https://img.shields.io/badge/Ferrum%20Edge-v0.9.21-brightgreen" alt="Mappings verified against Ferrum Edge v0.9.21" /></a>
+  <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/Ferrum%20Edge-v1.0.1-brightgreen" alt="Mappings verified against Ferrum Edge v1.0.1" /></a>
 </p>
 
 Offline, best-effort, **fail-closed** migration of existing gateway, reverse-proxy and
@@ -41,13 +41,15 @@ It writes, into a private output directory:
 * `migration-report.md` and `migration-report.json`: every caveat, refusal and safe omission,
   plus next steps. These never contain credential values.
 
-Mappings were verified against Ferrum Edge `v0.9.21` at
-`f9915358c8032214f4034a17c28cdf72d14006c3` (config structs, plugin validators, and the settings
+Mappings were verified against Ferrum Edge `v1.0.1` at
+`a2974b9f1594de32fec3722612f899946486a8ab` (config structs, plugin validators, and the settings
 inventory). See [docs/mappings.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/mappings.md).
 
 ## Install
 
-Python 3.11+ and PyYAML. Ferrum Migration is a **preview** (see [Status](#status)).
+Python 3.11+ and PyYAML. See [Status](#status) and
+[docs/compatibility.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/compatibility.md)
+for the `1.x` compatibility contract.
 
 From a release tag (`vX.Y.Z`; see the
 [releases](https://github.com/ferrum-edge/ferrum-migration/releases) and the
@@ -308,7 +310,7 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
 * This is a starting point for trying Ferrum, not a production-readiness check. **Review every
   error in the report** before serving real traffic.
 * Behavior has been checked only with original synthetic fixtures: unit tests, `ferrum-edge
-  validate` admission, and loopback runtime acceptance against Ferrum Edge v0.9.21. It has not
+  validate` admission, and loopback runtime acceptance against Ferrum Edge v1.0.1. It has not
   been validated against real deployments, so equivalence with your source configuration is not
   established.
 * Only HTTP(S) reverse proxying is migrated. TCP/UDP/TLS-passthrough, mail, static file serving,
@@ -343,35 +345,34 @@ python -m unittest discover -s acceptance/tests -v      # runtime harness self-t
 # optional, against Ferrum itself:
 FERRUM_EDGE_SRC=../refs/ferrum-edge python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
 FERRUM_EDGE_BIN=/path/to/ferrum-edge python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
-# runtime acceptance on loopback against a checksum-verified ferrum-edge v0.9.21:
+# runtime acceptance on loopback against a checksum-verified ferrum-edge v1.0.1:
 python acceptance/run.py --ferrum-bin /path/to/ferrum-edge --converter-env PYTHONPATH="$PWD/src"
 ```
 
 The binary admission test generates a throwaway synthetic CA with `openssl` for fixtures that
 name operator-supplied backend CA files. See [acceptance/README.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/acceptance/README.md) for
-the runtime harness. CI runs it on Linux against the pinned published v0.9.21 binary.
+the runtime harness. CI runs it on Linux against the pinned published v1.0.1 binary.
 
 Test fixtures under `tests/fixtures/` are original synthetic configurations; every credential
 in them is a fake test string. See [CONTRIBUTING.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/CONTRIBUTING.md).
 
 ## Status
 
-**Preview.** Ferrum Migration is currently a `0.x` preview, offered alongside the Ferrum 1.0
-product family (Ferrum Edge and its companion tools). Its `0.x` releases are **not** covered by the
-compatibility promises that Ferrum's 1.0 products make. It is young, and it has only been checked
-with synthetic fixtures, not against real deployments (see Limitations). A `1.0.0` release of this
-tool, when it comes, will state its own compatibility promises in this section and the changelog.
+**Stable (`1.x`).** Ferrum Migration is a stable `1.x` release in the Ferrum 1.0 product family
+(Ferrum Edge and its companion tools), following
+[Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). Output is a starting point for
+review and has been validated with synthetic fixtures rather than live deployments (see
+Limitations).
 
-* **No compatibility promise on `0.x`.** Any minor release (`0.x` to `0.y`) may change
-  report codes and the JSON report layout, exit codes, CLI flags and output files. Every
-  such change is recorded in the
-  [changelog](https://github.com/ferrum-edge/ferrum-migration/blob/main/CHANGELOG.md).
-  Pin an exact version in scripts. The draft `1.x` stability and support contract (CLI,
-  exit codes, `migration-report.json` `schema_version: "1"`, Edge target and Python
-  policies) is documented in
-  [docs/compatibility.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/compatibility.md).
+* **`1.x` compatibility contract.** CLI subcommands, flags, exit codes `0` through `5`, output
+  filenames, and `migration-report.json` (`schema_version: "1"`) follow the additive stability
+  contract documented in
+  [docs/compatibility.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/compatibility.md)
+  and recorded in the
+  [changelog](https://github.com/ferrum-edge/ferrum-migration/blob/main/CHANGELOG.md). Fail-closed
+  safety fixes are never considered breaking changes.
 * **One target Edge release per version.** The output of this version targets Ferrum Edge
-  **v0.9.21** (`f9915358c8032214f4034a17c28cdf72d14006c3`). CI validates it against that
+  **v1.0.1** (`a2974b9f1594de32fec3722612f899946486a8ab`). CI validates it against that
   exact release binary, verified against the release's checksum and a digest pinned in CI:
   every fixture's output must pass `ferrum-edge validate`, and the loopback runtime acceptance
   suite serves it with that binary. Other Edge versions are not validated; output may use

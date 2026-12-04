@@ -1,9 +1,8 @@
 # Compatibility and Support Contract (1.x)
 
-> **Current status:** Ferrum Migration is currently a `0.x` preview (see
-> [README Status](../README.md#status)). The `1.x` compatibility contract below
-> takes effect when `1.0.0` is released against Ferrum Edge `v1.0.0`. Until
-> `1.0.0`, pin an exact version in automation.
+> **Current status:** Ferrum Migration is a stable `1.x` release (see
+> [README Status](../README.md#status)). This compatibility contract is in
+> effect starting with `1.0.0`, targeting Ferrum Edge `v1.0.1`.
 
 Ferrum Migration follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 (`X.Y.Z`, with `__version__` in `src/ferrum_migration/__init__.py` as the single

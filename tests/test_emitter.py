@@ -169,6 +169,11 @@ class EmitterTest(unittest.TestCase):
     def test_projected_timeouts_are_labelled_approximate(self):
         _result, report = run([route("t", "/t", read_timeout_ms=60_000)])
         self.assertIn("timeout-approximate", codes(report, "warning"))
+        msg = next(c.message for c in report.caveats if c.code == "timeout-approximate")
+        self.assertIn("Ferrum Edge v1.0.1", msg)
+        self.assertIn("applied separately to three phases", msg)
+        self.assertIn("collecting a buffered client request body before dispatch", msg)
+        self.assertIn("backend_write_timeout_ms", msg)
         _result, report = run([route("n", "/n")])
         self.assertNotIn("timeout-approximate", codes(report))
 
