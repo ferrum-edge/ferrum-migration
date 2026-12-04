@@ -129,7 +129,7 @@ def assert_listener_contract(test, plan, result, mode: str, http_port: int, http
 
 
 def _ferrum_wildcard_matches(pattern: str, host: str) -> bool:
-    """Mirror Ferrum Edge v0.9.21 ``wildcard_matches`` in ``src/config/types.rs``."""
+    """Mirror Ferrum Edge v1.0.1 ``wildcard_matches`` in ``src/config/types.rs``."""
     if not pattern.startswith("*."):
         return False
     suffix = pattern[1:]  # ".domain.tld"
@@ -137,7 +137,7 @@ def _ferrum_wildcard_matches(pattern: str, host: str) -> bool:
 
 
 def _ferrum_slot_hosts_conflict(a: list[str], b: list[str], *, host_only: bool) -> bool:
-    """Mirror Ferrum Edge v0.9.21 ``hosts_overlap`` (host-only) and ``ambiguous_path_host_overlap`` (path)."""
+    """Mirror Ferrum Edge v1.0.1 ``hosts_overlap`` (host-only) and ``ambiguous_path_host_overlap`` (path)."""
     if not a or not b:
         return True
     if set(a) & set(b):

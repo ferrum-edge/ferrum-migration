@@ -487,7 +487,7 @@ class _Envoy:
             hcm_plugins.append(PluginSpec("compression", hcm_compressors[0], ref))
             self.report.warning("envoy-compressor", ref,
                                 "Envoy compresses responses without a Content-Type header and strips strong ETag "
-                                "validators when compressing, whereas Ferrum v0.9.21 requires a matching Content-Type "
+                                "validators when compressing, whereas Ferrum Edge v1.0.1 requires a matching Content-Type "
                                 "and skips strong-ETag responses by default.")
         route_config = mapping(config.get("route_config"))
         has_local_reply = bool(config.get("local_reply_config"))

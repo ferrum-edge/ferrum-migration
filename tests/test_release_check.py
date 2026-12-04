@@ -148,14 +148,13 @@ class ChangelogTest(unittest.TestCase):
         with self.assertRaises(ReleaseError):
             release_check.changelog_section(text, "1.0.0")
 
-    def test_repository_changelog_cannot_release_the_untagged_0_1_0(self):
-        # 0.1.0 was set in the source when PR #1 merged but never tagged; its section carries the marker, so a
-        # v0.1.0 tag fails the release workflow's validate job. The next version gets its own section.
+    def test_repository_changelog_has_current_release_section(self):
         with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as handle:
             text = handle.read()
         self.assertIn("## [Unreleased]", text)
-        self.assertIn(release_check.UNTAGGED_MARKER, text)
-        with self.assertRaisesRegex(ReleaseError, "untagged historical entry"):
+        notes = release_check.changelog_section(text, __version__)
+        self.assertTrue(notes.strip())
+        with self.assertRaisesRegex(ReleaseError, "no \\[0\\.1\\.0\\] section"):
             release_check.changelog_section(text, "0.1.0")
 
 
@@ -243,7 +242,7 @@ class DistTest(unittest.TestCase):
 class RepoConsistencyTest(unittest.TestCase):
     def _write_repo(self, root: Path, version: str, classifiers: list[str],
                     pkg_commit: str, harness_commit: str, ci_commit: str,
-                    harness_edge_ver: str = "0.9.21", ci_edge_ver: str = "v0.9.21",
+                    harness_edge_ver: str = "1.0.1", ci_edge_ver: str = "v1.0.1",
                     step_mode: str = "valid", comment_out_ci: bool = False) -> None:
         init = root / "src" / "ferrum_migration" / "__init__.py"
         init.parent.mkdir(parents=True, exist_ok=True)
@@ -696,49 +695,49 @@ class RepoConsistencyTest(unittest.TestCase):
         good = "a" * 40
         other = "b" * 40
         cases = {
-            "harness commit mismatch": (good, other, good, "0.9.21", "v0.9.21", "valid", False),
-            "ci commit mismatch": (good, good, other, "0.9.21", "v0.9.21", "valid", False),
-            "edge version mismatch": (good, good, good, "0.9.21", "v0.9.22", "valid", False),
-            "missing tag-to-commit helper": (good, good, good, "0.9.21", "v0.9.21", "missing", False),
-            "disabled if:false step": (good, good, good, "0.9.21", "v0.9.21", "disabled", False),
-            "continue-on-error step": (good, good, good, "0.9.21", "v0.9.21", "continue_on_error", False),
-            "unreachable command after exit 0": (good, good, good, "0.9.21", "v0.9.21", "unreachable", False),
-            "swallowed verifier error (|| true)": (good, good, good, "0.9.21", "v0.9.21", "swallowed_error", False),
-            "folded block scalar (>)": (good, good, good, "0.9.21", "v0.9.21", "folded", False),
-            "missing explicit shell: bash": (good, good, good, "0.9.21", "v0.9.21", "missing_shell", False),
-            "step-level env override": (good, good, good, "0.9.21", "v0.9.21", "step_env_override", False),
-            "inline step-level env override": (good, good, good, "0.9.21", "v0.9.21", "step_env_inline", False),
-            "fetch step custom env": (good, good, good, "0.9.21", "v0.9.21", "step_env_other_var", False),
-            "other step overrides FERRUM_EDGE_SRC": (good, good, good, "0.9.21", "v0.9.21", "other_step_env_override", False),
-            "quoted env key on fetch step": (good, good, good, "0.9.21", "v0.9.21", "quoted_env_fetch", False),
-            "single-quoted env key on test step": (good, good, good, "0.9.21", "v0.9.21", "quoted_env_other", False),
-            "whitespace before colon on env key": (good, good, good, "0.9.21", "v0.9.21", "spaced_env_colon", False),
-            "multiline flow env mapping": (good, good, good, "0.9.21", "v0.9.21", "multiline_flow_env", False),
-            "duplicate YAML mapping key": (good, good, good, "0.9.21", "v0.9.21", "duplicate_key", False),
-            "job-level if:false on ferrum-runtime": (good, good, good, "0.9.21", "v0.9.21", "job_if_false", False),
-            "job-level continue-on-error on ferrum-runtime": (good, good, good, "0.9.21", "v0.9.21", "job_continue_on_error", False),
-            "job-level needs on ferrum-runtime": (good, good, good, "0.9.21", "v0.9.21", "job_needs", False),
-            "job defaults working-directory": (good, good, good, "0.9.21", "v0.9.21", "job_defaults_workdir", False),
-            "fetch step working-directory": (good, good, good, "0.9.21", "v0.9.21", "fetch_workdir", False),
-            "schema step disabled (if:false)": (good, good, good, "0.9.21", "v0.9.21", "schema_step_disabled", False),
-            "schema step missing FERRUM_EDGE_REQUIRE_SRC": (good, good, good, "0.9.21", "v0.9.21", "schema_step_missing_require", False),
-            "schema step before fetch-edge-source": (good, good, good, "0.9.21", "v0.9.21", "schema_step_before_fetch", False),
-            "schema step non-bash shell": (good, good, good, "0.9.21", "v0.9.21", "schema_step_non_bash_shell", False),
-            "schema step missing explicit shell": (good, good, good, "0.9.21", "v0.9.21", "schema_step_missing_shell", False),
-            "schema step working-directory": (good, good, good, "0.9.21", "v0.9.21", "schema_step_workdir", False),
-            "schema step discover invocation": (good, good, good, "0.9.21", "v0.9.21", "schema_step_discover", False),
-            "missing binary fetch step": (good, good, good, "0.9.21", "v0.9.21", "missing_bin_step", False),
-            "binary step without fetch-edge-binary": (good, good, good, "0.9.21", "v0.9.21", "bin_step_no_download", False),
-            "workflow-level FERRUM_EDGE_SHA256": (good, good, good, "0.9.21", "v0.9.21", "workflow_env_sha256", False),
-            "workflow-level FERRUM_EDGE_ASSET": (good, good, good, "0.9.21", "v0.9.21", "workflow_env_asset", False),
-            "unsupported FERRUM_EDGE_ASSET value": (good, good, good, "0.9.21", "v0.9.21", "bad_asset_name", False),
-            "schema step omits FERRUM_EDGE_REQUIRE_BIN": (good, good, good, "0.9.21", "v0.9.21", "schema_missing_require_bin", False),
-            "schema step empties FERRUM_EDGE_BIN": (good, good, good, "0.9.21", "v0.9.21", "schema_empty_edge_bin", False),
-            "schema step overrides FERRUM_EDGE_SRC_COMMIT": (good, good, good, "0.9.21", "v0.9.21", "schema_override_src_commit", False),
-            "schema step omits FERRUM_EDGE_REQUIRE_SYNTHETIC_CA": (good, good, good, "0.9.21", "v0.9.21", "schema_missing_synthetic_ca", False),
-            "echo-only step": (good, good, good, "0.9.21", "v0.9.21", "echo", False),
-            "commented out ci env": (good, good, good, "0.9.21", "v0.9.21", "valid", True),
-            "short commit": ("a" * 8, "a" * 8, "a" * 8, "0.9.21", "v0.9.21", "valid", False),
+            "harness commit mismatch": (good, other, good, "1.0.1", "v1.0.1", "valid", False),
+            "ci commit mismatch": (good, good, other, "1.0.1", "v1.0.1", "valid", False),
+            "edge version mismatch": (good, good, good, "1.0.1", "v1.0.2", "valid", False),
+            "missing tag-to-commit helper": (good, good, good, "1.0.1", "v1.0.1", "missing", False),
+            "disabled if:false step": (good, good, good, "1.0.1", "v1.0.1", "disabled", False),
+            "continue-on-error step": (good, good, good, "1.0.1", "v1.0.1", "continue_on_error", False),
+            "unreachable command after exit 0": (good, good, good, "1.0.1", "v1.0.1", "unreachable", False),
+            "swallowed verifier error (|| true)": (good, good, good, "1.0.1", "v1.0.1", "swallowed_error", False),
+            "folded block scalar (>)": (good, good, good, "1.0.1", "v1.0.1", "folded", False),
+            "missing explicit shell: bash": (good, good, good, "1.0.1", "v1.0.1", "missing_shell", False),
+            "step-level env override": (good, good, good, "1.0.1", "v1.0.1", "step_env_override", False),
+            "inline step-level env override": (good, good, good, "1.0.1", "v1.0.1", "step_env_inline", False),
+            "fetch step custom env": (good, good, good, "1.0.1", "v1.0.1", "step_env_other_var", False),
+            "other step overrides FERRUM_EDGE_SRC": (good, good, good, "1.0.1", "v1.0.1", "other_step_env_override", False),
+            "quoted env key on fetch step": (good, good, good, "1.0.1", "v1.0.1", "quoted_env_fetch", False),
+            "single-quoted env key on test step": (good, good, good, "1.0.1", "v1.0.1", "quoted_env_other", False),
+            "whitespace before colon on env key": (good, good, good, "1.0.1", "v1.0.1", "spaced_env_colon", False),
+            "multiline flow env mapping": (good, good, good, "1.0.1", "v1.0.1", "multiline_flow_env", False),
+            "duplicate YAML mapping key": (good, good, good, "1.0.1", "v1.0.1", "duplicate_key", False),
+            "job-level if:false on ferrum-runtime": (good, good, good, "1.0.1", "v1.0.1", "job_if_false", False),
+            "job-level continue-on-error on ferrum-runtime": (good, good, good, "1.0.1", "v1.0.1", "job_continue_on_error", False),
+            "job-level needs on ferrum-runtime": (good, good, good, "1.0.1", "v1.0.1", "job_needs", False),
+            "job defaults working-directory": (good, good, good, "1.0.1", "v1.0.1", "job_defaults_workdir", False),
+            "fetch step working-directory": (good, good, good, "1.0.1", "v1.0.1", "fetch_workdir", False),
+            "schema step disabled (if:false)": (good, good, good, "1.0.1", "v1.0.1", "schema_step_disabled", False),
+            "schema step missing FERRUM_EDGE_REQUIRE_SRC": (good, good, good, "1.0.1", "v1.0.1", "schema_step_missing_require", False),
+            "schema step before fetch-edge-source": (good, good, good, "1.0.1", "v1.0.1", "schema_step_before_fetch", False),
+            "schema step non-bash shell": (good, good, good, "1.0.1", "v1.0.1", "schema_step_non_bash_shell", False),
+            "schema step missing explicit shell": (good, good, good, "1.0.1", "v1.0.1", "schema_step_missing_shell", False),
+            "schema step working-directory": (good, good, good, "1.0.1", "v1.0.1", "schema_step_workdir", False),
+            "schema step discover invocation": (good, good, good, "1.0.1", "v1.0.1", "schema_step_discover", False),
+            "missing binary fetch step": (good, good, good, "1.0.1", "v1.0.1", "missing_bin_step", False),
+            "binary step without fetch-edge-binary": (good, good, good, "1.0.1", "v1.0.1", "bin_step_no_download", False),
+            "workflow-level FERRUM_EDGE_SHA256": (good, good, good, "1.0.1", "v1.0.1", "workflow_env_sha256", False),
+            "workflow-level FERRUM_EDGE_ASSET": (good, good, good, "1.0.1", "v1.0.1", "workflow_env_asset", False),
+            "unsupported FERRUM_EDGE_ASSET value": (good, good, good, "1.0.1", "v1.0.1", "bad_asset_name", False),
+            "schema step omits FERRUM_EDGE_REQUIRE_BIN": (good, good, good, "1.0.1", "v1.0.1", "schema_missing_require_bin", False),
+            "schema step empties FERRUM_EDGE_BIN": (good, good, good, "1.0.1", "v1.0.1", "schema_empty_edge_bin", False),
+            "schema step overrides FERRUM_EDGE_SRC_COMMIT": (good, good, good, "1.0.1", "v1.0.1", "schema_override_src_commit", False),
+            "schema step omits FERRUM_EDGE_REQUIRE_SYNTHETIC_CA": (good, good, good, "1.0.1", "v1.0.1", "schema_missing_synthetic_ca", False),
+            "echo-only step": (good, good, good, "1.0.1", "v1.0.1", "echo", False),
+            "commented out ci env": (good, good, good, "1.0.1", "v1.0.1", "valid", True),
+            "short commit": ("a" * 8, "a" * 8, "a" * 8, "1.0.1", "v1.0.1", "valid", False),
         }
         for label, params in cases.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as temp:
@@ -769,61 +768,61 @@ class RepoConsistencyTest(unittest.TestCase):
             subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-m", "c1"], check=True, env=env)
             c1 = subprocess.run(["git", "-C", str(upstream), "rev-parse", "HEAD"],
                                 capture_output=True, text=True, check=True, env=env).stdout.strip()
-            subprocess.run(["git", "-C", str(upstream), "tag", "-a", "v0.9.21", "-m", "release"], check=True, env=env)
+            subprocess.run(["git", "-C", str(upstream), "tag", "-a", "v1.0.1", "-m", "release"], check=True, env=env)
             (upstream / "README.md").write_text("v2\n", encoding="utf-8")
             subprocess.run(["git", "-C", str(upstream), "commit", "-q", "-am", "c2"], check=True, env=env)
             c2 = subprocess.run(["git", "-C", str(upstream), "rev-parse", "HEAD"],
                                 capture_output=True, text=True, check=True, env=env).stdout.strip()
 
             dest_ok = base / "checkout-ok"
-            resolved = release_check.fetch_edge_source(dest_ok, "v0.9.21", c1, repo=str(upstream))
+            resolved = release_check.fetch_edge_source(dest_ok, "v1.0.1", c1, repo=str(upstream))
             self.assertEqual(resolved, c1)
             self.assertEqual((dest_ok / "README.md").read_text(encoding="utf-8"), "v1\n")
 
             dest_bad = base / "checkout-bad"
             with self.assertRaisesRegex(ReleaseError, "resolves to"):
-                release_check.fetch_edge_source(dest_bad, "v0.9.21", c2, repo=str(upstream))
+                release_check.fetch_edge_source(dest_bad, "v1.0.1", c2, repo=str(upstream))
 
     def test_fetch_edge_binary_verifies_sidecar_pinned_sha_and_executes(self):
         if os.name != "posix":
             self.skipTest("POSIX executable shell script")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            rel_dir = root / "releases" / "v0.9.21"
+            rel_dir = root / "releases" / "v1.0.1"
             rel_dir.mkdir(parents=True)
             asset = release_check.SUPPORTED_LINUX_EDGE_ASSET
             bin_src = rel_dir / asset
-            bin_src.write_text('#!/bin/sh\necho \'{"version":"0.9.21"}\'\n', encoding="utf-8")
+            bin_src.write_text('#!/bin/sh\necho \'{"version":"1.0.1"}\'\n', encoding="utf-8")
             digest = release_check.sha256_file(bin_src)
             (rel_dir / f"{asset}.sha256").write_text(f"{digest}  {asset}\n", encoding="utf-8")
             base_url = (root / "releases").as_uri()
-            out_path = release_check.fetch_edge_binary(root / "ok", "v0.9.21", asset, digest, base_url=base_url)
+            out_path = release_check.fetch_edge_binary(root / "ok", "v1.0.1", asset, digest, base_url=base_url)
             self.assertEqual(out_path, root / "ok" / asset)
             self.assertTrue(os.access(out_path, os.X_OK))
             # Pinned SHA-256 mismatch fails closed.
             with self.assertRaises(ReleaseError):
-                release_check.fetch_edge_binary(root / "bad-pin", "v0.9.21", asset, "0" * 64, base_url=base_url)
+                release_check.fetch_edge_binary(root / "bad-pin", "v1.0.1", asset, "0" * 64, base_url=base_url)
             # Unsupported asset name fails closed.
             with self.assertRaises(ReleaseError):
-                release_check.fetch_edge_binary(root / "bad-asset", "v0.9.21", "other-bin", digest, base_url=base_url)
+                release_check.fetch_edge_binary(root / "bad-asset", "v1.0.1", "other-bin", digest, base_url=base_url)
             # Tampered sidecar fails closed.
             (rel_dir / f"{asset}.sha256").write_text(f"{'f' * 64}  {asset}\n", encoding="utf-8")
             with self.assertRaises(ReleaseError):
-                release_check.fetch_edge_binary(root / "bad-sidecar", "v0.9.21", asset, digest, base_url=base_url)
+                release_check.fetch_edge_binary(root / "bad-sidecar", "v1.0.1", asset, digest, base_url=base_url)
             # Failed re-fetch into an existing verified dest directory must preserve the previously verified binary.
             (rel_dir / f"{asset}.sha256").write_text(f"{digest}  {asset}\n", encoding="utf-8")
             bin_src.write_text('#!/bin/sh\necho "tampered"\n', encoding="utf-8")
             with self.assertRaises(ReleaseError):
-                release_check.fetch_edge_binary(root / "ok", "v0.9.21", asset, digest, base_url=base_url)
+                release_check.fetch_edge_binary(root / "ok", "v1.0.1", asset, digest, base_url=base_url)
             self.assertEqual(release_check.sha256_file(out_path), digest)
             self.assertEqual([p.name for p in (root / "ok").iterdir() if p.name.startswith(".fetch-edge-")], [])
             # Sidecar stays private inside staging; only the verified binary is published in one atomic os.replace.
             self.assertFalse((root / "ok" / f"{asset}.sha256").exists())
             # A failed os.replace during publication must leave the existing verified binary untouched and no sidecar.
-            bin_src.write_text('#!/bin/sh\necho \'{"version":"0.9.21"}\'\n', encoding="utf-8")
+            bin_src.write_text('#!/bin/sh\necho \'{"version":"1.0.1"}\'\n', encoding="utf-8")
             with mock.patch.object(release_check.os, "replace", side_effect=OSError("simulated replace failure")):
                 with self.assertRaises(OSError):
-                    release_check.fetch_edge_binary(root / "ok", "v0.9.21", asset, digest, base_url=base_url)
+                    release_check.fetch_edge_binary(root / "ok", "v1.0.1", asset, digest, base_url=base_url)
             self.assertEqual(release_check.sha256_file(out_path), digest)
             self.assertFalse((root / "ok" / f"{asset}.sha256").exists())
             self.assertEqual([p.name for p in (root / "ok").iterdir() if p.name.startswith(".fetch-edge-")], [])
@@ -878,7 +877,7 @@ class RepoConsistencyTest(unittest.TestCase):
                 with mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_downgrade):
                     try:
                         release_check._download_file(
-                            "https://github.com/ferrum-edge/ferrum-edge/releases/download/v0.9.21/bin",
+                            "https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.0.1/bin",
                             dest,
                         )
                         self.fail("expected ReleaseError")
@@ -910,11 +909,11 @@ class RepoConsistencyTest(unittest.TestCase):
 
                 with mock.patch.object(urllib.request.HTTPSHandler, "https_open", fake_https_ok):
                     release_check._download_file(
-                        "https://github.com/ferrum-edge/ferrum-edge/releases/download/v0.9.21/bin",
+                        "https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.0.1/bin",
                         dest,
                     )
                 self.assertEqual(https_hops, [
-                    "https://github.com/ferrum-edge/ferrum-edge/releases/download/v0.9.21/bin",
+                    "https://github.com/ferrum-edge/ferrum-edge/releases/download/v1.0.1/bin",
                     "https://objects.githubusercontent.com/bin",
                 ])
                 self.assertEqual(dest.read_bytes(), b"ok")

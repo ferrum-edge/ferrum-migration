@@ -1,6 +1,6 @@
 # Releasing ferrum-migration
 
-Ferrum Migration is currently a `0.x` preview (see the README's Status section). A release is a
+Ferrum Migration is a stable `1.x` release (see the README's Status section). A release is a
 `vX.Y.Z` tag on `main` (strict `X.Y.Z`: no `-rc`, `-beta` or other suffix), a GitHub release
 with the sdist, the wheel, `SHA256SUMS` and build provenance attestations, and, once enabled,
 the same files on PyPI. Everything after the tag push is done by
@@ -15,9 +15,7 @@ the same files on PyPI. Everything after the tag push is done by
    * In `CHANGELOG.md`, move the `## [Unreleased]` entries into a new
      `## [X.Y.Z] - YYYY-MM-DD` section below it and leave `## [Unreleased]` in place. That
      section becomes the GitHub release notes; the workflow refuses a missing, undated or empty
-     one, and one marked `<!-- release-check: untagged historical entry; never released -->`.
-     `0.1.0` carries that marker (it was set in the source but never tagged), so the first
-     tagged release needs a new version and section.
+     one, or one marked `<!-- release-check: untagged historical entry; never released -->`.
    * If the release targets a different Ferrum Edge release, re-pin it in the same or an
      earlier pull request (see "Changing the target Ferrum Edge release").
    * Merge once every CI check on the pull request's head is green.
@@ -139,5 +137,5 @@ re-verification, not a version bump alone:
   `docs/mappings.md`, after re-checking every mapping and every "Resolved from Ferrum Edge source"
   entry against the new release's source.
 * Code comments, docstrings and report messages that cite the old Edge version (search for
-  it, for example `rg -n '0\.9\.21'` while v0.9.21 is the pin).
+  it, for example `rg -n '1\.0\.1'` while v1.0.1 is the pin).
 * A `CHANGELOG.md` entry.

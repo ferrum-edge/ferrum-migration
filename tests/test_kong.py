@@ -1002,7 +1002,7 @@ class KongExtendedPluginsAndConsumersTest(unittest.TestCase):
         self.assertEqual(plugins_of(tls_res.config, tls_p), [])
         self.assertIn("kong-correlation-id", codes(tls_rep, "warning"))
 
-        # Default-protocol correlation-id migrates without any Ferrum trigger (Ferrum v0.9.21 rejects triggers
+        # Default-protocol correlation-id migrates without any Ferrum trigger (Ferrum Edge v1.0.1 rejects triggers
         # on correlation_id, and omitting triggers keeps WebSocket upgrades over HTTP/HTTPS routes tagged);
         # stream-only protocols ([tcp]) are skipped, and a restricted route-level correlation-id suppresses the
         # global plugin and omits with a warning.

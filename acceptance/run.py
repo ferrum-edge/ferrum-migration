@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runtime acceptance harness for ferrum-migration → Ferrum Edge v0.9.21.
+"""Runtime acceptance harness for ferrum-migration → Ferrum Edge v1.0.1.
 
 Examples
 --------

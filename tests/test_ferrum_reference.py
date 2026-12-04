@@ -408,7 +408,7 @@ class FerrumBinaryValidateTest(unittest.TestCase):
         """Admission regression: one route and one host scope projected twice must not repeat proxy names.
 
         A normal synthetic Istio VirtualService bound through a plaintext and an HTTPS server with disjoint hosts
-        yields two direct-response proxies and two closures from the same source names (Ferrum v0.9.21 admits
+        yields two direct-response proxies and two closures from the same source names (Ferrum Edge v1.0.1 admits
         neither duplicate proxy names nor duplicate ids). A plain emitter case with names that collide after
         truncation or case folding is validated too. No traffic is sent.
         """

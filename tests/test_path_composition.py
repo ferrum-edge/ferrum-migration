@@ -354,15 +354,23 @@ class ClientIpSettingsTest(unittest.TestCase):
 
 
 class StatusWordingTest(unittest.TestCase):
-    def test_preview_is_current_not_permanent(self):
+    def test_stable_1_x_status_wording(self):
         import os
         from helpers import ROOT
-        for name in ("README.md", os.path.join("docs", "releasing.md")):
+        for name in ("README.md", os.path.join("docs", "releasing.md"), os.path.join("docs", "compatibility.md")):
             with open(os.path.join(ROOT, name), encoding="utf-8") as handle:
                 text = handle.read()
             with self.subTest(name=name):
+                self.assertIn("a stable `1.x` release", text)
                 self.assertNotIn("stays on `0.x`", text)
-                self.assertIn("currently a `0.x` preview", text)
+                self.assertNotIn("currently a `0.x` preview", text)
+                self.assertNotIn("preview (0.x)", text)
+                self.assertNotIn("v0.9.21", text)
+        with open(os.path.join(ROOT, "CHANGELOG.md"), encoding="utf-8") as handle:
+            changelog = handle.read()
+        self.assertNotIn("currently a **preview** on `0.x`", changelog)
+        self.assertNotIn("v0.9.21", changelog)
+        self.assertNotIn("## [0.1.0]", changelog)
 
 
 if __name__ == "__main__":

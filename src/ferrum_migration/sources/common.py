@@ -374,7 +374,7 @@ _CORS_MAX_COMPILED_COST = 512
 
 
 def _cors_regex_problem(pattern: str) -> str | None:
-    """Validate that a CORS origin regex stays within Ferrum v0.9.21's Rust regex limits.
+    """Validate that a CORS origin regex stays within Ferrum Edge v1.0.1's Rust regex limits.
 
     Ferrum wraps each origin regex as ``^(?:<pattern>)$`` and compiles it with
     ``nest_limit(24)``, ``size_limit(64 KiB)``, and ``dfa_size_limit(64 KiB)``.
@@ -1103,7 +1103,7 @@ def is_loopback_ip_literal(host: str) -> bool:
 
 
 def correlation_id_header_ok(name: Any) -> bool:
-    """Whether ``name`` is accepted by Ferrum v0.9.21 ``correlation_id.header_name``."""
+    """Whether ``name`` is accepted by Ferrum Edge v1.0.1 ``correlation_id.header_name``."""
     if not isinstance(name, str):
         return False
     trimmed = name.strip()
@@ -1129,7 +1129,7 @@ def compression_config(
     remove_accept_encoding: bool | None = None,
     weaken_strong_etag: bool | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum v0.9.21 ``compression`` plugin config, rejecting unsupported values."""
+    """Build a Ferrum Edge v1.0.1 ``compression`` plugin config, rejecting unsupported values."""
     config: dict[str, Any] = {}
     if algorithms is not None:
         if not isinstance(algorithms, list) or not algorithms:
@@ -1213,7 +1213,7 @@ def fault_injection_config(
     delay: dict[str, Any] | None = None,
     match_headers: dict[str, str] | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum v0.9.21 ``fault_injection`` config."""
+    """Build a Ferrum Edge v1.0.1 ``fault_injection`` config."""
     config: dict[str, Any] = {}
     if abort is not None:
         status = util.as_int(abort.get("status_code"))
@@ -1267,7 +1267,7 @@ def fault_injection_config(
 
 
 def _is_valid_mirror_host(norm_host: str) -> bool:
-    """Mirror Ferrum v0.9.21 ``request_mirror::parse_mirror_host`` host rules.
+    """Mirror Ferrum Edge v1.0.1 ``request_mirror::parse_mirror_host`` host rules.
 
     Accepts canonical IPv4/IPv6 literals (without IPv6 ``%`` zone identifiers) and plain ASCII DNS
     domain names whose labels avoid IDNA/Punycode (``xn--``) UTS #46 edge cases and whose final
@@ -1305,7 +1305,7 @@ def request_mirror_config(
     mirror_request_body: bool | None = None,
     max_body_bytes: int | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum v0.9.21 ``request_mirror`` config."""
+    """Build a Ferrum Edge v1.0.1 ``request_mirror`` config."""
     norm_host = util.normalize_backend_host(host)
     if norm_host is None or not _is_valid_mirror_host(norm_host):
         return None, "mirror_host is not a valid hostname or IP address"
