@@ -43,16 +43,18 @@ First stable release of `ferrum-migration`, targeting **Ferrum Edge `v1.0.1`**
   POSIX writes bind directory checks, exclusive `flock`, and atomic publication to one
   verified directory descriptor, and `--include-secrets` refuses non-private or ACL-bearing
   directories (exit `5`).
-- **Fail-closed safety model**: untranslatable routes become HTTP 503 `request_termination`
-  placeholders; unrepresentable matches poison overlapping routes; prefix-string semantics
-  and precedence are guarded; backend TLS verification is always enabled; client-certificate
-  trust is never merged; bounded offline loading rejects duplicate keys, merge keys, unsafe
-  YAML tags, and non-regular files; diagnostics never echo input values.
+- **Fail-closed safety model**: untranslatable routes with representable matches become
+  HTTP 503 `request_termination` placeholders (while unsupported extra listeners and
+  conflicting bind addresses are omitted outright); unrepresentable matches poison
+  overlapping routes; prefix-string semantics and precedence are guarded; backend TLS
+  verification is always enabled; client-certificate trust is never merged; bounded offline
+  loading rejects duplicate keys, merge keys, unsafe YAML tags, and non-regular files;
+  diagnostics never echo input values.
 - **Stable `1.x` compatibility contract**: documented CLI flags, exit codes `0`–`5`, output
   filenames, and additive `migration-report.json` `schema_version: "1"` guarantees in
   [docs/compatibility.md](docs/compatibility.md).
 - **Verified against Ferrum Edge `v1.0.1`**: schema checks against Edge source
   (`a2974b9f1594de32fec3722612f899946486a8ab`), YAML and JSON `ferrum-edge validate`
   admission, and the loopback runtime acceptance suite (`acceptance/`) against the
-  checksum-verified `ferrum-edge` `v1.0.1` binary, plus reproducible sdist/wheel packaging,
+  checksum-verified `ferrum-edge` `v1.0.1` binary, plus sdist/wheel packaging,
   `SHA256SUMS`, GitHub build provenance attestations, and CodeQL static analysis.

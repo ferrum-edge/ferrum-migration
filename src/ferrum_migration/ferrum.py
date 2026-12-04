@@ -3293,8 +3293,9 @@ _SOURCE_READ_TIMEOUT = {
              "deadline, so a response that keeps streaming can outlive it",
 }
 _EDGE_READ_TIMEOUT = ("In Ferrum Edge v1.0.1, backend_read_timeout_ms is one budget covering the wait for response "
-                      "headers, idle time between streamed response frames, and the total time to send a buffered "
-                      "client request body to the backend.")
+                      "headers, idle time between streamed response frames, and the total deadline for collecting a "
+                      "buffered client request body before dispatch (backend_write_timeout_ms bounds idle time while "
+                      "writing the request body to the backend).")
 
 
 def _report_timeout_semantics(plan: Plan, routes: list[RouteSpec], report: Report) -> None:
