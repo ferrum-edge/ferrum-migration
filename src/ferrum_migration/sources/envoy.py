@@ -396,6 +396,7 @@ class _Envoy:
         active_compressor_count = 0
         hcm_fault: PluginSpec | None = None
         hcm_fault_error: str | None = None
+        health_checks: list[list] = []
         hcm_filter_kinds: dict[str, str] = {}
         fault_filter_count = 0
         cors_filter_count = 0
@@ -432,6 +433,14 @@ class _Envoy:
                 cors_enabled = True
             elif kind in ("grpc_stats", "health_check"):
                 self.report.warning("envoy-http-filter-omitted", ref, f"HTTP filter {kind} is not migrated.")
+                if kind == "health_check":
+                    # It answers matching requests itself (non-pass-through mode, or from its cache) before routing.
+                    pass_through = typed.get("pass_through_mode")
+                    if isinstance(pass_through, dict):
+                        pass_through = pass_through.get("value")
+                    if pass_through is not True or typed.get("cache_time") is not None:
+                        health_checks.append(seq(typed.get("headers")) if isinstance(typed.get("headers"), list)
+                                             else [{"unreadable": True}])
             elif kind == "buffer":
                 # Envoy's buffer filter buffers the entire request body before forwarding or running local replies
                 # (returning HTTP 413 on oversized chunked uploads), whereas Ferrum request_size_limiting streams
@@ -513,7 +522,8 @@ class _Envoy:
                   "cors_index": cors_index,
                   "grpc_web_index": grpc_web_index,
                   "has_local_reply": has_local_reply,
-                  "hcm_fault_abort": hcm_fault_abort}
+                  "hcm_fault_abort": hcm_fault_abort,
+                  "health_checks": health_checks}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
@@ -560,6 +570,7 @@ class _Envoy:
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
             spec.source_local_reply = bool(shared.get("has_local_reply"))
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
+            spec.source_health_checks = shared.get("health_checks") or None
             if filter_refusal:
                 spec.refuse(filter_refusal)
             if buffer_limit and buffer_limit > 0:
@@ -739,6 +750,7 @@ class _Envoy:
                 spec.refuse(f"{label} typed_per_filter_config for HTTP filter(s) {names} can enable or change a "
                             "filter for this route, which is not migrated")
         effective_fault: PluginSpec | None = None
+        refusals_before_fault = len(spec.refusals)
         if winning_fault[0] == "hcm_plugin":
             effective_fault = winning_fault[1]
         elif winning_fault[0] == "hcm_error":
@@ -775,8 +787,14 @@ class _Envoy:
             fault_label, fault_key = winning_fault[1]
             spec.refuse(f"{fault_label} typed_per_filter_config for HTTP filter(s) {safe_label(fault_key, 80)} "
                         "can enable or change a filter for this route, which is not migrated")
+        # The fault filter runs before the router's direct response: an effective abort (or a fault configuration
+        # that cannot be read) can answer instead of it.
+        fault_may_answer = (effective_fault is not None and "abort" in effective_fault.config) \
+            or len(spec.refusals) > refusals_before_fault
         if raw.get("direct_response") is not None:
             self._direct_response(spec, mapping(raw.get("direct_response")))
+            if fault_may_answer:
+                spec.termination_preemptible = True
             if seq(raw.get("response_headers_to_add")) or seq(mapping(vhost).get("response_headers_to_add")) \
                     or shared.get("response_add"):
                 spec.source_response_note = ("Envoy also sends the response_headers_to_add headers of the route, "

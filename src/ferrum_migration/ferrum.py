@@ -2767,6 +2767,10 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             if not _answers_404(other):
                 return ("route", f"another source route, {other.ref}, can match it and may have answered it", False,
                         None, ())
+    if plan.platform == "envoy" and any(not _envoy_matchers_exclude(matchers, bare)
+                                        for matchers in route.source_health_checks or ()):
+        return ("route", "the HCM health_check filter can answer it before routing (its header matchers do not "
+                         "exclude it)", False, None, ())
     if plan.platform == "envoy" and route.source_fault_abort:
         return ("route", "the HCM fault filter can abort it with another status before the 404 (Envoy applies its "
                          "filter-level abort to a request that matches no route)", False, None, ())
@@ -2778,7 +2782,9 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         # with '=' or a redirect target answers with another status, and a local handler can raise another error,
         # so no error_page for 404 is known to keep the 404.
         for other in [winner] if winner is not None else matches:
-            if 404 in (other.source_error_pages or ()):
+            # error_page applies to a 404 from NGINX's special-response handler; a 'return 404 "text"' is sent as
+            # it is (ngx_http_script_return_code).
+            if 404 in (other.source_error_pages or ()) and other.source_special_response:
                 return ("route", f"NGINX applies the error_page for 404 of {other.ref} to it, which can change the "
                                  "response status", False, None, ())
         no_location = winner is None and not any(
@@ -2799,6 +2805,26 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             header_sets = ()
         return ("404-exceptions" if exceptions else "404", exceptions, True, winner, header_sets)
     return ("404", "", True, winner, ())
+
+
+def _envoy_matchers_exclude(matchers: list, bare: str) -> bool:
+    """Whether Envoy header matchers (all must match) certainly exclude every request for ``bare``: one of them is a
+    non-inverted ``:path`` exact or prefix match that no ``bare`` or ``bare?query`` path satisfies."""
+    for matcher in matchers:
+        if not isinstance(matcher, dict) or matcher.get("name") != ":path" or matcher.get("invert_match"):
+            continue
+        string_match = matcher.get("string_match")
+        if isinstance(string_match, dict):
+            if string_match.get("ignore_case"):
+                continue
+            exact, prefix = string_match.get("exact"), string_match.get("prefix")
+        else:
+            exact, prefix = matcher.get("exact_match"), matcher.get("prefix_match")
+        if isinstance(exact, str) and exact != bare and not exact.startswith(bare + "?"):
+            return True
+        if isinstance(prefix, str) and not bare.startswith(prefix) and not prefix.startswith(bare + "?"):
+            return True
+    return False
 
 
 def _format_bytes(size: int) -> str:

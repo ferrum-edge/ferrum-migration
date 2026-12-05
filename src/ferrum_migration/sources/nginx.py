@@ -227,6 +227,7 @@ class _Scope:
     gzip_proxied: list[str] | None = None
     gzip_disable: list[str] = field(default_factory=list)
     gzip_http_version: str | None = None
+    default_type: str | None = None
     problems: list[str] = field(default_factory=list)
 
 
@@ -270,6 +271,7 @@ class _Nginx:
                        gzip_proxied=list(parent.gzip_proxied) if parent.gzip_proxied is not None else None,
                        gzip_disable=list(parent.gzip_disable),
                        gzip_http_version=parent.gzip_http_version,
+                       default_type=parent.default_type,
                        problems=list(parent.problems))
         level: dict[str, list[list[str]]] = {}
         for directive in directives:
@@ -310,6 +312,8 @@ class _Nginx:
                 else:
                     self.report.warning("nginx-timeout", ref,
                                         f"{safe_label(name, 40)} has an invalid or oversized duration and was ignored.")
+            elif name == "default_type" and args:
+                child.default_type = args[0]
             elif name == "auth_basic" and args:
                 child.auth_basic = args[0]
             elif name == "auth_basic_user_file" and args:
@@ -2103,6 +2107,7 @@ class _Nginx:
             if allow_https_redirect and _is_https_redirect(returns[0].args, base["literal_redirect_host"]):
                 route.https_redirect = True  # type: ignore[attr-defined]
                 return route
+            route.source_default_type = scope.default_type
             self._apply_return(route, returns[0].args)
             return route
         if deny_all:
@@ -2145,10 +2150,16 @@ class _Nginx:
             route.termination = {"status_code": code, "content_type": "text/plain", "body": value or ""}
             if code >= 400 and not value:
                 # ngx_http_script_return_code: an error status without text is answered by NGINX's special
-                # response handler (its built-in HTML error page).
+                # response handler (its built-in HTML error page, or the error_page for it).
+                route.source_special_response = True
                 route.source_response_note = (f"NGINX answers 'return {code}' without text with its built-in HTML "
                                               "error page, while the translated response has an empty text/plain "
                                               "body")
+            elif route.source_default_type not in (None, "text/plain"):
+                # A return with text is sent with the location's default_type as its Content-Type.
+                route.source_response_note = (f"NGINX sends it with Content-Type "
+                                              f"{safe_label(route.source_default_type, 60)} (default_type), while the "
+                                              "translated response is text/plain")
 
     def _apply_proxy(self, route: RouteSpec, directive: Directive, scope: _Scope, ref: str) -> None:
         if len(directive.args) != 1 or "$" in directive.args[0]:

@@ -566,6 +566,10 @@ class BarePathTest(unittest.TestCase):
         # A redirect target changes the status (302) too.
         _, report, _ = run("", "location / { error_page 404 https://example.com/; return 404; }")
         self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # A 'return 404 "text"' is sent as it is: NGINX 1.31 answers it with the text despite the error_page.
+        result, report, _ = run("error_page 404 = /replacement;", 'location / { return 404 "Retired"; }')
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("Retired", json.dumps(self.guard_termination(result.config)))
         # Error pages for other statuses leave the 404 alone.
         _, report, _ = run("error_page 500 502 /oops.html;", "location / { return 404; }")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
@@ -1059,6 +1063,72 @@ class BarePathTest(unittest.TestCase):
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
         self.assertIn("response_headers_to_add", caveat.message)
         self.assertNotIn("trailing-slash-bare-path-response", codes(run({})))
+
+
+    def test_envoy_health_check_filter_can_answer_the_bare_path(self):
+        def health(headers, **extra):
+            typed = {"@type": "type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck",
+                     "pass_through_mode": False, "headers": headers}
+            typed.update(extra)
+            return {"name": "envoy.filters.http.health_check", "typed_config": typed}
+
+        routes = [{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
+        # Envoy 1.39 answers GET /api with 200 from a health check filter matching it.
+        for headers in ([{"name": ":path", "string_match": {"exact": "/api"}}],
+                        [{"name": ":path", "exact_match": "/api"}],
+                        [{"name": "x-envoy-livenessprobe", "present_match": True}]):
+            with self.subTest(headers=headers):
+                report = self.envoy_with(routes, health(headers))[1]
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                self.assertIn("health_check", caveat.message)
+        # Controls: a matcher that excludes /api, a disabled filter, and pass-through mode without a cache.
+        controls = [health([{"name": ":path", "string_match": {"exact": "/healthz"}}]),
+                    dict(health([{"name": ":path", "string_match": {"exact": "/api"}}]), disabled=True),
+                    health([{"name": ":path", "string_match": {"exact": "/api"}}], pass_through_mode=True)]
+        for entry in controls:
+            with self.subTest(entry=entry):
+                report = self.envoy_with(routes, entry)[1]
+                self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_envoy_route_fault_abort_preempts_a_direct_404(self):
+        def run(per_filter):
+            fallback = {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 404}}
+            if per_filter:
+                fallback["typed_per_filter_config"] = {"envoy.filters.http.fault": {
+                    "@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault",
+                    "abort": {"http_status": 503, "percentage": {"numerator": 100, "denominator": "HUNDRED"}}}}
+            inert = {"name": "envoy.filters.http.fault", "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault",
+                "abort": {"http_status": 503, "percentage": {"numerator": 0}}}}
+            return self.envoy_with([{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}},
+                                    fallback], inert)[1]
+
+        # Envoy 1.39 answers GET /api with the route's 503 abort.
+        caveat = next(c for c in run(True).caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("envoy route 'rest'", caveat.message)
+        report = run(False)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_nginx_default_type_of_a_copied_404_is_reported(self):
+        def run(http_level):
+            return nginx(f"""
+                http {{
+                  {http_level}
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location /api/ {{ return 410; }}
+                    location / {{ return 404 '{{"error": "retired"}}'; }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 sends the body with the inherited default_type.
+        caveat = next(c for c in run("default_type application/json;").caveats
+                      if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("application/json", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run("default_type text/plain;")))
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run("")))
 
 
 if __name__ == "__main__":
