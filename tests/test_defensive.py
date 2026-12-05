@@ -231,6 +231,23 @@ class CredentialHandlingTest(unittest.TestCase):
         self.assertEqual(status(self, result.config, "/b"), "migrated")
         self.assertNotIn("test-only-LEAKME-nginx-key-0004", everything(result, report))
 
+    def test_nginx_runtime_header_reference_with_key_part_is_still_migrated(self):
+        # $http_* copies the client's header at request time: no value reaches the output, so only the narrower
+        # credential-word test applies, while a static value for the same name is refused.
+        result, report, _ = migrate("nginx", textwrap.dedent("""
+            server {
+                listen 80;
+                location /a { proxy_set_header Idempotency-Key $http_idempotency_key; proxy_pass http://a.internal:8080; }
+                location /b { proxy_set_header Idempotency-Key test-only-LEAKME-idem-0005; proxy_pass http://b.internal:8080; }
+                location /c { proxy_set_header X-Upstream-Auth $http_authorization; proxy_pass http://c.internal:8080; }
+            }
+        """), fmt="nginx")
+        self.assertEqual(status(self, result.config, "/a"), "migrated")
+        self.assertIn("$(header.idempotency-key)", json.dumps(result.config))
+        self.assertEqual(status(self, result.config, "/b"), "refused")
+        self.assertNotIn("test-only-LEAKME-idem-0005", everything(result, report))
+        self.assertNotEqual(status(self, result.config, "/c"), "migrated")
+
     def test_traefik_static_auth_key_and_signature_headers_are_refused_not_copied(self):
         for name in ("X-Auth-Key", "X-Hub-Signature-256"):
             with self.subTest(name=name):

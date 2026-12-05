@@ -19,7 +19,7 @@ from ..limits import Limits
 from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from .common import (SourceContext, check_route_budget, choose_main_port, compression_config, header_name_ok,
-                     header_value_ok, is_sensitive_header, literal_value, replaced_prefix_backend_path,
+                     header_value_ok, literal_value, names_credential_word, replaced_prefix_backend_path,
                      request_header_rule, response_header_rule)
 
 PLATFORM = "nginx"
@@ -2623,7 +2623,7 @@ def _header_value(value: str) -> str | None:
     match = re.fullmatch(r"\$http_([a-z0-9_]+)", value)
     if match:
         name = match.group(1).replace("_", "-")
-        if is_sensitive_header(name):
+        if names_credential_word(name):
             return None
         return f"$(header.{name})"
     return None

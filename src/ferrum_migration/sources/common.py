@@ -84,7 +84,7 @@ PROTOCOL_MANAGED_RESPONSE_HEADERS = frozenset({
 _SENSITIVE_WORDS = ("authorization", "cookie", "token", "secret", "password", "passwd", "apikey",
                     "api-key", "session", "credential")
 #: Name parts (split on ``-``, ``_`` and ``.``) that mark a credential on their own, such as ``X-Auth-Key``,
-#: ``X-Hub-Signature-256``, ``?key=`` or ``?sig=``. Kept in line with the names GitForgeOps treats as credentials.
+#: ``X-Hub-Signature-256``, ``?key=`` or ``?sig=``. A migration heuristic that errs toward refusing a static value.
 _SENSITIVE_TOKENS = frozenset({"auth", "key", "sig", "signature", "pwd", "pass", "passphrase", "jwt", "bearer",
                                "hmac"})
 _NAME_SPLIT = re.compile(r"[-_.]+")
@@ -236,16 +236,26 @@ def is_gateway_owned_request_header(name: str) -> bool:
     return folded in GATEWAY_OWNED_REQUEST_HEADERS or folded.startswith(GATEWAY_OWNED_PREFIXES)
 
 
+def names_credential_word(name: str) -> bool:
+    """Whether a header name contains one of the ``_SENSITIVE_WORDS`` (``Authorization``, ``Cookie``, ``X-Api-Key``...).
+
+    The narrower test, for places that copy no value: NGINX's ``$http_<name>`` source guard keeps using it, so a
+    runtime reference such as ``$http_idempotency_key`` still becomes ``$(header.idempotency-key)``.
+    """
+    folded = fold(name)
+    return any(word in folded for word in _SENSITIVE_WORDS)
+
+
 def is_sensitive_header(name: str) -> bool:
     """Whether a header or query parameter name looks like it carries a credential (fail closed when unsure).
 
-    Matches the substrings in ``_SENSITIVE_WORDS`` anywhere, any name part in ``_SENSITIVE_TOKENS``, and name parts
-    that start with ``auth`` (``authn``, ``authentication``) or end with ``key`` (``accesskey``, ``subscriptionkey``).
+    Used before a static value would be copied into the output. Matches the substrings in ``_SENSITIVE_WORDS``
+    anywhere, any name part in ``_SENSITIVE_TOKENS``, and name parts that start with ``auth`` (``authn``,
+    ``authentication``) or end with ``key`` (``accesskey``, ``subscriptionkey``).
     """
-    folded = fold(name)
-    if any(word in folded for word in _SENSITIVE_WORDS):
+    if names_credential_word(name):
         return True
-    for part in _NAME_SPLIT.split(folded):
+    for part in _NAME_SPLIT.split(fold(name)):
         if part in _SENSITIVE_TOKENS or part.startswith("auth") or part.endswith("key"):
             return True
     return False
