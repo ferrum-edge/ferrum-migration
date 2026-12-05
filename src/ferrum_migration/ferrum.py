@@ -181,7 +181,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     )
     staged_report = Report(report.platform, report.input_label)
     _add_scope_closures(plan, candidates, staged_report)
-    _add_trailing_slash_placeholders(candidates, staged_report)
+    _add_trailing_slash_placeholders(plan, candidates, staged_report)
     _add_divergence_guards(plan, candidates, staged_report)
     candidates = _finalize_https_redirects(plan, routes, candidates, mode, options, report, staged_report,
                                            pre_closure_state)
@@ -256,7 +256,7 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
     rebuilt = _drop_off_protocol_slot_conflicts(plan, rebuilt, mode)
     rebuilt = _resolve_conflicts(rebuilt, report)
     _add_scope_closures(plan, rebuilt, report)
-    _add_trailing_slash_placeholders(rebuilt, report)
+    _add_trailing_slash_placeholders(plan, rebuilt, report)
     _add_divergence_guards(plan, rebuilt, report)
     return rebuilt
 
@@ -2382,7 +2382,56 @@ def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> 
                     "source never falls through to other hosts' routes but Ferrum does.")
 
 
-def _add_trailing_slash_placeholders(candidates: list[_Cand], report: Report) -> None:
+def _source_may_match_bare(other: RouteSpec, bare: str) -> bool:
+    """Whether ``other`` could have matched the bare path in the source (conservative: unknown means yes)."""
+    if not other.path_ok or other.kind == "hostonly" or other.path is None:
+        return True
+    target = bare.lower() if other.case_insensitive else bare
+
+    def norm(path: str) -> str:
+        return path.lower() if other.case_insensitive else path
+
+    if other.kind == "exact":
+        return norm(other.path) == target
+    if other.kind == "regex":
+        return target.startswith(norm(util.regex_literal_prefix(other.path)))
+    source_prefix = norm(other.path + ("/" if other.trailing_slash else ""))
+    if other.prefix_semantics == "segment":
+        base = source_prefix.rstrip("/")
+        return not base or target == base or target.startswith(base + "/")
+    return target.startswith(source_prefix)
+
+
+def _bare_path_source_outcome(plan: Plan, route: RouteSpec, guard_hosts: list[str],
+                              port: int | None) -> tuple[str, str] | None:
+    """What the source answered for the bare path of a trailing-slash prefix route, when it was not a 404.
+
+    NGINX redirects the bare path of a prefix location ending in '/' that passes requests to a backend (301 to the
+    path with the slash). Every other source evaluates its next routes: any other route, live or refused, that may
+    match the bare path on overlapping hosts, listener and methods served it (unless it answered 404 itself).
+    Returns ``("redirect", text)``, ``("route", text)`` or ``None`` when no source route matched, so the source
+    answered 404 as the guard does.
+    """
+    bare = route.path or "/"
+    if plan.platform == "nginx" and route.termination is None:
+        # ngx_http_core_find_static_location: a request for the location name without its trailing '/' selects an
+        # auto_redirect location (proxy_pass, grpc_pass...) before regex locations are tried, and is answered 301.
+        return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a prefix location ending in '/' that "
+                            "proxies requests")
+    for other in plan.routes:
+        if other is route or other.skip or other.synthetic_marker:
+            continue
+        if not matching.ports_compatible(port, other.listen_port) or not matching.hosts_overlap(guard_hosts, other.hosts):
+            continue
+        if not matching.methods_overlap(route.methods, other.methods) or not _source_may_match_bare(other, bare):
+            continue
+        if other.termination is not None and other.termination.get("status_code") == 404:
+            continue
+        return ("route", f"the source sent {bare} to the next matching route, {other.ref}")
+    return None
+
+
+def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report) -> None:
     exact_indexes: dict[str, _PortHostIndex] = {}
     for cand in candidates:
         if cand.listen_path and cand.listen_path.startswith("="):
@@ -2460,13 +2509,40 @@ def _add_trailing_slash_placeholders(candidates: list[_Cand], report: Report) ->
                 continue
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-bare", hosts=list(guard_hosts), kind="exact",
                               path=route.path)
+        outcome = _bare_path_source_outcome(plan, route, guard_hosts, port)
+        if outcome is not None and outcome[0] == "redirect":
+            location = (route.path or "") + "/"
+            guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
+                          termination={"status_code": 301, "headers": {"location": location}, "body": ""},
+                          kind_label="exact-redirect")
+            candidates.append(guard)
+            exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            report.warning("nginx-bare-path-redirect", route.ref,
+                           f"NGINX answers a request for the bare path {route.path} of this location with a 301 "
+                           f"redirect to {location}. An exact route answering 301 with 'Location: {location}' was "
+                           "added. NGINX's redirect is an absolute URL and keeps the query string; Ferrum's is "
+                           f"relative and drops it ({route.path}?a=1 is redirected to {location}).",
+                           f"If clients call {route.path} with a query string, add an explicit route for it in the "
+                           "source and convert again.")
+            continue
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                       termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
-        report.info("trailing-slash-prefix", route.ref,
-                    f"The source prefix ends with '/', so the bare path {route.path} did not match it. Ferrum "
-                    f"matches {route.path} itself; an exact route answering 404 was added for the bare path.")
+        if outcome is None:
+            report.info("trailing-slash-prefix", route.ref,
+                        f"The source prefix ends with '/', so the bare path {route.path} did not match it, and no "
+                        f"other source route did (404). Ferrum matches {route.path} with this route; an exact route "
+                        "answering 404 was added for the bare path.")
+        else:
+            report.error("trailing-slash-bare-path", route.ref,
+                         f"The source prefix ends with '/', so the bare path {route.path} did not match this route, "
+                         f"but the source did not answer it with 404: {outcome[1]}. Ferrum would match {route.path} with "
+                         "this route, which the source never did, so an exact route answering 404 was added for the "
+                         f"bare path instead (fail closed): requests for {route.path} now get 404.",
+                         f"If clients request {route.path}, add an explicit route for it in the source (for example "
+                         "an exact match with the intended backend or redirect) and convert again, or confirm it is "
+                         "unused.")
 
 
 def _fingerprint(cand: _Cand) -> str:
@@ -3007,7 +3083,8 @@ class _Builder:
 
     def _build_proxy(self, cand: _Cand) -> dict[str, Any]:
         route = cand.route
-        name_suffix = {"refused": "refused", "scope-default": "", "exact-guard": ""}.get(cand.kind_label, "")
+        name_suffix = {"refused": "refused", "scope-default": "", "exact-guard": "",
+                       "exact-redirect": ""}.get(cand.kind_label, "")
         proxy_id = self.proxy_ids.take(self.plan.platform, route.name, name_suffix)
         proxy: dict[str, Any] = {
             "id": proxy_id,

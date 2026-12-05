@@ -10,6 +10,15 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- The exact route added for the bare path of a trailing-slash prefix (`/api` for `/api/`) no
+  longer reports a silent 404 as informational when the source served that path. For an NGINX
+  location that proxies, it now answers NGINX's 301 redirect to `/api/` (warning
+  `nginx-bare-path-redirect`: the `Location` is relative and drops the query string). When another
+  source route (such as a `/` fallback) could have served the bare path, the route still answers
+  404 but the report carries error `trailing-slash-bare-path` (exit 4) naming that route (#15).
+
 ## [1.0.0] - 2026-12-04
 
 First stable release of `ferrum-migration`, targeting **Ferrum Edge `v1.0.1`**
