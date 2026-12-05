@@ -32,12 +32,15 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Istio VirtualService for the host, including a regex route proven to match) counts as the
   source's 404, unless an NGINX `error_page` for 404 applies to it (error
   `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
-  plugins run before is not a certain 404 either, nor are NGINX server-level access rules when no
+  plugins run before, or on a TLS-only route (426 for plaintext), is not a certain 404 either, nor are NGINX server-level access rules when no
   location matches, an Envoy `local_reply_config` or an HCM fault filter abort). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`), with the NGINX `add_header ...
   always` headers in effect for the answering configuration (others listed in warning
-  `nginx-bare-path-404-headers`; the route's other plugins are not copied), and a native gRPC
+  `nginx-bare-path-404-headers`, credential-like values included; the route's other plugins are
+  not copied, and where its translated response differs from the source's, such as NGINX's HTML
+  page for `return 404` without text or Envoy `response_headers_to_add` on a direct response, the
+  same warning says so), and a native gRPC
   request gets HTTP 200 with `grpc-status: 12` from Ferrum instead (noted in the report). For
   NGINX, the 404 holds except for a body over the answering `client_max_body_size` (413) and, when
   no location matches, the server's effective `limit_req` and the implicit static handler (a file

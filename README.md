@@ -166,13 +166,17 @@ rather than opening routes or downgrading security:
   for 404 that applies to the bare path (it can answer with another status), NGINX server-level
   access rules when no location matches it, an Envoy `local_reply_config` or HCM fault filter
   abort (Envoy applies both to a request that matches no route), or a Kong 404
-  termination that other plugins on the route (authentication, for example) run before. The 404
+  termination that other plugins on the route (authentication, for example) run before or on a
+  TLS-only route (Kong answers a plaintext request with 426). The 404
   termination of the route the source's precedence proves to answer it (an NGINX `return 404 "text"`,
   for example) is copied to the guard when that route is migrated (otherwise the guard answers
   Ferrum's generic 404 and warning `trailing-slash-bare-path-response` says the body differs); for
   NGINX the guard also sends the static `add_header ... always` headers in effect for the answering
   configuration (headers without `always` are not sent with a 404), and lists the rest in warning
-  `nginx-bare-path-404-headers`. Other plugins of that route are not copied. Ferrum answers a native
+  `nginx-bare-path-404-headers` (credential-like values are never copied). Other plugins of that
+  route are not copied, and where the translated response itself differs from the source's (NGINX's
+  built-in HTML page for `return 404` without text, Envoy `response_headers_to_add` on a direct
+  response) warning `trailing-slash-bare-path-response` says so. Ferrum answers a native
   gRPC request with HTTP 200 and `grpc-status: 12` instead. For NGINX, warning `nginx-bare-path-404`
   lists the requests NGINX answers otherwise: a body over the answering `client_max_body_size` (413),
   and, when no location matches, the server's effective `limit_req` (503 or `limit_req_status` over

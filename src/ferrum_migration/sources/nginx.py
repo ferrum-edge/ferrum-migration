@@ -2143,6 +2143,12 @@ class _Nginx:
             route.termination = {"status_code": code, "body": value or ""}
         else:
             route.termination = {"status_code": code, "content_type": "text/plain", "body": value or ""}
+            if code >= 400 and not value:
+                # ngx_http_script_return_code: an error status without text is answered by NGINX's special
+                # response handler (its built-in HTML error page).
+                route.source_response_note = (f"NGINX answers 'return {code}' without text with its built-in HTML "
+                                              "error page, while the translated response has an empty text/plain "
+                                              "body")
 
     def _apply_proxy(self, route: RouteSpec, directive: Directive, scope: _Scope, ref: str) -> None:
         if len(directive.args) != 1 or "$" in directive.args[0]:

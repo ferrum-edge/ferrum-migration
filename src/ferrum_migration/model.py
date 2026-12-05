@@ -178,8 +178,13 @@ class RouteSpec:
     #: read), which Envoy also applies to a request that matches no route.
     source_fault_abort: bool = False
     #: The termination answers only after other plugins that can reject the request first (Kong runs
-    #: authentication and similar plugins before request-termination), so its status is not certain.
+    #: authentication and similar plugins before request-termination), or the source answers some requests the route
+    #: matches with another status first (Kong's 426 for a plaintext request to a TLS-only route), so its status is
+    #: not certain.
     termination_preemptible: bool = False
+    #: How the source's own response for the route differs from its translated termination (for example NGINX's
+    #: generated error page, or Envoy response headers the termination does not send), or ``None``.
+    source_response_note: str | None = None
     #: NGINX only: the location's effective ``add_header`` entries (name, value[, always]).
     source_add_headers: list[list[str]] | None = None
     #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.

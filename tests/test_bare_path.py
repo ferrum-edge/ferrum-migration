@@ -982,5 +982,84 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("nginx-bare-path-404-headers", codes(report))
 
 
+    def test_nginx_credential_like_always_header_is_not_copied(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                client_max_body_size 0;
+                location /api/ { return 410; }
+                location / {
+                  add_header X-Api-Key zq-secret-value-8812 always;
+                  add_header X-Route-Version 7 always;
+                  return 404 "Retired endpoint";
+                }
+              }
+            }
+        """)
+        self.assertEqual(self.guard_termination(result.config).get("headers"), {"x-route-version": "7"})
+        self.assertNotIn("zq-secret-value-8812", json.dumps(result.config))
+        caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-404-headers")
+        self.assertIn("x-api-key", caveat.message.lower())
+        self.assertNotIn("zq-secret-value-8812", json.dumps([c.to_dict() for c in report.caveats]))
+
+    def test_kong_tls_only_404_fallback_is_not_a_certain_404(self):
+        def run(protocols):
+            return kong(f"""
+                _format_version: "3.0"
+                services:
+                  - name: api
+                    url: http://echo-a:8080
+                    routes: [{{name: api, paths: ["/api/"], strip_path: false}}]
+                  - name: web
+                    url: http://echo-c:8080
+                    routes:
+                      - name: web
+                        paths: ["/"]
+                        {protocols}
+                        plugins: [{{name: request-termination, config: {{status_code: 404, message: gone}}}}]
+            """)
+
+        # Kong 3.10 answers plaintext GET /api with 426 from the HTTPS-only fallback (404 over HTTPS).
+        _, report, _ = run("protocols: [https]")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("kong route 'web'", caveat.message)
+        # Control: the same fallback on both protocols is Kong's 404.
+        _, report, _ = run("")
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_nginx_return_without_text_is_a_generated_error_page(self):
+        def run(fallback):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location /api/ {{ return 410; }}
+                    location / {{ {fallback} }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 sends its built-in HTML 404 page for 'return 404;'.
+        caveat = next(c for c in run("return 404;").caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("HTML error page", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run('return 404 "Retired endpoint";')))
+
+    def test_envoy_direct_response_headers_are_reported_when_copied(self):
+        def run(extra):
+            route = {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 404}}
+            route.update(extra)
+            return self.envoy_with([
+                {"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}, route])[1]
+
+        # Envoy 1.39 sends x-route-version with the direct 404 for GET /api.
+        report = run({"response_headers_to_add": [{"header": {"key": "x-route-version", "value": "7"}}]})
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("response_headers_to_add", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run({})))
+
+
 if __name__ == "__main__":
     unittest.main()

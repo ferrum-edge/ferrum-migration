@@ -777,6 +777,11 @@ class _Envoy:
                         "can enable or change a filter for this route, which is not migrated")
         if raw.get("direct_response") is not None:
             self._direct_response(spec, mapping(raw.get("direct_response")))
+            if seq(raw.get("response_headers_to_add")) or seq(mapping(vhost).get("response_headers_to_add")) \
+                    or shared.get("response_add"):
+                spec.source_response_note = ("Envoy also sends the response_headers_to_add headers of the route, "
+                                             "virtual host or route configuration with this direct response, which "
+                                             "the translated response does not send")
             if shared.get("has_local_reply"):
                 spec.refuse("direct_response under HCM local_reply_config cannot be proven equivalent "
                             "(local_reply_config can rewrite status, body, or content type)")

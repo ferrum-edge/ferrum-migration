@@ -1450,8 +1450,9 @@ class _Kong:
             if termination is not None:
                 spec.termination = termination
                 # Kong runs request-termination (priority 2) after nearly every other plugin, any of which can
-                # answer first (401 from key-auth, 429 from rate limiting...).
-                spec.termination_preemptible = bool(plugins) or bool(self.plan.global_plugins)
+                # answer first (401 from key-auth, 429 from rate limiting...); a TLS-only route answers a plaintext
+                # request it matches with its https_redirect_status_code (426 by default) instead.
+                spec.termination_preemptible = bool(plugins) or bool(self.plan.global_plugins) or requires_tls
                 if any(p.name == "cors" for p in plugins):
                     spec.refuse("route combines cors with request-termination; Kong runs cors on preflight and "
                                 "terminated responses, which this converter does not combine with a static "

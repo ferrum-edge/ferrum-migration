@@ -2860,6 +2860,10 @@ def _nginx_404_guard_headers(response: dict, header_sets: tuple) -> tuple[dict, 
             continue
         if value == "":
             continue
+        rule, problem = response_header_rule("update", name, value)
+        if rule is None:
+            dropped.append(f"{label} ({problem})")  # the problem names the header, never its value
+            continue
         lower = name.lower()
         if lower in headers:
             dropped.append(f"{label} (sent more than once)")
@@ -3064,6 +3068,13 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             else:
                 response = copy.deepcopy(winner.termination)
                 copied = True
+                if winner.source_response_note:
+                    report.warning("trailing-slash-bare-path-response", route.ref,
+                                   f"The source answered the bare path {route.path} with the 404 response of "
+                                   f"{winner.ref}. The exact route added for {route.path} sends that route's "
+                                   f"translated response, which differs: {winner.source_response_note}.",
+                                   f"If clients depend on that response for {route.path}, add an explicit route for "
+                                   "it in the source and convert again.")
         if outcome[4]:
             response, dropped_headers = _nginx_404_guard_headers(response, outcome[4])
             if dropped_headers:
