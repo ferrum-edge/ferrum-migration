@@ -83,6 +83,11 @@ PROTOCOL_MANAGED_RESPONSE_HEADERS = frozenset({
 })
 _SENSITIVE_WORDS = ("authorization", "cookie", "token", "secret", "password", "passwd", "apikey",
                     "api-key", "session", "credential")
+#: Name parts (split on ``-``, ``_`` and ``.``) that mark a credential on their own, such as ``X-Auth-Key``,
+#: ``X-Hub-Signature-256``, ``?key=`` or ``?sig=``. Kept in line with the names GitForgeOps treats as credentials.
+_SENSITIVE_TOKENS = frozenset({"auth", "key", "sig", "signature", "pwd", "pass", "passphrase", "jwt", "bearer",
+                               "hmac"})
+_NAME_SPLIT = re.compile(r"[-_.]+")
 _TOKEN_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 
@@ -232,8 +237,18 @@ def is_gateway_owned_request_header(name: str) -> bool:
 
 
 def is_sensitive_header(name: str) -> bool:
+    """Whether a header or query parameter name looks like it carries a credential (fail closed when unsure).
+
+    Matches the substrings in ``_SENSITIVE_WORDS`` anywhere, any name part in ``_SENSITIVE_TOKENS``, and name parts
+    that start with ``auth`` (``authn``, ``authentication``) or end with ``key`` (``accesskey``, ``subscriptionkey``).
+    """
     folded = fold(name)
-    return any(word in folded for word in _SENSITIVE_WORDS)
+    if any(word in folded for word in _SENSITIVE_WORDS):
+        return True
+    for part in _NAME_SPLIT.split(folded):
+        if part in _SENSITIVE_TOKENS or part.startswith("auth") or part.endswith("key"):
+            return True
+    return False
 
 
 def literal_value(value: str) -> str:

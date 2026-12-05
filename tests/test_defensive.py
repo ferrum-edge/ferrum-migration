@@ -195,6 +195,65 @@ class CredentialHandlingTest(unittest.TestCase):
         self.assertNotIn("test-only-static-query-0003", everything(result, report))
 
 
+    def test_common_credential_names_are_refused_not_copied(self):
+        # Names outside the original word list that commonly carry credentials: *-Key, *-Signature, *-Sig, auth*,
+        # and the ?key= / ?sig= / ?signature= query parameters. Every one refuses its route and is never copied.
+        cases = {"headers": ("X-Auth-Key", "X-Upstream-Signature", "X-Hub-Sig", "X-Upstream-Key",
+                             "Ocp-Apim-Subscription-Key", "X-Functions-Key", "X-AccessKey", "X-Authn",
+                             "X-Client-Pwd", "X-Pass", "X-Upstream-Jwt", "X-Hmac"),
+                 "querystring": ("key", "sig", "signature", "X-Amz-Signature", "access_key")}
+        for kind, names in cases.items():
+            for name in names:
+                with self.subTest(kind=kind, name=name):
+                    value = "test-only-LEAKME-" + name.lower()
+                    result, report, _ = migrate("kong", textwrap.dedent(f"""
+                        _format_version: "3.0"
+                        services:
+                          - name: s
+                            url: http://s.internal:8080
+                            routes: [{{name: r, paths: [/q]}}]
+                            plugins:
+                              - name: request-transformer
+                                config: {{add: {{{kind}: ["{name}:{value}"]}}}}
+                    """))
+                    self.assertEqual(status(self, result.config, "/q"), "refused")
+                    self.assertNotIn(value, everything(result, report))
+
+    def test_nginx_static_upstream_key_header_is_refused_not_copied(self):
+        result, report, _ = migrate("nginx", textwrap.dedent("""
+            server {
+                listen 80;
+                location /a { proxy_set_header X-Upstream-Key test-only-LEAKME-nginx-key-0004; proxy_pass http://a.internal:8080; }
+                location /b { proxy_set_header X-Request-Id $request_id; proxy_pass http://b.internal:8080; }
+            }
+        """), fmt="nginx")
+        self.assertEqual(status(self, result.config, "/a"), "refused")
+        self.assertEqual(status(self, result.config, "/b"), "migrated")
+        self.assertNotIn("test-only-LEAKME-nginx-key-0004", everything(result, report))
+
+    def test_ordinary_names_are_still_copied(self):
+        # Name parts are matched whole: "design", "keyboard" or "keyword" are not "sig" or "key" (a part that ends
+        # with "key", such as "accesskey", is).
+        result, report, _ = migrate("kong", textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes: [{name: r, paths: [/q]}]
+                plugins:
+                  - name: request-transformer
+                    config:
+                      add:
+                        headers: ["X-Gateway:ferrum", "X-Design-Version:2", "X-Keyboard-Layout:us"]
+                        querystring: ["lang:en", "keyword:none"]
+        """))
+        self.assertEqual(status(self, result.config, "/q"), "migrated")
+        rules = [r for p in plugins_of(result.config, one_proxy(self, result.config, "/q"))
+                 for r in p["config"].get("rules", [])]
+        self.assertEqual(sorted(r["key"] for r in rules),
+                         ["keyword", "lang", "x-design-version", "x-gateway", "x-keyboard-layout"])
+
+
 class AuthNeverSilentlySkippedTest(unittest.TestCase):
     def envoy_doc(self):
         return yaml.safe_load(read_fixture("envoy", "envoy.yaml"))

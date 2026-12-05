@@ -196,8 +196,14 @@ rather than opening routes or downgrading security:
   you create new Ferrum credentials. Consumers with consumer-scoped plugins or consumer groups
   are quarantined (credentials withheld). Kong input with `_transform: false` declares its
   credentials as stored (pre-transformed) values, so its key-auth keys and JWT secrets are never
-  migrated. Static values for credential-like headers or query parameters (`Authorization`,
-  `X-Api-Key`, `Cookie`, `apikey=`...) are never copied: the route is refused instead.
+  migrated. Static values for credential-like headers or query parameters are never copied: the
+  route is refused instead. A name is credential-like when it contains `authorization`, `cookie`,
+  `token`, `secret`, `password`, `passwd`, `apikey`, `api-key`, `session` or `credential`, or when
+  one of its parts (split on `-`, `_`, `.`) is `auth`, `key`, `sig`, `signature`, `pwd`, `pass`,
+  `passphrase`, `jwt`, `bearer` or `hmac`, starts with `auth` or ends with `key` (for example
+  `Authorization`, `X-Api-Key`, `X-Auth-Key`, `X-Hub-Signature-256`, `Cookie`, `apikey=`, `key=`,
+  `sig=`). The test errs on the side of refusing: an ordinary header such as `X-Cache-Key` is
+  refused too; set it in Ferrum after migration.
 * **Backend TLS verification is always on.** NGINX, Kong and Envoy often do not verify upstream
   certificates by default, and Traefik/Istio can skip verification. Ferrum output always verifies
   (`backend_tls_verify_server_cert: true`), and there is no opt-out. Requests to backends with

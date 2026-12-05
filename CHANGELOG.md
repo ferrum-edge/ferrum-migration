@@ -10,6 +10,16 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- **More credential-like header and query names are recognized.** Static values for names such as
+  `X-Auth-Key`, `X-Upstream-Signature`, `*-Sig`, `X-Upstream-Key` and the `key=`/`sig=` query
+  parameters were copied into the resources file without `--include-secrets`. The name test now
+  also matches credential name parts (`auth`, `key`, `sig`, `signature`, `pwd`, `pass`,
+  `passphrase`, `jwt`, `bearer`, `hmac`, parts starting with `auth` or ending with `key`), so such
+  routes are refused instead and the value is never written. This applies to every source (Kong
+  `request-transformer`, NGINX `proxy_set_header`, Traefik, Envoy and Istio header rules).
+
 ## [1.0.0] - 2026-12-04
 
 First stable release of `ferrum-migration`, targeting **Ferrum Edge `v1.0.1`**
