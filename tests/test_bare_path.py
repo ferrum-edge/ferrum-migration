@@ -142,6 +142,57 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("client_max_body_size", caveat.message)
         self.assertIn("413", caveat.message)
         self.assertIn("absolute_redirect off", caveat.message)
+        self.assertIn("grpc-status 13", caveat.message)
+
+    def test_nginx_shared_location_node_redirects_from_the_exact_sibling(self):
+        # `location = /api/` and `location /api/` share one location tree node; it redirects /api when either passes
+        # requests on, so the bare path gets the 301 even though the prefix location only returns 410.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                server_name api.example.com;
+                location = /api/ { proxy_pass http://echo-a:8080; }
+                location /api/ { return 410; }
+                location / { proxy_pass http://echo-c:8080; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
+        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        # An exact `location = /api/` alone also redirects /api, which Ferrum's exact /api/ never matches.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                server_name api.example.com;
+                location = /api/ { proxy_pass http://echo-a:8080; }
+                location / { proxy_pass http://echo-c:8080; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+
+    def test_nginx_explicit_exact_bare_location_keeps_precedence(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                server_name api.example.com;
+                location = /api { return 204; }
+                location = /api/ { proxy_pass http://echo-a:8080; }
+                location /api/ { proxy_pass http://echo-a:8080; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        self.assertFalse(report.has_errors, [c.to_dict() for c in report.caveats if c.severity == "error"])
+        bare = one_proxy(self, result.config, "=/api")
+        self.assertNotIn(status(bare), ("exact-redirect", "exact-guard"))
 
     def test_nginx_proxy_location_with_return_or_deny_still_redirects(self):
         # auto_redirect comes from proxy_pass in the location; NGINX answers the bare path 301 in the find-config
@@ -205,7 +256,10 @@ class BarePathTest(unittest.TestCase):
             "string prefix /a": (spec("a", "/a"), True),
             "string prefix /apx": (spec("apx", "/apx"), False),
             "segment prefix /ap": (spec("ap", "/ap", prefix_semantics="segment"), False),
-            "regex ^/ap": (spec("rx", "^/ap", kind="regex"), True),
+            "regex ^/ap.*": (spec("rx", "^/ap.*", kind="regex"), True),
+            "regex ^/ap (anchored, cannot match /api)": (spec("rx", "^/ap", kind="regex"), False),
+            "regex /api/[0-9]+": (spec("rx", "/api/[0-9]+", kind="regex"), False),
+            "regex /a(pi|x)": (spec("rx", "/a(pi|x)", kind="regex"), True),
             "regex ^/x": (spec("rx", "^/x", kind="regex"), False),
             "404 fallback": (spec("nf", "/", termination={"status_code": 404, "headers": {}, "body": ""}), False),
             "other host": (spec("oh", "/", hosts=["other.example.test"]), False),
@@ -256,12 +310,35 @@ class BarePathTest(unittest.TestCase):
         _, report = emit_plan("envoy", vhost_routes(api) + [other])
         self.assertNotIn("trailing-slash-bare-path", codes(report))
 
+    def test_envoy_regex_that_cannot_match_the_bare_path_does_not_count(self):
+        api = spec("new", "/products/new", trailing_slash=True)
+        numbered = spec("num", "/products/[0-9]+", kind="regex")
+        for route in (api, numbered):
+            route.source_vhost = "vh"
+        _, report = emit_plan("envoy", [api, numbered])
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_many_virtual_hosts_with_fallbacks_are_indexed_per_virtual_host(self):
+        import time
+        not_found = {"status_code": 404, "headers": {}, "body": ""}
+        routes = []
+        for i in range(8000):
+            api = spec(f"a{i}", f"/svc{i}", hosts=[f"h{i}.example.test"], trailing_slash=True)
+            root = spec(f"r{i}", "/", hosts=[f"h{i}.example.test"], termination=not_found)
+            api.source_vhost = root.source_vhost = f"vh{i}"
+            routes += [api, root]
+        started = time.monotonic()
+        _, report = emit_plan("envoy", routes)
+        self.assertLess(time.monotonic() - started, 5)  # 0.6 s; scanning every virtual host's fallback took 7.5 s
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+
     def test_many_disjoint_trailing_slash_routes_are_indexed(self):
         import time
         routes = [spec(f"r{i}", f"/svc{i}", trailing_slash=True) for i in range(8000)]
         started = time.monotonic()
         _, report = emit_plan("kong", routes)
-        self.assertLess(time.monotonic() - started, 10)  # one plan scan per guard took over 30 s
+        self.assertLess(time.monotonic() - started, 5)  # 0.4 s; one plan scan per guard took 34 s
         self.assertNotIn("trailing-slash-bare-path", codes(report))
 
     def test_skipped_routes_do_not_count(self):
