@@ -72,13 +72,14 @@ import copy
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterator
 
 from . import matching, util
 from .model import BackendRef, Plan, PluginSpec, RouteSpec, TlsSpec, UpstreamSpec
 from .redact import safe_label
 from .report import Report
-from .sources.common import MAX_COOKIE_TTL_SECONDS, cookie_domain_ok, cookie_path_ok, hash_on_value
+from .sources.common import (MAX_COOKIE_TTL_SECONDS, cookie_domain_ok, cookie_path_ok, hash_on_value,
+                             response_header_rule)
 
 PLACEHOLDER_HOST = "ferrum-migration-refused.invalid"
 PLACEHOLDER_PORT = 9
@@ -2411,18 +2412,28 @@ _MAX_REGEX_STATES = 2048
 
 
 def _regex_certainly_misses(pattern: str, path: str) -> bool:
-    """Whether an anchored regex route certainly does not match ``path``.
+    """Whether an anchored regex route certainly does not match ``path`` (see ``_regex_verdict``)."""
+    return _regex_verdict(pattern, path) is False
+
+
+def _regex_certainly_matches(pattern: str, path: str) -> bool:
+    """Whether an anchored regex route certainly matches ``path`` (see ``_regex_verdict``)."""
+    return _regex_verdict(pattern, path) is True
+
+
+def _regex_verdict(pattern: str, path: str) -> bool | None:
+    """Whether an anchored regex route matches ``path``: ``True`` or ``False`` when proven, ``None`` when unknown.
 
     Evaluated only for a small ASCII subset that PCRE, RE2 and Rust's regex read alike: an optional leading ``(?i)``,
     ``^`` and trailing ``$``, literals, escaped punctuation, ``\\d \\w \\s`` (and negations), ``.`` and simple
     character classes, each optionally followed by one greedy quantifier (no groups, alternation, lazy or possessive
     quantifiers). The sequence is matched by a Thompson NFA simulation over at most ``_MAX_REGEX_STATES`` states, so
     the work is bounded by the path length times the state count; each atom is tested against one character at a
-    time. Non-ASCII patterns or paths (case folding differs between engines), and anything else, are unknown, and
-    unknown means it may match.
+    time. Non-ASCII patterns or paths (case folding differs between engines), and anything else, are unknown:
+    callers treat unknown as "may match" and never as a proven match.
     """
     if not pattern.isascii() or not path.isascii() or len(path) > _MAX_EVALUATED_PATH:
-        return False
+        return None
     text, flags = pattern, re.ASCII
     if text.startswith("(?i)"):
         text, flags = text[4:], re.ASCII | re.IGNORECASE
@@ -2436,7 +2447,7 @@ def _regex_certainly_misses(pattern: str, path: str) -> bool:
     while pos < len(text):
         atom = _SAFE_REGEX_ATOM.match(text, pos)
         if atom is None:
-            return False
+            return None
         pos = atom.end()
         low, high = 1, 1
         quantifier = _SAFE_REGEX_QUANTIFIER.match(text, pos)
@@ -2453,17 +2464,17 @@ def _regex_certainly_misses(pattern: str, path: str) -> bool:
                 low = int(quantifier.group(1))
                 high = low if quantifier.group(2) is None else (int(quantifier.group(3)) if quantifier.group(3) else -1)
                 if high != -1 and high < low:
-                    return False
+                    return None
             if pos < len(text) and text[pos] in "?+*{":
-                return False  # lazy, possessive or stacked quantifiers
+                return None  # lazy, possessive or stacked quantifiers
         elements.extend([(atom.group(), "one")] * low)
         elements.extend([(atom.group(), "star")] if high == -1 else [(atom.group(), "opt")] * (high - low))
         if len(elements) > _MAX_REGEX_STATES:
-            return False
+            return None
     try:
         predicates = {atom: re.compile(atom, flags) for atom, _ in elements}
     except re.error:
-        return False
+        return None
     count = len(elements)
 
     def closure(states: set[int]) -> set[int]:
@@ -2483,8 +2494,8 @@ def _regex_certainly_misses(pattern: str, path: str) -> bool:
                 following.add(index if elements[index][1] == "star" else index + 1)
         current = closure(following)
         if not current:
-            return True
-    return count not in current
+            return False
+    return count in current
 
 
 #: Sources that evaluate the routes of the selected virtual host in order, the first match answering.
@@ -2497,6 +2508,9 @@ def _source_surely_matches_bare(other: RouteSpec, bare: str) -> bool:
         return False
     if other.kind == "hostonly":
         return True
+    if other.kind == "regex":
+        # Only a translated pattern is evaluated, and only a proven match counts (unknown is never a match).
+        return other.path is not None and not other.refusals and _regex_certainly_matches(other.path, bare)
     return other.kind in ("exact", "prefix") and other.path is not None and _source_may_match_bare(other, bare)
 
 
@@ -2524,30 +2538,85 @@ class _BarePathIndex:
             else:
                 self.by_prefix.setdefault(key, []).append((order, other))
 
-    def candidates(self, bare: str) -> list[RouteSpec]:
-        """Routes that may match ``bare``, in source order (a superset: callers confirm each one)."""
+    def candidates(self, bare: str) -> list[tuple[int, RouteSpec]]:
+        """``(source order, route)`` for routes that may match ``bare`` (a superset: callers confirm each one)."""
         found = list(self.always)
         for index in range(len(bare) + 1):
             found.extend(self.by_prefix.get(bare[:index], ()))
         folded = bare.lower()
         for index in range(len(folded) + 1):
             found.extend(self.by_prefix_folded.get(folded[:index], ()))
-        found.sort(key=lambda item: item[0])
-        return [other for _, other in found]
+        return found
+
+    def iter_candidates(self, bare: str) -> Iterator[RouteSpec]:
+        """The routes of ``candidates`` in no particular order, produced lazily (for an early exit)."""
+        for _, other in self.always:
+            yield other
+        for index in range(len(bare) + 1):
+            for _, other in self.by_prefix.get(bare[:index], ()):
+                yield other
+        folded = bare.lower()
+        for index in range(len(folded) + 1):
+            for _, other in self.by_prefix_folded.get(folded[:index], ()):
+                yield other
+
+
+_EMPTY_BARE_PATH_INDEX = _BarePathIndex([])
+
+
+class _HostScopedBarePathIndex:
+    """Route indexes by exact host, by wildcard suffix and for any-host routes, plus one for all routes: a guard on
+    exact hosts only enumerates routes whose hosts can overlap its own."""
+
+    def __init__(self, routes: list[tuple[int, RouteSpec]]) -> None:
+        self.all = _BarePathIndex(routes)
+        any_host: list[tuple[int, RouteSpec]] = []
+        by_exact: dict[str, list[tuple[int, RouteSpec]]] = {}
+        by_suffix: dict[str, list[tuple[int, RouteSpec]]] = {}
+        for order, other in routes:
+            if not other.hosts:
+                any_host.append((order, other))  # every host ([]) or unknown hosts (None)
+                continue
+            for host in dict.fromkeys(other.hosts):
+                if host.startswith("*."):
+                    by_suffix.setdefault(host[1:], []).append((order, other))
+                else:
+                    by_exact.setdefault(host, []).append((order, other))
+        self.any_host = _BarePathIndex(any_host)
+        self.by_exact_host = {key: _BarePathIndex(items) for key, items in by_exact.items()}
+        self.by_wildcard_suffix = {key: _BarePathIndex(items) for key, items in by_suffix.items()}
+
+    def indexes(self, guard_hosts: list[str]) -> list[_BarePathIndex]:
+        if not guard_hosts or any(host.startswith("*.") for host in guard_hosts):
+            return [self.all]
+        # An exact guard host overlaps any-host routes, routes naming that host, and wildcards covering it.
+        found = [self.any_host]
+        for host in dict.fromkeys(guard_hosts):
+            found.append(self.by_exact_host.get(host, _EMPTY_BARE_PATH_INDEX))
+            dot = host.find(".")
+            while dot != -1:
+                found.append(self.by_wildcard_suffix.get(host[dot:], _EMPTY_BARE_PATH_INDEX))
+                dot = host.find(".", dot + 1)
+        return found
 
 
 class _BarePathLookup:
-    """Per-plan lookups for bare-path decisions: one route index per source virtual host, one for all routes, and
-    the NGINX location names whose shared location node redirects (``auto_redirect``)."""
+    """Per-plan lookups for bare-path decisions: one route index per source virtual host; host-scoped indexes for
+    routes without one (all routes, and only those that do not answer 404); and the NGINX locations by name, with
+    the names whose shared location node redirects (``auto_redirect``)."""
 
     def __init__(self, plan: Plan) -> None:
         live = [(order, other) for order, other in enumerate(plan.routes) if not other.skip and not other.synthetic_marker]
-        self.all = _BarePathIndex(live)
         grouped: dict[str, list[tuple[int, RouteSpec]]] = {}
         for order, other in live:
             if other.source_vhost is not None:
                 grouped.setdefault(other.source_vhost, []).append((order, other))
         self.by_vhost = {key: _BarePathIndex(routes) for key, routes in grouped.items()}
+        self.by_host = _HostScopedBarePathIndex(live)
+        #: Routes that do not answer 404: where no precedence proves the answer, only these can change it.
+        self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])])
+        #: NGINX locations by (server, name): the exact and the prefix location of one location tree node.
+        self.nginx_locations: dict[tuple[str | None, str], dict[str, RouteSpec]] = {}
         # NGINX keeps one location tree node per name: `location = /api/` and `location /api/` share it, and the node
         # redirects /api when either of them passes requests on (ngx_http_create_locations_tree).
         self.nginx_redirect_names: set[tuple[str | None, str]] = set()
@@ -2559,13 +2628,42 @@ class _BarePathLookup:
                 if other.kind in ("exact", "prefix") and other.path:
                     name = (other.source_vhost, other.path + ("/" if other.trailing_slash else ""))
                     self.nginx_location_names.add(name)
+                    self.nginx_locations.setdefault(name, {}).setdefault(other.kind, other)
                     if other.source_auto_redirect:
                         self.nginx_redirect_names.add(name)
 
-    def index_for(self, route: RouteSpec) -> _BarePathIndex:
-        if route.source_vhost is None:
-            return self.all
-        return self.by_vhost.get(route.source_vhost) or _BarePathIndex([])
+    def candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str]) -> list[RouteSpec]:
+        """Routes that may match ``bare`` for a guard on ``guard_hosts``, in source order (a superset)."""
+        if route.source_vhost is not None:
+            found = self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX).candidates(bare)
+        else:
+            found = []
+            for index in self.by_host.indexes(guard_hosts):
+                found.extend(index.candidates(bare))
+        found.sort(key=lambda item: item[0])
+        unique: list[RouteSpec] = []
+        last = -1
+        for order, other in found:
+            if order != last:
+                unique.append(other)
+                last = order
+        return unique
+
+    def answering_candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str]) -> Iterator[RouteSpec]:
+        """Routes that do not answer 404 and may match ``bare`` for a guard on ``guard_hosts``, lazily and in no
+        particular order (a superset)."""
+        if route.source_vhost is not None:
+            for other in self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX).iter_candidates(bare):
+                if not _answers_404(other):
+                    yield other
+            return
+        for index in self.answering_by_host.indexes(guard_hosts):
+            yield from index.iter_candidates(bare)
+
+    def nginx_redirect_location(self, vhost: str | None, name: str) -> RouteSpec | None:
+        """The NGINX location whose configuration answers the node's redirect: the exact one, else the prefix one."""
+        locations = self.nginx_locations.get((vhost, name), {})
+        return locations.get("exact") or locations.get("prefix")
 
 
 def _answers_404(route: RouteSpec) -> bool:
@@ -2625,27 +2723,70 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         # phase; a location node named like the request itself is selected instead.
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
                             "requests on", True)
-    matches: list[RouteSpec] = []
-    for other in lookup.index_for(route).candidates(bare):
-        if other is route:
-            continue
-        if route.source_vhost is not None and other.source_vhost != route.source_vhost:
-            continue
-        if not matching.ports_compatible(port, other.listen_port) or not matching.hosts_overlap(guard_hosts, other.hosts):
-            continue
-        if _source_may_match_bare(other, bare):
-            matches.append(other)
-    if not matches:
+
+    def relevant(other: RouteSpec) -> bool:
+        if other is route or (route.source_vhost is not None and other.source_vhost != route.source_vhost):
+            return False
+        return matching.ports_compatible(port, other.listen_port) and matching.hosts_overlap(guard_hosts, other.hosts) \
+            and _source_may_match_bare(other, bare)
+
+    if plan.platform not in _FIRST_MATCH_PLATFORMS and plan.platform != "nginx":
+        # No precedence rule proves which route answered: any route that may match and does not answer 404 may
+        # have answered it (the first one found is named); 404 routes answer as the guard does.
+        for other in lookup.answering_candidates(route, bare, guard_hosts):
+            if relevant(other):
+                return ("route", f"another source route, {other.ref}, can match it and may have answered it", False)
         return None
-    winner = _proven_bare_path_winner(plan, route, matches, bare)
+    matches: list[RouteSpec] = []
+    for other in lookup.candidates(route, bare, guard_hosts):
+        if relevant(other):
+            matches.append(other)
+    winner = _proven_bare_path_winner(plan, route, matches, bare) if matches else None
     if winner is not None:
-        if _answers_404(winner):
-            return None
-        return ("route", f"it was answered by {winner.ref}, the route the source selects for it", True)
-    for other in matches:
-        if not _answers_404(other):
-            return ("route", f"another source route, {other.ref}, can match it and may have answered it", False)
+        if not _answers_404(winner):
+            return ("route", f"it was answered by {winner.ref}, the route the source selects for it", True)
+    else:
+        for other in matches:
+            if not _answers_404(other):
+                return ("route", f"another source route, {other.ref}, can match it and may have answered it", False)
+    if plan.platform == "nginx":
+        # NGINX applies the selected location's error_page to its 404 (the server's when no location matches);
+        # one with '=' or a redirect target can answer with another status.
+        for other in [winner] if winner is not None else matches:
+            if (other.source_error_pages or {}).get("404"):
+                return ("route", f"NGINX applies the error_page for 404 of {other.ref} to it, which can change the "
+                                 "response status", winner is not None)
+        if winner is None and (route.source_server_error_pages or {}).get("404"):
+            return ("route", "NGINX applies this server's error_page for 404 to it when no location matches it, "
+                             "which can change the response status", False)
     return None
+
+
+def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str]]:
+    """Headers for the synthesized NGINX bare-path 301: ``Location`` and the static ``add_header`` entries in effect
+    for the redirecting location (NGINX sends them with a 301 even without ``always``), and the labels of the
+    configured headers that cannot be sent."""
+    headers = {"location": location}
+    dropped: list[str] = []
+    for entry in source.source_add_headers or ():
+        label = safe_label(entry[0] if entry else "", 40)
+        if len(entry) < 2 or "$" in entry[1]:
+            dropped.append(f"{label} (uses variables)")
+            continue
+        name, value = entry[0], entry[1]
+        rule, problem = response_header_rule("update", name, value)
+        if rule is None:
+            dropped.append(f"{label} ({problem})")
+            continue
+        lower = name.lower()
+        if lower in headers:
+            dropped.append(f"{label} (sent more than once, or replacing the redirect's Location)")
+            continue
+        if validate_termination_config({"status_code": 301, "headers": {**headers, lower: value}, "body": ""}):
+            dropped.append(f"{label} (not representable on a Ferrum termination response)")
+            continue
+        headers[lower] = value
+    return headers, dropped
 
 
 def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str,
@@ -2757,8 +2898,10 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         outcome = _bare_path_source_outcome(plan, lookup, route, bare, guard_hosts, port)
         if outcome is not None and outcome[0] == "redirect":
             location = bare + "/"
+            source = lookup.nginx_redirect_location(route.source_vhost, location) or route
+            headers, dropped = _nginx_redirect_headers(source, location)
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
-                          termination={"status_code": 301, "headers": {"location": location}, "body": ""},
+                          termination={"status_code": 301, "headers": headers, "body": ""},
                           kind_label="exact-redirect")
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
@@ -2773,6 +2916,19 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                            "from Ferrum instead of the 301 (the Location header is still sent).",
                            f"If clients call {bare} with a query string, a request body or gRPC, add an explicit "
                            "route for it in the source and convert again.")
+            if dropped:
+                report.warning("nginx-bare-path-redirect-headers", route.ref,
+                               f"NGINX sends the add_header headers of {source.ref} with its 301 redirect for {bare}; "
+                               f"the added redirect route does not send: {', '.join(dropped)}.",
+                               f"If clients rely on these headers for {bare}, add an explicit route for it in the "
+                               "source and convert again.")
+            if "301" in (source.source_error_pages or {}):
+                report.error("nginx-bare-path-error-page", route.ref,
+                             f"NGINX applies the error_page for 301 of {source.ref} to its redirect for {bare}, so "
+                             f"the response NGINX sends replaces the 301 redirect to {location} (its status, headers "
+                             "or body can differ); Ferrum answers it with the plain 301 redirect.",
+                             f"Remove the error_page for 301 from that location, or add an explicit route for {bare} "
+                             "in the source, and convert again.")
             continue
         if exact_redirect_only:
             continue

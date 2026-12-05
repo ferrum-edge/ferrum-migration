@@ -200,6 +200,22 @@ PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
 
+def _error_page_statuses(entries: list[list[str]]) -> dict[str, bool]:
+    """Status codes handled by ``error_page code ... [=[response]] uri`` directives, each mapped to whether the
+    handling can change the response status: '=' takes the status from the target or sets it, and a target that is
+    not a local URI or named location redirects (302 by default)."""
+    statuses: dict[str, bool] = {}
+    for args in entries:
+        if len(args) < 2:
+            continue
+        target = args[-1]
+        changes = any(arg.startswith("=") for arg in args[:-1]) or not target.startswith(("/", "@"))
+        for code in args[:-1]:
+            if not code.startswith("="):
+                statuses[code] = statuses.get(code, False) or changes
+    return statuses
+
+
 @dataclass
 class _Scope:
     arrays: dict[str, list[list[str]]] = field(default_factory=dict)
@@ -266,6 +282,12 @@ class _Nginx:
             if name in ("allow", "deny"):
                 # ngx_http_access_module keeps allow and deny in ONE ordered array.
                 level.setdefault("access", []).append([name] + list(args))
+            elif name == "error_page":
+                # Kept (inherited like add_header) only to judge synthesized bare-path responses.
+                level.setdefault("error_page", []).append(list(args))
+                self.report.warning("nginx-directive-omitted", ref,
+                                    "error_page is not migrated: Ferrum sends its own error responses, so NGINX's "
+                                    "error pages, and any status or redirect they set, are not reproduced.")
             elif name in INHERITED_ARRAYS:
                 level.setdefault(name, []).append(args)
             elif name == "include":
@@ -2067,6 +2089,9 @@ class _Nginx:
         # ngx_http_core_find_location answers a location's name without its trailing '/' with 301 when the location
         # passes requests on; the find-config phase runs before `return` (rewrite) and `deny` (access).
         route.source_auto_redirect = any(d.name in AUTO_REDIRECT_DIRECTIVES for d in block)
+        route.source_error_pages = _error_page_statuses(scope.arrays.get("error_page", []))
+        route.source_server_error_pages = _error_page_statuses(server_scope.arrays.get("error_page", []))
+        route.source_add_headers = [list(entry) for entry in scope.arrays.get("add_header", [])]
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:
             self.report.warning("nginx-access-rules", ref, note)

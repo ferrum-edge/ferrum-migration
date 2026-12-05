@@ -20,14 +20,19 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   NGINX's 413 for an oversized body is not kept, and Ferrum answers a native gRPC request with
   HTTP 200 and `grpc-status: 13`), unless a location named `/api` in that server is selected
   instead; when another server's exact `/api` route prevents the redirect, error
-  `nginx-bare-path-redirect-lost` is reported. When another source route (such as a `/` fallback,
+  `nginx-bare-path-redirect-lost` is reported. The redirect carries the static `add_header`
+  headers in effect for that location (others are listed in warning
+  `nginx-bare-path-redirect-headers`), and an `error_page` for 301 there is error
+  `nginx-bare-path-error-page`. When another source route (such as a `/` fallback,
   with any methods) in the same source virtual host could have served the bare path, the route
   still answers 404 but the report carries error `trailing-slash-bare-path` (exit 4) naming that
   route. A 404 route that the source's precedence proves to answer the bare path (NGINX's exact
   or longest prefix location, the first matching route of an Envoy virtual host or of the only
-  Istio VirtualService for the host) counts as the source's 404, and a regex route in a small
-  ASCII subset, evaluated with a bounded matcher, that cannot match the bare path does not count
-  (#15).
+  Istio VirtualService for the host, including a regex route proven to match) counts as the
+  source's 404, unless an NGINX `error_page` for 404 that can change the status applies to it
+  (error `trailing-slash-bare-path`), and a regex route in a small ASCII subset, evaluated with
+  a bounded matcher, that cannot match the bare path does not count. Candidate routes are looked
+  up by source virtual host or by host (#15).
 
 ## [1.0.0] - 2026-12-04
 

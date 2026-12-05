@@ -479,6 +479,189 @@ class BarePathTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)  # 0.4 s; one plan scan per guard took 34 s
         self.assertNotIn("trailing-slash-bare-path", codes(report))
 
+    def test_nginx_error_page_for_the_redirect_is_an_error(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                server_name api.example.com;
+                location /api/ { error_page 301 = /replacement; proxy_pass http://echo-a:8080; }
+                location = /replacement { return 204; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        # NGINX answers /api with the replacement's 204, not the 301 Ferrum sends.
+        self.assertIn("nginx-bare-path-error-page", codes(report, "error"))
+        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        # Inherited from the server level when the location has none of its own.
+        _, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                error_page 301 302 /moved.html;
+                location /api/ { proxy_pass http://echo-a:8080; }
+              }
+            }
+        """)
+        self.assertIn("nginx-bare-path-error-page", codes(report, "error"))
+        # A location's own error_page replaces the inherited ones (none for 301 here).
+        _, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                error_page 301 /moved.html;
+                location /api/ { error_page 502 /oops.html; proxy_pass http://echo-a:8080; }
+              }
+            }
+        """)
+        self.assertNotIn("nginx-bare-path-error-page", codes(report))
+        self.assertFalse(report.has_errors, [c.to_dict() for c in report.caveats if c.severity == "error"])
+
+    def test_nginx_error_page_that_changes_the_404_is_an_error(self):
+        def run(server_level, root_location, extra=""):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    {server_level}
+                    location /api/ {{ return 410; }}
+                    {root_location}
+                    location = /replacement {{ return 204; }}
+                    {extra}
+                  }}
+                }}
+            """)
+
+        # The longest prefix location / answers 404, and its error_page answers with the replacement's 204.
+        _, report, _ = run("", "location / { error_page 404 = /replacement; return 404; }")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("error_page for 404", caveat.message)
+        self.assertIn("did not answer", caveat.message)
+        # Inherited from the server level.
+        _, report, _ = run("error_page 404 = /replacement;", "location / { return 404; }")
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # No location matches /api: the server's error_page applies.
+        _, report, _ = run("error_page 404 =200 /replacement;", "")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("when no location matches", caveat.message)
+        # A redirect target changes the status (302) too.
+        _, report, _ = run("", "location / { error_page 404 https://example.com/; return 404; }")
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # An error page that keeps the status (no '=') keeps the guard's 404 the source's answer.
+        _, report, _ = run("error_page 404 /404.html;", "location / { return 404; }")
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_nginx_redirect_sends_the_locations_static_add_headers(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                server_name api.example.com;
+                location /api/ {
+                  add_header X-Route-Version 7 always;
+                  add_header X-Cache-Hint static;
+                  add_header X-Served-By $hostname;
+                  add_header Location /elsewhere;
+                  proxy_pass http://echo-a:8080;
+                }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        redirect = one_proxy(self, result.config, "=/api")
+        termination = next(p for p in result.config["plugin_configs"]
+                           if p["id"] in {ref["plugin_config_id"] for ref in redirect["plugins"]}
+                           and p["plugin_name"] == "request_termination")
+        # NGINX sends add_header with a 301 even without 'always'.
+        self.assertEqual(termination["config"]["headers"],
+                         {"location": "/api/", "x-route-version": "7", "x-cache-hint": "static"})
+        caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-redirect-headers")
+        self.assertIn("X-Served-By (uses variables)", caveat.message)
+        self.assertIn("Location (", caveat.message)
+        # The server's add_header applies when the location has none; an exact sibling's configuration answers.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                add_header X-Server yes;
+                location /api/ { proxy_pass http://echo-a:8080; }
+                location = /api/ { add_header X-Exact yes; proxy_pass http://echo-a:8080; }
+              }
+            }
+        """)
+        redirect = one_proxy(self, result.config, "=/api")
+        termination = next(p for p in result.config["plugin_configs"]
+                           if p["id"] in {ref["plugin_config_id"] for ref in redirect["plugins"]}
+                           and p["plugin_name"] == "request_termination")
+        self.assertEqual(termination["config"]["headers"], {"location": "/api/", "x-exact": "yes"})
+        self.assertNotIn("nginx-bare-path-redirect-headers", codes(report))
+
+    def test_envoy_proven_regex_404_is_the_sources_answer(self):
+        import copy
+
+        import yaml
+        from helpers import read_fixture
+        doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        vhost = hcm["route_config"]["virtual_hosts"][0]
+        vhost["routes"] = [
+            {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 201}},
+            {"name": "exact-api", "match": {"safe_regex": {"regex": "^/api$"}}, "direct_response": {"status": 404}},
+            {"name": "rest", "match": {"safe_regex": {"regex": "/.*"}}, "direct_response": {"status": 204}},
+        ]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        # Envoy 1.39 answers /api with the second route's 404: the regex certainly matches it and comes first.
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # Without the proven 404, the later regex answers it.
+        later = copy.deepcopy(doc)
+        hcm = later["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        del hcm["route_config"]["virtual_hosts"][0]["routes"][1]
+        _, report, _ = migrate("envoy", yaml.safe_dump(later))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("the route the source selects for it", caveat.message)
+
+    def test_regex_verdict_is_three_way(self):
+        from ferrum_migration.ferrum import _regex_certainly_matches, _regex_certainly_misses
+        self.assertTrue(_regex_certainly_matches("^/api$", "/api"))
+        self.assertTrue(_regex_certainly_matches("/.*", "/api"))
+        self.assertTrue(_regex_certainly_misses("^/api$", "/apix"))
+        # Unknown (groups) is neither a proven match nor a proven miss.
+        self.assertFalse(_regex_certainly_matches("(/api)", "/api"))
+        self.assertFalse(_regex_certainly_misses("(/api)", "/api"))
+
+    def test_many_hosts_sharing_a_fallback_path_are_indexed_by_host(self):
+        import time
+        routes = []
+        for i in range(4000):
+            routes += [spec(f"a{i}", "/api", hosts=[f"h{i}.example.test"], trailing_slash=True),
+                       spec(f"r{i}", "/", hosts=[f"h{i}.example.test"])]
+        routes.append(spec("wild", "/", hosts=["*.wild.test"]))
+        routes.append(spec("wa", "/api", hosts=["x.wild.test"], trailing_slash=True))
+        started = time.monotonic()
+        _, report = emit_plan("kong", routes)
+        self.assertLess(time.monotonic() - started, 10)
+        messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path"]
+        # Every guard names its own host's fallback, and a wildcard fallback covering a guard host still counts.
+        self.assertEqual(len(messages), 4001)
+        self.assertIn("test route r17,", next(m for m in messages if "test route r17," in m))
+        self.assertTrue(any("test route wild," in m for m in messages), messages[-1])
+        # Catch-all guards against host-scoped fallbacks: only routes that do not answer 404 are enumerated, and the
+        # first one found ends the lookup (sources without a precedence proof).
+        not_found = {"status_code": 404, "headers": {}, "body": ""}
+        for termination in (None, not_found):
+            routes = []
+            for i in range(4000):
+                routes += [spec(f"a{i}", f"/api{i}", trailing_slash=True),
+                           spec(f"r{i}", "/", hosts=[f"h{i}.example.test"], termination=termination)]
+            started = time.monotonic()
+            _, report = emit_plan("kong", routes)
+            self.assertLess(time.monotonic() - started, 10)  # 0.5 s; enumerating every fallback per guard took 16 s
+            errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
+            self.assertEqual(len(errors), 0 if termination else 4000)
+
     def test_skipped_routes_do_not_count(self):
         api = spec("api", "/api", trailing_slash=True)
         skipped = spec("old", "/", skip=True, skip_reason="test")

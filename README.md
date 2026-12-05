@@ -156,10 +156,13 @@ rather than opening routes or downgrading security:
   location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`, `grpc_pass`...;
   warning `nginx-bare-path-redirect`, which also notes that Ferrum answers a native gRPC request
   with HTTP 200 and `grpc-status: 13` instead of the 301; error `nginx-bare-path-redirect-lost`
-  when another server's exact `/api` prevents it), and 404 elsewhere; a refused location keeps its
-  refusal. When another source route in the same source
-  virtual host could have served `/api` with any method (a `/` fallback, for example), the 404 is
-  reported as error `trailing-slash-bare-path` (exit 4) rather than as a silent change. Routes are never
+  when another server's exact `/api` prevents it; the location's static `add_header` headers are
+  sent with it, others are listed in warning `nginx-bare-path-redirect-headers`, and an
+  `error_page` for 301 there is error `nginx-bare-path-error-page`), and 404 elsewhere; a refused
+  location keeps its refusal. When another source route in the same source virtual host could
+  have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
+  `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is an NGINX `error_page`
+  for 404 with `=` or a redirect target that applies to the bare path. Routes are never
   widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
   prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`
