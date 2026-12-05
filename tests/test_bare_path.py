@@ -494,6 +494,17 @@ class BarePathTest(unittest.TestCase):
         # NGINX answers /api with the replacement's 204, not the 301 Ferrum sends.
         self.assertIn("nginx-bare-path-error-page", codes(report, "error"))
         self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        # Status codes are compared by value (NGINX reads 0301 as 301).
+        _, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                location /custom/ { error_page 0301 = /replacement; proxy_pass http://echo-a:8080; }
+                location = /replacement { return 418; }
+              }
+            }
+        """)
+        self.assertIn("nginx-bare-path-error-page", codes(report, "error"))
         # Inherited from the server level when the location has none of its own.
         _, report, _ = nginx("""
             http {
@@ -537,7 +548,13 @@ class BarePathTest(unittest.TestCase):
         _, report, _ = run("", "location / { error_page 404 = /replacement; return 404; }")
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("error_page for 404", caveat.message)
-        self.assertIn("did not answer", caveat.message)
+        self.assertIn("may not have answered", caveat.message)
+        # A local handler without '=' keeps 404 only while it succeeds: here it answers 418 (NGINX 1.31: 418).
+        _, report, _ = run("", "location / { error_page 404 /teapot; return 404; }", "location = /teapot { return 418; }")
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # Status codes are compared by value (NGINX reads 0404 as 404).
+        _, report, _ = run("", "location / { error_page 0404 = /replacement; return 404; }")
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
         # Inherited from the server level.
         _, report, _ = run("error_page 404 = /replacement;", "location / { return 404; }")
         self.assertIn("trailing-slash-bare-path", codes(report, "error"))
@@ -548,8 +565,8 @@ class BarePathTest(unittest.TestCase):
         # A redirect target changes the status (302) too.
         _, report, _ = run("", "location / { error_page 404 https://example.com/; return 404; }")
         self.assertIn("trailing-slash-bare-path", codes(report, "error"))
-        # An error page that keeps the status (no '=') keeps the guard's 404 the source's answer.
-        _, report, _ = run("error_page 404 /404.html;", "location / { return 404; }")
+        # Error pages for other statuses leave the 404 alone.
+        _, report, _ = run("error_page 500 502 /oops.html;", "location / { return 404; }")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
 
@@ -562,6 +579,7 @@ class BarePathTest(unittest.TestCase):
                 location /api/ {
                   add_header X-Route-Version 7 always;
                   add_header X-Cache-Hint static;
+                  add_header X-Empty "";
                   add_header X-Served-By $hostname;
                   add_header Location /elsewhere;
                   proxy_pass http://echo-a:8080;
@@ -622,6 +640,32 @@ class BarePathTest(unittest.TestCase):
         _, report, _ = migrate("envoy", yaml.safe_dump(later))
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("the route the source selects for it", caveat.message)
+
+    def test_envoy_routes_after_an_unconditional_404_never_answer(self):
+        import yaml
+        from helpers import read_fixture
+        doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        vhost = hcm["route_config"]["virtual_hosts"][0]
+
+        def run(second_status):
+            vhost["routes"] = [
+                {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 201}},
+                {"name": "grouped", "match": {"safe_regex": {"regex": "/ap(i|x)"}},
+                 "direct_response": {"status": second_status}},
+                {"name": "exact-api", "match": {"safe_regex": {"regex": "^/api$"}}, "direct_response": {"status": 404}},
+                {"name": "rest", "match": {"safe_regex": {"regex": "/.*"}}, "direct_response": {"status": 204}},
+            ]
+            return migrate("envoy", yaml.safe_dump(doc))[1]
+
+        # Envoy 1.39 answers /api with 404 whichever 404 regex matches first; /.* comes after a certain match.
+        report = run(404)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # An earlier possible match with another status keeps the error.
+        report = run(200)
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("may not have answered", caveat.message)
 
     def test_regex_verdict_is_three_way(self):
         from ferrum_migration.ferrum import _regex_certainly_matches, _regex_certainly_misses

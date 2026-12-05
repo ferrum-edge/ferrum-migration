@@ -200,20 +200,15 @@ PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
 
-def _error_page_statuses(entries: list[list[str]]) -> dict[str, bool]:
-    """Status codes handled by ``error_page code ... [=[response]] uri`` directives, each mapped to whether the
-    handling can change the response status: '=' takes the status from the target or sets it, and a target that is
-    not a local URI or named location redirects (302 by default)."""
-    statuses: dict[str, bool] = {}
+def _error_page_statuses(entries: list[list[str]]) -> frozenset[int]:
+    """Status codes handled by ``error_page code ... [=[response]] uri`` directives, by numeric value (NGINX parses
+    ``0301`` as 301)."""
+    statuses: set[int] = set()
     for args in entries:
-        if len(args) < 2:
-            continue
-        target = args[-1]
-        changes = any(arg.startswith("=") for arg in args[:-1]) or not target.startswith(("/", "@"))
         for code in args[:-1]:
-            if not code.startswith("="):
-                statuses[code] = statuses.get(code, False) or changes
-    return statuses
+            if code.isascii() and code.isdigit():
+                statuses.add(int(code))
+    return frozenset(statuses)
 
 
 @dataclass

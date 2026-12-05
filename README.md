@@ -161,8 +161,8 @@ rather than opening routes or downgrading security:
   `error_page` for 301 there is error `nginx-bare-path-error-page`), and 404 elsewhere; a refused
   location keeps its refusal. When another source route in the same source virtual host could
   have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
-  `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is an NGINX `error_page`
-  for 404 with `=` or a redirect target that applies to the bare path. Routes are never
+  `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is any NGINX `error_page`
+  for 404 that applies to the bare path (it can answer with another status). Routes are never
   widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
   prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`

@@ -155,11 +155,10 @@ class RouteSpec:
     #: NGINX only: the location passes requests on (``proxy_pass``, ``grpc_pass``, ``fastcgi_pass``...), so NGINX
     #: answers its name without the trailing '/' with a 301 redirect (``auto_redirect``), whatever else it does.
     source_auto_redirect: bool = False
-    #: NGINX only: the status codes the location's effective ``error_page`` directives handle, each mapped to whether
-    #: that handling can change the response status ('=' or a redirect target); ``source_server_error_pages`` holds
-    #: the server level's, used when no location matches.
-    source_error_pages: dict[str, bool] | None = None
-    source_server_error_pages: dict[str, bool] | None = None
+    #: NGINX only: the status codes the location's effective ``error_page`` directives handle (numeric values);
+    #: ``source_server_error_pages`` holds the server level's, used when no location matches.
+    source_error_pages: frozenset[int] | None = None
+    source_server_error_pages: frozenset[int] | None = None
     #: NGINX only: the location's effective ``add_header`` entries (name, value[, always]).
     source_add_headers: list[list[str]] | None = None
     #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.

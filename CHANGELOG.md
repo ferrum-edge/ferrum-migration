@@ -29,8 +29,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   route. A 404 route that the source's precedence proves to answer the bare path (NGINX's exact
   or longest prefix location, the first matching route of an Envoy virtual host or of the only
   Istio VirtualService for the host, including a regex route proven to match) counts as the
-  source's 404, unless an NGINX `error_page` for 404 that can change the status applies to it
-  (error `trailing-slash-bare-path`), and a regex route in a small ASCII subset, evaluated with
+  source's 404, unless an NGINX `error_page` for 404 applies to it (error
+  `trailing-slash-bare-path`: it can change the status), and a regex route in a small ASCII subset, evaluated with
   a bounded matcher, that cannot match the bare path does not count. Candidate routes are looked
   up by source virtual host or by host (#15).
 

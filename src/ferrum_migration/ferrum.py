@@ -2741,6 +2741,13 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     for other in lookup.candidates(route, bare, guard_hosts):
         if relevant(other):
             matches.append(other)
+    if plan.platform in _FIRST_MATCH_PLATFORMS and route.source_order_scope is not None \
+            and all(other.source_order_scope == route.source_order_scope for other in matches):
+        # One ordered list: routes after the first one that certainly matches never answer the bare path.
+        for position, other in enumerate(matches):
+            if _source_surely_matches_bare(other, bare):
+                del matches[position + 1:]
+                break
     winner = _proven_bare_path_winner(plan, route, matches, bare) if matches else None
     if winner is not None:
         if not _answers_404(winner):
@@ -2750,13 +2757,14 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             if not _answers_404(other):
                 return ("route", f"another source route, {other.ref}, can match it and may have answered it", False)
     if plan.platform == "nginx":
-        # NGINX applies the selected location's error_page to its 404 (the server's when no location matches);
-        # one with '=' or a redirect target can answer with another status.
+        # NGINX applies the selected location's error_page to its 404 (the server's when no location matches). One
+        # with '=' or a redirect target answers with another status, and a local handler can raise another error,
+        # so no error_page for 404 is known to keep the 404.
         for other in [winner] if winner is not None else matches:
-            if (other.source_error_pages or {}).get("404"):
+            if 404 in (other.source_error_pages or ()):
                 return ("route", f"NGINX applies the error_page for 404 of {other.ref} to it, which can change the "
-                                 "response status", winner is not None)
-        if winner is None and (route.source_server_error_pages or {}).get("404"):
+                                 "response status", False)
+        if winner is None and 404 in (route.source_server_error_pages or ()):
             return ("route", "NGINX applies this server's error_page for 404 to it when no location matches it, "
                              "which can change the response status", False)
     return None
@@ -2774,6 +2782,8 @@ def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str,
             dropped.append(f"{label} (uses variables)")
             continue
         name, value = entry[0], entry[1]
+        if value == "":
+            continue  # NGINX adds no header for an empty value
         rule, problem = response_header_rule("update", name, value)
         if rule is None:
             dropped.append(f"{label} ({problem})")
@@ -2922,7 +2932,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                f"the added redirect route does not send: {', '.join(dropped)}.",
                                f"If clients rely on these headers for {bare}, add an explicit route for it in the "
                                "source and convert again.")
-            if "301" in (source.source_error_pages or {}):
+            if 301 in (source.source_error_pages or ()):
                 report.error("nginx-bare-path-error-page", route.ref,
                              f"NGINX applies the error_page for 301 of {source.ref} to its redirect for {bare}, so "
                              f"the response NGINX sends replaces the 301 redirect to {location} (its status, headers "
