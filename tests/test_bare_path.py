@@ -856,5 +856,131 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("trailing-slash-bare-path", codes(report))
 
 
+    @staticmethod
+    def guard_termination(config, path="=/api"):
+        guard = next(p for p in config["proxies"] if p.get("listen_path") == path)
+        ids = {ref["plugin_config_id"] for ref in guard["plugins"]}
+        return next(p["config"] for p in config["plugin_configs"]
+                    if p["id"] in ids and p["plugin_name"] == "request_termination")
+
+    def envoy_with(self, routes, http_filter=None):
+        import yaml
+        from helpers import read_fixture
+        doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["route_config"]["virtual_hosts"][0]["routes"] = routes
+        hcm["route_config"]["virtual_hosts"] = hcm["route_config"]["virtual_hosts"][:1]
+        hcm["route_config"]["virtual_hosts"][0]["domains"] = ["*"]
+        if http_filter is not None:
+            hcm["http_filters"].insert(0, http_filter)
+        return migrate("envoy", yaml.safe_dump(doc))
+
+    def test_refused_404_response_is_not_copied_to_the_guard(self):
+        big = "x" * (1024 * 1024)
+        result, report, _ = self.envoy_with([
+            {"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}},
+            {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 404, "body": {"inline_string": big}}},
+        ])
+        # The fallback's termination exceeds Ferrum's config limit and is refused; the guard must stay loadable.
+        assert_structurally_valid(self, result.config)
+        self.assertTrue(all(len(json.dumps(p["config"])) < 1024 * 1024 for p in result.config["plugin_configs"]))
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        self.assertNotIn(big, json.dumps(self.guard_termination(result.config)))
+        self.assertIn("trailing-slash-bare-path-response", codes(report, "warning"))
+        # Control: a representable 404 body is still copied without that warning.
+        result, report, _ = self.envoy_with([
+            {"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}},
+            {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 404, "body": {"inline_string": "gone"}}},
+        ])
+        self.assertIn("gone", json.dumps(self.guard_termination(result.config)))
+        self.assertNotIn("trailing-slash-bare-path-response", codes(report))
+
+    def test_envoy_hcm_fault_abort_can_answer_the_no_route_request(self):
+        def fault(abort=None, delay=None, disabled=False):
+            typed = {"@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault"}
+            if abort is not None:
+                typed["abort"] = abort
+            if delay is not None:
+                typed["delay"] = delay
+            entry = {"name": "envoy.filters.http.fault", "typed_config": typed}
+            if disabled:
+                entry["disabled"] = True
+            return entry
+
+        routes = [{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
+        abort = {"http_status": 503, "percentage": {"numerator": 100, "denominator": "HUNDRED"}}
+        # Envoy 1.39 answers GET /api with the HCM fault filter's 503 although no route matches.
+        report = self.envoy_with(routes, fault(abort=abort))[1]
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("fault filter", caveat.message)
+        # A disabled filter, a 0% abort and a delay-only fault do not change the 404.
+        for entry in (fault(abort=abort, disabled=True),
+                      fault(abort={"http_status": 503, "percentage": {"numerator": 0}}),
+                      fault(delay={"fixed_delay": "1s", "percentage": {"numerator": 100, "denominator": "HUNDRED"}})):
+            with self.subTest(entry=entry):
+                report = self.envoy_with(routes, entry)[1]
+                self.assertNotIn("trailing-slash-bare-path", codes(report))
+                self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_nginx_server_limit_req_is_reported_for_an_unmatched_bare_path(self):
+        def message(http_level, server_level):
+            _, report, _ = nginx(f"""
+                http {{
+                  limit_req_zone $binary_remote_addr zone=bare:1m rate=1r/m;
+                  {http_level}
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {server_level}
+                    location /review-missing/ {{ return 410 retired; }}
+                  }}
+                }}
+            """)
+            return next(c for c in report.caveats if c.code == "nginx-bare-path-404").message
+
+        # NGINX 1.31 answers the third GET /review-missing within a minute with the limiter's status.
+        self.assertIn("limit_req", message("", "limit_req zone=bare; limit_req_status 429;"))
+        self.assertIn("limit_req", message("limit_req zone=bare;", ""))
+        self.assertNotIn("limit_req", message("", ""))
+
+    def test_nginx_always_headers_are_sent_with_the_bare_path_404(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                client_max_body_size 0;
+                location /api/ { return 410; }
+                location / {
+                  add_header X-Route-Version 7 always;
+                  add_header X-Only-On-Success 1;
+                  add_header X-Request $request_id always;
+                  return 404 "Retired endpoint";
+                }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        termination = self.guard_termination(result.config)
+        self.assertEqual(termination.get("headers"), {"x-route-version": "7"})
+        self.assertIn("Retired endpoint", json.dumps(termination))
+        caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-404-headers")
+        self.assertIn("X-Request", caveat.message)
+        self.assertNotIn("X-Only-On-Success", caveat.message)
+        # No location matches: the server's 'always' headers go with the static handler's 404.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                client_max_body_size 0;
+                add_header X-Server-Policy strict always;
+                add_header X-Success-Only 1;
+                location /api/ { return 410; }
+              }
+            }
+        """)
+        self.assertEqual(self.guard_termination(result.config).get("headers"), {"x-server-policy": "strict"})
+        self.assertNotIn("nginx-bare-path-404-headers", codes(report))
+
+
 if __name__ == "__main__":
     unittest.main()

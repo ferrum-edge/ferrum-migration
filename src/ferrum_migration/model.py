@@ -166,9 +166,17 @@ class RouteSpec:
     #: NGINX only: the server level has access rules (allow/deny, auth_basic), which answer a request that matches
     #: no location before the static handler does.
     source_server_access_control: bool = False
+    #: NGINX only: the server level has an effective ``limit_req`` (own or inherited from ``http``), which can
+    #: answer a request that matches no location (503, or ``limit_req_status``) before the static handler does.
+    source_server_rate_limit: bool = False
+    #: NGINX only: the server level's effective ``add_header`` entries (name, value[, always]).
+    source_server_add_headers: list[list[str]] | None = None
     #: Envoy only: the HTTP connection manager's local_reply_config can rewrite locally generated responses (the
     #: 404 for a request that matches no route).
     source_local_reply: bool = False
+    #: Envoy only: the HTTP connection manager's fault filter has an abort (or a configuration this tool cannot
+    #: read), which Envoy also applies to a request that matches no route.
+    source_fault_abort: bool = False
     #: The termination answers only after other plugins that can reject the request first (Kong runs
     #: authentication and similar plugins before request-termination), so its status is not certain.
     termination_preemptible: bool = False

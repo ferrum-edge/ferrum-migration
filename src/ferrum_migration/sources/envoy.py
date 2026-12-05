@@ -490,6 +490,9 @@ class _Envoy:
                                 "validators when compressing, whereas Ferrum Edge v1.0.1 requires a matching Content-Type "
                                 "and skips strong-ETag responses by default.")
         route_config = mapping(config.get("route_config"))
+        # Envoy's fault filter uses its filter-level config when no route matches, so an abort there can answer a
+        # request the route table answers 404 (an unreadable config may abort too).
+        hcm_fault_abort = bool(hcm_fault_error) or (hcm_fault is not None and "abort" in hcm_fault.config)
         has_local_reply = bool(config.get("local_reply_config"))
         if has_local_reply:
             self.report.warning("envoy-local-reply", ref,
@@ -509,7 +512,8 @@ class _Envoy:
                   "fault_index": fault_index,
                   "cors_index": cors_index,
                   "grpc_web_index": grpc_web_index,
-                  "has_local_reply": has_local_reply}
+                  "has_local_reply": has_local_reply,
+                  "hcm_fault_abort": hcm_fault_abort}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
@@ -555,6 +559,7 @@ class _Envoy:
             # Envoy picks one virtual host per request (by domain) and evaluates only its routes, in order.
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
             spec.source_local_reply = bool(shared.get("has_local_reply"))
+            spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
             if filter_refusal:
                 spec.refuse(filter_refusal)
             if buffer_limit and buffer_limit > 0:
