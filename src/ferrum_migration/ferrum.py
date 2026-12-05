@@ -2706,8 +2706,15 @@ def _proven_bare_path_winner(plan: Plan, route: RouteSpec, matches: list[RouteSp
     return None
 
 
+#: A bare-path decision: (kind, text, certain, winner). Kind "redirect" (NGINX 301), "route" (another answer,
+#: reported), "404" (the source's 404) or "404-exceptions" (NGINX's 404, with the requests it answers otherwise in
+#: text); winner is the route proven to answer a 404, whose response the guard copies.
+_BareOutcome = tuple[str, str, bool, "RouteSpec | None"]
+_SOURCE_404: _BareOutcome = ("404", "", True, None)
+
+
 def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str,
-                              guard_hosts: list[str], port: int | None) -> tuple[str, str, bool] | None:
+                              guard_hosts: list[str], port: int | None) -> _BareOutcome:
     """What the source answered for the bare path of a trailing-slash prefix route, when it was not a 404.
 
     NGINX redirects the bare path of a location named with the trailing '/' that passes requests on (301 to the path
@@ -2715,8 +2722,7 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     exists. Otherwise routes that may match the bare path on overlapping hosts and listener, in the same source
     virtual host when the source selects one first, may have served it (with any method: the guard answers every
     method). When the source's precedence proves which one answered, its answer decides (a 404 is the guard's own
-    answer); otherwise any non-404 candidate is reported as a possible answer. Returns ``(kind, text, certain)`` or
-    ``None`` when the source answered 404, as the guard does.
+    answer); otherwise any non-404 candidate is reported as a possible answer. See ``_BareOutcome``.
     """
     if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_redirect_names \
             and (route.source_vhost, bare) not in lookup.nginx_location_names:
@@ -2724,7 +2730,7 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         # auto_redirect location node before regex locations are tried, and is answered 301 in the find-config
         # phase; a location node named like the request itself is selected instead.
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
-                            "requests on", True)
+                            "requests on", True, None)
 
     def relevant(other: RouteSpec) -> bool:
         if other is route or (route.source_vhost is not None and other.source_vhost != route.source_vhost):
@@ -2737,8 +2743,9 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         # have answered it (the first one found is named); 404 routes answer as the guard does.
         for other in lookup.answering_candidates(route, bare, guard_hosts):
             if relevant(other):
-                return ("route", f"another source route, {other.ref}, can match it and may have answered it", False)
-        return None
+                return ("route", f"another source route, {other.ref}, can match it and may have answered it", False,
+                        None)
+        return _SOURCE_404
     matches: list[RouteSpec] = []
     for other in lookup.candidates(route, bare, guard_hosts):
         if relevant(other):
@@ -2753,11 +2760,15 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     winner = _proven_bare_path_winner(plan, route, matches, bare) if matches else None
     if winner is not None:
         if not _answers_404(winner):
-            return ("route", f"it was answered by {winner.ref}, the route the source selects for it", True)
+            return ("route", f"it was answered by {winner.ref}, the route the source selects for it", True, None)
     else:
         for other in matches:
             if not _answers_404(other):
-                return ("route", f"another source route, {other.ref}, can match it and may have answered it", False)
+                return ("route", f"another source route, {other.ref}, can match it and may have answered it", False,
+                        None)
+    if plan.platform == "envoy" and route.source_local_reply:
+        return ("route", "Envoy's HCM local_reply_config can rewrite the 404 it sends for it (status, body or "
+                         "headers)", False, None)
     if plan.platform == "nginx":
         # NGINX applies the selected location's error_page to its 404 (the server's when no location matches). One
         # with '=' or a redirect target answers with another status, and a local handler can raise another error,
@@ -2765,12 +2776,18 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         for other in [winner] if winner is not None else matches:
             if 404 in (other.source_error_pages or ()):
                 return ("route", f"NGINX applies the error_page for 404 of {other.ref} to it, which can change the "
-                                 "response status", False)
-        if winner is None and 404 in (route.source_server_error_pages or ()):
+                                 "response status", False, None)
+        no_location = winner is None and not any(
+            other.kind in ("exact", "prefix") and _source_surely_matches_bare(other, bare) for other in matches)
+        if no_location and 404 in (route.source_server_error_pages or ()):
             return ("route", "NGINX applies this server's error_page for 404 to it when no location matches it, "
-                             "which can change the response status", False)
-        return _nginx_404_exceptions(route, winner, matches, bare)
-    return None
+                             "which can change the response status", False, None)
+        if no_location and route.source_server_access_control:
+            return ("route", "when no location matches it, NGINX applies this server's access rules (allow/deny or "
+                             "auth_basic) to it, which can answer 403 or 401", False, None)
+        exceptions = _nginx_404_exceptions(route, winner, matches, no_location)
+        return ("404-exceptions", exceptions, True, winner) if exceptions else ("404", "", True, winner)
+    return ("404", "", True, winner)
 
 
 def _format_bytes(size: int) -> str:
@@ -2781,14 +2798,12 @@ def _format_bytes(size: int) -> str:
 
 
 def _nginx_404_exceptions(route: RouteSpec, winner: RouteSpec | None, matches: list[RouteSpec],
-                          bare: str) -> tuple[str, str, bool] | None:
+                          no_location: bool) -> str:
     """The requests NGINX answers otherwise when it answers the bare path with 404: a body over the answering
     configuration's client_max_body_size (413, checked when the location is selected), and, when no location may
     match, the implicit static handler (a file of that name under the document root; 405 for methods other than
-    GET, HEAD and POST). Returns ``("404-exceptions", text, True)`` or ``None``."""
+    GET, HEAD and POST). Returns the text, empty when there are none."""
     responders = [winner] if winner is not None else matches
-    no_location = winner is None and not any(
-        other.kind in ("exact", "prefix") and _source_surely_matches_bare(other, bare) for other in matches)
     limits = {other.source_body_limit for other in responders if other.source_body_limit is not None}
     if no_location and route.source_server_body_limit is not None:
         limits.add(route.source_server_body_limit)
@@ -2801,7 +2816,7 @@ def _nginx_404_exceptions(route: RouteSpec, winner: RouteSpec | None, matches: l
         parts.append("when no location matches it, NGINX's implicit static handler answers it: it serves a file of "
                      "that name under the server's document root if one exists, and answers methods other than "
                      "GET, HEAD and POST with 405")
-    return ("404-exceptions", "; ".join(parts), True) if parts else None
+    return "; ".join(parts)
 
 
 def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str]]:
@@ -2940,10 +2955,13 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-bare", hosts=list(guard_hosts), kind="exact",
                               path=bare)
         outcome = _bare_path_source_outcome(plan, lookup, route, bare, guard_hosts, port)
-        if outcome is not None and outcome[0] == "redirect":
+        if outcome[0] == "redirect":
             location = bare + "/"
             source = lookup.nginx_redirect_location(route.source_vhost, location) or route
             headers, dropped = _nginx_redirect_headers(source, location)
+            limit = source.source_body_limit if source.source_body_limit is not None else 1024 * 1024
+            body_note = (f"NGINX also checks client_max_body_size ({_format_bytes(limit)}) before redirecting, so a "
+                         "request with a larger body gets 413 there but 301 here. ") if limit else ""
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                           termination={"status_code": 301, "headers": headers, "body": ""},
                           kind_label="exact-redirect")
@@ -2954,8 +2972,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                            f"redirect to {location}. An exact route answering 301 with 'Location: {location}' was "
                            "added. NGINX keeps the query string in the redirect (an absolute URL by default, relative "
                            f"with 'absolute_redirect off'); Ferrum's is relative and drops it ({bare}?a=1 is "
-                           f"redirected to {location}). NGINX also checks client_max_body_size (1m by default) "
-                           "before redirecting, so a request with a larger body gets 413 there but 301 here. A "
+                           f"redirected to {location}). {body_note}A "
                            "native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 13 "
                            "from Ferrum instead of the 301 (the Location header is still sent).",
                            f"If clients call {bare} with a query string, a request body or gRPC, add an explicit "
@@ -2976,20 +2993,28 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             continue
         if exact_redirect_only:
             continue
-        guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
-                      termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
+        # The 404 response of the route proven to answer the bare path (an NGINX `return 404 "text"`, for example)
+        # is kept; otherwise Ferrum's generic 404.
+        winner = outcome[3]
+        response = copy.deepcopy(winner.termination) if outcome[0] in ("404", "404-exceptions") and winner is not None \
+            and winner.termination is not None else NOT_FOUND_TERMINATION
+        guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=response, kind_label="exact-guard")
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
-        if outcome is None:
+        grpc_note = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12 from "
+                     "Ferrum instead of the 404.")
+        answer = f"{winner.ref}'s 404 response" if response is not NOT_FOUND_TERMINATION else "404"
+        if outcome[0] == "404":
             report.info("trailing-slash-prefix", route.ref,
                         f"The source prefix ends with '/', so the bare path {route.path} did not match it, and the "
                         f"source answered it with 404. Ferrum matches {route.path} with this route; an exact route "
-                        "answering 404 was added for the bare path.")
+                        f"answering {answer} was added for the bare path. {grpc_note}")
         elif outcome[0] == "404-exceptions":
             report.warning("nginx-bare-path-404", route.ref,
                            f"The location name ends with '/', so the bare path {route.path} did not match it, and "
                            f"NGINX answered it with 404, except: {outcome[1]}. Ferrum matches {route.path} with this "
-                           "route; an exact route answering 404 to every request was added for the bare path.",
+                           f"route; an exact route answering {answer} to every request was added for the bare path. "
+                           f"{grpc_note}",
                            f"If clients send {route.path} with a request body, another method or for a static file, "
                            "add an explicit location for it in the source and convert again.")
         else:

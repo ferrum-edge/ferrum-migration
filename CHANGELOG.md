@@ -20,7 +20,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   NGINX's 413 for an oversized body is not kept, and Ferrum answers a native gRPC request with
   HTTP 200 and `grpc-status: 13`), unless a location named `/api` in that server is selected
   instead; when another server's exact `/api` route prevents the redirect, error
-  `nginx-bare-path-redirect-lost` is reported. The redirect carries the static `add_header`
+  `nginx-bare-path-redirect-lost` is reported for an exact `location = /api/`, and a prefix
+  location is refused with error `trailing-slash-guard-conflict`. The redirect carries the static `add_header`
   headers in effect for that location (others are listed in warning
   `nginx-bare-path-redirect-headers`), and an `error_page` for 301 there is error
   `nginx-bare-path-error-page`. When another source route (such as a `/` fallback,
@@ -31,7 +32,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Istio VirtualService for the host, including a regex route proven to match) counts as the
   source's 404, unless an NGINX `error_page` for 404 applies to it (error
   `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
-  plugins run before is not a certain 404 either). For NGINX, the 404 holds except for a body
+  plugins run before is not a certain 404 either, nor are NGINX server-level access rules when no
+  location matches or an Envoy `local_reply_config`). The proven answering route's 404 response
+  is copied to the guard, and a native gRPC request gets HTTP 200 with `grpc-status: 12` from
+  Ferrum instead (noted in the report). For NGINX, the 404 holds except for a body
   over the answering `client_max_body_size` (413) and, when no location matches, the implicit
   static handler (a file under the document root, 405 for other methods), which warning
   `nginx-bare-path-404` reports, and a regex route in a small ASCII subset, evaluated with

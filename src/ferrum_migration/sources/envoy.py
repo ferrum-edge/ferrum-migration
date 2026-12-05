@@ -554,6 +554,7 @@ class _Envoy:
                                vhost, shared)
             # Envoy picks one virtual host per request (by domain) and evaluates only its routes, in order.
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
+            spec.source_local_reply = bool(shared.get("has_local_reply"))
             if filter_refusal:
                 spec.refuse(filter_refusal)
             if buffer_limit and buffer_limit > 0:

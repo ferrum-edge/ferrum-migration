@@ -163,6 +163,12 @@ class RouteSpec:
     #: unlimited); NGINX answers 413 for a larger body before the location's own answer.
     source_body_limit: int | None = None
     source_server_body_limit: int | None = None
+    #: NGINX only: the server level has access rules (allow/deny, auth_basic), which answer a request that matches
+    #: no location before the static handler does.
+    source_server_access_control: bool = False
+    #: Envoy only: the HTTP connection manager's local_reply_config can rewrite locally generated responses (the
+    #: 404 for a request that matches no route).
+    source_local_reply: bool = False
     #: The termination answers only after other plugins that can reject the request first (Kong runs
     #: authentication and similar plugins before request-termination), so its status is not certain.
     termination_preemptible: bool = False

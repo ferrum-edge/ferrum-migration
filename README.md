@@ -155,19 +155,23 @@ rather than opening routes or downgrading security:
   Ferrum would otherwise send to `/api/`'s backend. It answers 301 to `/api/` for a migrated NGINX
   location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`, `grpc_pass`...;
   warning `nginx-bare-path-redirect`, which also notes that Ferrum answers a native gRPC request
-  with HTTP 200 and `grpc-status: 13` instead of the 301; error `nginx-bare-path-redirect-lost`
-  when another server's exact `/api` prevents it; the location's static `add_header` headers are
+  with HTTP 200 and `grpc-status: 13` instead of the 301; when another server's exact `/api`
+  prevents it, error `nginx-bare-path-redirect-lost` for an exact `location = /api/`, or the
+  prefix location is refused with error `trailing-slash-guard-conflict`; the location's static `add_header` headers are
   sent with it, others are listed in warning `nginx-bare-path-redirect-headers`, and an
   `error_page` for 301 there is error `nginx-bare-path-error-page`), and 404 elsewhere; a refused
   location keeps its refusal. When another source route in the same source virtual host could
   have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
   `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is any NGINX `error_page`
-  for 404 that applies to the bare path (it can answer with another status), or a Kong 404
-  termination that other plugins on the route (authentication, for example) run before. For NGINX,
-  warning `nginx-bare-path-404` lists the requests NGINX answers otherwise: a body over the
-  answering `client_max_body_size` (413), and, when no location matches, the implicit static
-  handler (a file under the document root, 405 for methods other than GET, HEAD and POST). Routes are never
-  widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
+  for 404 that applies to the bare path (it can answer with another status), NGINX server-level
+  access rules when no location matches it, an Envoy `local_reply_config`, or a Kong 404
+  termination that other plugins on the route (authentication, for example) run before. The 404
+  response of the route the source's precedence proves to answer it (an NGINX `return 404 "text"`,
+  for example) is copied to the guard; Ferrum answers a native gRPC request with HTTP 200 and
+  `grpc-status: 12` instead. For NGINX, warning `nginx-bare-path-404` lists the requests NGINX
+  answers otherwise: a body over the answering `client_max_body_size` (413), and, when no location
+  matches, the implicit static handler (a file under the document root, 405 for methods other than
+  GET, HEAD and POST). Routes are never widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
   prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`
   (except in VirtualServices Istio generates from Ingress or Gateway API resources, marked

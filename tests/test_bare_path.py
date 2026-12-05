@@ -1,4 +1,5 @@
 """The bare path of a trailing-slash prefix route (``/api`` for ``/api/``) keeps the source's answer (issue #15)."""
+import json
 import textwrap
 import unittest
 
@@ -765,6 +766,88 @@ class BarePathTest(unittest.TestCase):
         _, report, _ = run("client_max_body_size 0;", "location / { return 404; }")
         self.assertNotIn("nginx-bare-path-404", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_nginx_server_access_rules_answer_an_unmatched_bare_path(self):
+        def run(server_level):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {server_level}
+                    location /restricted/ {{ return 410; }}
+                  }}
+                }}
+            """)
+
+        # No location matches /restricted: the server's deny answers 403 (NGINX 1.31).
+        _, report, _ = run("deny all;")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("access rules", caveat.message)
+        # Control: without server-level access rules only the static-handler difference is reported.
+        _, report, _ = run("")
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("nginx-bare-path-404", codes(report, "warning"))
+
+    def test_envoy_local_reply_mapper_can_rewrite_the_no_route_404(self):
+        import yaml
+        from helpers import read_fixture
+
+        def run(local_reply):
+            doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+            hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+            hcm["route_config"]["virtual_hosts"][0]["routes"] = [
+                {"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
+            if local_reply:
+                hcm["local_reply_config"] = {"mappers": [{
+                    "filter": {"status_code_filter": {"comparison": {
+                        "op": "EQ", "value": {"default_value": 404, "runtime_key": "bare.404"}}}},
+                    "status_code": 418}]}
+            return migrate("envoy", yaml.safe_dump(doc))[1]
+
+        # Envoy 1.39 answers GET /api with the mapper's 418.
+        caveat = next(c for c in run(True).caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("local_reply_config", caveat.message)
+        report = run(False)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_proven_404_response_is_copied_and_grpc_is_qualified(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                client_max_body_size 0;
+                location /api/ { return 410; }
+                location / { return 404 "The bare API endpoint has been retired."; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        guard = one_proxy(self, result.config, "=/api")
+        termination = next(p for p in result.config["plugin_configs"]
+                           if p["id"] in {ref["plugin_config_id"] for ref in guard["plugins"]}
+                           and p["plugin_name"] == "request_termination")
+        self.assertEqual(termination["config"]["status_code"], 404)
+        self.assertIn("The bare API endpoint has been retired.", json.dumps(termination["config"]))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-prefix")
+        self.assertIn("grpc-status 12", caveat.message)
+        self.assertIn("404 response", caveat.message)
+
+    def test_nginx_redirect_body_limit_note_uses_the_locations_limit(self):
+        def message(limit):
+            _, report, _ = nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    location /api/ {{ client_max_body_size {limit}; proxy_pass http://echo-a:8080; }}
+                  }}
+                }}
+            """)
+            return next(c for c in report.caveats if c.code == "nginx-bare-path-redirect").message
+
+        self.assertNotIn("client_max_body_size", message("0"))
+        self.assertIn("client_max_body_size (8k)", message("8k"))
 
     def test_skipped_routes_do_not_count(self):
         api = spec("api", "/api", trailing_slash=True)
