@@ -127,13 +127,21 @@ In a container, apply `ferrum.env` so its values replace the image's built-in `F
 
 ```bash
 docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \
-    -v "$PWD/ferrum-out":/cfg:ro <ferrum-edge image> \
+    -v "$PWD/ferrum-out":/cfg:ro docker.io/ferrumedge/ferrum-edge:v1.0.1 \
     run --mode file --settings /cfg/ferrum.conf --spec /cfg/resources.yaml
 ```
 
 Also mount the certificate files at the paths the profile names (readable by that user), pass secret
 `*_FILE` variables with `-e` and mount their files, and publish the ports the profile sets. With
 Compose, list the file under `env_file` and set `user:` the same way.
+
+Nothing else may set the variables `ferrum.env` sets. Remove or reconcile Compose `environment:`
+entries (they win over `env_file`), Kubernetes `env` entries and later `envFrom` sources (they win
+over earlier ones), and Ferrum's `FERRUM_*_SOURCE` aliases, which win over the `*_PATH` settings the
+profile writes (for example `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE` over
+`FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH`). When you change an active setting later (database
+type, gRPC bind address, certificate or CA paths), change it in `ferrum.env` as well as
+`ferrum.conf`: the environment wins.
 
 In Kubernetes, create a ConfigMap from it (`kubectl create configmap ferrum-settings
 --from-env-file=ferrum.env`) and reference it with `envFrom`; do not also set the same variables in

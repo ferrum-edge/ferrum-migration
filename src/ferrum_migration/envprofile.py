@@ -103,6 +103,8 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
     out.comment(f"Settings names verified against Ferrum Edge {FERRUM_EDGE_REFERENCE_COMMIT[:12]}.")
     out.comment("This file contains no secrets. Export secret settings as *_FILE variables in the process")
     out.comment("environment (Ferrum does not resolve *_FILE suffixes from ferrum.conf). Review before use.")
+    out.comment(f"{ENV_FILE_NAME} repeats every active setting below and, applied as environment variables, wins over")
+    out.comment(f"this file: when you change a setting (database, gRPC, certificate or CA paths), change it in {ENV_FILE_NAME} too.")
     out.blank()
     out.put("FERRUM_MODE", run_mode)
     out.put("FERRUM_LOG_LEVEL", "info")
@@ -266,8 +268,10 @@ def render_env(profile: str, run_mode: str) -> str:
         f"# the official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}.",
         "# Apply this file so these values win: `docker run --env-file ferrum.env ...`, Compose `env_file`, or a",
         "# Kubernetes ConfigMap created from it (`kubectl create configmap ... --from-env-file=ferrum.env`) used with",
-        "# envFrom. Make sure nothing else sets these variables. One KEY=value per line; values contain no whitespace,",
-        "# quotes, $, \\ or #, so every loader reads them literally. Contains no secrets. Review before use.",
+        "# envFrom. Make sure nothing else sets these variables (Compose `environment:`, Kubernetes `env` or a later",
+        "# envFrom source, or a FERRUM_*_SOURCE alias that overrides a *_PATH below). Change settings here, not only in",
+        "# ferrum.conf. One KEY=value per line; values contain no whitespace, quotes, $, \\ or #, so every loader",
+        "# reads them literally. Contains no secrets. Review before use.",
         "",
     ]
     for key, value in active_settings(profile):
@@ -334,8 +338,12 @@ def assert_listener_invariant(profile: str, protocols: str, run_mode: str) -> No
 def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_used: bool,
                secrets_emitted: int, frontend_protocols: str = "both") -> list[str]:
     steps = ["Read every error and warning in this report; errors mark refused or fail-closed items."]
-    keep_secrets = ("Keep secret *_FILE variables (for example FERRUM_BASIC_AUTH_HMAC_SECRET_FILE) in the "
-                    "environment: Ferrum reads them only from there.")
+    keep_secrets = ("Nothing else may set these variables: remove or reconcile Compose `environment:` entries (they win "
+                    "over env_file), Kubernetes `env` entries and later envFrom sources, and FERRUM_*_SOURCE aliases "
+                    "(for example FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE, which wins over the *_PATH setting). "
+                    f"Make later changes to active settings in {ENV_FILE_NAME} as well as ferrum.conf. Keep secret "
+                    "*_FILE variables (for example FERRUM_BASIC_AUTH_HMAC_SECRET_FILE) in the environment: Ferrum reads "
+                    "them only from there.")
     if run_mode == "cp":
         steps.append(f"Environment variables override ferrum.conf: Ferrum Edge reads it only for settings the "
                      f"environment does not set, and the official Ferrum Edge container image sets "
@@ -366,7 +374,7 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
         steps.append(f"Try it: `ferrum-edge run --mode file --settings ferrum.conf --spec {resources_name}` in a shell "
                      "where no FERRUM_* variable other than secret *_FILE settings is set, or in a container: "
                      f"`docker run --user \"$(id -u):$(id -g)\" --env-file {ENV_FILE_NAME} -v \"$PWD\":/cfg:ro "
-                     f"<ferrum-edge image> run --mode file --settings /cfg/ferrum.conf --spec /cfg/{resources_name}`. "
+                     f"docker.io/ferrumedge/ferrum-edge:v1.0.1 run --mode file --settings /cfg/ferrum.conf --spec /cfg/{resources_name}`. "
                      "The output files are private to you (mode 0600), so the container runs as your user to read "
                      "them; also mount the certificate files at the paths the profile names (readable by that user), "
                      "pass secret *_FILE variables with -e and mount their files, and publish the ports the profile "

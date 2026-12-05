@@ -196,7 +196,8 @@ def _report_settings_precedence(report: Report, run_mode: str, frontend_protocol
         return
     action = (f"Apply {ENV_FILE_NAME} as environment variables to the Ferrum process (`docker run --env-file "
               f"{ENV_FILE_NAME}`, Compose `env_file`, or a Kubernetes ConfigMap from it with envFrom) and make sure "
-              "nothing else sets FERRUM_MODE or FERRUM_PROXY_* variables.")
+              "nothing else sets FERRUM_MODE, FERRUM_PROXY_* or FERRUM_FRONTEND_TLS_* variables (Compose "
+              "`environment:`, Kubernetes `env` or a later envFrom source, FERRUM_*_SOURCE aliases).")
     if frontend_protocols == "https":
         report.warning("settings-env-precedence", "ferrum.conf",
                        "The profile disables Ferrum's plaintext listener (FERRUM_PROXY_HTTP_PORT=0) because the "

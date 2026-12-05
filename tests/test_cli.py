@@ -618,6 +618,13 @@ class CliTest(unittest.TestCase):
         steps = " ".join(report["next_steps"])
         self.assertIn('docker run --user "$(id -u):$(id -g)" --env-file ferrum.env', steps)
         self.assertIn("FERRUM_BASIC_AUTH_HMAC_SECRET_FILE", steps)
+        # Other sources of the same variables must be reconciled, later edits go to ferrum.env too, and the container
+        # command can be pasted as written.
+        self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE", steps)
+        self.assertIn("Compose `environment:`", steps)
+        self.assertIn("docker.io/ferrumedge/ferrum-edge:v1.0.1 run --mode file", steps)
+        self.assertIn("change it in ferrum.env too", self.read(out, "ferrum.conf"))
+        self.assertIn("FERRUM_*_SOURCE", self.read(out, "ferrum.env"))
 
     def test_value_that_needs_quoting_cannot_be_written_to_the_env_file(self):
         # ferrum.conf can quote it, but env files have no portable quoting: reject rather than drop the setting.

@@ -219,7 +219,9 @@ every character; Compose's default parser strips quotes, interpolates `$`, handl
 ` #` as a comment), so a value containing whitespace, a quote, `$`, `\`, `#` or a backtick rejects
 the input with exit 3. A profile that disables a listener reports `settings-env-precedence` (warning
 for the plaintext listener, info for HTTPS), and the next steps pass `--mode file`, `--env-file` and
-the output owner's UID (the files are 0600; the image runs as UID 65532). For `--run-mode cp`,
+the output owner's UID (the files are 0600; the image runs as UID 65532). The README lists the
+other sources that must not set the same variables (Compose `environment:`, Kubernetes `env` and later
+`envFrom` sources, `FERRUM_*_SOURCE` aliases) and says to make later changes in `ferrum.env` too. For `--run-mode cp`,
 `ferrum.env` configures the control plane only (no listener, frontend TLS or client CA setting): the
 next steps tell operators to repeat the conversion with the same input and options in `--run-mode dp`
 for the data planes, and the same
