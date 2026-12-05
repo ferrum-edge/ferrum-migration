@@ -42,8 +42,9 @@ It writes, into a private output directory:
   `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`. **Ferrum Edge reads `ferrum.conf` only for
   settings the environment does not set**, and the official Ferrum Edge image sets
   `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443` in its
-  environment. With `ferrum.conf` alone, that image would reopen a listener the profile disables, for
-  example serving HTTPS-only (including mTLS) routes over plaintext without a client certificate. Apply
+  environment. Run with `ferrum.conf` alone, even with the mode selected on the command line
+  (`--mode file`), that image would reopen a listener the profile disables, for example serving
+  HTTPS-only (including mTLS) routes over plaintext without a client certificate. Apply
   `ferrum.env` to the Ferrum process (see [Run the output](#run-the-output)). Env files have no
   portable quoting or escaping (Compose's default parser interpolates `$`, handles `\`, strips
   quotes and drops ` #` comments; Docker and Kubernetes keep every character), so a value containing
@@ -139,10 +140,18 @@ In Kubernetes, create a ConfigMap from it (`kubectl create configmap ferrum-sett
 `env`. When the profile disables a listener, the report says so (`settings-env-precedence`: a
 warning when the plaintext listener is disabled, info when HTTPS is).
 
-With `--run-mode cp`, `ferrum.env` configures the control plane only (it opens no proxy listener).
-When the migrated routes were served on one protocol only, the report and next steps say which
-listener variable every data plane must set in its own environment
-(`FERRUM_PROXY_HTTP_PORT=0` for HTTPS-only, `FERRUM_PROXY_HTTPS_PORT=0` for plaintext-only).
+With `--run-mode cp`, `ferrum.env` configures the control plane only: it carries no listener,
+frontend TLS or client CA setting. Convert the same input again with `--run-mode dp` and apply that
+run's `ferrum.env` to every data plane before it serves the imported resources. When the migrated
+routes were served on one protocol only, the report and next steps also name the listener variable
+every data plane must set (`FERRUM_PROXY_HTTP_PORT=0` for HTTPS-only, `FERRUM_PROXY_HTTPS_PORT=0` for
+plaintext-only).
+
+Deploy the files of one successful run together. Files are replaced one by one, so a failed
+`--force` run can leave new files next to old ones, and an old `ferrum.env` would override a new
+`ferrum.conf`. Convert into a fresh directory, deploy its resources, `ferrum.conf` and `ferrum.env`
+together, and recreate the container or Pods when the env file changes (environment variables are
+read at start).
 
 Options:
 

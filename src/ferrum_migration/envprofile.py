@@ -342,7 +342,12 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                      f"{IMAGE_ENVIRONMENT_TEXT}. Apply {ENV_FILE_NAME} (the same settings, FERRUM_MODE=cp) as "
                      "environment variables to the control-plane process only, for example `docker run --env-file "
                      f"{ENV_FILE_NAME}` or a Kubernetes ConfigMap from it with envFrom, and make sure nothing else sets "
-                     f"them. Data planes need their own settings. {keep_secrets}")
+                     f"them. {keep_secrets}")
+        steps.append("Data planes need their own settings: the control-plane profile carries no listener, frontend "
+                     "TLS or client CA setting. Convert the same input again with `--run-mode dp` and apply that "
+                     f"run's {ENV_FILE_NAME} (with its ferrum.conf) to every data plane before it serves these "
+                     "resources; it carries the listeners, the frontend certificate settings and any client CA the "
+                     "source required.")
         if frontend_protocols in DATA_PLANE_LISTENERS:
             steps.append(f"Every data plane that loads these resources must open only the "
                          f"{DATA_PLANE_LISTENERS[frontend_protocols]} in its own environment, which overrides its "
@@ -375,7 +380,7 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                      "`GET /backup` first. See Ferrum docs/admin_batch_api.md and docs/admin_backup_restore.md.")
         steps.append("This tool performs no network I/O, never connects to a live database, and has not "
                      "runtime-tested either import path.")
-    if tls_only:
+    if tls_only and run_mode != "cp":
         steps.append(f"Provide the frontend certificate and key paths in ferrum.conf and {ENV_FILE_NAME} (HTTPS only).")
     if basic_auth_used:
         steps.append("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE and create Basic-auth credentials in Ferrum's "

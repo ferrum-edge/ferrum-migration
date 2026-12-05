@@ -574,11 +574,29 @@ class CliTest(unittest.TestCase):
                 self.assertIn("control-plane process only", steps)
                 self.assertIn(f"Every data plane that loads these resources must open only the", steps)
                 self.assertIn(needle, steps)
+        # mTLS source as a control plane: the CA lives only in the data-plane profile, so the handoff points there.
+        path = os.path.join(self.temp.name, "mtls.conf")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
+                         " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
+                         " ssl_client_certificate /etc/synthetic/ca.pem;\n ssl_verify_client on;\n"
+                         " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
+        cp_out, dp_out = self.out_dir("mtls-cp"), self.out_dir("mtls-dp")
+        run_cli("convert", path, "--from", "nginx", "--out", cp_out, "--run-mode", "cp")
+        run_cli("convert", path, "--from", "nginx", "--out", dp_out, "--run-mode", "dp")
+        cp_steps = " ".join(json.loads(self.read(cp_out, "migration-report.json"))["next_steps"])
+        self.assertIn("--run-mode dp", cp_steps)
+        self.assertIn("client CA", cp_steps)
+        self.assertNotIn("Provide the frontend certificate and key paths in ferrum.conf", cp_steps)
+        self.assertNotIn("CLIENT_CA", self.read(cp_out, "ferrum.env"))
+        self.assertIn(("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH", "/etc/synthetic/ca.pem"),
+                      active_settings(self.read(dp_out, "ferrum.env")))
         code, stdout, _stderr = run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong", "--json",
                                         "--run-mode", "cp")
         data = json.loads(stdout)
         self.assertNotIn("settings-env-precedence", {c["code"] for c in data["caveats"]})
         self.assertNotIn("Every data plane", " ".join(data["next_steps"]))
+        self.assertIn("--run-mode dp", " ".join(data["next_steps"]))
         # Host and container instructions keep secret *_FILE variables and run as the output's owner.
         steps = " ".join(report["next_steps"])
         self.assertIn('docker run --user "$(id -u):$(id -g)" --env-file ferrum.env', steps)
