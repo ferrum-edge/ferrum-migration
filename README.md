@@ -198,8 +198,8 @@ rather than opening routes or downgrading security:
   credentials as stored (pre-transformed) values, so its key-auth keys and JWT secrets are never
   migrated. Static values for credential-like request headers or query parameters are never
   copied: the route is refused instead. Static values for credential-like response headers are not
-  copied either; depending on the source, the header is omitted with a warning or the route is
-  refused. A name is credential-like when it contains `authorization`, `cookie`,
+  copied either: that response header rule is omitted with a warning, and the route otherwise
+  migrates and serves traffic. A name is credential-like when it contains `authorization`, `cookie`,
   `token`, `secret`, `password`, `passwd`, `apikey`, `api-key`, `session` or `credential`, or when
   one of its parts (split on `-`, `_`, `.`) is `auth`, `key`, `sig`, `signature`, `pwd`, `pass`,
   `passphrase`, `jwt`, `bearer` or `hmac`, starts with `auth` or ends with `key` (for example

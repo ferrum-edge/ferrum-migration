@@ -248,6 +248,25 @@ class CredentialHandlingTest(unittest.TestCase):
         self.assertNotIn("test-only-LEAKME-idem-0005", everything(result, report))
         self.assertNotEqual(status(self, result.config, "/c"), "migrated")
 
+    def test_static_credential_like_response_header_is_omitted_route_still_serves(self):
+        result, report, _ = migrate("nginx", textwrap.dedent("""
+            server {
+                listen 80;
+                location /r {
+                    add_header X-Upstream-Signature test-only-LEAKME-resp-sig-0006 always;
+                    add_header X-Frame-Options DENY always;
+                    proxy_pass http://r.internal:8080;
+                }
+            }
+        """), fmt="nginx")
+        self.assertEqual(status(self, result.config, "/r"), "migrated")
+        self.assertNotIn("test-only-LEAKME-resp-sig-0006", everything(result, report))
+        self.assertIn("nginx-add-header", codes(report, "warning"))
+        rules = [rule for plugin in plugins_of(result.config, one_proxy(self, result.config, "/r"))
+                 for rule in plugin.get("config", {}).get("rules", [])]
+        self.assertIn({"operation": "update", "target": "header", "key": "x-frame-options", "value": "DENY"}, rules)
+        self.assertNotIn("x-upstream-signature", json.dumps(rules))
+
     def test_traefik_static_auth_key_and_signature_headers_are_refused_not_copied(self):
         for name in ("X-Auth-Key", "X-Hub-Signature-256"):
             with self.subTest(name=name):

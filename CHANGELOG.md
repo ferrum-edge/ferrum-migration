@@ -17,8 +17,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   parameters were copied into the resources file without `--include-secrets`. The name test now
   also matches credential name parts (`auth`, `key`, `sig`, `signature`, `pwd`, `pass`,
   `passphrase`, `jwt`, `bearer`, `hmac`, parts starting with `auth` or ending with `key`), so the
-  value is never written: request header and query rules refuse the route, and response header
-  rules are omitted with a warning or refuse the route, depending on the source. This applies to
+  value is never written: request header and query rules refuse the route, and a response header
+  rule is omitted with a warning while the route still migrates. This applies to
   every source (Kong transformers, NGINX `proxy_set_header`/`add_header`, Traefik, Envoy and Istio
   header rules). NGINX runtime references such as `$http_idempotency_key` copy no value and are
   still migrated.
