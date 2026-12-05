@@ -396,7 +396,7 @@ class _Envoy:
         active_compressor_count = 0
         hcm_fault: PluginSpec | None = None
         hcm_fault_error: str | None = None
-        health_checks: list[list] = []
+        health_checks: list[tuple[list, bool]] = []
         hcm_filter_kinds: dict[str, str] = {}
         fault_filter_count = 0
         cors_filter_count = 0
@@ -434,13 +434,14 @@ class _Envoy:
             elif kind in ("grpc_stats", "health_check"):
                 self.report.warning("envoy-http-filter-omitted", ref, f"HTTP filter {kind} is not migrated.")
                 if kind == "health_check":
-                    # It answers matching requests itself (non-pass-through mode, or from its cache) before routing.
+                    # It answers matching requests itself before routing; in pass-through mode (without a cache) only
+                    # while Envoy's health check is failed (503, for example after POST /healthcheck/fail).
                     pass_through = typed.get("pass_through_mode")
                     if isinstance(pass_through, dict):
                         pass_through = pass_through.get("value")
-                    if pass_through is not True or typed.get("cache_time") is not None:
-                        health_checks.append(seq(typed.get("headers")) if isinstance(typed.get("headers"), list)
-                                             else [{"unreadable": True}])
+                    matchers = seq(typed.get("headers")) if isinstance(typed.get("headers"), list) \
+                        else [{"unreadable": True}]
+                    health_checks.append((matchers, pass_through is True and typed.get("cache_time") is None))
             elif kind == "buffer":
                 # Envoy's buffer filter buffers the entire request body before forwarding or running local replies
                 # (returning HTTP 413 on oversized chunked uploads), whereas Ferrum request_size_limiting streams

@@ -2088,6 +2088,7 @@ class _Nginx:
         # ngx_http_core_find_location answers a location's name without its trailing '/' with 301 when the location
         # passes requests on; the find-config phase runs before `return` (rewrite) and `deny` (access).
         route.source_auto_redirect = any(d.name in AUTO_REDIRECT_DIRECTIVES for d in block)
+        route.source_internal = any(d.name == "internal" for d in block)
         route.source_error_pages = _error_page_statuses(scope.arrays.get("error_page", []))
         route.source_server_error_pages = _error_page_statuses(server_scope.arrays.get("error_page", []))
         route.source_add_headers = [list(entry) for entry in scope.arrays.get("add_header", [])]
@@ -2155,7 +2156,9 @@ class _Nginx:
                 route.source_response_note = (f"NGINX answers 'return {code}' without text with its built-in HTML "
                                               "error page, while the translated response has an empty text/plain "
                                               "body")
-            elif route.source_default_type not in (None, "text/plain"):
+            else:
+                route.source_type_from_uri = True
+            if value and route.source_default_type not in (None, "text/plain"):
                 # A return with text is sent with the location's default_type as its Content-Type.
                 route.source_response_note = (f"NGINX sends it with Content-Type "
                                               f"{safe_label(route.source_default_type, 60)} (default_type), while the "

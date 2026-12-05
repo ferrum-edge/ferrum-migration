@@ -190,9 +190,15 @@ class RouteSpec:
     source_special_response: bool = False
     #: NGINX only: the effective ``default_type`` (``None``: not set, so NGINX's own ``text/plain``).
     source_default_type: str | None = None
-    #: Envoy only: the ``headers`` matchers of each active HCM health_check filter, which answers matching requests
-    #: itself before routing (``None``: no such filter).
-    source_health_checks: list[list] | None = None
+    #: NGINX only: a ``return`` with text, whose Content-Type NGINX takes from the request URI's extension (``types``)
+    #: before ``default_type``.
+    source_type_from_uri: bool = False
+    #: NGINX only: the location has ``internal`` (an external request that selects it gets 404).
+    source_internal: bool = False
+    #: Envoy only: each active HCM health_check filter as (headers matchers, pass_through): it answers matching
+    #: requests itself before routing (200, or 503 while failed), or in pass-through mode only while Envoy's health
+    #: check is failed (503) (``None``: no such filter).
+    source_health_checks: list[tuple[list, bool]] | None = None
     #: NGINX only: the location's effective ``add_header`` entries (name, value[, always]).
     source_add_headers: list[list[str]] | None = None
     #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.

@@ -16,6 +16,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   longer reports a silent 404 as informational when the source served that path. For a migrated
   NGINX location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`,
   `grpc_pass`..., even with `return` or `deny`), it now answers NGINX's 301 redirect to `/api/`
+  (unless the location NGINX selects for `/api`, the exact one when both exist, is `internal`, which
+  NGINX answers with 404)
   (warning `nginx-bare-path-redirect`: the `Location` is relative and drops the query string,
   NGINX's 413 for an oversized body is not kept, and Ferrum answers a native gRPC request with
   HTTP 200 and `grpc-status: 13`), unless a location named `/api` in that server is selected
@@ -33,14 +35,18 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   source's 404, unless an NGINX `error_page` for 404 applies to it (a `return 404` without text;
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
   plugins run before, or on a TLS-only route (426 for plaintext), is not a certain 404 either, nor are NGINX server-level access rules when no
-  location matches, an Envoy `local_reply_config`, an HCM fault filter abort or health_check
-  filter that may match it, or a fault abort applying to an Envoy direct 404 route). The proven
+  location matches, an Envoy `local_reply_config`, an HCM fault filter abort when no route is
+  proven to match, an HCM health_check filter not in pass-through mode that may match it, or a
+  fault abort applying to an Envoy direct 404 route; a pass-through health_check filter that may
+  match it is warning `trailing-slash-bare-path-404`, for its 503 while Envoy's health check is
+  failed). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`), with the NGINX `add_header ...
   always` headers in effect for the answering configuration (others listed in warning
   `nginx-bare-path-404-headers`, credential-like values included; the route's other plugins are
   not copied, and where its translated response differs from the source's, such as NGINX's HTML
-  page for `return 404` without text, a non-`text/plain` `default_type`, or Envoy
+  page for `return 404` without text, a non-`text/plain` `default_type`, a Content-Type taken from
+  the bare path's extension, or Envoy
   `response_headers_to_add` on a direct response, the
   same warning says so), and a native gRPC
   request gets HTTP 200 with `grpc-status: 12` from Ferrum instead (noted in the report). For

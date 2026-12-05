@@ -2729,7 +2729,17 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             and (route.source_vhost, bare) not in lookup.nginx_location_names:
         # ngx_http_core_find_static_location: a request for the location name without its trailing '/' selects an
         # auto_redirect location node before regex locations are tried, and is answered 301 in the find-config
-        # phase; a location node named like the request itself is selected instead.
+        # phase; a location node named like the request itself is selected instead. The find-config phase first
+        # answers an external request for an 'internal' selected location (the exact one of the node, else the
+        # prefix one) with 404, through NGINX's special-response handler.
+        selected = lookup.nginx_redirect_location(route.source_vhost, bare + "/")
+        if selected is not None and selected.source_internal:
+            if 404 in (selected.source_error_pages or ()):
+                return ("route", f"NGINX answers it with 404 because it selects the internal location {selected.ref}, "
+                                 "and that location's error_page for 404 can change the response status", False, None,
+                        ())
+            header_sets = tuple({_always_headers(selected.source_add_headers): None})
+            return ("404", "", True, None, () if header_sets == ((),) else header_sets)
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
                             "requests on", True, None, ())
 
@@ -2761,22 +2771,34 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     winner = _proven_bare_path_winner(plan, route, matches, bare) if matches else None
     if winner is not None:
         if not _answers_404(winner):
+            if winner.termination is not None and winner.termination.get("status_code") == 404:
+                # Route selection is proven, but something that runs first may answer instead (a plugin, a fault
+                # abort, a protocol upgrade): conditional.
+                return ("route", f"it was answered by {winner.ref}, the route the source selects for it, whose 404 "
+                                 "another answer that runs first can replace (a plugin, a fault abort or a protocol "
+                                 "upgrade)", False, None, ())
             return ("route", f"it was answered by {winner.ref}, the route the source selects for it", True, None, ())
     else:
         for other in matches:
             if not _answers_404(other):
                 return ("route", f"another source route, {other.ref}, can match it and may have answered it", False,
                         None, ())
-    if plan.platform == "envoy" and any(not _envoy_matchers_exclude(matchers, bare)
-                                        for matchers in route.source_health_checks or ()):
+    health_checks = [pass_through for matchers, pass_through in route.source_health_checks or ()
+                     if not _envoy_matchers_exclude(matchers, bare)] if plan.platform == "envoy" else []
+    if any(not pass_through for pass_through in health_checks):
         return ("route", "the HCM health_check filter can answer it before routing (its header matchers do not "
                          "exclude it)", False, None, ())
-    if plan.platform == "envoy" and route.source_fault_abort:
+    if plan.platform == "envoy" and route.source_fault_abort and winner is None:
+        # With a selected route, the route's effective fault configuration decides (part of its own 404 check).
         return ("route", "the HCM fault filter can abort it with another status before the 404 (Envoy applies its "
                          "filter-level abort to a request that matches no route)", False, None, ())
     if plan.platform == "envoy" and route.source_local_reply:
         return ("route", "Envoy's HCM local_reply_config can rewrite the 404 it sends for it (status, body or "
                          "headers)", False, None, ())
+    if health_checks:
+        return ("404-exceptions", "the HCM health_check filter (pass-through mode) answers it with 503 while Envoy's "
+                                  "health check is failed (draining, for example after POST /healthcheck/fail)",
+                True, winner, ())
     if plan.platform == "nginx":
         # NGINX applies the selected location's error_page to its 404 (the server's when no location matches). One
         # with '=' or a redirect target answers with another status, and a local handler can raise another error,
@@ -3094,6 +3116,13 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             else:
                 response = copy.deepcopy(winner.termination)
                 copied = True
+                if plan.platform == "nginx" and winner.source_type_from_uri and "." in bare.rsplit("/", 1)[-1]:
+                    report.warning("trailing-slash-bare-path-response", route.ref,
+                                   f"NGINX sends {winner.ref}'s 404 for {route.path} with the Content-Type its types "
+                                   "map gives the request's extension (before default_type), which this conversion "
+                                   "does not read; the exact route added for it sends the translated Content-Type.",
+                                   f"If clients depend on the Content-Type for {route.path}, add an explicit route for "
+                                   "it in the source and convert again.")
                 if winner.source_response_note:
                     report.warning("trailing-slash-bare-path-response", route.ref,
                                    f"The source answered the bare path {route.path} with the 404 response of "
@@ -3122,7 +3151,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                         f"The source prefix ends with '/', so the bare path {route.path} did not match it, and the "
                         f"source answered it with 404. Ferrum matches {route.path} with this route; an exact route "
                         f"answering {answer} was added for the bare path. {grpc_note}")
-        elif outcome[0] == "404-exceptions":
+        elif outcome[0] == "404-exceptions" and plan.platform == "nginx":
             report.warning("nginx-bare-path-404", route.ref,
                            f"The location name ends with '/', so the bare path {route.path} did not match it, and "
                            f"NGINX answered it with 404, except: {outcome[1]}. Ferrum matches {route.path} with this "
@@ -3130,6 +3159,14 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                            f"{grpc_note}",
                            f"If clients send {route.path} with a request body, another method or for a static file, "
                            "add an explicit location for it in the source and convert again.")
+        elif outcome[0] == "404-exceptions":
+            report.warning("trailing-slash-bare-path-404", route.ref,
+                           f"The source prefix ends with '/', so the bare path {route.path} did not match it, and the "
+                           f"source answered it with 404, except: {outcome[1]}. Ferrum matches {route.path} with this "
+                           f"route; an exact route answering {answer} to every request was added for the bare path. "
+                           f"{grpc_note}",
+                           f"If clients depend on that other answer for {route.path}, add an explicit route for it "
+                           "in the source and convert again.")
         else:
             report.error("trailing-slash-bare-path", route.ref,
                          f"The source prefix ends with '/', so the bare path {route.path} did not match this route, "

@@ -1081,14 +1081,21 @@ class BarePathTest(unittest.TestCase):
                 report = self.envoy_with(routes, health(headers))[1]
                 caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
                 self.assertIn("health_check", caveat.message)
-        # Controls: a matcher that excludes /api, a disabled filter, and pass-through mode without a cache.
+        # Controls: a matcher that excludes /api, and a disabled filter.
         controls = [health([{"name": ":path", "string_match": {"exact": "/healthz"}}]),
                     dict(health([{"name": ":path", "string_match": {"exact": "/api"}}]), disabled=True),
-                    health([{"name": ":path", "string_match": {"exact": "/api"}}], pass_through_mode=True)]
+                    health([{"name": ":path", "string_match": {"exact": "/healthz"}}], pass_through_mode=True)]
         for entry in controls:
             with self.subTest(entry=entry):
                 report = self.envoy_with(routes, entry)[1]
                 self.assertNotIn("trailing-slash-bare-path", codes(report))
+                self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        # Pass-through mode answers 404 while healthy and 503 after POST /healthcheck/fail (Envoy 1.39): reported.
+        report = self.envoy_with(routes, health([{"name": ":path", "string_match": {"exact": "/api"}}],
+                                                pass_through_mode=True))[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("503", caveat.message)
 
     def test_envoy_route_fault_abort_preempts_a_direct_404(self):
         def run(per_filter):
@@ -1103,11 +1110,34 @@ class BarePathTest(unittest.TestCase):
             return self.envoy_with([{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}},
                                     fallback], inert)[1]
 
-        # Envoy 1.39 answers GET /api with the route's 503 abort.
+        # Envoy 1.39 answers GET /api with the route's 503 abort. Route selection is proven, the abort replaces the
+        # 404 only when it fires (a percentage or header condition), so the wording is conditional.
         caveat = next(c for c in run(True).caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("envoy route 'rest'", caveat.message)
+        self.assertIn("may not have answered", caveat.message)
         report = run(False)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_envoy_route_fault_override_wins_over_the_hcm_abort(self):
+        hcm_abort = {"name": "envoy.filters.http.fault", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault",
+            "abort": {"http_status": 503, "percentage": {"numerator": 100, "denominator": "HUNDRED"}}}}
+
+        def run(override):
+            fallback = {"name": "rest", "match": {"prefix": "/"},
+                        "direct_response": {"status": 404, "body": {"inline_string": "Gone"}}}
+            if override:
+                fallback["typed_per_filter_config"] = {"envoy.filters.http.fault": {
+                    "@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault"}}
+            return self.envoy_with([{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}},
+                                    fallback], hcm_abort)
+
+        # Envoy 1.39 selects the fallback and its empty override disables the abort: 404 'Gone'.
+        result, report, _ = run(True)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("Gone", json.dumps(self.guard_termination(result.config)))
+        # Without the override the HCM abort applies to the selected fallback too.
+        self.assertIn("trailing-slash-bare-path", codes(run(False)[1], "error"))
 
     def test_nginx_default_type_of_a_copied_404_is_reported(self):
         def run(http_level):
@@ -1130,6 +1160,52 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("trailing-slash-bare-path-response", codes(run("default_type text/plain;")))
         self.assertNotIn("trailing-slash-bare-path-response", codes(run("")))
 
+    def test_nginx_uri_extension_content_type_is_reported(self):
+        def run(location):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    types {{ application/json json; }}
+                    location {location} {{ return 410 "Retired"; }}
+                    location / {{ return 404 '{{"error": "gone"}}'; }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 sends the body for GET /api.json as application/json (types, before default_type).
+        caveat = next(c for c in run("/api.json/").caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("extension", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run("/api/")))
+
+
+    def test_nginx_internal_exact_sibling_answers_404_not_a_redirect(self):
+        def run(exact, prefix='return 410 "Retired";'):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location = /api/ {{ {exact} }}
+                    location /api/ {{ {prefix} }}
+                  }}
+                }}
+            """)
+
+        # NGINX 1.31 answers an external GET /api with 404: the node's exact location is internal.
+        result, report, _ = run("internal; proxy_pass http://127.0.0.1:8080;")
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        termination = self.guard_termination(result.config)
+        self.assertEqual(termination["status_code"], 404)
+        self.assertNotIn("location", termination.get("headers", {}))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # Its error_page for 404 can change that status.
+        _, report, _ = run("internal; error_page 404 = /x; proxy_pass http://127.0.0.1:8080;")
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # Control: without internal, the node redirects.
+        _, report, _ = run("proxy_pass http://127.0.0.1:8080;")
+        self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
 
 if __name__ == "__main__":
     unittest.main()
