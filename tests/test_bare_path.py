@@ -281,7 +281,7 @@ class BarePathTest(unittest.TestCase):
     def test_first_match_404_that_certainly_wins_ends_the_lookup(self):
         def vhost_routes(*routes):
             for route in routes:
-                route.source_vhost = "vh"
+                route.source_vhost = route.source_order_scope = "vh"
             return list(routes)
 
         not_found = {"status_code": 404, "headers": {}, "body": ""}
@@ -302,11 +302,11 @@ class BarePathTest(unittest.TestCase):
         _, report = emit_plan("envoy", vhost_routes(api, spec("root", "/")))
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("did not answer it with 404", caveat.message)
-        self.assertIn("test route root, the first route matching it", caveat.message)
+        self.assertIn("test route root, the route the source selects for it", caveat.message)
         # Routes of another Envoy virtual host never answered this one's requests.
         api = spec("api", "/api", trailing_slash=True)
         other = spec("root", "/")
-        other.source_vhost = "other"
+        other.source_vhost = other.source_order_scope = "other"
         _, report = emit_plan("envoy", vhost_routes(api) + [other])
         self.assertNotIn("trailing-slash-bare-path", codes(report))
 
@@ -314,7 +314,7 @@ class BarePathTest(unittest.TestCase):
         api = spec("new", "/products/new", trailing_slash=True)
         numbered = spec("num", "/products/[0-9]+", kind="regex")
         for route in (api, numbered):
-            route.source_vhost = "vh"
+            route.source_vhost = route.source_order_scope = "vh"
         _, report = emit_plan("envoy", [api, numbered])
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
@@ -326,12 +326,150 @@ class BarePathTest(unittest.TestCase):
         for i in range(8000):
             api = spec(f"a{i}", f"/svc{i}", hosts=[f"h{i}.example.test"], trailing_slash=True)
             root = spec(f"r{i}", "/", hosts=[f"h{i}.example.test"], termination=not_found)
-            api.source_vhost = root.source_vhost = f"vh{i}"
+            api.source_vhost = root.source_vhost = api.source_order_scope = root.source_order_scope = f"vh{i}"
             routes += [api, root]
         started = time.monotonic()
         _, report = emit_plan("envoy", routes)
         self.assertLess(time.monotonic() - started, 5)  # 0.6 s; scanning every virtual host's fallback took 7.5 s
         self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_regex_evaluation_stays_conservative_where_engines_may_differ(self):
+        # Python folds U+0130 together with 'i' under IGNORECASE; RE2 does not, so Envoy's (?i)/ap[^\u0130] matches
+        # /api. Non-ASCII patterns are never evaluated: the regex may have answered the bare path.
+        api = spec("api", "/api", trailing_slash=True)
+        rx = spec("rx", "(?i)/ap[^\u0130]", kind="regex")
+        for route in (api, rx):
+            route.source_vhost = route.source_order_scope = "vh"
+        _, report = emit_plan("envoy", [api, rx])
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+
+    def test_regex_evaluation_work_is_bounded(self):
+        import time
+        from ferrum_migration.ferrum import _regex_certainly_misses
+        started = time.monotonic()
+        self.assertTrue(_regex_certainly_misses("/" + "a?" * 200 + "a{0,200}" + ".*" * 50 + "z", "/" + "a" * 1000))
+        self.assertTrue(_regex_certainly_misses("(/a?){1,30}", "/x") is False)  # groups: unknown, never evaluated
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_nginx_location_named_like_the_bare_path_is_selected_not_redirected(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                server_name api.example.com;
+                location /api { return 204; }
+                location = /api/ { proxy_pass http://echo-a:8080; }
+                location / { proxy_pass http://echo-c:8080; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        self.assertNotIn("nginx-bare-path-redirect-lost", codes(report))
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertEqual(proxies(result.config, "=/api"), [])
+        self.assertEqual(status(one_proxy(self, result.config, "/api")), "terminated")  # its return 204
+
+    def test_nginx_redirect_blocked_by_another_servers_exact_route_is_reported(self):
+        for default_slash in (True, False):
+            with self.subTest(default_server_has_the_slash_location=default_slash):
+                slash = "location = /docs/ { proxy_pass http://echo-a:8080; }"
+                bare = "location = /docs { return 204; }"
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{
+                        listen 8080 default_server;
+                        {slash if default_slash else bare}
+                      }}
+                      server {{
+                        listen 8080;
+                        server_name named.example.test;
+                        {bare if default_slash else slash}
+                      }}
+                    }}
+                """)
+                assert_structurally_valid(self, result.config)
+                self.assertIn("nginx-bare-path-redirect-lost", codes(report, "error"))
+                # Both explicit locations stay.
+                self.assertEqual([status(p) for p in proxies(result.config, "=/docs/")], ["migrated"])
+                self.assertEqual([status(p) for p in proxies(result.config, "=/docs")], ["terminated"])
+
+    def test_nginx_longest_prefix_404_is_the_sources_answer(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                server_name api.example.com;
+                location /section/api/ { return 410; }
+                location = /section { return 404; }
+                location /section/ { return 404; }
+                location / { proxy_pass http://echo-c:8080; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # A regex location that may match first (no ^~ on the longest prefix) leaves the answer unproven.
+        gone = {"status_code": 410, "headers": {}, "body": ""}
+        not_found = {"status_code": 404, "headers": {}, "body": ""}
+        for caret, expected_error in ((False, True), (True, False)):
+            with self.subTest(caret=caret):
+                api = spec("api", "/section/api", trailing_slash=True, termination=gone)
+                section = spec("section", "/section", trailing_slash=True, termination=not_found)
+                section.caret = caret
+                rx = spec("rx", "/sect.*", kind="regex")
+                for route in (api, section, rx):
+                    route.source_vhost = "server-1"
+                _, report = emit_plan("nginx", [api, section, rx])
+                messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path"]
+                self.assertEqual(any("bare path /section/api " in m for m in messages), expected_error, messages)
+
+    def test_istio_first_match_404_in_one_virtual_service_is_the_sources_answer(self):
+        def istio(extra_vs=""):
+            return migrate("istio", textwrap.dedent("""
+                apiVersion: networking.istio.io/v1
+                kind: Gateway
+                metadata: {name: gw, namespace: default}
+                spec:
+                  servers:
+                    - port: {number: 80, name: http, protocol: HTTP}
+                      hosts: [a.example.test]
+                ---
+                apiVersion: networking.istio.io/v1
+                kind: VirtualService
+                metadata: {name: app, namespace: default}
+                spec:
+                  hosts: [a.example.test]
+                  gateways: [gw]
+                  http:
+                    - match: [{uri: {prefix: /section/api/}}]
+                      directResponse: {status: 410, body: {string: gone}}
+                    - match: [{uri: {exact: /section}}]
+                      directResponse: {status: 404, body: {string: none}}
+                    - match: [{uri: {prefix: /section/}}]
+                      directResponse: {status: 404, body: {string: none}}
+                    - route: [{destination: {host: web.default.svc.cluster.local, port: {number: 8080}}}]
+            """) + extra_vs)
+
+        result, report, _ = istio()
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        # A second VirtualService for the same host is merged in an order the input does not fix.
+        _, report, _ = istio(textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {name: other, namespace: default}
+            spec:
+              hosts: [a.example.test]
+              gateways: [gw]
+              http:
+                - match: [{uri: {prefix: /sect}}]
+                  route: [{destination: {host: web.default.svc.cluster.local, port: {number: 8080}}}]
+        """))
+        messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path"]
+        self.assertTrue(any("bare path /section/api " in m for m in messages), messages)
 
     def test_many_disjoint_trailing_slash_routes_are_indexed(self):
         import time

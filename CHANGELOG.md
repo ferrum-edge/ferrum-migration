@@ -18,12 +18,16 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `grpc_pass`..., even with `return` or `deny`), it now answers NGINX's 301 redirect to `/api/`
   (warning `nginx-bare-path-redirect`: the `Location` is relative and drops the query string,
   NGINX's 413 for an oversized body is not kept, and Ferrum answers a native gRPC request with
-  HTTP 200 and `grpc-status: 13`). When
-  another source route (such as a `/` fallback, with any methods) in the same source virtual host
-  could have served the bare path, the route still answers 404 but the report carries error
-  `trailing-slash-bare-path` (exit 4) naming that route; for Envoy a 404 route that certainly
-  matches first counts as the source's 404, and a regex route in a simple subset that cannot
-  match the bare path does not count (#15).
+  HTTP 200 and `grpc-status: 13`), unless a location named `/api` in that server is selected
+  instead; when another server's exact `/api` route prevents the redirect, error
+  `nginx-bare-path-redirect-lost` is reported. When another source route (such as a `/` fallback,
+  with any methods) in the same source virtual host could have served the bare path, the route
+  still answers 404 but the report carries error `trailing-slash-bare-path` (exit 4) naming that
+  route. A 404 route that the source's precedence proves to answer the bare path (NGINX's exact
+  or longest prefix location, the first matching route of an Envoy virtual host or of the only
+  Istio VirtualService for the host) counts as the source's 404, and a regex route in a small
+  ASCII subset, evaluated with a bounded matcher, that cannot match the bare path does not count
+  (#15).
 
 ## [1.0.0] - 2026-12-04
 

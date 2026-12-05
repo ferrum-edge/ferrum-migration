@@ -366,6 +366,9 @@ class _Istio:
             for route in routes:
                 route.client_cas = list(group["client_cas"])
                 route.protocols = frontends
+                # Istio evaluates one VirtualService's http routes in order; merged VirtualServices for the same host
+                # come in an order the input does not fix.
+                route.source_order_scope = f"{ref}|{gateway_ref}|{listen_port}|{id(routes)}"
                 for reason in group["refusals"] + refusals:
                     route.refuse(reason)
             apply_first_match_order(routes, self.report)

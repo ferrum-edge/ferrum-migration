@@ -149,6 +149,9 @@ class RouteSpec:
     #: virtual host per request before evaluating its routes: routes of other virtual hosts never answered requests
     #: this route's virtual host received. ``None``: unknown (every host-overlapping route may have answered).
     source_vhost: str | None = None
+    #: Identity of the ordered route list (Envoy virtual host, Istio VirtualService binding) whose first matching
+    #: route answers a request; routes of other lists for the same hosts are evaluated in an unknown order.
+    source_order_scope: str | None = None
     #: NGINX only: the location passes requests on (``proxy_pass``, ``grpc_pass``, ``fastcgi_pass``...), so NGINX
     #: answers its name without the trailing '/' with a 301 redirect (``auto_redirect``), whatever else it does.
     source_auto_redirect: bool = False
