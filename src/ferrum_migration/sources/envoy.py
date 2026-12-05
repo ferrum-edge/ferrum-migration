@@ -552,6 +552,8 @@ class _Envoy:
                 continue
             spec = self._route(raw, route_index, name, ref, hosts, listen_port, requires_tls, tls, cors_enabled,
                                vhost, shared)
+            # Envoy picks one virtual host per request (by domain) and evaluates only its routes, in order.
+            spec.source_vhost = f"{listener_ref}|{index}|{id(vhost)}"
             if filter_refusal:
                 spec.refuse(filter_refusal)
             if buffer_limit and buffer_limit > 0:
