@@ -231,6 +231,20 @@ class CredentialHandlingTest(unittest.TestCase):
         self.assertEqual(status(self, result.config, "/b"), "migrated")
         self.assertNotIn("test-only-LEAKME-nginx-key-0004", everything(result, report))
 
+    def test_traefik_static_auth_key_and_signature_headers_are_refused_not_copied(self):
+        for name in ("X-Auth-Key", "X-Hub-Signature-256"):
+            with self.subTest(name=name):
+                value = "test-only-LEAKME-traefik-" + name.lower()
+                doc = yaml.safe_dump({"http": {
+                    "routers": {"r": {"rule": "PathPrefix(`/h`)", "service": "s", "middlewares": ["h"]}},
+                    "middlewares": {"h": {"headers": {"customRequestHeaders": {name: value}}}},
+                    "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:80"}]}}},
+                }})
+                result, report, plan = migrate("traefik", doc, traefik_controls_asserted=True)
+                self.assertEqual(status(self, result.config, "/h"), "refused")
+                self.assertTrue(any("credential" in reason for reason in plan.routes[0].refusals))
+                self.assertNotIn(value, everything(result, report))
+
     def test_ordinary_names_are_still_copied(self):
         # Name parts are matched whole: "design", "keyboard" or "keyword" are not "sig" or "key" (a part that ends
         # with "key", such as "accesskey", is).
