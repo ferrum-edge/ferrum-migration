@@ -11,10 +11,10 @@ import yaml
 from helpers import fixture_path
 
 from ferrum_migration.cli import main
-from ferrum_migration.envprofile import KNOWN_SETTINGS, conf_value
+from ferrum_migration.envprofile import KNOWN_SETTINGS, RUN_MODES, active_settings, conf_value
 from ferrum_migration.errors import InputError
 
-OUTPUT_FILES = ("resources.yaml", "ferrum.conf", "migration-report.json", "migration-report.md")
+OUTPUT_FILES = ("resources.yaml", "ferrum.conf", "ferrum.env", "migration-report.json", "migration-report.md")
 FIXTURES = {
     "kong": ("kong", "kong.yaml"),
     "nginx": ("nginx", "nginx.conf"),
@@ -509,6 +509,69 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(code, 3)
                 self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH", err)
                 self.assertNotIn("client\nca.pem", err)
+        self.assertFalse(os.path.exists(self.out_dir()))
+
+    def test_env_file_carries_exactly_the_profile_settings(self):
+        # Ferrum gives environment variables precedence over ferrum.conf, and the official image sets FERRUM_MODE and
+        # both proxy ports in its environment: ferrum.env must reproduce every active setting, unquoted, so applying
+        # it as environment keeps the listener decision.
+        for platform, parts in FIXTURES.items():
+            for mode in RUN_MODES:
+                with self.subTest(platform=platform, mode=mode):
+                    out = self.out_dir(f"{platform}-{mode}")
+                    run_cli("convert", fixture_path(*parts), "--from", platform, "--out", out, "--run-mode", mode,
+                            *EXTRA_ARGS.get(platform, ()))
+                    conf, env = self.read(out, "ferrum.conf"), self.read(out, "ferrum.env")
+                    self.assertEqual(active_settings(env), active_settings(conf))
+                    self.assertIn(("FERRUM_MODE", mode), active_settings(env))
+                    self.assertTrue(set(conf_keys(env)) <= KNOWN_SETTINGS)
+                    self.assertFalse(any(value[:1] in "\"'" for _key, value in active_settings(env)))
+                    if os.name == "posix":
+                        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(out, "ferrum.env")).st_mode), 0o600)
+                    steps = json.loads(self.read(out, "migration-report.json"))["next_steps"]
+                    self.assertTrue(any("--env-file ferrum.env" in step and "FERRUM_PROXY_HTTP_PORT=8000" in step
+                                        for step in steps), steps)
+
+    def test_disabled_listener_warns_that_environment_overrides_the_profile(self):
+        out = self.out_dir()
+        code, _stdout, _stderr = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out)
+        self.assertEqual(code, 0)
+        env = dict(active_settings(self.read(out, "ferrum.env")))
+        self.assertEqual((env["FERRUM_MODE"], env["FERRUM_PROXY_HTTP_PORT"]), ("file", "0"))
+        report = json.loads(self.read(out, "migration-report.json"))
+        found = [c for c in report["caveats"] if c["code"] == "settings-env-precedence"]
+        self.assertEqual([c["severity"] for c in found], ["warning"])
+        self.assertIn("FERRUM_PROXY_HTTP_PORT=8000", found[0]["message"])
+        self.assertIn("--env-file ferrum.env", found[0]["action"])
+        steps = " ".join(report["next_steps"])
+        self.assertIn("ferrum-edge run --mode file --settings ferrum.conf --spec resources.yaml", steps)
+        self.assertIn("ferrum-edge validate --mode file --settings ferrum.conf --spec resources.yaml", steps)
+        # HTTPS disabled (plaintext-only source): reported, at info level. Both listeners open: nothing to report.
+        code, stdout, _stderr = run_cli("check", fixture_path("envoy", "envoy.yaml"), "--from", "envoy", "--json")
+        found = [c for c in json.loads(stdout)["caveats"] if c["code"] == "settings-env-precedence"]
+        self.assertEqual([c["severity"] for c in found], ["info"])
+        code, stdout, _stderr = run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong", "--json")
+        self.assertNotIn("settings-env-precedence", {c["code"] for c in json.loads(stdout)["caveats"]})
+        # A control plane opens no proxy listener.
+        code, stdout, _stderr = run_cli("check", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--json",
+                                        "--run-mode", "cp")
+        self.assertNotIn("settings-env-precedence", {c["code"] for c in json.loads(stdout)["caveats"]})
+
+    def test_value_that_needs_quoting_cannot_be_written_to_the_env_file(self):
+        # ferrum.conf can quote it, but env files have no portable quoting: reject rather than drop the setting.
+        path = os.path.join(self.temp.name, "nginx.conf")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
+                         " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
+                         ' ssl_client_certificate "/etc/synthetic/client ca #1.pem";\n ssl_verify_client on;\n'
+                         " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
+        for command in (("convert", path, "--from", "nginx", "--out", self.out_dir()), ("check", path, "--from", "nginx")):
+            with self.subTest(command=command[0]):
+                code, _out, err = run_cli(*command)
+                self.assertEqual(code, 3)
+                self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH", err)
+                self.assertIn("ferrum.env", err)
+                self.assertNotIn("client ca #1", err)
         self.assertFalse(os.path.exists(self.out_dir()))
 
     def test_resources_file_over_ferrum_limit_writes_nothing(self):

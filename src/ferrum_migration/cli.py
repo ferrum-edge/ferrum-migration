@@ -23,7 +23,7 @@ from typing import Sequence
 import yaml
 
 from . import FERRUM_EDGE_REFERENCE_COMMIT, __version__
-from .envprofile import RUN_MODES, next_steps, render
+from .envprofile import ENV_FILE_NAME, IMAGE_ENVIRONMENT_TEXT, RUN_MODES, next_steps, render, render_env
 from .errors import InputError, OutputError
 from .ferrum import EmitOptions, emit
 from .limits import ABSOLUTE_MAX_INPUT_BYTES, Limits
@@ -176,6 +176,27 @@ CONTROLS_ASSERTION_SCOPE = (f"ferrum-migrate: {CONTROLS_ASSERTION_FLAG} applies 
                             "Nothing was written.")
 
 
+def _report_settings_precedence(report: Report, run_mode: str, frontend_protocols: str) -> None:
+    """Warn that a listener the profile disables reopens when the environment overrides ferrum.conf."""
+    if run_mode == "cp" or frontend_protocols not in ("https", "http"):
+        return
+    action = (f"Apply {ENV_FILE_NAME} as environment variables wherever Ferrum runs (`docker run --env-file "
+              f"{ENV_FILE_NAME}`, or a Kubernetes ConfigMap from it with envFrom) and make sure nothing else sets "
+              "FERRUM_MODE or FERRUM_PROXY_* variables.")
+    if frontend_protocols == "https":
+        report.warning("settings-env-precedence", "ferrum.conf",
+                       "The profile disables Ferrum's plaintext listener (FERRUM_PROXY_HTTP_PORT=0) because the "
+                       "migrated routes were served over HTTPS only, but environment variables override ferrum.conf. "
+                       f"The official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}: with ferrum.conf alone it "
+                       "serves these routes over plaintext HTTP as well, without TLS and without any client "
+                       "certificate the source required.", action)
+    else:
+        report.info("settings-env-precedence", "ferrum.conf",
+                    "The profile disables Ferrum's HTTPS listener (FERRUM_PROXY_HTTPS_PORT=0), but environment "
+                    f"variables override ferrum.conf (the official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}).",
+                    action)
+
+
 def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     if args.allow_insecure_backend_tls:
         print(INSECURE_TLS_REFUSAL, file=sys.stderr)
@@ -206,11 +227,13 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     summary = dict(result.stats)
     summary["run_mode"] = args.run_mode
     steps = next_steps(args.run_mode, resources_name, result.tls_only, result.basic_auth_used, result.secrets_emitted)
-    exit_code = EXIT_REVIEW if report.has_errors or (args.strict and report.has_warnings) else EXIT_OK
-    # Rendered for `check` too, so a source value that cannot be written safely in ferrum.conf syntax is rejected
-    # (exit 3) by both commands, before anything is written.
+    # Rendered for `check` too, so a source value that cannot be written safely in ferrum.conf or ferrum.env syntax
+    # is rejected (exit 3) by both commands, before anything is written.
     profile = render(args.run_mode, args.platform, plan.settings, result.tls_only, result.basic_auth_used,
                      resources_name)
+    env_profile = render_env(profile, args.run_mode)
+    _report_settings_precedence(report, args.run_mode, result.frontend_protocols)
+    exit_code = EXIT_REVIEW if report.has_errors or (args.strict and report.has_warnings) else EXIT_OK
 
     if args.command == "check":
         if args.json:
@@ -225,6 +248,7 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
         files[".gitignore"] = "# Generated: this directory contains plaintext credentials.\n*\n"
     files[resources_name] = _dump_resources(result.config, args.resources_format, args.platform)
     files["ferrum.conf"] = profile
+    files[ENV_FILE_NAME] = env_profile
     files["migration-report.json"] = json.dumps(report.to_json_obj(summary, steps), indent=2) + "\n"
     files["migration-report.md"] = report.to_markdown(summary, steps)
     # A resources file of the other format left by an earlier run would be stale and ambiguous: Ferrum's spec

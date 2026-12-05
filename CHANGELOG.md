@@ -10,6 +10,23 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Added
+
+- **`ferrum.env`**: `convert` also writes the profile's settings as an env file for
+  `docker run --env-file` and Kubernetes `envFrom`, with exactly the active settings of
+  `ferrum.conf`. A value that `ferrum.conf` would have to quote cannot be written to an env file and
+  rejects the input (exit 3).
+
+### Fixed
+
+- **Listener settings could be overridden by the container environment.** Ferrum Edge reads
+  `ferrum.conf` only for settings the environment does not set, and the official image sets
+  `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443`. Run with
+  the generated `ferrum.conf` alone, that image reopened the plaintext listener of an HTTPS-only
+  (including mTLS) profile. The report now warns when a profile disables a listener
+  (`settings-env-precedence`), and the next steps and README run Ferrum with `--mode file` and
+  `--env-file ferrum.env`.
+
 ## [1.0.0] - 2026-12-04
 
 First stable release of `ferrum-migration`, targeting **Ferrum Edge `v1.0.1`**

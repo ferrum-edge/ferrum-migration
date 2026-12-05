@@ -209,6 +209,16 @@ both quote characters when quoting is needed) reject the input with exit 3 befor
 written, so a client CA path is never silently dropped or altered. Unrepresentable values in
 commented suggestions are replaced by a note.
 
+Ferrum resolves each setting from the process environment first and reads `ferrum.conf` only for
+settings the environment does not set (`resolve_var` in `src/config/env_config.rs`). The official
+image sets `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443`
+in its environment (`Dockerfile.release`), so `convert` also writes `ferrum.env`: exactly the active
+settings of `ferrum.conf`, one `KEY=value` per line, for `docker run --env-file` and Kubernetes
+`envFrom`. Env files have no portable quoting (Docker and Kubernetes keep quotes literally, Compose
+strips them and treats ` #` as a comment), so a value `ferrum.conf` would have to quote rejects the
+input with exit 3. A profile that disables a listener reports `settings-env-precedence` (warning for
+the plaintext listener, info for HTTPS), and the next steps pass `--mode file` and `--env-file`.
+
 The resources file is `resources.yaml` or `resources.json`. Ferrum's spec discovery tries
 `./resources.yaml` before `./resources.json`, so `convert` refuses (exit 5, even with `--force`) to
 write one format next to an existing file of the other format. The report's next steps always pass
