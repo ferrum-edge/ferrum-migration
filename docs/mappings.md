@@ -221,7 +221,8 @@ the input with exit 3. A profile that disables a listener reports `settings-env-
 for the plaintext listener, info for HTTPS), and the next steps pass `--mode file`, `--env-file` and
 the output owner's UID (the files are 0600; the image runs as UID 65532). For `--run-mode cp`,
 `ferrum.env` configures the control plane only (no listener, frontend TLS or client CA setting): the
-next steps tell operators to convert again with `--run-mode dp` for the data planes, and the same
+next steps tell operators to repeat the conversion with the same input and options in `--run-mode dp`
+for the data planes, and the same
 caveat names the listener variable every data plane must set in its own environment.
 
 The resources file is `resources.yaml` or `resources.json`. Ferrum's spec discovery tries

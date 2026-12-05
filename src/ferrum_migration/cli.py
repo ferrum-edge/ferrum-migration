@@ -186,8 +186,9 @@ def _report_settings_precedence(report: Report, run_mode: str, frontend_protocol
         message = (f"These resources must be served by data planes that open only the "
                    f"{DATA_PLANE_LISTENERS[frontend_protocols]}. A data plane's environment overrides its settings "
                    f"file, and the official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}.")
-        action = (f"{ENV_FILE_NAME} configures the control plane only. Convert the same input with --run-mode dp and "
-                  f"apply that run's {ENV_FILE_NAME} to every data plane (listeners, frontend TLS and any client CA).")
+        action = (f"{ENV_FILE_NAME} configures the control plane only. Repeat this conversion with the same input and "
+                  "options (for example --tls-only), changing only --run-mode cp to --run-mode dp, and apply that run's "
+                  f"{ENV_FILE_NAME} to every data plane (listeners, frontend TLS and any client CA).")
         if frontend_protocols == "https":
             report.warning("settings-env-precedence", "ferrum.conf", message, action)
         else:
@@ -199,7 +200,8 @@ def _report_settings_precedence(report: Report, run_mode: str, frontend_protocol
     if frontend_protocols == "https":
         report.warning("settings-env-precedence", "ferrum.conf",
                        "The profile disables Ferrum's plaintext listener (FERRUM_PROXY_HTTP_PORT=0) because the "
-                       "migrated routes were served over HTTPS only, but environment variables override ferrum.conf. "
+                       "migrated routes are to be served over HTTPS only (because the source served them that way, "
+                       "or --tls-only), but environment variables override ferrum.conf. "
                        f"The official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}: run with ferrum.conf "
                        "alone, even with the mode selected on the command line (`--mode file`), it "
                        "serves these routes over plaintext HTTP as well, without TLS and without any client "

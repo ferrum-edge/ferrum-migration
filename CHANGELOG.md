@@ -27,8 +27,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   the precedence (`settings-env-precedence`: a warning when the profile disables the plaintext
   listener, info when it disables HTTPS; for `--run-mode cp`, what every data plane must set), and
   the next steps and README run Ferrum with `--mode file`, `--env-file ferrum.env` and the output
-  owner's UID. Control-plane output now tells operators to generate the data planes' settings with
-  `--run-mode dp` (listeners, frontend TLS, client CA), and the README says to deploy the files of
+  owner's UID. Control-plane output now tells operators to generate the data planes' settings by
+  repeating the conversion with the same options in `--run-mode dp` (listeners, frontend TLS, client CA), and the README says to deploy the files of
   one successful run together.
 
 ## [1.0.0] - 2026-12-04

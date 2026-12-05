@@ -289,7 +289,7 @@ ENV_UNSAFE = re.compile(r"[\s\"'`$\\#]")
 
 #: What a data plane must set when a control-plane profile's resources are served on one protocol only.
 DATA_PLANE_LISTENERS = {
-    "https": "HTTPS listener: set FERRUM_PROXY_HTTP_PORT=0 (the source served these routes over HTTPS only)",
+    "https": "HTTPS listener: set FERRUM_PROXY_HTTP_PORT=0 (these resources are to be served over HTTPS only)",
     "http": ("plaintext listener: set FERRUM_PROXY_HTTPS_PORT=0 and no FERRUM_FRONTEND_TLS_* settings (the source "
              "served these routes over plaintext only)"),
 }
@@ -344,10 +344,11 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                      f"{ENV_FILE_NAME}` or a Kubernetes ConfigMap from it with envFrom, and make sure nothing else sets "
                      f"them. {keep_secrets}")
         steps.append("Data planes need their own settings: the control-plane profile carries no listener, frontend "
-                     "TLS or client CA setting. Convert the same input again with `--run-mode dp` and apply that "
-                     f"run's {ENV_FILE_NAME} (with its ferrum.conf) to every data plane before it serves these "
-                     "resources; it carries the listeners, the frontend certificate settings and any client CA the "
-                     "source required.")
+                     "TLS or client CA setting. Repeat this conversion with the same input and the same options "
+                     "(for example --tls-only), changing only `--run-mode cp` to `--run-mode dp` and using a fresh "
+                     f"output directory, and apply that run's {ENV_FILE_NAME} (with its ferrum.conf) to every data "
+                     "plane before it serves these resources; it carries the listeners, the frontend certificate "
+                     "settings and any client CA the source required.")
         if frontend_protocols in DATA_PLANE_LISTENERS:
             steps.append(f"Every data plane that loads these resources must open only the "
                          f"{DATA_PLANE_LISTENERS[frontend_protocols]} in its own environment, which overrides its "

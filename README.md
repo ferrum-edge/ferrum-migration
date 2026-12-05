@@ -141,8 +141,9 @@ In Kubernetes, create a ConfigMap from it (`kubectl create configmap ferrum-sett
 warning when the plaintext listener is disabled, info when HTTPS is).
 
 With `--run-mode cp`, `ferrum.env` configures the control plane only: it carries no listener,
-frontend TLS or client CA setting. Convert the same input again with `--run-mode dp` and apply that
-run's `ferrum.env` to every data plane before it serves the imported resources. When the migrated
+frontend TLS or client CA setting. Repeat the conversion with the same input and options (for example
+`--tls-only`), changing only `--run-mode cp` to `--run-mode dp` and writing to a fresh directory, and
+apply that run's `ferrum.env` to every data plane before it serves the imported resources. When the migrated
 routes were served on one protocol only, the report and next steps also name the listener variable
 every data plane must set (`FERRUM_PROXY_HTTP_PORT=0` for HTTPS-only, `FERRUM_PROXY_HTTPS_PORT=0` for
 plaintext-only).

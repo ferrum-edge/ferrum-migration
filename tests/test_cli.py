@@ -597,6 +597,23 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("settings-env-precedence", {c["code"] for c in data["caveats"]})
         self.assertNotIn("Every data plane", " ".join(data["next_steps"]))
         self.assertIn("--run-mode dp", " ".join(data["next_steps"]))
+        # The data-plane profile depends on the conversion options: --tls-only makes the Kong fixture HTTPS-only, so the
+        # handoff tells operators to repeat the conversion with the same options.
+        kong = fixture_path("kong", "kong.yaml")
+        code, stdout, _stderr = run_cli("check", kong, "--from", "kong", "--json", "--run-mode", "cp", "--tls-only")
+        data = json.loads(stdout)
+        self.assertIn("same input and the same options", " ".join(data["next_steps"]))
+        found = [c for c in data["caveats"] if c["code"] == "settings-env-precedence"]
+        self.assertEqual([c["severity"] for c in found], ["warning"])
+        self.assertIn("same input and options", found[0]["action"])
+        with_flag, without_flag = self.out_dir("kong-dp-tls"), self.out_dir("kong-dp")
+        run_cli("convert", kong, "--from", "kong", "--out", with_flag, "--run-mode", "dp", "--tls-only")
+        run_cli("convert", kong, "--from", "kong", "--out", without_flag, "--run-mode", "dp")
+        self.assertIn(("FERRUM_PROXY_HTTP_PORT", "0"), active_settings(self.read(with_flag, "ferrum.env")))
+        self.assertNotIn(("FERRUM_PROXY_HTTP_PORT", "0"), active_settings(self.read(without_flag, "ferrum.env")))
+        code, stdout, _stderr = run_cli("check", kong, "--from", "kong", "--json", "--tls-only")
+        found = [c for c in json.loads(stdout)["caveats"] if c["code"] == "settings-env-precedence"]
+        self.assertIn("--tls-only", found[0]["message"])
         # Host and container instructions keep secret *_FILE variables and run as the output's owner.
         steps = " ".join(report["next_steps"])
         self.assertIn('docker run --user "$(id -u):$(id -g)" --env-file ferrum.env', steps)
