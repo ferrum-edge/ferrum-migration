@@ -2402,36 +2402,99 @@ def _source_may_match_bare(other: RouteSpec, bare: str) -> bool:
     return target.startswith(source_prefix)
 
 
-def _bare_path_source_outcome(plan: Plan, route: RouteSpec, guard_hosts: list[str],
-                              port: int | None) -> tuple[str, str] | None:
+#: Sources that evaluate the routes of the selected virtual host in order, the first match answering.
+_FIRST_MATCH_PLATFORMS = frozenset({"envoy", "istio"})
+
+
+def _source_surely_matches_bare(other: RouteSpec, bare: str) -> bool:
+    """Whether ``other`` certainly matched every request for the bare path (no unknown or extra conditions)."""
+    if other.extra_conditions or other.methods is not None or not other.path_ok or other.case_insensitive:
+        return False
+    if other.kind == "hostonly":
+        return True
+    return other.kind in ("exact", "prefix") and other.path is not None and _source_may_match_bare(other, bare)
+
+
+class _BarePathIndex:
+    """Source routes indexed once by the literal prefix a path must start with for them to match it."""
+
+    def __init__(self, plan: Plan) -> None:
+        self.always: list[tuple[int, RouteSpec]] = []
+        self.by_prefix: dict[str, list[tuple[int, RouteSpec]]] = {}
+        self.by_prefix_folded: dict[str, list[tuple[int, RouteSpec]]] = {}
+        for order, other in enumerate(plan.routes):
+            if other.skip or other.synthetic_marker:
+                continue
+            if not other.path_ok or other.kind == "hostonly" or other.path is None:
+                self.always.append((order, other))
+                continue
+            if other.kind == "exact":
+                key = other.path
+            elif other.kind == "regex":
+                key = util.regex_literal_prefix(other.path)
+            else:
+                key = other.path + ("/" if other.trailing_slash else "")
+                if other.prefix_semantics == "segment":
+                    key = key.rstrip("/")
+            if other.case_insensitive:
+                self.by_prefix_folded.setdefault(key.lower(), []).append((order, other))
+            else:
+                self.by_prefix.setdefault(key, []).append((order, other))
+
+    def candidates(self, bare: str) -> list[RouteSpec]:
+        """Routes that may match ``bare``, in source order (a superset: callers confirm each one)."""
+        found = list(self.always)
+        for index in range(len(bare) + 1):
+            found.extend(self.by_prefix.get(bare[:index], ()))
+        folded = bare.lower()
+        for index in range(len(folded) + 1):
+            found.extend(self.by_prefix_folded.get(folded[:index], ()))
+        found.sort(key=lambda item: item[0])
+        return [other for _, other in found]
+
+
+def _bare_path_source_outcome(plan: Plan, index: _BarePathIndex, route: RouteSpec, guard_hosts: list[str],
+                              port: int | None) -> tuple[str, str, bool] | None:
     """What the source answered for the bare path of a trailing-slash prefix route, when it was not a 404.
 
-    NGINX redirects the bare path of a prefix location ending in '/' that passes requests to a backend (301 to the
-    path with the slash). Every other source evaluates its next routes: any other route, live or refused, that may
-    match the bare path on overlapping hosts, listener and methods served it (unless it answered 404 itself).
-    Returns ``("redirect", text)``, ``("route", text)`` or ``None`` when no source route matched, so the source
-    answered 404 as the guard does.
+    NGINX redirects the bare path of a prefix location ending in '/' that passes requests on (301 to the path with
+    the slash), before ``return`` or access rules run. Every other source evaluates other routes: one that may match
+    the bare path on overlapping hosts and listener, in the same source virtual host when the source selects one
+    first, may have served it (with any method: the guard answers every method). A 404 route only ends the lookup
+    when the source evaluates routes in order and it certainly matched first. Returns ``(kind, text, certain)`` or
+    ``None`` when the source answered 404, as the guard does.
     """
     bare = route.path or "/"
-    if plan.platform == "nginx" and route.termination is None:
+    if plan.platform == "nginx" and route.source_auto_redirect:
         # ngx_http_core_find_static_location: a request for the location name without its trailing '/' selects an
-        # auto_redirect location (proxy_pass, grpc_pass...) before regex locations are tried, and is answered 301.
+        # auto_redirect location before regex locations are tried, and is answered 301 in the find-config phase.
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a prefix location ending in '/' that "
-                            "proxies requests")
-    for other in plan.routes:
-        if other is route or other.skip or other.synthetic_marker:
+                            "passes requests on", True)
+    ordered = plan.platform in _FIRST_MATCH_PLATFORMS and route.source_vhost is not None
+    uncertain_before = False  # an earlier 404 route may have matched first
+    for other in index.candidates(bare):
+        if other is route:
+            continue
+        if route.source_vhost is not None and other.source_vhost != route.source_vhost:
             continue
         if not matching.ports_compatible(port, other.listen_port) or not matching.hosts_overlap(guard_hosts, other.hosts):
             continue
-        if not matching.methods_overlap(route.methods, other.methods) or not _source_may_match_bare(other, bare):
+        if not _source_may_match_bare(other, bare):
             continue
+        certain = ordered and not uncertain_before and _source_surely_matches_bare(other, bare)
         if other.termination is not None and other.termination.get("status_code") == 404:
+            if certain:
+                return None
+            uncertain_before = True
             continue
-        return ("route", f"the source sent {bare} to the next matching route, {other.ref}")
+        if certain:
+            return ("route", f"it was answered by {other.ref}, the first route matching it", True)
+        return ("route", f"another source route, {other.ref}, can match it and may have answered it", False)
     return None
 
 
 def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report) -> None:
+    bare_index = _BarePathIndex(plan)
     exact_indexes: dict[str, _PortHostIndex] = {}
     for cand in candidates:
         if cand.listen_path and cand.listen_path.startswith("="):
@@ -2509,7 +2572,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 continue
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-bare", hosts=list(guard_hosts), kind="exact",
                               path=route.path)
-        outcome = _bare_path_source_outcome(plan, route, guard_hosts, port)
+        outcome = _bare_path_source_outcome(plan, bare_index, route, guard_hosts, port)
         if outcome is not None and outcome[0] == "redirect":
             location = (route.path or "") + "/"
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
@@ -2520,10 +2583,12 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             report.warning("nginx-bare-path-redirect", route.ref,
                            f"NGINX answers a request for the bare path {route.path} of this location with a 301 "
                            f"redirect to {location}. An exact route answering 301 with 'Location: {location}' was "
-                           "added. NGINX's redirect is an absolute URL and keeps the query string; Ferrum's is "
-                           f"relative and drops it ({route.path}?a=1 is redirected to {location}).",
-                           f"If clients call {route.path} with a query string, add an explicit route for it in the "
-                           "source and convert again.")
+                           "added. NGINX keeps the query string in the redirect (an absolute URL by default, relative "
+                           f"with 'absolute_redirect off'); Ferrum's is relative and drops it ({route.path}?a=1 is "
+                           f"redirected to {location}). NGINX also checks client_max_body_size (1m by default) "
+                           "before redirecting, so a request with a larger body gets 413 there but 301 here.",
+                           f"If clients call {route.path} with a query string or a request body, add an explicit "
+                           "route for it in the source and convert again.")
             continue
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                       termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
@@ -2531,13 +2596,14 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
         if outcome is None:
             report.info("trailing-slash-prefix", route.ref,
-                        f"The source prefix ends with '/', so the bare path {route.path} did not match it, and no "
-                        f"other source route did (404). Ferrum matches {route.path} with this route; an exact route "
+                        f"The source prefix ends with '/', so the bare path {route.path} did not match it, and the "
+                        f"source answered it with 404. Ferrum matches {route.path} with this route; an exact route "
                         "answering 404 was added for the bare path.")
         else:
             report.error("trailing-slash-bare-path", route.ref,
                          f"The source prefix ends with '/', so the bare path {route.path} did not match this route, "
-                         f"but the source did not answer it with 404: {outcome[1]}. Ferrum would match {route.path} with "
+                         f"but the source {'did not answer' if outcome[2] else 'may not have answered'} it with "
+                         f"404: {outcome[1]}. Ferrum would match {route.path} with "
                          "this route, which the source never did, so an exact route answering 404 was added for the "
                          f"bare path instead (fail closed): requests for {route.path} now get 404.",
                          f"If clients request {route.path}, add an explicit route for it in the source (for example "

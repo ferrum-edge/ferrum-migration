@@ -145,6 +145,13 @@ class RouteSpec:
     synthetic_marker: bool = False
     #: Optional declaration index of the source virtual server (used to preserve duplicate-vhost order).
     source_server_index: int | None = None
+    #: Identity of the source virtual host (NGINX server block, Envoy virtual_host) when the source selects one
+    #: virtual host per request before evaluating its routes: routes of other virtual hosts never answered requests
+    #: this route's virtual host received. ``None``: unknown (every host-overlapping route may have answered).
+    source_vhost: str | None = None
+    #: NGINX only: the location passes requests on (``proxy_pass``, ``grpc_pass``, ``fastcgi_pass``...), so NGINX
+    #: answers its name without the trailing '/' with a 301 redirect (``auto_redirect``), whatever else it does.
+    source_auto_redirect: bool = False
     #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.
     opened_protocol_refusal: str | None = None
     https_redirect_fold: tuple[str, str] | None = None

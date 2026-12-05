@@ -153,9 +153,10 @@ rather than opening routes or downgrading security:
   policy, a `request_termination` guard (`trigger.path_prefix`) is added so `/apix` cannot
   reach it. Trailing-slash prefixes (`/api/`) get an exact route for the bare path `/api`, which
   Ferrum would otherwise send to `/api/`'s backend. It answers 301 to `/api/` for an NGINX
-  location that proxies (warning `nginx-bare-path-redirect`), and 404 elsewhere. When another
-  source route could have served `/api` (a `/` fallback, for example), the 404 is reported as error
-  `trailing-slash-bare-path` (exit 4) rather than as a silent change. Routes are never
+  location that passes requests on (`proxy_pass`, `grpc_pass`...; warning
+  `nginx-bare-path-redirect`), and 404 elsewhere. When another source route in the same source
+  virtual host could have served `/api` with any method (a `/` fallback, for example), the 404 is
+  reported as error `trailing-slash-bare-path` (exit 4) rather than as a silent change. Routes are never
   widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
   prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`

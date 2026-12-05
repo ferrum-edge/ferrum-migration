@@ -74,7 +74,7 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
         self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-guard")
 
-    def test_kong_fallback_on_other_hosts_or_methods_does_not_count(self):
+    def test_kong_fallback_on_other_hosts_does_not_count(self):
         result, report, _ = kong("""
             _format_version: "3.0"
             services:
@@ -85,10 +85,26 @@ class BarePathTest(unittest.TestCase):
                 url: http://echo-c:8080
                 routes:
                   - {name: other-host, hosts: [b.example.test], paths: ["/"], strip_path: false}
-                  - {name: other-method, hosts: [a.example.test], methods: [POST], paths: ["/"], strip_path: false}
         """)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_kong_fallback_with_other_methods_counts(self):
+        # The guard answers every method, so a POST-only fallback that served POST /api is changed to 404 too.
+        result, report, _ = kong("""
+            _format_version: "3.0"
+            services:
+              - name: api
+                url: http://echo-a:8080
+                routes: [{name: api, hosts: [a.example.test], methods: [GET], paths: ["/api/"], strip_path: false}]
+              - name: web
+                url: http://echo-c:8080
+                routes:
+                  - {name: other-method, hosts: [a.example.test], methods: [POST], paths: ["/"], strip_path: false}
+        """)
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertNotIn("trailing-slash-prefix", codes(report))
+        self.assertTrue(report.has_errors)  # exit 4
 
     def test_nginx_proxy_location_redirects_the_bare_path(self):
         result, report, _ = nginx("""
@@ -112,6 +128,61 @@ class BarePathTest(unittest.TestCase):
                            and p["plugin_name"] == "request_termination")
         self.assertEqual(termination["config"]["status_code"], 301)
         self.assertEqual(termination["config"]["headers"], {"location": "/api/"})
+
+    def test_nginx_redirect_reports_query_and_body_size_differences(self):
+        _, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                location /api/ { proxy_pass http://echo-a:8080; }
+              }
+            }
+        """)
+        caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-redirect")
+        self.assertIn("client_max_body_size", caveat.message)
+        self.assertIn("413", caveat.message)
+        self.assertIn("absolute_redirect off", caveat.message)
+
+    def test_nginx_proxy_location_with_return_or_deny_still_redirects(self):
+        # auto_redirect comes from proxy_pass in the location; NGINX answers the bare path 301 in the find-config
+        # phase, before `return` (rewrite phase) or `deny` (access phase) runs.
+        for label, directive in (("return", "return 410;"), ("deny", "deny all;")):
+            with self.subTest(label):
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{
+                        listen 8080;
+                        server_name api.example.com;
+                        location /api/ {{ {directive} proxy_pass http://echo-a:8080; }}
+                        location / {{ proxy_pass http://echo-c:8080; }}
+                      }}
+                    }}
+                """)
+                assert_structurally_valid(self, result.config)
+                self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
+                self.assertNotIn("trailing-slash-bare-path", codes(report))
+                self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+
+    def test_nginx_routes_of_another_server_do_not_count(self):
+        # NGINX selects the server block by Host first: the default server's `location /` never answered
+        # requests for the named server's host.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080 default_server;
+                location / { return 200 ok; }
+              }
+              server {
+                listen 8080;
+                server_name named.example.test;
+                location /gone/ { return 410; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assertEqual(status(one_proxy(self, result.config, "=/gone", "named.example.test")), "exact-guard")
 
     def test_nginx_return_location_is_not_redirected(self):
         # auto_redirect is set only for locations that pass requests on (proxy_pass and similar), not for `return`.
@@ -152,6 +223,46 @@ class BarePathTest(unittest.TestCase):
                     self.assertIn("trailing-slash-prefix", codes(report, "info"))
                 guards = [p for p in proxies(result.config, "=/api", "a.example.test") if status(p) == "exact-guard"]
                 self.assertEqual(len(guards), 1)
+
+    def test_first_match_404_that_certainly_wins_ends_the_lookup(self):
+        def vhost_routes(*routes):
+            for route in routes:
+                route.source_vhost = "vh"
+            return list(routes)
+
+        not_found = {"status_code": 404, "headers": {}, "body": ""}
+        api = spec("api", "/api/", trailing_slash=True)
+        api.path = "/api"
+        # Envoy order: /api/ -> backend, /a -> 404, / -> 200. Envoy answers /api with the /a route's 404.
+        _, report = emit_plan("envoy", vhost_routes(api, spec("a", "/a", termination=not_found), spec("root", "/")))
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # The same 404 route with a method condition does not certainly win: the later route may have answered.
+        api = spec("api", "/api", trailing_slash=True)
+        _, report = emit_plan("envoy", vhost_routes(api, spec("a", "/a", termination=not_found, methods=["GET"]),
+                                                    spec("root", "/")))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("may not have answered", caveat.message)
+        # A non-404 route that certainly matches first is named definitively.
+        api = spec("api", "/api", trailing_slash=True)
+        _, report = emit_plan("envoy", vhost_routes(api, spec("root", "/")))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("did not answer it with 404", caveat.message)
+        self.assertIn("test route root, the first route matching it", caveat.message)
+        # Routes of another Envoy virtual host never answered this one's requests.
+        api = spec("api", "/api", trailing_slash=True)
+        other = spec("root", "/")
+        other.source_vhost = "other"
+        _, report = emit_plan("envoy", vhost_routes(api) + [other])
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_many_disjoint_trailing_slash_routes_are_indexed(self):
+        import time
+        routes = [spec(f"r{i}", f"/svc{i}", trailing_slash=True) for i in range(8000)]
+        started = time.monotonic()
+        _, report = emit_plan("kong", routes)
+        self.assertLess(time.monotonic() - started, 10)  # one plan scan per guard took over 30 s
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
 
     def test_skipped_routes_do_not_count(self):
         api = spec("api", "/api", trailing_slash=True)

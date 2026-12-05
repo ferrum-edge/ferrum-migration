@@ -23,6 +23,9 @@ from .common import (SourceContext, check_route_budget, choose_main_port, compre
                      request_header_rule, response_header_rule)
 
 PLATFORM = "nginx"
+#: Directives that set NGINX's ``auto_redirect`` on the location that contains them.
+AUTO_REDIRECT_DIRECTIVES = frozenset({"proxy_pass", "grpc_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass",
+                                      "memcached_pass"})
 
 
 @dataclass
@@ -1953,6 +1956,8 @@ class _Nginx:
     def _new_route(self, base: dict, path: str, kind: str, ref: str) -> RouteSpec:
         route = RouteSpec(ref=ref, name=f"{base['server_label']}-{path}")
         route.source_server_index = base.get("server_index")
+        if base.get("server_index") is not None:
+            route.source_vhost = f"nginx-server-{base['server_index']}"
         route.opened_protocol_refusal = base.get("opened_protocol_refusal")
         route.hosts = None if base["hosts"] is None else list(base["hosts"])
         route.kind, route.path = kind, path
@@ -2059,6 +2064,9 @@ class _Nginx:
             route.refuse(problem)
         returns = [d for d in block if d.name == "return"]
         proxy = next((d for d in block if d.name in ("proxy_pass", "grpc_pass")), None)
+        # ngx_http_core_find_location answers a location's name without its trailing '/' with 301 when the location
+        # passes requests on; the find-config phase runs before `return` (rewrite) and `deny` (access).
+        route.source_auto_redirect = any(d.name in AUTO_REDIRECT_DIRECTIVES for d in block)
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:
             self.report.warning("nginx-access-rules", ref, note)

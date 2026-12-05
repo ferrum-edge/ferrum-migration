@@ -14,10 +14,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 - The exact route added for the bare path of a trailing-slash prefix (`/api` for `/api/`) no
   longer reports a silent 404 as informational when the source served that path. For an NGINX
-  location that proxies, it now answers NGINX's 301 redirect to `/api/` (warning
-  `nginx-bare-path-redirect`: the `Location` is relative and drops the query string). When another
-  source route (such as a `/` fallback) could have served the bare path, the route still answers
-  404 but the report carries error `trailing-slash-bare-path` (exit 4) naming that route (#15).
+  location that passes requests on (`proxy_pass`, `grpc_pass`..., even with `return` or `deny`), it
+  now answers NGINX's 301 redirect to `/api/` (warning `nginx-bare-path-redirect`: the `Location`
+  is relative and drops the query string, and NGINX's 413 for an oversized body is not kept). When
+  another source route (such as a `/` fallback, with any methods) in the same source virtual host
+  could have served the bare path, the route still answers 404 but the report carries error
+  `trailing-slash-bare-path` (exit 4) naming that route; for Envoy a 404 route that certainly
+  matches first counts as the source's 404 (#15).
 
 ## [1.0.0] - 2026-12-04
 
