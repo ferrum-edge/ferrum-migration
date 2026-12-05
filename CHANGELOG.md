@@ -30,7 +30,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   or longest prefix location, the first matching route of an Envoy virtual host or of the only
   Istio VirtualService for the host, including a regex route proven to match) counts as the
   source's 404, unless an NGINX `error_page` for 404 applies to it (error
-  `trailing-slash-bare-path`: it can change the status), and a regex route in a small ASCII subset, evaluated with
+  `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
+  plugins run before is not a certain 404 either). For NGINX, the 404 holds except for a body
+  over the answering `client_max_body_size` (413) and, when no location matches, the implicit
+  static handler (a file under the document root, 405 for other methods), which warning
+  `nginx-bare-path-404` reports, and a regex route in a small ASCII subset, evaluated with
   a bounded matcher, that cannot match the bare path does not count. Candidate routes are looked
   up by source virtual host or by host (#15).
 

@@ -232,7 +232,7 @@ class BarePathTest(unittest.TestCase):
         """)
         assert_structurally_valid(self, result.config)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
-        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assertIn("nginx-bare-path-404", codes(report, "warning"))
         self.assertEqual(status(one_proxy(self, result.config, "=/gone", "named.example.test")), "exact-guard")
 
     def test_nginx_return_location_is_not_redirected(self):
@@ -409,7 +409,7 @@ class BarePathTest(unittest.TestCase):
         """)
         assert_structurally_valid(self, result.config)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
-        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assertIn("nginx-bare-path-404", codes(report, "warning"))
         # A regex location that may match first (no ^~ on the longest prefix) leaves the answer unproven.
         gone = {"status_code": 410, "headers": {}, "body": ""}
         not_found = {"status_code": 404, "headers": {}, "body": ""}
@@ -568,7 +568,7 @@ class BarePathTest(unittest.TestCase):
         # Error pages for other statuses leave the 404 alone.
         _, report, _ = run("error_page 500 502 /oops.html;", "location / { return 404; }")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
-        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assertIn("nginx-bare-path-404", codes(report, "warning"))
 
     def test_nginx_redirect_sends_the_locations_static_add_headers(self):
         result, report, _ = nginx("""
@@ -705,6 +705,66 @@ class BarePathTest(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 10)  # 0.5 s; enumerating every fallback per guard took 16 s
             errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
             self.assertEqual(len(errors), 0 if termination else 4000)
+
+    def test_kong_termination_after_other_plugins_is_not_a_certain_404(self):
+        def run(plugins):
+            return kong(f"""
+                _format_version: "3.0"
+                services:
+                  - name: api
+                    url: http://echo-a:8080
+                    routes: [{{name: api, paths: ["/api/"], strip_path: false}}]
+                  - name: web
+                    url: http://echo-c:8080
+                    routes:
+                      - name: web
+                        paths: ["/"]
+                        plugins: {plugins}
+                consumers: [{{username: alice}}]
+            """)
+
+        # key-auth runs before request-termination in Kong: GET /api without a key gets 401 (Kong 3.10).
+        _, report, _ = run("[{name: key-auth}, {name: request-termination, config: {status_code: 404}}]")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("kong route 'web'", caveat.message)
+        # Control: an unconditional 404 termination is the source's 404.
+        _, report, _ = run("[{name: request-termination, config: {status_code: 404}}]")
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_nginx_404_exceptions_are_reported(self):
+        def run(server_level, root_location):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    {server_level}
+                    location /api/ {{ return 410; }}
+                    {root_location}
+                  }}
+                }}
+            """)
+
+        # The answering location's body limit is checked first: POST /api with a 2-byte body gets 413 (NGINX 1.31).
+        _, report, _ = run("", "location / { client_max_body_size 1; return 404; }")
+        caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-404")
+        self.assertIn("client_max_body_size (1)", caveat.message)
+        self.assertNotIn("static handler", caveat.message)
+        self.assertFalse(report.has_errors)
+        # Inherited from the server level, and the default 1m.
+        _, report, _ = run("client_max_body_size 2k;", "location / { return 404; }")
+        self.assertIn("client_max_body_size (2k)", next(c for c in report.caveats if c.code == "nginx-bare-path-404").message)
+        _, report, _ = run("", "location / { return 404; }")
+        self.assertIn("client_max_body_size (1m)", next(c for c in report.caveats if c.code == "nginx-bare-path-404").message)
+        # No location matches: the implicit static handler answers (PUT gets 405 in NGINX 1.31).
+        _, report, _ = run("client_max_body_size 0;", "")
+        caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-404")
+        self.assertIn("405", caveat.message)
+        self.assertNotIn("client_max_body_size", caveat.message)
+        # Unlimited bodies and a location that answers: the 404 is the source's answer.
+        _, report, _ = run("client_max_body_size 0;", "location / { return 404; }")
+        self.assertNotIn("nginx-bare-path-404", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
 
     def test_skipped_routes_do_not_count(self):
         api = spec("api", "/api", trailing_slash=True)

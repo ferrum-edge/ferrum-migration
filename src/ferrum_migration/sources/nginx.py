@@ -2087,6 +2087,9 @@ class _Nginx:
         route.source_error_pages = _error_page_statuses(scope.arrays.get("error_page", []))
         route.source_server_error_pages = _error_page_statuses(server_scope.arrays.get("error_page", []))
         route.source_add_headers = [list(entry) for entry in scope.arrays.get("add_header", [])]
+        default_body = 1024 * 1024
+        route.source_body_limit = scope.body_size if scope.body_size is not None else default_body
+        route.source_server_body_limit = server_scope.body_size if server_scope.body_size is not None else default_body
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:
             self.report.warning("nginx-access-rules", ref, note)

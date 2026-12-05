@@ -159,6 +159,13 @@ class RouteSpec:
     #: ``source_server_error_pages`` holds the server level's, used when no location matches.
     source_error_pages: frozenset[int] | None = None
     source_server_error_pages: frozenset[int] | None = None
+    #: NGINX only: the effective ``client_max_body_size`` of the location and of its server level, in bytes (0:
+    #: unlimited); NGINX answers 413 for a larger body before the location's own answer.
+    source_body_limit: int | None = None
+    source_server_body_limit: int | None = None
+    #: The termination answers only after other plugins that can reject the request first (Kong runs
+    #: authentication and similar plugins before request-termination), so its status is not certain.
+    termination_preemptible: bool = False
     #: NGINX only: the location's effective ``add_header`` entries (name, value[, always]).
     source_add_headers: list[list[str]] | None = None
     #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.

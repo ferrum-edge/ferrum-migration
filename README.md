@@ -162,7 +162,11 @@ rather than opening routes or downgrading security:
   location keeps its refusal. When another source route in the same source virtual host could
   have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
   `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is any NGINX `error_page`
-  for 404 that applies to the bare path (it can answer with another status). Routes are never
+  for 404 that applies to the bare path (it can answer with another status), or a Kong 404
+  termination that other plugins on the route (authentication, for example) run before. For NGINX,
+  warning `nginx-bare-path-404` lists the requests NGINX answers otherwise: a body over the
+  answering `client_max_body_size` (413), and, when no location matches, the implicit static
+  handler (a file under the document root, 405 for methods other than GET, HEAD and POST). Routes are never
   widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
   prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`

@@ -2667,7 +2667,9 @@ class _BarePathLookup:
 
 
 def _answers_404(route: RouteSpec) -> bool:
-    return route.termination is not None and route.termination.get("status_code") == 404
+    """Whether the route certainly answers 404 (a 404 termination that no other plugin can preempt)."""
+    return route.termination is not None and route.termination.get("status_code") == 404 \
+        and not route.termination_preemptible
 
 
 def _proven_bare_path_winner(plan: Plan, route: RouteSpec, matches: list[RouteSpec], bare: str) -> RouteSpec | None:
@@ -2767,7 +2769,39 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         if winner is None and 404 in (route.source_server_error_pages or ()):
             return ("route", "NGINX applies this server's error_page for 404 to it when no location matches it, "
                              "which can change the response status", False)
+        return _nginx_404_exceptions(route, winner, matches, bare)
     return None
+
+
+def _format_bytes(size: int) -> str:
+    for unit, factor in (("m", 1024 * 1024), ("k", 1024)):
+        if size % factor == 0:
+            return f"{size // factor}{unit}"
+    return str(size)
+
+
+def _nginx_404_exceptions(route: RouteSpec, winner: RouteSpec | None, matches: list[RouteSpec],
+                          bare: str) -> tuple[str, str, bool] | None:
+    """The requests NGINX answers otherwise when it answers the bare path with 404: a body over the answering
+    configuration's client_max_body_size (413, checked when the location is selected), and, when no location may
+    match, the implicit static handler (a file of that name under the document root; 405 for methods other than
+    GET, HEAD and POST). Returns ``("404-exceptions", text, True)`` or ``None``."""
+    responders = [winner] if winner is not None else matches
+    no_location = winner is None and not any(
+        other.kind in ("exact", "prefix") and _source_surely_matches_bare(other, bare) for other in matches)
+    limits = {other.source_body_limit for other in responders if other.source_body_limit is not None}
+    if no_location and route.source_server_body_limit is not None:
+        limits.add(route.source_server_body_limit)
+    parts = []
+    if limits - {0}:
+        sizes = ", ".join(_format_bytes(size) for size in sorted(limits - {0}))
+        parts.append(f"NGINX checks client_max_body_size ({sizes}) before answering, so a request with a larger "
+                     "body gets 413 there")
+    if no_location:
+        parts.append("when no location matches it, NGINX's implicit static handler answers it: it serves a file of "
+                     "that name under the server's document root if one exists, and answers methods other than "
+                     "GET, HEAD and POST with 405")
+    return ("404-exceptions", "; ".join(parts), True) if parts else None
 
 
 def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str]]:
@@ -2951,6 +2985,13 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                         f"The source prefix ends with '/', so the bare path {route.path} did not match it, and the "
                         f"source answered it with 404. Ferrum matches {route.path} with this route; an exact route "
                         "answering 404 was added for the bare path.")
+        elif outcome[0] == "404-exceptions":
+            report.warning("nginx-bare-path-404", route.ref,
+                           f"The location name ends with '/', so the bare path {route.path} did not match it, and "
+                           f"NGINX answered it with 404, except: {outcome[1]}. Ferrum matches {route.path} with this "
+                           "route; an exact route answering 404 to every request was added for the bare path.",
+                           f"If clients send {route.path} with a request body, another method or for a static file, "
+                           "add an explicit location for it in the source and convert again.")
         else:
             report.error("trailing-slash-bare-path", route.ref,
                          f"The source prefix ends with '/', so the bare path {route.path} did not match this route, "

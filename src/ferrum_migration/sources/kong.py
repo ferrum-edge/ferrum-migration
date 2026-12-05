@@ -1449,6 +1449,9 @@ class _Kong:
                 spec.refuse(auth_composition)
             if termination is not None:
                 spec.termination = termination
+                # Kong runs request-termination (priority 2) after nearly every other plugin, any of which can
+                # answer first (401 from key-auth, 429 from rate limiting...).
+                spec.termination_preemptible = bool(plugins) or bool(self.plan.global_plugins)
                 if any(p.name == "cors" for p in plugins):
                     spec.refuse("route combines cors with request-termination; Kong runs cors on preflight and "
                                 "terminated responses, which this converter does not combine with a static "
