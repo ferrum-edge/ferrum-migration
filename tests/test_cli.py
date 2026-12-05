@@ -657,6 +657,30 @@ class CliTest(unittest.TestCase):
         self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH=/etc/ca-1.pem",
                       render_env("FERRUM_MODE=file\nFERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH=/etc/ca-1.pem\n", "file"))
 
+    def test_env_file_lines_are_bounded_for_every_loader(self):
+        # kubectl create configmap --from-env-file drops a line over Go's 64 KiB scanner buffer (and every line after
+        # it) without an error; lines are capped at 4096 bytes, newline included.
+        from ferrum_migration.envprofile import MAX_ENV_LINE_BYTES, render_env
+        from ferrum_migration.errors import InputError
+        key = "FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH"
+        room = MAX_ENV_LINE_BYTES - len(key) - 2  # '=' and newline
+        fits = "/" + "a" * (room - 1)
+        self.assertIn(f"{key}={fits}\n", render_env(f"FERRUM_MODE=file\n{key}={fits}\n", "file"))
+        with self.assertRaises(InputError):
+            render_env(f"FERRUM_MODE=file\n{key}={fits}a\n", "file")
+        with self.assertRaises(InputError):  # counted in UTF-8 bytes
+            render_env(f"FERRUM_MODE=file\n{key}={fits[:-1]}\u00e9\n", "file")
+        path = os.path.join(self.temp.name, "nginx.conf")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
+                         " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
+                         f" ssl_client_certificate /etc/{'c' * 5000}.pem;\n ssl_verify_client on;\n"
+                         " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
+        code, _out, err = run_cli("convert", path, "--from", "nginx", "--out", self.out_dir())
+        self.assertEqual(code, 3)
+        self.assertIn("too long for ferrum.env", err)
+        self.assertFalse(os.path.exists(self.out_dir()))
+
     def test_resources_file_over_ferrum_limit_writes_nothing(self):
         from unittest import mock
         out = self.out_dir()

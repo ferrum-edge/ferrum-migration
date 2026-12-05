@@ -15,7 +15,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 - **`ferrum.env`**: `convert` also writes the profile's settings as an env file for
   `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`, with exactly the active
   settings of `ferrum.conf`. A value that these loaders do not all read literally (whitespace,
-  quotes, `$`, `\`, `#`, backticks) cannot be written to an env file and rejects the input (exit 3).
+  quotes, `$`, `\`, `#`, backticks), or a line over 4096 bytes, cannot be written to an env file and
+  rejects the input (exit 3).
 
 ### Fixed
 

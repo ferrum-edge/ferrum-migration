@@ -35,9 +35,9 @@ It writes, into a private output directory:
   with a `resource_counts` truncation seal.
 * `ferrum.conf`: `KEY=value` settings for the run mode you pick (`file`, `database`, `cp`, `dp`).
   It contains no secrets. Values from the source (certificate, key and client CA paths, bind
-  address) are quoted when Ferrum's parser needs it. A value that cannot be read back unchanged
-  (line breaks or other non-printable characters) rejects the input (exit 3) before anything is
-  written.
+  address) must be readable back unchanged by Ferrum's parser and must also fit `ferrum.env`
+  (below); a value that does not (line breaks, other non-printable characters, or anything the env
+  file cannot carry) rejects the input (exit 3) before anything is written.
 * `ferrum.env`: the same settings as environment variables (`KEY=value`, no quoting), for
   `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`. **Ferrum Edge reads `ferrum.conf` only for
   settings the environment does not set**, and the official Ferrum Edge image sets
@@ -48,7 +48,9 @@ It writes, into a private output directory:
   `ferrum.env` to the Ferrum process (see [Run the output](#run-the-output)). Env files have no
   portable quoting or escaping (Compose's default parser interpolates `$`, handles `\`, strips
   quotes and drops ` #` comments; Docker and Kubernetes keep every character), so a value containing
-  whitespace, a quote, `$`, `\`, `#` or a backtick cannot be written and rejects the input (exit 3).
+  whitespace, a quote, `$`, `\`, `#` or a backtick, or a line over 4096 bytes (`kubectl create
+  configmap --from-env-file` silently drops longer lines), cannot be written and rejects the input
+  (exit 3).
 * `migration-report.md` and `migration-report.json`: every caveat, refusal and safe omission,
   plus next steps. These never contain credential values.
 
@@ -123,7 +125,10 @@ cd ferrum-out && ferrum-edge run --mode file --settings ferrum.conf --spec resou
 
 In a container, apply `ferrum.env` so its values replace the image's built-in `FERRUM_MODE` and
 `FERRUM_PROXY_*` environment. The output directory and files are private to you (modes 0700 and
-0600) and the image runs as UID 65532 by default, so run the container as your user:
+0600) and the image runs as UID 65532 by default, so run the container as your user. This assumes
+the container sees the files with their host owner, as with rootful Docker and an unmapped bind
+mount; with rootless Docker or `userns-remap`, IDs are translated, so make the mounted files
+privately readable by the user the container actually runs as:
 
 ```bash
 docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \

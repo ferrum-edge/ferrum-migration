@@ -279,6 +279,9 @@ def render_env(profile: str, run_mode: str) -> str:
             raise InputError(f"a source-derived value for {key} cannot be written safely in {ENV_FILE_NAME} "
                              "(env files have no portable quoting or escaping: Docker, Compose and Kubernetes read a "
                              "value identically only without whitespace, quotes, $, \\, # or backticks)")
+        if len(f"{key}={value}\n".encode("utf-8")) > MAX_ENV_LINE_BYTES:
+            raise InputError(f"a source-derived value for {key} is too long for {ENV_FILE_NAME} (lines are limited to "
+                             f"{MAX_ENV_LINE_BYTES} bytes so that every env-file loader reads them whole)")
         lines.append(f"{key}={value}")
     env = "\n".join(lines) + "\n"
     if active_settings(env) != active_settings(profile):
@@ -290,6 +293,11 @@ def render_env(profile: str, run_mode: str) -> str:
 #: not all read literally: whitespace (trimmed, or `` #`` comments), quotes (stripped by Compose), ``$`` (Compose
 #: interpolation), backslashes (escapes) and ``#``/backticks.
 ENV_UNSAFE = re.compile(r"[\s\"'`$\\#]")
+
+#: Longest ``KEY=value`` line (UTF-8 bytes, newline included) written to ``ferrum.env``. ``kubectl create configmap
+#: --from-env-file`` reads lines with Go's bufio.Scanner (64 KiB default buffer) and silently drops an over-long line
+#: and everything after it; 4096 bytes (PATH_MAX on Linux) keeps every loader well inside its limits.
+MAX_ENV_LINE_BYTES = 4096
 
 #: What a data plane must set when a control-plane profile's resources are served on one protocol only.
 DATA_PLANE_LISTENERS = {

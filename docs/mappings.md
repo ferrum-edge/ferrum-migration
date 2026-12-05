@@ -203,11 +203,12 @@ written as comments. Secrets appear only as comments asking for `*_FILE` environ
 
 Values follow Ferrum's `ferrum.conf` grammar (`src/config/conf_file.rs`): one `KEY=value` per line,
 values trimmed, a value starting with `"` or `'` is literal up to the next identical quote (no
-escapes), and an unquoted value ends at the first ` #`. Source-derived values that need it are
-quoted. Values that cannot round-trip (empty, line breaks or other non-printable characters, or
-both quote characters when quoting is needed) reject the input with exit 3 before anything is
-written, so a client CA path is never silently dropped or altered. Unrepresentable values in
-commented suggestions are replaced by a note.
+escapes), and an unquoted value ends at the first ` #`. Quoting is part of this grammar, but every
+active setting must also fit `ferrum.env` (below), which has no quoting, so a source-derived active
+value that would need quotes rejects the input with exit 3 before anything is written, as do values
+that cannot round-trip at all (empty, line breaks or other non-printable characters). A client CA
+path is therefore never silently dropped or altered. Commented suggestions are quoted when they
+need it, and unrepresentable values in them are replaced by a note.
 
 Ferrum resolves each setting from the process environment first and reads `ferrum.conf` only for
 settings the environment does not set (`resolve_var` in `src/config/env_config.rs`). The official
@@ -217,7 +218,8 @@ settings of `ferrum.conf`, one `KEY=value` per line, for `docker run --env-file`
 and Kubernetes `envFrom`. Env files have no portable quoting or escaping (Docker and Kubernetes keep
 every character; Compose's default parser strips quotes, interpolates `$`, handles `\` and treats
 ` #` as a comment), so a value containing whitespace, a quote, `$`, `\`, `#` or a backtick rejects
-the input with exit 3. A profile that disables a listener reports `settings-env-precedence` (warning
+the input with exit 3, as does a line over 4096 bytes (`kubectl create configmap --from-env-file`
+reads lines with Go's 64 KiB scanner and silently drops longer ones and everything after them). A profile that disables a listener reports `settings-env-precedence` (warning
 for the plaintext listener, info for HTTPS), and the next steps pass `--mode file`, `--env-file` and
 the output owner's UID (the files are 0600; the image runs as UID 65532). The README lists the
 other sources that must not set the same variables (Compose `environment:`, Kubernetes `env` and later
