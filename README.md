@@ -39,14 +39,15 @@ It writes, into a private output directory:
   (line breaks or other non-printable characters) rejects the input (exit 3) before anything is
   written.
 * `ferrum.env`: the same settings as environment variables (`KEY=value`, no quoting), for
-  `docker run --env-file` and Kubernetes `envFrom`. **Ferrum Edge reads `ferrum.conf` only for
+  `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`. **Ferrum Edge reads `ferrum.conf` only for
   settings the environment does not set**, and the official Ferrum Edge image sets
   `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443` in its
   environment. With `ferrum.conf` alone, that image would reopen a listener the profile disables, for
   example serving HTTPS-only (including mTLS) routes over plaintext without a client certificate. Apply
-  `ferrum.env` wherever `FERRUM_*` variables may be set (see [Run the output](#run-the-output)). A
-  value that `ferrum.conf` would have to quote (leading or trailing spaces, a leading quote, ` #`)
-  cannot be written to an env file and rejects the input (exit 3).
+  `ferrum.env` to the Ferrum process (see [Run the output](#run-the-output)). Env files have no
+  portable quoting or escaping (Compose's default parser interpolates `$`, handles `\`, strips
+  quotes and drops ` #` comments; Docker and Kubernetes keep every character), so a value containing
+  whitespace, a quote, `$`, `\`, `#` or a backtick cannot be written and rejects the input (exit 3).
 * `migration-report.md` and `migration-report.json`: every caveat, refusal and safe omission,
   plus next steps. These never contain credential values.
 
@@ -111,26 +112,37 @@ cd ferrum-out && ferrum-edge validate --mode file --settings ferrum.conf --spec 
 
 ### Run the output
 
-Environment variables take precedence over `ferrum.conf`. On a host, run Ferrum in a shell that
-exports no `FERRUM_*` variables:
+Environment variables take precedence over `ferrum.conf`. On a host, run Ferrum in a shell where no
+`FERRUM_*` variable is set except secret `*_FILE` settings (for example
+`FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`, which Ferrum reads only from the environment):
 
 ```bash
 cd ferrum-out && ferrum-edge run --mode file --settings ferrum.conf --spec resources.yaml
 ```
 
 In a container, apply `ferrum.env` so its values replace the image's built-in `FERRUM_MODE` and
-`FERRUM_PROXY_*` environment (mount certificate files at the paths the profile names and publish the
-ports it sets):
+`FERRUM_PROXY_*` environment. The output directory and files are private to you (modes 0700 and
+0600) and the image runs as UID 65532 by default, so run the container as your user:
 
 ```bash
-docker run --env-file ferrum-out/ferrum.env -v "$PWD/ferrum-out":/cfg:ro <ferrum-edge image> \
+docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \
+    -v "$PWD/ferrum-out":/cfg:ro <ferrum-edge image> \
     run --mode file --settings /cfg/ferrum.conf --spec /cfg/resources.yaml
 ```
+
+Also mount the certificate files at the paths the profile names (readable by that user), pass secret
+`*_FILE` variables with `-e` and mount their files, and publish the ports the profile sets. With
+Compose, list the file under `env_file` and set `user:` the same way.
 
 In Kubernetes, create a ConfigMap from it (`kubectl create configmap ferrum-settings
 --from-env-file=ferrum.env`) and reference it with `envFrom`; do not also set the same variables in
 `env`. When the profile disables a listener, the report says so (`settings-env-precedence`: a
 warning when the plaintext listener is disabled, info when HTTPS is).
+
+With `--run-mode cp`, `ferrum.env` configures the control plane only (it opens no proxy listener).
+When the migrated routes were served on one protocol only, the report and next steps say which
+listener variable every data plane must set in its own environment
+(`FERRUM_PROXY_HTTP_PORT=0` for HTTPS-only, `FERRUM_PROXY_HTTPS_PORT=0` for plaintext-only).
 
 Options:
 

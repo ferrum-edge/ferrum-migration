@@ -213,11 +213,15 @@ Ferrum resolves each setting from the process environment first and reads `ferru
 settings the environment does not set (`resolve_var` in `src/config/env_config.rs`). The official
 image sets `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443`
 in its environment (`Dockerfile.release`), so `convert` also writes `ferrum.env`: exactly the active
-settings of `ferrum.conf`, one `KEY=value` per line, for `docker run --env-file` and Kubernetes
-`envFrom`. Env files have no portable quoting (Docker and Kubernetes keep quotes literally, Compose
-strips them and treats ` #` as a comment), so a value `ferrum.conf` would have to quote rejects the
-input with exit 3. A profile that disables a listener reports `settings-env-precedence` (warning for
-the plaintext listener, info for HTTPS), and the next steps pass `--mode file` and `--env-file`.
+settings of `ferrum.conf`, one `KEY=value` per line, for `docker run --env-file`, Compose `env_file`
+and Kubernetes `envFrom`. Env files have no portable quoting or escaping (Docker and Kubernetes keep
+every character; Compose's default parser strips quotes, interpolates `$`, handles `\` and treats
+` #` as a comment), so a value containing whitespace, a quote, `$`, `\`, `#` or a backtick rejects
+the input with exit 3. A profile that disables a listener reports `settings-env-precedence` (warning
+for the plaintext listener, info for HTTPS), and the next steps pass `--mode file`, `--env-file` and
+the output owner's UID (the files are 0600; the image runs as UID 65532). For `--run-mode cp`,
+`ferrum.env` configures the control plane only, and the same caveat and the next steps name the
+listener variable every data plane must set in its own environment.
 
 The resources file is `resources.yaml` or `resources.json`. Ferrum's spec discovery tries
 `./resources.yaml` before `./resources.json`, so `convert` refuses (exit 5, even with `--force`) to

@@ -523,6 +523,13 @@ class CliTest(unittest.TestCase):
                             *EXTRA_ARGS.get(platform, ()))
                     conf, env = self.read(out, "ferrum.conf"), self.read(out, "ferrum.env")
                     self.assertEqual(active_settings(env), active_settings(conf))
+                    # Independent of active_settings: read the file as `docker run --env-file` does (split at the
+                    # first '=', nothing trimmed or unquoted) and require values every loader reads literally.
+                    literal = [line.split("=", 1) for line in env.splitlines() if line and not line.startswith("#")]
+                    self.assertEqual([(k, v) for k, v in literal], active_settings(conf))
+                    for key, value in literal:
+                        self.assertRegex(key, r"^FERRUM_[A-Z0-9_]+$")
+                        self.assertRegex(value, r"^[^\s\"'`$\\#]+$")
                     self.assertIn(("FERRUM_MODE", mode), active_settings(env))
                     self.assertTrue(set(conf_keys(env)) <= KNOWN_SETTINGS)
                     self.assertFalse(any(value[:1] in "\"'" for _key, value in active_settings(env)))
@@ -552,10 +559,30 @@ class CliTest(unittest.TestCase):
         self.assertEqual([c["severity"] for c in found], ["info"])
         code, stdout, _stderr = run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong", "--json")
         self.assertNotIn("settings-env-precedence", {c["code"] for c in json.loads(stdout)["caveats"]})
-        # A control plane opens no proxy listener.
-        code, stdout, _stderr = run_cli("check", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--json",
+        # A control plane opens no proxy listener and its ferrum.env is for the control plane only: the report
+        # states what every data plane must set instead (warning for HTTPS-only, info for plaintext-only).
+        for platform, parts, severity, needle in (("nginx", ("nginx", "nginx.conf"), "warning", "FERRUM_PROXY_HTTP_PORT=0"),
+                                                  ("envoy", ("envoy", "envoy.yaml"), "info", "FERRUM_PROXY_HTTPS_PORT=0")):
+            with self.subTest(cp=platform):
+                code, stdout, _stderr = run_cli("check", fixture_path(*parts), "--from", platform, "--json",
+                                                "--run-mode", "cp")
+                data = json.loads(stdout)
+                found = [c for c in data["caveats"] if c["code"] == "settings-env-precedence"]
+                self.assertEqual([c["severity"] for c in found], [severity])
+                self.assertIn(needle, found[0]["message"])
+                steps = " ".join(data["next_steps"])
+                self.assertIn("control-plane process only", steps)
+                self.assertIn(f"Every data plane that loads these resources must open only the", steps)
+                self.assertIn(needle, steps)
+        code, stdout, _stderr = run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong", "--json",
                                         "--run-mode", "cp")
-        self.assertNotIn("settings-env-precedence", {c["code"] for c in json.loads(stdout)["caveats"]})
+        data = json.loads(stdout)
+        self.assertNotIn("settings-env-precedence", {c["code"] for c in data["caveats"]})
+        self.assertNotIn("Every data plane", " ".join(data["next_steps"]))
+        # Host and container instructions keep secret *_FILE variables and run as the output's owner.
+        steps = " ".join(report["next_steps"])
+        self.assertIn('docker run --user "$(id -u):$(id -g)" --env-file ferrum.env', steps)
+        self.assertIn("FERRUM_BASIC_AUTH_HMAC_SECRET_FILE", steps)
 
     def test_value_that_needs_quoting_cannot_be_written_to_the_env_file(self):
         # ferrum.conf can quote it, but env files have no portable quoting: reject rather than drop the setting.
@@ -573,6 +600,20 @@ class CliTest(unittest.TestCase):
                 self.assertIn("ferrum.env", err)
                 self.assertNotIn("client ca #1", err)
         self.assertFalse(os.path.exists(self.out_dir()))
+
+    def test_values_compose_would_change_are_not_written_to_the_env_file(self):
+        # Compose's default env_file parser interpolates $, handles backslashes, strips quotes and drops ' #'
+        # comments; Docker and Kubernetes read the same bytes literally. Such values reject the input instead.
+        from ferrum_migration.envprofile import render_env
+        from ferrum_migration.errors import InputError
+        for value in ("/etc/ca$1.pem", "/etc/ca${HOME}.pem", "C:\\ca.pem", "/etc/ca#1.pem", "/etc/ca`x`.pem",
+                      "/etc/my ca.pem", "'/etc/ca.pem'", '"/etc/ca.pem"'):
+            with self.subTest(value=value):
+                with self.assertRaises(InputError) as raised:
+                    render_env(f"FERRUM_MODE=file\nFERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH={value}\n", "file")
+                self.assertNotIn(value, str(raised.exception))
+        self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH=/etc/ca-1.pem",
+                      render_env("FERRUM_MODE=file\nFERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH=/etc/ca-1.pem\n", "file"))
 
     def test_resources_file_over_ferrum_limit_writes_nothing(self):
         from unittest import mock
