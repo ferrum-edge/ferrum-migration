@@ -67,6 +67,31 @@ def _ref_key(value: Any) -> str | None:
     return None
 
 
+def _disabled_http_service(service: dict) -> bool | None:
+    """Whether Kong's router leaves out the routes of ``service``: ``True`` for ``enabled: false`` on a service whose
+    protocol is one of Kong's HTTP subsystem (its ``url`` scheme, lowercase as Kong requires, or its explicit
+    ``protocol``, which must agree when both are set); ``False`` when the service is enabled (``enabled`` absent or
+    true); ``None`` when it is disabled with a protocol this check does not verify, or ``enabled`` is not a
+    boolean."""
+    enabled = service.get("enabled", True)
+    if enabled is True:
+        return False
+    if enabled is not False:
+        return None
+    url, explicit = service.get("url"), service.get("protocol")
+    if url is not None:
+        try:
+            util.split_url(url, {protocol: 0 for protocol in HTTP_PROTOCOLS})
+        except util.UrlProblem:
+            return None
+        protocol = url.split(":", 1)[0]
+        if explicit is not None and explicit != protocol:
+            return None
+    else:
+        protocol = explicit if explicit is not None else "http"
+    return True if protocol in HTTP_PROTOCOLS else None
+
+
 def _active_filter_chains(raw_chains: Any) -> tuple[bool, bool]:
     """Return ``(has_active_or_malformed, malformed)`` for a nested ``filter_chains`` field."""
     if raw_chains is None:
@@ -1399,10 +1424,14 @@ class _Kong:
         if route.get("path_handling") == "v1":
             self.report.info("kong-path-handling", ref, "path_handling v1 slash-joining is approximated by Ferrum's "
                              "backend_path composition; verify forwarded paths.")
+        # Bare-path analysis only: Kong's router does not select a route whose service has enabled: false (an
+        # HTTP-subsystem service); with a protocol not verified as one, its termination is not a certain answer.
+        disabled = _disabled_http_service(self.service_map[service_key]) if service_key is not None else False
         entries: list[str | None] = list(paths) if paths else [None]
         for number, path in enumerate(entries):
             spec = RouteSpec(ref=ref if len(entries) == 1 else f"{ref} path #{number + 1}",
                              name=name if number == 0 else f"{name}-{number + 1}")
+            spec.source_never_selected = disabled is True
             spec.hosts = list(hosts)
             spec.methods = list(methods) or None
             spec.requires_tls = requires_tls
@@ -1457,7 +1486,8 @@ class _Kong:
                 # ws or wss route has its own protocol checks too: only http and https routes reach the termination
                 # for every request they match.
                 spec.termination_preemptible = bool(plugins) or bool(self.plan.global_plugins) or requires_tls \
-                    or bool(plugin_refusals) or any(protocol not in ("http", "https") for protocol in protocols)
+                    or bool(plugin_refusals) or any(protocol not in ("http", "https") for protocol in protocols) \
+                    or disabled is None
                 if any(p.name == "cors" for p in plugins):
                     spec.refuse("route combines cors with request-termination; Kong runs cors on preflight and "
                                 "terminated responses, which this converter does not combine with a static "

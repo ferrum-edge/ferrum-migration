@@ -198,6 +198,9 @@ class RouteSpec:
     #: matches with another status first (Kong's 426 for a plaintext request to a TLS-only route), so its status is
     #: not certain.
     termination_preemptible: bool = False
+    #: The source never selects this route for a request (Kong leaves out the routes of a disabled service), so it
+    #: neither answers nor shadows a bare path in the source.
+    source_never_selected: bool = False
     #: How the source's own response for the route differs from its translated termination (for example NGINX's
     #: generated error page, or Envoy response headers the termination does not send), or ``None``.
     source_response_note: str | None = None

@@ -2539,13 +2539,53 @@ def _source_surely_matches_bare(other: RouteSpec, bare: str) -> bool:
     return other.kind in ("exact", "prefix") and other.path is not None and _source_may_match_bare(other, bare)
 
 
+#: Characters read as themselves in a regex when not escaped, in every engine involved (a conservative subset).
+_LITERAL_REGEX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-_~:@!&',;=#%")
+#: Punctuation that an escape turns into the literal character itself.
+_ESCAPED_LITERAL_CHARS = frozenset("/.-_~:@!$&'*+,;=?#[](){}|^")
+
+
+def _regex_literal_suffix(pattern: str) -> str:
+    """Literal text every path a translated regex route matches must end with (routes match the whole path), or
+    ``""`` when not proven: the unquantified literal characters at the end of the pattern (before an optional
+    trailing ``$``), with no inline flag group but a leading ``(?i)`` (the caller folds case then) and no
+    alternation that may be top-level."""
+    text = pattern[4:] if pattern.startswith("(?i)") else pattern
+    if "(?" in text or util.regex_alternation_unproven(text):
+        return ""
+    if util.ends_with_unescaped_dollar(text):
+        text = text[:-1]
+    out: list[str] = []
+    index = len(text) - 1
+    while index >= 0:
+        char = text[index]
+        slashes = 0
+        while index - slashes - 1 >= 0 and text[index - slashes - 1] == "\\":
+            slashes += 1
+        if slashes % 2:
+            if char not in _ESCAPED_LITERAL_CHARS:
+                break  # a class escape (\d, \w...) or an assertion
+            out.append(char)
+            index -= 2
+            continue
+        if char not in _LITERAL_REGEX_CHARS:
+            break  # a quantifier, class, group, anchor, '.', or a character not established as literal everywhere
+        out.append(char)
+        index -= 1
+    return "".join(reversed(out))
+
+
 class _BarePathIndex:
-    """Source routes indexed once by the literal prefix a path must start with for them to match it."""
+    """Source routes indexed once by the literal prefix a path must start with for them to match it, or, for a
+    translated regex route without one, by the literal suffix it must end with (an NGINX ``~ name$`` location, for
+    example, which would otherwise be a candidate for every path)."""
 
     def __init__(self, routes: list[tuple[int, RouteSpec]]) -> None:
         self.always: list[tuple[int, RouteSpec]] = []
         self.by_prefix: dict[str, list[tuple[int, RouteSpec]]] = {}
         self.by_prefix_folded: dict[str, list[tuple[int, RouteSpec]]] = {}
+        self.by_suffix: dict[str, list[tuple[int, RouteSpec]]] = {}
+        self.by_suffix_folded: dict[str, list[tuple[int, RouteSpec]]] = {}
         for order, other in routes:
             if not other.path_ok or other.kind == "hostonly" or other.path is None:
                 self.always.append((order, other))
@@ -2554,6 +2594,15 @@ class _BarePathIndex:
                 key = other.path
             elif other.kind == "regex":
                 key = util.regex_literal_prefix(other.path)
+                # A refused route's pattern may still be in source syntax (NGINX searches it unanchored): only a
+                # translated one is indexed by its suffix.
+                suffix = _regex_literal_suffix(other.path) if not key and not other.refusals else ""
+                if suffix:
+                    if other.case_insensitive or other.path.startswith("(?i)"):
+                        self.by_suffix_folded.setdefault(suffix.lower(), []).append((order, other))
+                    else:
+                        self.by_suffix.setdefault(suffix, []).append((order, other))
+                    continue
             else:
                 key = other.path + ("/" if other.trailing_slash else "")
                 if other.prefix_semantics == "segment":
@@ -2565,25 +2614,31 @@ class _BarePathIndex:
 
     def candidates(self, bare: str) -> list[tuple[int, RouteSpec]]:
         """``(source order, route)`` for routes that may match ``bare`` (a superset: callers confirm each one)."""
-        found = list(self.always)
-        for index in range(len(bare) + 1):
-            found.extend(self.by_prefix.get(bare[:index], ()))
-        folded = bare.lower()
-        for index in range(len(folded) + 1):
-            found.extend(self.by_prefix_folded.get(folded[:index], ()))
-        return found
+        return list(self._entries(bare))
 
     def iter_candidates(self, bare: str) -> Iterator[RouteSpec]:
         """The routes of ``candidates`` in no particular order, produced lazily (for an early exit)."""
-        for _, other in self.always:
+        for _, other in self._entries(bare):
             yield other
+
+    def _entries(self, bare: str) -> Iterator[tuple[int, RouteSpec]]:
+        yield from self.always
         for index in range(len(bare) + 1):
-            for _, other in self.by_prefix.get(bare[:index], ()):
-                yield other
+            yield from self.by_prefix.get(bare[:index], ())
         folded = bare.lower()
         for index in range(len(folded) + 1):
-            for _, other in self.by_prefix_folded.get(folded[:index], ()):
-                yield other
+            yield from self.by_prefix_folded.get(folded[:index], ())
+        if self.by_suffix:
+            for index in range(len(bare) + 1):
+                yield from self.by_suffix.get(bare[index:], ())
+        if self.by_suffix_folded:
+            if not bare.isascii():
+                # Case folding of non-ASCII text differs between engines: every case-insensitive one may match.
+                for entries in self.by_suffix_folded.values():
+                    yield from entries
+            else:
+                for index in range(len(folded) + 1):
+                    yield from self.by_suffix_folded.get(folded[index:], ())
 
 
 _EMPTY_BARE_PATH_INDEX = _BarePathIndex([])
@@ -2834,7 +2889,7 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                             "requests on", True, None, ())
 
     def relevant(other: RouteSpec) -> bool:
-        if other is route or any(other is skipped for skipped in exclude) \
+        if other is route or any(other is skipped for skipped in exclude) or other.source_never_selected \
                 or (route.source_vhost is not None and other.source_vhost != route.source_vhost):
             return False
         if excluded_methods and other.methods is not None and set(other.methods) <= excluded_methods:
