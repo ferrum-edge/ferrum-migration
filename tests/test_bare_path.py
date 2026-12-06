@@ -1182,6 +1182,38 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("status_code field", caveat.message)
         self.assertIn("charset=utf-8", caveat.message)
 
+    def test_kong_copied_404_reports_reserved_character_spellings(self):
+        # Kong's router decodes percent-encoded unreserved characters only: Kong 3.10 answers GET /retired:item/next
+        # with the parent route's 404 body and GET /retired%3Aitem/next with its no-route 404, while Ferrum decodes
+        # both to the guard's path (Edge v1.0.1 sends the copied body for both). The copied 404 is reported as
+        # reaching that spelling; a bare path without a reserved character carries no such warning.
+        def run(child, parent):
+            return kong(f"""
+                _format_version: "3.0"
+                services:
+                  - name: api
+                    url: http://echo-a:8080
+                    routes:
+                      - {{name: child, paths: ["{child}"], strip_path: false, protocols: [http, https]}}
+                      - name: parent
+                        paths: ["{parent}"]
+                        protocols: [http, https]
+                        plugins: [{{name: request-termination, config: {{status_code: 404, content_type: text/plain,
+                                   body: Literal retirement}}}}]
+            """)
+
+        result, report, _ = run("/retired:item/next/", "/retired:item/")
+        self.assertFalse(report.has_errors, report.caveats)
+        guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/retired:item/next")
+        self.assertIn("Literal retirement", json.dumps(plugins_of(result.config, guard)))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-spelling")
+        self.assertEqual(caveat.severity, "warning")
+        self.assertIn("/retired%3Aitem/next matches too", caveat.message)
+        self.assertIn("reserved character", caveat.message)
+        result, report, _ = run("/retired/next/", "/retired/")
+        self.assertIn("Literal retirement", json.dumps(result.config))
+        self.assertNotIn("trailing-slash-bare-path-spelling", codes(report))
+
     def test_kong_fallback_404_response_is_kept(self):
         # The only route that can match /api is an unconditional fallback answering its own 404: Kong 3.10 sends its
         # configured body at GET /api, and the bare-path route sends the same translated response.
@@ -1561,7 +1593,8 @@ class BarePathTest(unittest.TestCase):
              "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}}]}
         dot = {"strip_trailing_host_dot": True}
         ignored = {"ignore_port_in_host_matching": True}
-        port, trailing, header = "request authority's port", "strip_trailing_host_dot", "x-tenant-host"
+        port, trailing, header = "request authority's port", "does not match a domain without one", "x-tenant-host"
+        dotted = "domain ending in a dot"
         for domains, hcm_fields, route_config_fields, reasons in (
                 (["api.example.test:8080"], dot, None, {port}),
                 (["api.example.test", "api.example.test:8080"], dot, None, {port}),
@@ -1575,6 +1608,11 @@ class BarePathTest(unittest.TestCase):
                 (["api.example.test"], None, ignored, {trailing}),
                 (["api.example.test"], {"strip_any_host_port": True, "strip_trailing_host_dot": False}, None,
                  {trailing}),
+                # A domain ending in a dot (Envoy 1.39.1: with the dot stripped from the authority, neither
+                # `api.example.test` nor `api.example.test.` reaches it).
+                (["api.example.test."], dot, ignored, {dotted}),
+                (["api.example.test.", "api.example.test:8080"], dot, ignored, {port, dotted}),
+                (["api.example.test.:8080"], dot, None, {port, dotted}),
                 # Another header selects the virtual host, the catch-all one included.
                 (["api.example.test"], dot, dict(ignored, vhost_header="x-tenant-host"), {header}),
                 (["*"], None, {"vhost_header": "x-tenant-host"}, {header})):
@@ -1589,11 +1627,12 @@ class BarePathTest(unittest.TestCase):
                 messages = [c.message for c in report.caveats
                             if c.code == "trailing-slash-bare-path" and c.severity == "error"]
                 self.assertEqual(len(messages), 1, messages)
-                self.assertEqual({r for r in (port, trailing, header) if r in messages[0]}, reasons, messages)
+                self.assertEqual({r for r in (port, trailing, header, dotted) if r in messages[0]}, reasons, messages)
         # Controls: ports ignored in host matching and trailing dots removed (or a catch-all virtual host without a
         # vhost_header; an empty vhost_header is unset): the proven 404 is copied, without an error.
         for domains, hcm_fields, route_config_fields in (
                 (["api.example.test"], dot, ignored),
+                (["api.example.test.", "api.example.test"], dot, ignored),  # the undotted domain takes every request
                 (["api.example.test"], dict(dot, strip_any_host_port=True), None),
                 (["*"], None, None),
                 (["*"], None, {"vhost_header": ""})):
@@ -1604,6 +1643,37 @@ class BarePathTest(unittest.TestCase):
                                                     hcm_fields=hcm_fields, route_config_fields=route_config_fields)
                 self.assertIn("Retired API on port 8080", json.dumps(self.guard_termination(result.config)))
                 self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+
+    def test_envoy_virtual_host_selection_misses_keep_the_generic_404(self):
+        # When the requests Envoy may send elsewhere (another port, a trailing dot, another vhost_header value) reach
+        # no route that may match the bare path, Envoy answers them with its own 404 for no route, as it answers the
+        # bare path in this virtual host (Envoy 1.39.1 and Edge v1.0.1: 404 for `api.example.test`,
+        # `api.example.test.`, `api.example.test:8080` and another host). The guard's generic 404 is proven: no
+        # error. Another virtual host with no route for the bare path is a miss too; one with a route that may match
+        # it is an error, and so is a 404 response copied from this virtual host (those requests get Envoy's own).
+        api = [{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
+        other = {"name": "other", "domains": ["*"], "routes": [
+            {"name": "other", "match": {"prefix": "/other/"}, "direct_response": {"status": 418}}]}
+        catch_all = {"name": "rest", "domains": ["*"], "routes": [
+            {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 418}}]}
+        for extra, route_config_fields in (((), None), ((), {"vhost_header": "x-tenant-host"}), ((other,), None),
+                                           ((other,), {"vhost_header": "x-tenant-host"})):
+            with self.subTest(extra=len(extra), route_config=route_config_fields):
+                result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=list(extra),
+                                                    route_config_fields=route_config_fields)
+                self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+                self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+                self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[catch_all])
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
+        self.assertIn("another virtual host", caveat.message)
+        self.assertIn("rest", caveat.message)
+        copied = api + [{"name": "bare", "match": {"safe_regex": {"regex": "^/api$"}},
+                         "direct_response": {"status": 404, "body": {"inline_string": "Retired API"}}}]
+        result, report, _ = self.envoy_with(copied, domains=["api.example.test"])
+        self.assertNotIn("Retired API", json.dumps(self.guard_termination(result.config)))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
+        self.assertIn("reach no virtual host", caveat.message)
 
     def test_envoy_copied_404_reports_other_spellings_of_the_bare_path(self):
         # Ferrum canonicalizes the request path before routing, so the guard's exact route for /api also answers

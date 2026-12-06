@@ -174,6 +174,15 @@ def _kind(item: Any) -> str:
     return _EXACT_NAME_KINDS.get(name.lower(), name or "unknown")
 
 
+
+def _undotted_domain(domain: str) -> str:
+    """An Envoy virtual host domain without the dot ending its host part (``a.test.:8080`` -> ``a.test:8080``)."""
+    host, colon, port = domain.rpartition(":")
+    if not (colon and port.isdigit()):
+        host, port = domain, ""
+    return (host[:-1] if host.endswith(".") else host) + (f":{port}" if port else "")
+
+
 class _Envoy:
     def __init__(self, root: dict, ctx: SourceContext) -> None:
         self.root = root
@@ -586,8 +595,15 @@ class _Envoy:
                     "one), while Ferrum matches the host whatever the port")
             if not shared.get("host_dot_stripped"):
                 selection.append(
-                    "by the authority as received, so a host ending in a dot (such as example.com.) matches none of "
-                    "its domains unless the connection manager sets strip_trailing_host_dot")
+                    "by the authority as received, so a host ending in a dot (such as example.com.) does not match a "
+                    "domain without one unless the connection manager sets strip_trailing_host_dot")
+            # A domain ending in a dot (its port kept) whose undotted spelling is not also listed.
+            listed = {domain.lower() for domain in raw_domains or ()}
+            if any(_undotted_domain(domain) not in listed for domain in listed if _undotted_domain(domain) != domain):
+                selection.append(
+                    "by the domains as configured, so a domain ending in a dot (such as example.com.) matches only "
+                    "authorities ending in one, and none once the connection manager strips that dot "
+                    "(strip_trailing_host_dot), while Ferrum matches the host without the dot")
         requires_tls = tls or str(vhost.get("require_tls", "NONE")).upper() == "ALL"
         if not tls and str(vhost.get("require_tls", "NONE")).upper() == "EXTERNAL_ONLY":
             requires_tls = True
@@ -601,6 +617,7 @@ class _Envoy:
             # Envoy picks one virtual host per request (by domain) and evaluates only its routes, in order.
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
             spec.source_vhost_selection = tuple(selection)
+            spec.source_vhost_by_header = bool(shared.get("vhost_header"))
             spec.source_local_reply = bool(shared.get("has_local_reply"))
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
             spec.source_grpc_web = shared.get("grpc_web_index") is not None

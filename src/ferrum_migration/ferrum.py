@@ -2755,6 +2755,14 @@ class _BarePathLookup:
             if len(scopes) == 1 and None not in scopes:
                 self.vhost_order_scope[key] = next(iter(scopes))
         self.by_host = _HostScopedBarePathIndex(live)
+        #: Envoy only: every route of each listener's virtual hosts (keyed by the listener part of ``source_vhost``),
+        #: for a virtual host selected by a request header, where any of them can be selected.
+        by_listener: dict[str, list[tuple[int, RouteSpec]]] = {}
+        if plan.platform == "envoy":
+            for order, other in live:
+                if other.source_vhost is not None:
+                    by_listener.setdefault(other.source_vhost.rsplit("|", 2)[0], []).append((order, other))
+        self.by_listener = {key: _BarePathIndex(routes) for key, routes in by_listener.items()}
         #: Routes that do not answer 404: where no precedence proves the answer, only these can change it.
         self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])])
         #: NGINX locations by (server, name): the exact and the prefix location of one location tree node.
@@ -2855,6 +2863,28 @@ class _BarePathLookup:
             return
         for index in self.answering_by_host.indexes(guard_hosts):
             yield from index.iter_candidates(bare)
+
+    def other_vhost_candidate(self, route: RouteSpec, bare: str, guard_hosts: list[str],
+                              port: int | None) -> RouteSpec | None:
+        """Envoy: a route of another virtual host of the guard's listener that a request for the guard's hosts may
+        reach (its hosts can overlap the guard's, or, with a vhost_header, any) and that may match ``bare``."""
+        if route.source_vhost is None:
+            return None
+        listener = route.source_vhost.rsplit("|", 2)[0]
+        if route.source_vhost_by_header:
+            indexes = [self.by_listener.get(listener, _EMPTY_BARE_PATH_INDEX)]
+        else:
+            indexes = self.by_host.indexes(guard_hosts)
+        for index in indexes:
+            for other in index.iter_candidates(bare):
+                if other.source_vhost is None or other.source_vhost == route.source_vhost \
+                        or other.source_vhost.rsplit("|", 2)[0] != listener:
+                    continue
+                if matching.ports_compatible(port, other.listen_port) and _source_may_match_bare(other, bare) \
+                        and (route.source_vhost_by_header or other.hosts is None
+                             or matching.hosts_overlap(guard_hosts, other.hosts)):
+                    return other
+        return None
 
     def nginx_redirect_location(self, vhost: str | None, name: str) -> RouteSpec | None:
         """The NGINX location whose configuration answers the node's redirect: the exact one, else the prefix one."""
@@ -2984,6 +3014,32 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                               guard_hosts: list[str], port: int | None,
                               exclude: tuple[RouteSpec, ...] = (), excluded_methods: frozenset[str] = frozenset(),
                               route_404_answers: bool = False) -> _BareOutcome:
+    """:func:`_bare_path_vhost_outcome`, for an Envoy virtual host that Envoy may not select for every request for
+    the guard's hosts (another port, a trailing dot, a vhost_header value: ``RouteSpec.source_vhost_selection``)
+    also accounting for the other selections: a route of another virtual host of the listener that may be selected
+    for such a request (one whose hosts can overlap the guard's, or any with a vhost_header) and may match the bare
+    path can answer otherwise (error); when there is none, those requests reach no route and get Envoy's own 404,
+    which the guard's generic 404 matches, so only a response copied from a route of this virtual host is not
+    proven (error)."""
+    outcome = _bare_path_vhost_outcome(plan, lookup, route, bare, guard_hosts, port, exclude, excluded_methods,
+                                       route_404_answers)
+    if plan.platform != "envoy" or not route.source_vhost_selection:
+        return outcome
+    reasons = "Envoy selects its virtual host " + "; and ".join(route.source_vhost_selection)
+    other = lookup.other_vhost_candidate(route, bare, guard_hosts, port)
+    if other is not None:
+        return ("route", f"{reasons}; such requests for these hosts can reach another virtual host, where "
+                         f"{other.ref} can match it and answer otherwise", False, None, ())
+    if outcome[0] == "404" and outcome[3] is not None:
+        return ("route", f"{reasons}; such requests for these hosts reach no virtual host and get Envoy's own 404 "
+                         f"for no route instead of {outcome[3].ref}'s 404 response", False, None, ())
+    return outcome
+
+
+def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str,
+                             guard_hosts: list[str], port: int | None,
+                             exclude: tuple[RouteSpec, ...] = (), excluded_methods: frozenset[str] = frozenset(),
+                             route_404_answers: bool = False) -> _BareOutcome:
     """What the source answered for the bare path of a trailing-slash prefix route, when it was not a 404.
 
     NGINX redirects the bare path of a location named with the trailing '/' that passes requests on (301 to the path
@@ -3023,13 +3079,6 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             return ("404", "", True, None, (header_set,) if header_set else ())
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
                             "requests on", True, None, ())
-
-    if plan.platform == "envoy" and route.source_vhost_selection:
-        # Envoy may send some requests for these hosts (another port, a trailing dot, another vhost_header value) to
-        # another virtual host (or none), whose answer this conversion does not prove.
-        return ("route", "Envoy selects its virtual host " + "; and ".join(route.source_vhost_selection)
-                + "; such requests for these hosts reach another virtual host (or none), which can answer otherwise",
-                False, None, ())
 
     def relevant(other: RouteSpec) -> bool:
         if other is route or any(other is skipped for skipped in exclude) or other.source_never_selected \
@@ -3512,6 +3561,19 @@ def _percent_encoded_spelling(path: str) -> str:
                 return f"{path[:index]}{escaped}{path[index + 1:]}"
     return path
 
+
+#: RFC 3986 reserved characters a canonical listen path can hold ('/' aside): Kong's router leaves their
+#: percent-encoded forms encoded (it decodes unreserved characters only).
+_KONG_RESERVED_PATH_CHARS = frozenset("!$&'()*+,:;=@[]")
+
+
+def _kong_reserved_spelling(path: str) -> str | None:
+    """``path`` with its last reserved character percent-encoded (``/retired:item`` -> ``/retired%3Aitem``), which
+    Ferrum decodes back and Kong does not; ``None`` when it has none."""
+    for index in range(len(path) - 1, -1, -1):
+        if path[index] in _KONG_RESERVED_PATH_CHARS:
+            return f"{path[:index]}%{ord(path[index]):02X}{path[index + 1:]}"
+    return None
 
 _GRPC_404_NOTE = ("Where the source sends this 404, a native gRPC request (content-type application/grpc) gets HTTP 200 "
                   "with grpc-status 12 from Ferrum instead, and a gRPC-Web request (application/grpc-web or "
@@ -4094,6 +4156,16 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                "matches its routes against the request path as received, or as its own path "
                                "normalization settings leave it; a request spelled that way can reach another Envoy "
                                "route (or none) and get another answer there.",
+                               f"If clients send other spellings of {route.path}, add an explicit route for it in "
+                               "the source and convert again.")
+            elif plan.platform == "kong" and (spelling := _kong_reserved_spelling(route.path)) is not None:
+                # Kong's router decodes percent-encoded unreserved characters only: a reserved one stays encoded.
+                report.warning("trailing-slash-bare-path-spelling", route.ref,
+                               f"The exact route added for {route.path} sends {winner.ref}'s 404 response to every "
+                               "request whose path Ferrum decodes to it (Ferrum decodes percent-escapes in the path "
+                               f"before routing, so {spelling} matches too), while Kong leaves a percent-encoded "
+                               "reserved character encoded when it matches routes; a request spelled that way can "
+                               "reach another Kong route (or none) and get another answer there.",
                                f"If clients send other spellings of {route.path}, add an explicit route for it in "
                                "the source and convert again.")
         if outcome[4]:

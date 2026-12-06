@@ -200,9 +200,11 @@ rather than opening routes or downgrading security:
   the request authority's port as well as its host (a domain with a port matches only that port, and one without a
   port only authorities without one, unless the route configuration sets `ignore_port_in_host_matching: true` or the
   connection manager `strip_any_host_port: true`; Ferrum matches the host whatever the port) or by the authority
-  as received (a host ending in a dot matches none of its domains unless the connection manager sets
-  `strip_trailing_host_dot: true`), any Envoy virtual host when the route configuration sets `vhost_header` (Envoy
-  selects it by that request header), an
+  as received (a host ending in a dot does not match a domain without one unless the connection manager sets
+  `strip_trailing_host_dot: true`) or by a domain ending in a dot, and any Envoy virtual host when the route
+  configuration sets `vhost_header` (Envoy selects it by that request header), when another virtual host such
+  requests may reach has a route that may match the bare path or the guard would copy this virtual host's own 404
+  response (otherwise those requests get Envoy's own 404 for no route, as the guard answers), an
   Envoy `local_reply_config`, an HCM fault filter
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header

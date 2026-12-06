@@ -159,6 +159,8 @@ class RouteSpec:
     #: completing "Envoy selects its virtual host ..."): the authority's port, a trailing dot, or a ``vhost_header``.
     #: Empty: every request for the converted hosts reaches this virtual host.
     source_vhost_selection: tuple[str, ...] = ()
+    #: Envoy only: the route configuration selects virtual hosts by a request header (``vhost_header``).
+    source_vhost_by_header: bool = False
     #: NGINX only: the location passes requests on (``proxy_pass``, ``grpc_pass``, ``fastcgi_pass``...), so NGINX
     #: answers its name without the trailing '/' with a 301 redirect (``auto_redirect``), whatever else it does.
     source_auto_redirect: bool = False

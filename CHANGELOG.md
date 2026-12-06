@@ -63,9 +63,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   the route configuration sets `ignore_port_in_host_matching: true` or the connection manager
   `strip_any_host_port: true`; Ferrum matches the host whatever the port, so requests for those hosts with
   another port reach another virtual host in Envoy), or by the authority as received (a host ending in a dot,
-  such as `api.example.test.`, matches none of its domains unless the connection manager sets
-  `strip_trailing_host_dot: true`), any Envoy virtual host when the route configuration sets `vhost_header`
-  (Envoy selects it by that request header instead of the authority), an Envoy `local_reply_config`, an HCM fault filter abort when no route
+  such as `api.example.test.`, does not match a domain without one unless the connection manager sets
+  `strip_trailing_host_dot: true`), or by a domain ending in a dot (only dotted authorities match it, and none
+  once the dot is stripped), and any Envoy virtual host when the route configuration sets `vhost_header` (Envoy
+  selects it by that request header instead of the authority): such a virtual host's own 404 response is not
+  copied, and another virtual host of the listener that such requests may reach (one whose hosts can overlap,
+  or any with `vhost_header`) with a route that may match the bare path makes the answer uncertain; when
+  there is none, those requests get Envoy's own 404 for no route and the generic 404 guard stays proven, an
+  Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
@@ -94,7 +99,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   a guard that keeps the copied response within the copy budget; for Envoy and Istio, a copied response is also
   warning `trailing-slash-bare-path-spelling`: Ferrum decodes percent-escapes in the request path before
   routing, so the guard sends it to other spellings of the bare path, such as `/ap%69` (or `/%2D` for `/-`),
-  which Envoy matches as received and can route elsewhere). Envoy's `grpc_web` filter in the HTTP
+  which Envoy matches as received and can route elsewhere); for Kong, a copied response for a bare path with
+  an RFC 3986 reserved character (such as `:` or `@`) is the same warning, since Kong's router decodes only
+  unreserved characters (`/retired%3Aitem/next` misses the route Kong 3.10 selects for `/retired:item/next`). Envoy's `grpc_web` filter in the HTTP
   connection manager, for any of its routes, is reported for every 404 bare-path guard, whether or not a
   response was copied (warning `trailing-slash-bare-path-response`: where Envoy sends that 404, a gRPC-Web
   request gets HTTP 404 with `grpc-status` headers from Envoy and HTTP 200 with a trailer frame from Ferrum;
