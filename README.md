@@ -155,7 +155,9 @@ rather than opening routes or downgrading security:
   Ferrum would otherwise send to `/api/`'s backend. It answers 301 to `/api/` for a migrated NGINX
   location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`, `grpc_pass`...;
   a 503 with error `trailing-slash-bare-path` instead when that location is not served on every listener
-  Ferrum opens or its server's client-certificate verification is not configured in Ferrum,
+  Ferrum opens, its server's client-certificate verification is not configured in Ferrum, or the
+  conversion refuses how that server admits requests (`ssl_reject_handshake`, an address-specific
+  listener sharing the port, host ownership and the like),
   unless the location NGINX selects for `/api`, the exact one when both exist, is `internal`: NGINX
   then answers 404;
   warning `nginx-bare-path-redirect`, which also notes that Ferrum's `Location` is relative and drops the
@@ -206,7 +208,9 @@ rather than opening routes or downgrading security:
   `directResponse`) warning `trailing-slash-bare-path-response`
   says so. Where NGINX's own 404 page answers (nothing copied), the report notes that it is HTML while
   Ferrum's 404 body is JSON. Ferrum answers a native
-  gRPC request with HTTP 200 and `grpc-status: 12` instead. An Envoy health_check filter in
+  gRPC request with HTTP 200 and `grpc-status: 12`: Envoy (and Istio's proxies) answer it the same
+  way, while a source that sends the HTTP 404 to gRPC clients (NGINX, for example) differs, which the
+  report notes. An Envoy health_check filter in
   pass-through mode that may match the bare path is reported in warning
   `trailing-slash-bare-path-404` (503 while Envoy's health check is failed). For NGINX, warning `nginx-bare-path-404`
   lists the requests NGINX answers otherwise: a `Content-Length` over the answering `client_max_body_size` (413; a chunked body is not checked there),

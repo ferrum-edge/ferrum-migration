@@ -1888,7 +1888,7 @@ class _Nginx:
         unrefused = [r for r in https_routes if not r.refusals]
         for route in https_routes:
             route.refuse("a server on the main TLS listener enables ssl_reject_handshake (SNI admission control), "
-                         "which Ferrum's HTTPS listener cannot reproduce")
+                         "which Ferrum's HTTPS listener cannot reproduce", admission=True)
         if unrefused:
             refs = ", ".join(info["ref"] for info in rejecting[:3])
             self.report.error("nginx-ssl-reject-handshake", refs,
@@ -1941,7 +1941,7 @@ class _Nginx:
         for routes in self.catch_all_routes.values():
             for route in routes:
                 route.refuse("another server is the default server on the other main listener; Ferrum's port-agnostic "
-                             "catch-all tier cannot keep the two default servers apart")
+                             "catch-all tier cannot keep the two default servers apart", admission=True)
         self.report.error("nginx-default-server-conflict", "nginx default servers",
                           f"{len(self.catch_all_routes)} different servers are default servers on the main plaintext "
                           "and TLS listeners. Ferrum serves catch-all routes on both listeners, so unknown host names "
@@ -2018,10 +2018,10 @@ class _Nginx:
         route.protocols = self._base_protocols(base)
         if base["extra"]:
             route.extra_conditions = True
-            route.refuse("server_name is not representable")
+            route.refuse("server_name is not representable", admission=True)
         route.client_cas = list(base["client_cas"])
         if base["client_ca_problem"]:
-            route.refuse(base["client_ca_problem"])
+            route.refuse(base["client_ca_problem"], admission=True)
             route.client_admission_unenforceable = True
         return route
 

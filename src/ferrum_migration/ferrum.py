@@ -352,7 +352,7 @@ def _validate_route(route: RouteSpec, plan: Plan, options: EmitOptions, report: 
         for host in route.hosts:
             value = util.normalize_host(host)
             if value is None:
-                route.refuse(f"host {safe_label(host)} is not representable in Ferrum")
+                route.refuse(f"host {safe_label(host)} is not representable in Ferrum", admission=True)
                 route.hosts = None
                 route.extra_conditions = True
                 break
@@ -361,7 +361,7 @@ def _validate_route(route: RouteSpec, plan: Plan, options: EmitOptions, report: 
                 normalized.append(value)
         else:
             if len(normalized) > util.MAX_HOSTS_PER_PROXY:
-                route.refuse("more than 100 hosts on one route")
+                route.refuse("more than 100 hosts on one route", admission=True)
             route.hosts = normalized
     if route.kind == "hostonly" and not route.hosts:
         if route.hosts == []:
@@ -598,7 +598,7 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
     if unknown:
         for route in present:
             route.refuse("the source frontend (plaintext or HTTPS listener) of some routes in this plan is unknown, "
-                         "so no Ferrum listener set can be proven to serve only what the source served")
+                         "so no Ferrum listener set can be proven to serve only what the source served", admission=True)
         report.error("frontend-protocol-unknown", "frontend listeners",
                      f"{len(unknown)} route(s) carry no source frontend information (which main plaintext or HTTPS "
                      "listener served them). Ferrum serves every route on each listener it opens, so the plan "
@@ -608,7 +608,8 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
     for route in active:
         if not _effective_protocols(route):
             route.refuse("the source served this route on no main plaintext or HTTPS listener that Ferrum provides "
-                         "(for example a plaintext listener that requires TLS), so it cannot be served faithfully")
+                         "(for example a plaintext listener that requires TLS), so it cannot be served faithfully",
+                         admission=True)
     active = [route for route in active if not route.refusals]
     plaintext = [route for route in active if "http" in _effective_protocols(route)]
     tls_only = options.tls_only or (bool(active) and not plaintext)
@@ -619,11 +620,12 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
                         "plaintext listener (FERRUM_PROXY_HTTP_PORT=0).")
         for route in active:
             if route.listen_port is not None:
-                route.refuse("served on an extra plaintext port, which cannot exist in TLS-only mode")
+                route.refuse("served on an extra plaintext port, which cannot exist in TLS-only mode", admission=True)
         exposed = [route for route in active if not route.refusals and "https" not in _effective_protocols(route)]
         for route in exposed:
             route.refuse("the source served this route over plaintext only; with Ferrum's plaintext listener "
-                         "disabled it would be served on the HTTPS listener, where the source never served it")
+                         "disabled it would be served on the HTTPS listener, where the source never served it",
+                         admission=True)
         if exposed:
             report.error("frontend-protocol-scope", "frontend listeners",
                          f"The profile disables Ferrum's plaintext listener, but {len(exposed)} route(s) were served "
@@ -636,7 +638,8 @@ def _decide_frontend(plan: Plan, routes: list[RouteSpec], options: EmitOptions, 
         for route in active:
             if "http" not in _effective_protocols(route):
                 route.refuse("the source serves this route over HTTPS only, but other routes are plaintext and "
-                             "Ferrum would expose it on the plaintext listener too (re-run with --tls-only)")
+                             "Ferrum would expose it on the plaintext listener too (re-run with --tls-only)",
+                             admission=True)
         remaining = [route for route in active if not route.refusals]
         scope_protos_by_host: dict[str, set[str]] = {}
         for scope in plan.host_scopes:
@@ -800,7 +803,7 @@ def _resolve_frontend_client_ca(plan: Plan, routes: list[RouteSpec], report: Rep
     for route in affected:
         route.refuse("the source required client certificates whose trusted CA bundle differs from other source "
                      "servers/listeners that Ferrum serves on one shared HTTPS listener; one listener-wide client CA "
-                     "bundle cannot preserve this route's original trust scope")
+                     "bundle cannot preserve this route's original trust scope", admission=True)
     report.error("frontend-client-ca-scope", "frontend client CA",
                  f"The source required client certificates from {len(required)} different CA bundles on separate "
                  "servers/listeners. Ferrum file mode verifies client certificates with one bundle "
@@ -844,7 +847,7 @@ def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode
             continue
         rprotos = _effective_protocols(route)
         if rprotos is None or bool(opened & rprotos):
-            route.refuse(route.opened_protocol_refusal)
+            route.refuse(route.opened_protocol_refusal, admission=True)
     for protocol in ("http", "https"):
         if protocol not in opened:
             continue
@@ -861,7 +864,7 @@ def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode
                 if rprotos is None or protocol in rprotos:
                     route.refuse(
                         f"listener shares port with {collapsed_label}, whose address-specific listener "
-                        "cannot be isolated from Ferrum's single bind address"
+                        "cannot be isolated from Ferrum's single bind address", admission=True
                     )
         owned_index = plan.owned_hosts_by_proto.get(protocol)
         if owned_index and owned_index.refs:
@@ -874,7 +877,8 @@ def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode
                     continue
                 if owned_index.overlaps(route.hosts):
                     route.refuse(
-                        f"its hosts overlap {owned_label}, whose virtual-server ownership cannot be preserved"
+                        f"its hosts overlap {owned_label}, whose virtual-server ownership cannot be preserved",
+                        admission=True
                     )
         dup_hosts = plan.duplicate_hosts_by_proto.get(protocol)
         if dup_hosts:
@@ -890,7 +894,8 @@ def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode
                         owner_idx, owner_ref = owner
                         if route.source_server_index is None or route.source_server_index > owner_idx:
                             route.refuse(
-                                f"duplicate virtual host '{host}' was already claimed on {protocol} by {owner_ref}"
+                                f"duplicate virtual host '{host}' was already claimed on {protocol} by {owner_ref}",
+                                admission=True
                             )
                             break
 
@@ -3157,6 +3162,10 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
 
 _GRPC_404_NOTE = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12 from Ferrum "
                   "instead of the 404.")
+#: Envoy (Istio's proxies included) already converts its local replies, a route miss or a direct response, for a native
+#: gRPC request: the wire status does not change.
+_ENVOY_GRPC_404_NOTE = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12, from "
+                        "Envoy as from Ferrum (Envoy converts its local 404 for gRPC requests the same way).")
 _NGINX_HTML_404_NOTE = "NGINX sends its built-in HTML 404 page (text/html); Ferrum's 404 body is JSON."
 
 #: Total serialized bytes of source 404 responses copied to bare-path guards in one conversion. Each guard carries its
@@ -3168,7 +3177,8 @@ _BARE_PATH_COPY_BUDGET = 1024 * 1024
 def _bare_path_admission_problem(plan: Plan, route: RouteSpec, mode: str) -> str | None:
     """Why a bare-path answer taken from ``route``'s server cannot be confined to the requests that server admitted
     (``None`` when it can): Ferrum serves the exact route on every listener it opens and enforces one listener-wide
-    client CA bundle."""
+    client CA bundle, and any other refusal of the server's admission (its listener, TLS handshake or host names,
+    ``RouteSpec.admission_refusals``) applies to its bare-path answer too."""
     if not FRONTEND_MODES[mode] <= (_effective_protocols(route) or frozenset()):
         return ("Ferrum serves routes on every listener it opens, including ones this location was not served on "
                 "(another server can answer the bare path there)")
@@ -3176,6 +3186,9 @@ def _bare_path_admission_problem(plan: Plan, route: RouteSpec, mode: str) -> str
             (route.client_cas and sorted(set(route.client_cas)) != sorted(set(plan.settings.client_ca_paths))):
         return ("the client-certificate verification its server requires is not configured in Ferrum (NGINX checks "
                 "it before selecting a location)")
+    if route.admission_refusals:
+        return (f"the conversion refused how that server admits requests ({route.admission_refusals[0][:300]}), so "
+                "Ferrum cannot confine the answer to the requests NGINX lets reach that server")
     return None
 
 
@@ -3512,7 +3525,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=response, kind_label="exact-guard")
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
-        grpc_note = _GRPC_404_NOTE
+        grpc_note = _ENVOY_GRPC_404_NOTE if plan.platform in ("envoy", "istio") else _GRPC_404_NOTE
         if plan.platform == "nginx" and not copied and (winner is None or winner.termination is None
                                                          or winner.source_special_response):
             # NGINX's own 404 page; a 'return 404 "text"' that was not copied is reported above instead.

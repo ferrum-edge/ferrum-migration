@@ -680,6 +680,10 @@ class BarePathTest(unittest.TestCase):
         # Envoy 1.39 answers /api with the second route's 404: the regex certainly matches it and comes first.
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # Envoy already answers a native gRPC request's local 404 with HTTP 200 and grpc-status 12: no wire change.
+        note = next(c for c in report.caveats if c.code == "trailing-slash-prefix").message
+        self.assertIn("from Envoy as from Ferrum", note)
+        self.assertNotIn("instead of the 404", note)
         # Without the proven 404, the later regex answers it.
         later = copy.deepcopy(doc)
         hcm = later["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
@@ -1682,6 +1686,50 @@ class BarePathTest(unittest.TestCase):
         result, report, _ = run(server("a.example.test", "/etc/synthetic/ca-a.pem", refused_exact)
                                 + server("b.example.test", "/etc/synthetic/ca-a.pem", other))
         self.assertEqual(self.guard_termination(result.config)["status_code"], 301)
+
+    def test_nginx_bare_path_answer_follows_server_admission_refusals(self):
+        # A refusal of how the location's server admits requests (SNI handshake rejection on the TLS listener, an
+        # address-specific listener sharing the port) applies to the bare-path answer taken from that server too: a
+        # fail-closed 503, not the 301 or the internal location's 404 with that server's headers.
+        tls = "ssl_certificate /etc/synthetic/server.crt; ssl_certificate_key /etc/synthetic/server.key;"
+        cases = {
+            "ssl_reject_handshake": f"""
+                server {{ listen 443 ssl default_server; ssl_reject_handshake on; }}
+                server {{ listen 80; listen 443 ssl; server_name docs.example.test; {tls}
+                         add_header X-Docs yes always;
+                         location = /docs/ {{ proxy_pass http://127.0.0.1:9000; }} }}""",
+            "ssl_reject_handshake, internal": f"""
+                server {{ listen 443 ssl default_server; ssl_reject_handshake on; }}
+                server {{ listen 80; listen 443 ssl; server_name docs.example.test; {tls}
+                         add_header X-Docs yes always;
+                         location = /docs/ {{ internal; proxy_pass http://127.0.0.1:9000; }} }}""",
+            "address-specific listener": """
+                server { listen 127.0.0.1:80; server_name a.example.test; location / { return 204; } }
+                server { listen 80; listen 443 ssl; server_name docs.example.test; add_header X-Docs yes always;
+                         ssl_certificate /etc/synthetic/server.crt; ssl_certificate_key /etc/synthetic/server.key;
+                         location = /docs/ { proxy_pass http://127.0.0.1:9000; } }""",
+        }
+        for label, servers in cases.items():
+            with self.subTest(label):
+                result, report, _ = nginx("http {" + servers + "\n}")
+                assert_structurally_valid(self, result.config)
+                guard = one_proxy(self, result.config, "=/docs")
+                self.assertEqual(status(guard), "refused")
+                termination = self.guard_termination(result.config, "=/docs")
+                self.assertEqual(termination["status_code"], 503)
+                self.assertNotIn("x-docs", json.dumps(termination).lower())
+                self.assertNotIn("nginx-bare-path-redirect", codes(report))
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                self.assertIn("admits requests", caveat.message)
+        # Control: a location-local refusal on an admitted frontend keeps NGINX's 301 for the bare path.
+        result, report, _ = nginx(f"""
+            http {{
+              server {{ listen 80; listen 443 ssl; server_name docs.example.test; {tls}
+                       location = /docs/ {{ proxy_pass http://127.0.0.1:9000; limit_except GET {{ deny all; }} }} }}
+            }}
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertEqual(self.guard_termination(result.config, "=/docs")["status_code"], 301)
 
     def test_shared_fallback_404_is_validated_once(self):
         # Many guards share one large source 404: it is validated once, however many guards fall past the copy

@@ -64,7 +64,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   the bare path's extension, NGINX `gzip on` or `charset`, or Envoy
   `response_headers_to_add` or `body_format` on a direct response, or Istio `headers.response` on a
   `directResponse`, the same warning says so), and a native gRPC
-  request gets HTTP 200 with `grpc-status: 12` from Ferrum instead (noted in the report, with
+  request gets HTTP 200 with `grpc-status: 12` from Ferrum, as from Envoy and Istio's proxies but
+  unlike a source that sends the HTTP 404 (noted in the report, with
   NGINX's built-in HTML 404 page versus Ferrum's JSON body where nothing is copied). For
   NGINX, the 404 holds except for a `Content-Length` over the answering `client_max_body_size`
   (413; an `error_page` for 413 there is error `trailing-slash-bare-path`, as is a server
@@ -85,8 +86,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   is unreadable (its status is not known). A bare-path answer taken from an NGINX location's server (its
   301, or the 404 for a refused exact location) is replaced by a 503 placeholder with error
   `trailing-slash-bare-path` when that location is not served on every listener Ferrum opens or its
-  server's client-certificate verification (CA, or revocation checking) is not reproduced in Ferrum (Ferrum would send it to
-  requests that server never admitted); an Envoy `typed_per_filter_config` the conversion does not read
+  server's client-certificate verification (CA, or revocation checking) is not reproduced in Ferrum, or when the
+  conversion refuses how that server admits requests (`ssl_reject_handshake` on the TLS listener, an
+  address-specific listener sharing the port, host ownership, default-server conflicts or a `server_name` it cannot
+  represent) (Ferrum would send it to requests that server never admitted); an Envoy `typed_per_filter_config` the conversion does not read
   on the answering route (a `BufferPerRoute`, for example) makes its direct 404 uncertain; an Envoy
   match with an empty message field such as `grpc: {}` is a condition (refused), not an unconditional
   match; and a source route whose hosts the conversion cannot represent

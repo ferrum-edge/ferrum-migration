@@ -219,15 +219,22 @@ class RouteSpec:
     source_add_headers: list[list[str]] | None = None
     #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.
     opened_protocol_refusal: str | None = None
+    #: The refusals (also in ``refusals``) about which requests reach this route's server at all: a bare-path answer
+    #: taken from that server cannot be confined to the requests it admitted.
+    admission_refusals: list[str] = field(default_factory=list)
     https_redirect_fold: tuple[str, str] | None = None
     # Maintained by the emitter.
     path_ok: bool = True
     trailing_slash: bool = False
     placeholder_emitted: bool = False
 
-    def refuse(self, reason: str) -> None:
+    def refuse(self, reason: str, admission: bool = False) -> None:
+        """Refuse the route; ``admission`` marks a reason about which requests reach its server at all (listeners,
+        TLS handshake admission, host names, client certificates) rather than how this location handles them."""
         if reason not in self.refusals:
             self.refusals.append(reason)
+        if admission and reason not in self.admission_refusals:
+            self.admission_refusals.append(reason)
 
     def note_response(self, note: str) -> None:
         """Add a way the source's own response differs from the translated termination (``source_response_note``)."""
