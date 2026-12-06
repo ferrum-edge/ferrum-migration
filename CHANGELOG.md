@@ -99,6 +99,17 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   match; and a source route whose hosts the conversion cannot represent
   (a Kong `example.*`, for example) counts as one that may answer the bare path (#15).
 
+## [1.0.1] - 2026-12-06
+
+### Changed
+
+- First release configured to publish to PyPI via GitHub Actions OIDC Trusted Publishing
+  (`PYPI_PUBLISH=true`), targeting identical attested wheel and sdist artifacts for GitHub
+  Releases and PyPI.
+- Aligned `docs/releasing.md` and `README.md` with the zero-approval `pypi` GitHub environment
+  policy (deployments restricted to `v*` tags alongside immutable tag rulesets, with no manual
+  reviewer approval gate).
+
 ## [1.0.0] - 2026-12-04
 
 First stable release of `ferrum-migration`, targeting **Ferrum Edge `v1.0.1`**
