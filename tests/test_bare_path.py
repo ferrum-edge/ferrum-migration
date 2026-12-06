@@ -857,10 +857,15 @@ class BarePathTest(unittest.TestCase):
             ]
             return migrate("envoy", yaml.safe_dump(doc))[1]
 
-        # Envoy 1.39 answers /api with 404 whichever 404 regex matches first; /.* comes after a certain match.
+        # Envoy 1.39 answers /api with 404 whichever 404 regex matches first; /.* comes after a certain match for
+        # /api, but not for a percent-encoded spelling of it such as /ap%69, which `^/api$` does not match and /.*
+        # answers with 204 (Envoy matches the path as received), while the guard answers it 404: reported.
         report = run(404)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
-        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("is not matched by envoy route 'exact-api'", caveat.message)
+        self.assertIn("can match envoy route 'rest'", caveat.message)
+        self.assertIn("percent-escapes (such as '/%61pi')", caveat.message)
         # An earlier possible match with another status keeps the error.
         report = run(200)
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
@@ -1304,6 +1309,44 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("trailing-slash-bare-path-404", codes(report))
         self.assertIn("kong route 'web''s 404 response", next(c.message for c in report.caveats
                                                              if c.code == "trailing-slash-prefix"))
+
+    def test_kong_host_spellings_are_reported_only_for_a_copied_response(self):
+        # Two slash prefixes and a 700 KiB 404 fallback, all on api.example.test: the first guard copies the
+        # fallback's body and reports the Host spellings Kong matches to no route; the second answers Ferrum's
+        # generic 404 past the copy budget (reported), which stands for Kong's own 404 for those spellings too, so
+        # it reports no copied response for them.
+        body = "k" * (700 * 1024)
+        result, report, _ = kong(f"""
+            _format_version: "3.0"
+            services:
+              - name: api
+                url: http://echo-a:8080
+                routes:
+                  - {{name: a, hosts: [api.example.test], paths: ["/a/"], strip_path: false, protocols: [http, https]}}
+                  - {{name: b, hosts: [api.example.test], paths: ["/b/"], strip_path: false, protocols: [http, https]}}
+              - name: web
+                url: http://echo-c:8080
+                routes:
+                  - {{name: web, hosts: [api.example.test], paths: ["/"], protocols: [http, https],
+                     plugins: [{{name: request-termination, config: {{status_code: 404, content_type: text/plain,
+                                 body: {body}}}}}]}}
+        """)
+        kept = [path for path in ("=/a", "=/b") if body in json.dumps(
+            plugins_of(result.config, next(p for p in result.config["proxies"] if p.get("listen_path") == path)))]
+        self.assertEqual(len(kept), 1)
+        by_ref: dict[str, set[str]] = {}
+        messages: dict[str, list[str]] = {}
+        for caveat in report.caveats:
+            if caveat.code.startswith("trailing-slash"):
+                by_ref.setdefault(caveat.ref, set()).add(caveat.code)
+                messages.setdefault(caveat.ref, []).append(caveat.message)
+        copied_ref = next(ref for ref, found in messages.items() if not any("copy budget" in m for m in found))
+        budget_ref = next(ref for ref, found in messages.items() if any("copy budget" in m for m in found))
+        self.assertIn("trailing-slash-bare-path-404", by_ref[copied_ref])
+        self.assertTrue(any("trailing dot" in m and "sends the copied response" in m for m in messages[copied_ref]))
+        self.assertNotIn("trailing-slash-bare-path-404", by_ref[budget_ref])
+        self.assertFalse(any("sends the copied response" in m for m in messages[budget_ref]), messages[budget_ref])
+        self.assertIn("trailing-slash-prefix", by_ref[budget_ref])
 
     def test_kong_termination_content_type_follows_kongs_charset(self):
         # Kong's NGINX (`charset UTF-8`) adds '; charset=UTF-8' to a request-termination Content-Type without
@@ -2436,6 +2479,82 @@ class BarePathTest(unittest.TestCase):
         result, report, _ = self.envoy_with([routes[0], routes[2]])
         self.assertNotIn("trailing-slash-bare-path-spelling", codes(report))
 
+    def test_envoy_generic_404_reports_routes_a_spelling_of_the_bare_path_can_reach(self):
+        # One catch-all virtual host (normalize_path false): `prefix: /api/` (410), then a route that matches a
+        # percent-encoded spelling of /api but not /api itself. Envoy 1.39.1 answers /api with 404 and /ap%69 with
+        # 418 from `^/ap[^i]69$`; Edge v1.0.1 decodes /ap%69 to /api and the guard answers it 404. The 404 is not
+        # proven for every request the guard receives: reported (warning), naming the route and a spelling.
+        api = {"name": "api", "match": {"prefix": "/api/"},
+               "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}}
+
+        def teapot(match):
+            return {"name": "teapot", "match": match,
+                    "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}}
+
+        # (Routes whose path holds a literal percent-escape are refused with the routes they overlap: not migrated.)
+        for match, example in (({"safe_regex": {"regex": "^/ap[^i]69$"}}, "/ap%69"),
+                               ({"safe_regex": {"regex": "^/[^a]61pi$"}}, "/%61pi"),
+                               ({"safe_regex": {"regex": "(?i)^/AP[^I]69$"}}, "/ap%69"),
+                               ({"safe_regex": {"regex": "^/ap.69$"}}, "/ap%69"),
+                               ({"safe_regex": {"regex": "^/[^a]61[^p]70[^i]69$"}}, None)):
+            with self.subTest(match=match):
+                result, report, _ = self.envoy_with([api, teapot(match)])
+                self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+                self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+                self.assertIn("can match envoy route 'teapot'", caveat.message)
+                self.assertIn("does not match /api itself", caveat.message)
+                if example:
+                    self.assertIn(f"(such as {example!r})", caveat.message)
+                self.assertNotIn("trailing-slash-prefix", codes(report))
+        # Controls: matchers no request the guard receives satisfies (another path, /ap%6A is /apj, an encoded '/'
+        # that Edge v1.0.1 answers 400, another letter case in a case-sensitive pattern), and the same route after a
+        # '/' catch-all that answers every spelling first.
+        for match in ({"safe_regex": {"regex": "^/zzz[^i]69$"}}, {"safe_regex": {"regex": "^/ap[^i]6[Aa]$"}},
+                      {"safe_regex": {"regex": "^/AP[^I]69$"}}, {"safe_regex": {"regex": "^/api/.*$"}}):
+            with self.subTest(control=match):
+                result, report, _ = self.envoy_with([api, teapot(match)])
+                self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+                self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        section = {"name": "section", "match": {"prefix": "/section/api/"},
+                   "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}}
+        result, report, _ = self.envoy_with([section, teapot({"safe_regex": {"regex": "^/section[^/]2[Ff]api$"}})])
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        catch_all = {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 404}}
+        result, report, _ = self.envoy_with([api, catch_all, teapot({"safe_regex": {"regex": "^/ap[^i]69$"}})])
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # A regex route without a literal prefix, found by the suffix a spelling ends with (`69`, from /ap%69).
+        result, report, _ = self.envoy_with([api, teapot({"safe_regex": {"regex": "(?i)^.*[^I]69$"}})])
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("can match envoy route 'teapot'", caveat.message)
+        # Another virtual host that a request for the guard's hosts may reach (a vhost_header): a route there that
+        # matches a spelling of /api is an error, as one matching /api itself is.
+        other = {"name": "other", "domains": ["*"], "routes": [teapot({"safe_regex": {"regex": "^/ap[^i]69$"}})]}
+        result, report, _ = self.envoy_with([api], domains=["api.example.test"], extra_vhosts=[other],
+                                            route_config_fields={"vhost_header": "x-tenant-host"})
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
+        self.assertIn("can match a percent-encoded spelling of it ('/ap%69')", caveat.message)
+
+    def test_spelled_path_helpers(self):
+        from ferrum_migration.ferrum import _guard_spelling_matches, _regex_may_match_spelling
+        for pattern, bare in (("^/ap[^i]69$", "/api"), ("^/api$", "/api"), ("^/%61%70%69$", "/api"),
+                              ("(?i)^/AP%69$", "/api"), ("^/a(p|q)i$", "/api"), ("^/section/ap%6[9]$", "/section/api"),
+                              ("^/.*%.*$", "/api")):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(_regex_may_match_spelling(pattern, bare))
+        # Proven misses: another path, an encoded '/' (never received), an escape of another character, letter case.
+        for pattern, bare in (("^/zzz.*$", "/api"), ("^/section%2[Ff]api$", "/section/api"), ("^/ap%6A$", "/api"),
+                              ("^/AP%69$", "/api"), ("^/api/.+$", "/api")):
+            with self.subTest(miss=pattern):
+                self.assertFalse(_regex_may_match_spelling(pattern, bare))
+        self.assertFalse(_guard_spelling_matches("/section%2Fapi", "/section/api", prefix=False))
+        self.assertFalse(_guard_spelling_matches("/section%2f", "/section/api", prefix=True))
+        self.assertTrue(_guard_spelling_matches("/section/ap%69", "/section/api", prefix=False))
+        self.assertTrue(_guard_spelling_matches("/%61P", "/api", prefix=True, fold=True))
+        self.assertFalse(_guard_spelling_matches("/%41pi", "/api", prefix=False, fold=True))
+
     def test_percent_encoded_spelling_examples_decode_to_the_path(self):
         from urllib.parse import unquote
 
@@ -2715,6 +2834,14 @@ class BarePathTest(unittest.TestCase):
                 report = self.envoy_with(routes, entry)[1]
                 self.assertNotIn("trailing-slash-bare-path", codes(report))
                 self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        # An encoded '/' is never received by the guard: Edge v1.0.1 answers /section%2Fapi and /section%2fapi with
+        # 400 before routing (Envoy 1.39.1 answers them 200 from the health check), so a matcher on it excludes
+        # /section/api; an encoded letter still reaches it.
+        section = [{"name": "section", "match": {"prefix": "/section/api/"}, "route": {"cluster": "users_service"}}]
+        for exact, reaches in (("/section%2Fapi", False), ("/section%2fapi", False), ("/section/ap%69", True)):
+            with self.subTest(exact=exact):
+                report = self.envoy_with(section, health([{"name": ":path", "string_match": {"exact": exact}}]))[1]
+                self.assertEqual("trailing-slash-bare-path" in codes(report, "error"), reaches)
         # Pass-through mode answers 404 while healthy and 503 after POST /healthcheck/fail (Envoy 1.39): reported.
         report = self.envoy_with(routes, health([{"name": ":path", "string_match": {"exact": "/api"}}],
                                                 pass_through_mode=True))[1]
@@ -3941,6 +4068,11 @@ class BarePathTest(unittest.TestCase):
         self.assertTrue(any("budget" in m for m in messages), messages)
         for i in range(12):
             self.assertEqual(self.guard_termination(result.config, f"=/p{i}")["status_code"], 404)
+        # Every guard reports the spellings Envoy matches as received, naming what it actually sends.
+        spellings = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-spelling"]
+        self.assertEqual(len(spellings), 12)
+        self.assertEqual(sum("sends Ferrum's generic 404" in m for m in spellings), 12 - copies)
+        self.assertEqual(sum("'s 404 response to every" in m for m in spellings), copies)
 
     def test_response_differences_are_reported_only_for_the_guard_that_copies(self):
         # One 700 KiB `return 404` under `default_type application/json` answers both bare paths: the first guard

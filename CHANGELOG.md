@@ -100,14 +100,18 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `Vary: Accept-Encoding`); an
   Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it (a `:path`
-  matcher is read against every request the guard receives: the bare path with any characters percent-encoded,
-  such as `/ap%69`, which Ferrum decodes before routing, and with a query), an
+  matcher is read against every request the guard receives: the bare path with any characters but `/`
+  percent-encoded, such as `/ap%69`, which Ferrum decodes before routing, and with a query; an encoded `/`, which
+  Ferrum answers with 400, never reaches the guard), an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
   next), or a
   fault abort applying to an Envoy direct 404 route; a pass-through health_check filter that may
   match it is warning `trailing-slash-bare-path-404`, for its 503 while Envoy's health check is
-  failed). The proven
+  failed, and so is, where no route's 404 is copied, an Envoy or Istio route that may match a percent-encoded
+  spelling of the bare path but not the bare path itself (Envoy matches the path as received: `^/ap[^i]69$`
+  answers `/ap%69`), or a route that matches the bare path without matching every spelling of it, with a later
+  route that may match one). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it
@@ -130,10 +134,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `application/json; charset=utf-8`) or a Kong `request-termination` body without `content_type` (Kong sends it
   without a Content-Type), the same warning says so (a Kong `content_type` of NGINX's default charset types without
   parameters, such as `text/plain`, is translated with the `; charset=UTF-8` Kong's NGINX adds); these response notes are reported only for
-  a guard that keeps the copied response within the copy budget; for Envoy and Istio, a copied response is also
+  a guard that keeps the copied response within the copy budget; for Envoy and Istio, a 404 proven to come from a
+  route (copied, or Ferrum's generic 404 when the copy is refused or past the budget) is also
   warning `trailing-slash-bare-path-spelling`: Ferrum decodes percent-escapes in the request path before
   routing, so the guard sends it to other spellings of the bare path, such as `/ap%69` (or `/%2D` for `/-`),
-  which Envoy matches as received and can route elsewhere); for Kong, a copied response for a bare path with
+  which Envoy matches as received and can route elsewhere); for Kong, such a response for a bare path with
   an RFC 3986 reserved character (such as `:` or `@`) is the same warning, since Kong's router decodes only
   unreserved characters (`/retired%3Aitem/next` misses the route Kong 3.10 selects for `/retired:item/next`). Envoy's `grpc_web` filter in the HTTP
   connection manager, for any of its routes, is reported for every 404 bare-path guard, whether or not a
