@@ -707,6 +707,9 @@ class _Envoy:
             ("hcm_error", shared["hcm_fault_error"]) if shared.get("hcm_fault_error")
             else ("hcm_plugin", shared.get("hcm_fault"))
         )
+        #: A per-route override this conversion does not read can enable or change a decoder filter that answers
+        #: before the router (a buffer limit's 413, for example).
+        unread_filter_override = False
         for source, label in ((shared, "route configuration"), (vhost, "virtual host"), (raw, "route")):
             per_filter = mapping(source.get("typed_per_filter_config"))
             others = []
@@ -747,6 +750,7 @@ class _Envoy:
                     continue
                 others.append(key_str)
             if others:
+                unread_filter_override = True
                 names = ", ".join(safe_label(key, 80) for key in others[:3])
                 spec.refuse(f"{label} typed_per_filter_config for HTTP filter(s) {names} can enable or change a "
                             "filter for this route, which is not migrated")
@@ -791,7 +795,7 @@ class _Envoy:
         # The fault filter runs before the router's direct response: an effective abort (or a fault configuration
         # that cannot be read) can answer instead of it.
         fault_may_answer = (effective_fault is not None and "abort" in effective_fault.config) \
-            or len(spec.refusals) > refusals_before_fault
+            or len(spec.refusals) > refusals_before_fault or unread_filter_override
         if raw.get("direct_response") is not None:
             self._direct_response(spec, mapping(raw.get("direct_response")))
             if fault_may_answer:

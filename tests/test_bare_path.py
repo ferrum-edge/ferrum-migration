@@ -1184,6 +1184,28 @@ class BarePathTest(unittest.TestCase):
         report = run(False)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
 
+    def test_envoy_unread_per_route_filter_can_preempt_a_direct_404(self):
+        # Envoy 1.39: a buffer filter disabled in the HCM and enabled for the fallback with BufferPerRoute answers a
+        # request body over its limit with 413 before the direct 404.
+        def run(per_filter):
+            fallback = {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 404}}
+            if per_filter:
+                fallback["typed_per_filter_config"] = {"envoy.filters.http.buffer": {
+                    "@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute",
+                    "buffer": {"max_request_bytes": 4}}}
+            buffer = {"name": "envoy.filters.http.buffer", "disabled": True, "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer",
+                "max_request_bytes": 1024}}
+            return self.envoy_with([{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}},
+                                    fallback], buffer)[1]
+
+        report = run(True)
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and "api" in c.ref)
+        self.assertIn("envoy route 'rest'", caveat.message)
+        self.assertNotIn("trailing-slash-prefix", codes(report))
+        report = run(False)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+
     def test_envoy_route_fault_override_wins_over_the_hcm_abort(self):
         hcm_abort = {"name": "envoy.filters.http.fault", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault",
@@ -1582,8 +1604,63 @@ class BarePathTest(unittest.TestCase):
         termination = self.guard_termination(result.config)
         self.assertEqual(termination["status_code"], 503)
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
-        self.assertIn("listeners", caveat.message)
+        self.assertIn("every listener", caveat.message)
         self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        # Counted as a fail-closed placeholder, not as a synthetic 404.
+        guard = one_proxy(self, result.config, "=/api")
+        self.assertEqual(status(guard), "refused")
+        self.assertEqual(result.stats["synthetic_404_routes"], 0)
+        self.assertGreaterEqual(result.stats["fail_closed_placeholders"], 2)
+        # The internal variant: NGINX's 404 (with the HTTPS server's 'always' headers) is that server's answer too.
+        result, report, _ = nginx("""
+            http {
+              server { listen 80 default_server; location / { return 204; } }
+              server {
+                listen 443 ssl default_server;
+                ssl_certificate /etc/synthetic/server.crt;
+                ssl_certificate_key /etc/synthetic/server.key;
+                add_header X-Secure-Only yes always;
+                location = /api/ { internal; proxy_pass http://127.0.0.1:9000; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        termination = self.guard_termination(result.config)
+        self.assertEqual(termination["status_code"], 503)
+        self.assertNotIn("x-secure-only", json.dumps(termination).lower())
+
+    def test_nginx_bare_path_redirect_needs_the_servers_client_certificate_policy(self):
+        # NGINX verifies client certificates before selecting a location: a redirect from a refused exact location
+        # is only emitted when Ferrum enforces that server's client CA.
+        def run(servers):
+            return nginx("http {\n" + servers + "\n}")
+
+        def server(name, ca, location):
+            verify = f"ssl_client_certificate {ca}; ssl_verify_client on;" if ca else ""
+            return (f"server {{ listen 443 ssl; server_name {name}; ssl_certificate /etc/synthetic/server.crt; "
+                    f"ssl_certificate_key /etc/synthetic/server.key; {verify} {location} }}")
+
+        exact = "location = /api/ { proxy_pass http://127.0.0.1:9000; }"
+        refused_exact = "location = /api/ { proxy_pass http://127.0.0.1:9000; limit_except GET { deny all; } }"
+        other = "location /other/ { proxy_pass http://127.0.0.1:9001; }"
+        cases = {
+            "conflicting CAs": server("a.example.test", "/etc/synthetic/ca-a.pem", exact)
+            + server("b.example.test", "/etc/synthetic/ca-b.pem", other),
+            "CA used only by a refused location": server("a.example.test", "/etc/synthetic/ca-a.pem", refused_exact)
+            + server("b.example.test", "", other),
+        }
+        for label, servers in cases.items():
+            with self.subTest(label):
+                result, report, _ = run(servers)
+                assert_structurally_valid(self, result.config)
+                guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
+                self.assertEqual(status(guard), "refused")
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                self.assertIn("client-certificate", caveat.message)
+        # Control: one shared CA that Ferrum enforces keeps the redirect.
+        result, report, _ = run(server("a.example.test", "/etc/synthetic/ca-a.pem", refused_exact)
+                                + server("b.example.test", "/etc/synthetic/ca-a.pem", other))
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 301)
 
     def test_shared_fallback_404_is_validated_once(self):
         # Many guards share one large source 404: it is validated once, however many guards fall past the copy

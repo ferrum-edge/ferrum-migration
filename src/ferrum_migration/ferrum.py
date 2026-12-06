@@ -3165,6 +3165,19 @@ _NGINX_HTML_404_NOTE = "NGINX sends its built-in HTML 404 page (text/html); Ferr
 _BARE_PATH_COPY_BUDGET = 1024 * 1024
 
 
+def _bare_path_admission_problem(plan: Plan, route: RouteSpec, mode: str) -> str | None:
+    """Why a bare-path answer taken from ``route``'s server cannot be confined to the requests that server admitted
+    (``None`` when it can): Ferrum serves the exact route on every listener it opens and enforces one listener-wide
+    client CA bundle."""
+    if not FRONTEND_MODES[mode] <= (_effective_protocols(route) or frozenset()):
+        return ("Ferrum serves routes on every listener it opens, including ones this location was not served on "
+                "(another server can answer the bare path there)")
+    if route.client_cas and sorted(set(route.client_cas)) != sorted(set(plan.settings.client_ca_paths)):
+        return ("the client-certificate verification its server requires is not configured in Ferrum (NGINX checks "
+                "it before selecting a location)")
+    return None
+
+
 def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report,
                                      mode: str = "both") -> None:
     lookup = _BarePathLookup(plan)
@@ -3317,7 +3330,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             # Server-level processing the conversion does not support (a rewrite, for example) runs before location
             # selection and can answer the bare path itself: neither the redirect nor NGINX's 404 is certain.
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
-                          kind_label="exact-guard")
+                          kind_label="refused")
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             report.error("trailing-slash-bare-path", route.ref,
@@ -3327,20 +3340,19 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                          f"{bare} (fail closed).",
                          "Resolve the server's refusal and convert again.")
             continue
-        if outcome[0] == "redirect" and not FRONTEND_MODES[mode] <= (_effective_protocols(route) or frozenset()):
-            # Ferrum serves the exact route on every listener it opens; NGINX redirects only on this location's
-            # listeners (another server can answer the bare path on the others), so the 301 cannot be confined.
+        admission = _bare_path_admission_problem(plan, route, mode)
+        if admission and (outcome[0] == "redirect" or (exact_redirect_only and cand.placeholder)):
+            # The answer comes from this location's server (its 301, or the 404 for its internal location, with that
+            # server's headers), but Ferrum would send it to requests that server never admitted.
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
-                          kind_label="exact-guard")
+                          kind_label="refused")
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             report.error("trailing-slash-bare-path", route.ref,
-                         f"NGINX answers {bare} with a 301 redirect to {bare}/ only on the listeners this location is "
-                         "served on, but Ferrum serves routes on every listener it opens, including ones this "
-                         f"location was not served on; an exact route answering 503 was added for {bare} (fail "
-                         "closed).",
-                         f"Add an explicit location for {bare} in each server, or serve this location on every "
-                         "listener, and convert again.")
+                         f"NGINX answers {bare} from this location's server, but {admission}; an exact route "
+                         f"answering 503 was added for {bare} (fail closed).",
+                         f"Add an explicit location for {bare} in each server, or resolve the server's listener or "
+                         "client-certificate refusal, and convert again.")
             continue
         if outcome[0] == "redirect":
             location = bare + "/"

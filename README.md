@@ -155,7 +155,7 @@ rather than opening routes or downgrading security:
   Ferrum would otherwise send to `/api/`'s backend. It answers 301 to `/api/` for a migrated NGINX
   location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`, `grpc_pass`...;
   a 503 with error `trailing-slash-bare-path` instead when that location is not served on every listener
-  Ferrum opens,
+  Ferrum opens or its server's client-certificate verification is not configured in Ferrum,
   unless the location NGINX selects for `/api`, the exact one when both exist, is `internal`: NGINX
   then answers 404;
   warning `nginx-bare-path-redirect`, which also notes that Ferrum's `Location` is relative and drops the
