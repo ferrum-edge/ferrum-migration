@@ -3287,6 +3287,8 @@ class _BarePathIndex:
         #: The ``by_suffix`` and ``by_suffix_folded`` routes again, in radix tries of their reversed suffixes
         #: (:func:`_suffix_radix_trie`), built on the first spelling lookup (:meth:`spelling_buckets`) only.
         self._spelling_tries: tuple[dict, dict] | None = None
+        #: The distinct key lengths of each table, by its id, with its size when read (:meth:`_key_lengths`).
+        self._lengths: dict[int, tuple[int, list[int]]] = {}
         #: Regex routes are kept apart (the ``by_suffix`` indexes hold only regex routes), so that a lookup of the
         #: other routes alone (``regex=False``) does not traverse them.
         self.regex: _BarePathIndex | None = None
@@ -3385,19 +3387,34 @@ class _BarePathIndex:
             buckets.append(self.percent)
         if regex and self.regex is not None:
             buckets.extend(self.regex._buckets(bare))
-        keys = [(self.by_prefix, bare[:index]) for index in range(len(bare) + 1)]
+        # Only the key lengths a table holds are looked up (in the order of the path's prefixes, then of its suffixes
+        # from the longest), so a lookup costs the table's distinct key lengths, not the path's length squared.
+        keys = [(self.by_prefix, bare[:length]) for length in self._key_lengths(self.by_prefix, len(bare))]
         folded = bare.lower()
-        keys += [(self.by_prefix_folded, folded[:index]) for index in range(len(folded) + 1)]
+        keys += [(self.by_prefix_folded, folded[:length])
+                 for length in self._key_lengths(self.by_prefix_folded, len(folded))]
         if self.by_suffix:
-            keys += [(self.by_suffix, bare[index:]) for index in range(len(bare) + 1)]
+            keys += [(self.by_suffix, bare[len(bare) - length:])
+                     for length in reversed(self._key_lengths(self.by_suffix, len(bare)))]
         if self.by_suffix_folded:
             if not bare.isascii():
                 # Case folding of non-ASCII text differs between engines: every case-insensitive one may match.
                 buckets.extend(self.by_suffix_folded.values())
             else:
-                keys += [(self.by_suffix_folded, folded[index:]) for index in range(len(folded) + 1)]
+                keys += [(self.by_suffix_folded, folded[len(folded) - length:])
+                         for length in reversed(self._key_lengths(self.by_suffix_folded, len(folded)))]
         buckets.extend(found for table, key in keys if (found := table.get(key)))
         return buckets
+
+    def _key_lengths(self, table: dict[str, list[tuple[int, RouteSpec]]], limit: int) -> list[int]:
+        """The distinct lengths of ``table``'s keys up to ``limit``, ascending (read once per table: the index is not
+        changed after it is built)."""
+        if not table:
+            return []
+        lengths = self._lengths.get(id(table))
+        if lengths is None or lengths[0] != len(table):
+            lengths = self._lengths[id(table)] = (len(table), sorted({len(key) for key in table}))
+        return lengths[1][:bisect.bisect_right(lengths[1], limit)]
 
 
 def _suffix_radix_trie(by_suffix: dict[str, list[tuple[int, RouteSpec]]]) -> dict:
@@ -3866,9 +3883,23 @@ class _BarePathLookup:
         index = self.vhosts_by_listener.get(listener)
         if index is None:
             return None
+        # One lookup in the listener's index of every virtual host's routes first: when no other virtual host has a
+        # route that may match the bare path or a spelling of it, none is visited (the listener's candidates are a
+        # superset of each virtual host's).
+        if not any(other.source_vhost != route.source_vhost
+                   for bucket in self.routes_by_listener.get(listener, _EMPTY_BARE_PATH_INDEX).spelling_buckets(bare)
+                   for _, other in bucket):
+            return None
         for key in index.keys(guard_hosts, by_header):
             if key == route.source_vhost:
                 continue
+            # Each virtual host looked up counts, whether or not it holds a candidate (a lookup costs about four
+            # route checks).
+            for _ in range(4):
+                _charge_route_check()
+            if _route_checks_spent():
+                return (f"whether another virtual host answers {bare} is unknown: this conversion's bare-path "
+                        f"analysis reached its bound of {_MAX_ROUTE_CHECKS:,} route checks")
             for bucket in self.by_vhost.get(key, _EMPTY_BARE_PATH_INDEX).spelling_buckets(bare):
                 for _, other in bucket:
                     if matching.ports_compatible(port, other.listen_port) \
@@ -4032,9 +4063,6 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
 
     The guard's regex checks share one work scope (:class:`_GuardWork`): when one of them stops at its work bound,
     the answer it gives is unknown, which the outcome's description says."""
-    if _route_checks_spent():
-        return ("route", f"whether a source route answers {bare} is unknown: this conversion's bare-path analysis "
-                         f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks before this guard", False, None, ())
     scope = _GuardWork()
     token = _GUARD_WORK.set(scope)
     try:
@@ -4137,6 +4165,10 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
             return ("404", "", True, None, (header_set,) if header_set else ())
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
                             "requests on", True, None, ())
+    if _route_checks_spent():
+        # The indexed NGINX decisions above stay; scanning the candidate routes is what the bound stops.
+        return ("route", f"whether a source route answers {bare} is unknown: this conversion's bare-path analysis "
+                         f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks before this guard", False, None, ())
 
     def in_scope(other: RouteSpec) -> bool:
         if other is route or any(other is skipped for skipped in exclude) or other.source_never_selected \

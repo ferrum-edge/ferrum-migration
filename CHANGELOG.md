@@ -218,8 +218,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   they are not evaluated for it; the characters, ends and length of a bare path's percent-encoded spellings
   are read once per path in a conversion, not once per candidate regex; the guards of a conversion share a bound
   of 2,000,000 route checks (one per check of a candidate route against a bare path or its spellings, however cheaply it is ruled out, and one per 8
-  regex element tests or automaton transitions its own budgets paid for), past which every later guard's answer
-  is unknown (404 with error `trailing-slash-bare-path`). An `error_page` code with more
+  regex element tests or automaton transitions its own budgets paid for, and four per alternate Envoy virtual host
+  looked up, which happens only when the listener's index of all its routes has a candidate outside the guard's
+  own virtual host), past which every later guard's answer is unknown (404 with error `trailing-slash-bare-path`;
+  NGINX's indexed 301 and `internal` 404 are still given); index lookups read only the key lengths a table holds. An `error_page` code with more
   than three significant digits, which NGINX rejects, is an input error; such a `limit_req_status`
   is unreadable (its status is not known). A bare-path answer taken from an NGINX location's server (its
   301, or the 404 for a refused exact location) is replaced by a 503 placeholder with error

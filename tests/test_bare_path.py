@@ -3172,6 +3172,68 @@ class BarePathTest(unittest.TestCase):
                          [(c.code, c.message) for c in again_report.caveats])  # deterministic
         assert_structurally_valid(self, first.config)
         self.assertEqual(len(proxies(first.config, "=/svc-0011-" + "a" * 40)), 1)
+        # NGINX 1.31.10: the indexed answers stay past the bound. A default server whose guards spend it, and a second
+        # server whose proxying `location /api/` and `location = /exact/` get NGINX's 301 for /api and /exact (a
+        # `/` location answering 204 would otherwise serve them): both keep their 301 redirect routes.
+        locations = "".join(f"location ^~ /svc-{g:04d}/ {{ return 410; }} location ~ ^/svc-[0-9]*Q{g:04d}$ {{ return 418; }} "
+                            for g in range(30))
+        with mock.patch.object(ferrum, "_MAX_ROUTE_CHECKS", 50):
+            result, report, _ = nginx(f"""
+                http {{
+                  server {{ listen 8080 default_server; {locations} }}
+                  server {{
+                    listen 8080;
+                    server_name api.example.test;
+                    location /api/ {{ proxy_pass http://echo-a:8080; }}
+                    location = /exact/ {{ proxy_pass http://echo-a:8080; }}
+                    location / {{ return 204; }}
+                  }}
+                }}
+            """)
+        self.assertTrue(any("reached its bound of 50 route checks" in c.message for c in report.caveats))
+        for path in ("=/api", "=/exact"):
+            redirect = one_proxy(self, result.config, path)
+            self.assertEqual(status(redirect), "exact-redirect")
+
+    def test_alternate_virtual_hosts_without_candidates_are_not_visited(self):
+        # A wildcard virtual host's guards (a selection reason: Envoy matches the authority's port) consider every
+        # other virtual host of the listener inside the wildcard. When none has a route that may match the bare path
+        # (one lookup in the listener's index shows it), none is visited: on 8a23e17 each guard looked up every one
+        # (30 x 30 here, 160,400 lookups and 12.8 s of emission for 400 of each), now two per guard at most.
+        from unittest import mock
+        import yaml
+        from helpers import read_fixture
+        from ferrum_migration import ferrum
+        lookups = [0]
+        inner = ferrum._BarePathIndex.spelling_buckets
+
+        def counting(index, bare):
+            lookups[0] += 1
+            return inner(index, bare)
+        n = 30
+        doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        template = hcm["route_config"]["virtual_hosts"][0]
+        wild = dict(template, name="wild", domains=["*.example.test"],
+                    routes=[{"name": f"p{k}", "match": {"prefix": f"/p{k:04d}-{'a' * 380}/"},
+                             "route": {"cluster": "users_service"}} for k in range(n)])
+        hcm["route_config"]["virtual_hosts"] = [wild] + [
+            dict(template, name=f"h{v}", domains=[f"h{v:04d}.example.test"],
+                 routes=[{"name": f"o{v}", "match": {"path": f"/other-{v:04d}"}, "direct_response": {"status": 418}}])
+            for v in range(n)]
+        with mock.patch.object(ferrum._BarePathIndex, "spelling_buckets", counting):
+            result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertEqual(len(proxies(result.config, "=/p0000-" + "a" * 380)), 1)
+        self.assertLessEqual(lookups[0], 2 * n)
+        # A route of another virtual host that may match the bare path is still found (error).
+        hcm["route_config"]["virtual_hosts"][5]["routes"].append(
+            {"name": "x", "match": {"path": "/p0003-" + "a" * 380}, "direct_response": {"status": 418}})
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("/p0003-", errors[0].message)
 
     def test_compiled_regex_programs_stay_compact_across_virtual_hosts(self):
         # Eight virtual hosts, each with a proxying /api/ prefix and sixteen distinct direct-response regexes whose
