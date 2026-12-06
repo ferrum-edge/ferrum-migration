@@ -2,8 +2,8 @@
 
 Ferrum Migration is a stable `1.x` release (see the README's Status section). A release is a
 `vX.Y.Z` tag on `main` (strict `X.Y.Z`: no `-rc`, `-beta` or other suffix), a GitHub release
-with the sdist, the wheel, `SHA256SUMS` and build provenance attestations, and, once enabled,
-the same files on PyPI. Everything after the tag push is done by
+with the sdist, the wheel, `SHA256SUMS` and build provenance attestations, and, when enabled
+(`PYPI_PUBLISH=true`), the same files on PyPI. Everything after the tag push is done by
 [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 
 ## Release steps
@@ -47,9 +47,10 @@ the same files on PyPI. Everything after the tag push is done by
      the run's commit, then creates the release with the files and the changelog section. If a
      published release for the tag already exists (a re-run), it downloads its assets and
      continues only if they are exactly this run's files with the same SHA-256 digests.
-   * `pypi`: runs only when the repository variable `PYPI_PUBLISH` is exactly `true` (compared
-     case-sensitively in `validate`), after a required reviewer approves the `pypi` deployment. It reads which files PyPI already has for the
-     version (JSON API), fails if any of them differs in SHA-256 from this run's build or was
+   * `pypi`: runs automatically when the repository variable `PYPI_PUBLISH` is exactly `true`
+     (compared case-sensitively in `validate`), using the `pypi` GitHub environment (restricted to
+     `v*` tags, with no manual reviewer approval pause). It reads which files PyPI already has for
+     the version (JSON API), fails if any of them differs in SHA-256 from this run's build or was
      not built by this run, and uploads only the missing ones with PyPI Trusted Publishing (no
      token).
 4. **Check the result:** `gh release view vX.Y.Z -R ferrum-edge/ferrum-migration`, and
@@ -77,10 +78,12 @@ then, releases go to GitHub only.
 Why the order matters: a workflow triggered by a tag push is loaded from the tagged revision,
 so anyone who can push a `v*` tag decides which `release.yml` runs, including its `validate`
 checks. Those checks cannot authorize a release. PyPI's trusted publisher trusts this
-repository, the `release.yml` workflow name and the `pypi` environment, nothing more. The
-controls that decide who can publish are therefore outside the workflow: the tag rulesets
-(who can create a `v*` tag, and that no tag can be moved) and the `pypi` environment's
-required reviewers.
+repository and the `release.yml` workflow name, and—when bound—the `pypi` environment,
+nothing more. The controls that decide who can publish are therefore outside the workflow: the
+tag rulesets (who can create a `v*` tag, and that no tag can be moved), the `pypi` environment's
+`v*` deployment tag restriction (enforced by PyPI when the trusted publisher is bound to
+`pypi`), and optionally required reviewers on the `pypi` environment (not enabled on this
+repository).
 
 1. **Tag ruleset "release tags: creation"** (required before the first release): target tags matching
    `v*`, enforcement *Active*, rule *Restrict creations*, with only the release maintainers
@@ -92,7 +95,7 @@ required reviewers.
    moved between the workflow's tag re-check and the release's creation would give a GitHub
    release whose wheel comes from one commit and whose source archives come from another; the
    re-check narrows that window but cannot close it, only tag immutability does.
-3. **Branch ruleset for `main`** (recommended; the repository has none). Require a pull request
+3. **Branch ruleset for `main`**. Require a pull request
    before merging, block force pushes and deletion, and require these status checks from the
    CI workflow:
    * `test (ubuntu-24.04, python 3.11)`
@@ -105,20 +108,26 @@ required reviewers.
    Do not require `Edge release drift` or `Edge main drift`: they track Edge's newest release
    and Edge `main`, and are early warnings.
 4. **GitHub environment `pypi`** (required before PyPI). Settings, Environments, New
-   environment `pypi`: under deployment branches and tags allow only the tag pattern `v*`, and
-   add **required reviewers** (release maintainers; enable *Prevent self-review* if more than
-   one maintainer can approve). Every PyPI upload then waits for an approval in addition to
-   the tag rulesets.
+   environment `pypi`: under deployment branches and tags allow only the tag pattern `v*`.
+   Required reviewers are not enabled on this repository—authorization relies on the `v*` tag
+   creation and immutability rulesets (steps 1 and 2) together with the `v*` deployment tag
+   restriction—so `v*` tag releases publish to PyPI automatically without a manual approval pause
+   once `PYPI_PUBLISH=true` is set (teams that want a manual gate can optionally add required
+   reviewers).
 5. **PyPI project and trusted publisher.** On PyPI, add a *pending* trusted publisher (Account
    settings, Publishing) for the project `ferrum-migration`: owner `ferrum-edge`, repository
-   `ferrum-migration`, workflow `release.yml`, environment `pypi`. The first successful upload
+   `ferrum-migration`, workflow `release.yml`, and environment `pypi` (optional; binding `pypi`
+   makes PyPI enforce the environment's `v*` tag restriction on the OIDC token, whereas leaving
+   the environment field unset matches any environment while `release.yml` still runs its job
+   inside the `v*`-restricted `pypi` environment). The first successful upload
    creates the project. Before this, confirm that publishing a PolyForm Noncommercial package
    on PyPI is acceptable to you under PyPI's terms of use; the package metadata declares
    `License-Expression: PolyForm-Noncommercial-1.0.0`.
 6. **Repository variable `PYPI_PUBLISH`, last.** Settings, Secrets and variables, Actions,
    Variables: `PYPI_PUBLISH` = `true` only after steps 1, 2, 4 and 5. Any other value (`TRUE`
    and `True` included: the workflow compares it case-sensitively), or no variable, skips the
-   `pypi` job.
+   `pypi` job. When set to `true`, pushing a `v*` tag triggers automatic PyPI publishing after
+   the GitHub release succeeds, with no manual approval pause.
 
 ## Changing the target Ferrum Edge release
 
