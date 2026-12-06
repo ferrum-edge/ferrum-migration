@@ -3446,7 +3446,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                              f"If clients request {bare}, add an explicit location for it in the source and convert "
                              "again, or confirm it is unused.")
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=response,
-                          kind_label="exact-guard")
+                          kind_label="exact-guard", frontend_source=route)  # that server's 404 (and headers)
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             continue
