@@ -2492,6 +2492,7 @@ class BarePathTest(unittest.TestCase):
         from unittest import mock
         from ferrum_migration import ferrum as ferrum_module
         real_init = ferrum_module._VhostHostIndex.__init__
+        real_under = ferrum_module._VhostHostIndex._under
 
         def overlapping(n):
             visited = [0]
@@ -2504,20 +2505,27 @@ class BarePathTest(unittest.TestCase):
 
             class CountingDict(dict):
                 def setdefault(self, key, default=None):
+                    if default is not None and not isinstance(default, list):
+                        return super().setdefault(key, default)  # (not a list of virtual hosts: a position)
                     return super().setdefault(key, CountingList(default or ()))
 
-            def counting_init(index):
-                real_init(index)
+            def counting_init(index, *args):
+                real_init(index, *args)
                 for name, value in list(vars(index).items()):
                     if isinstance(value, list):
                         setattr(index, name, CountingList(value))
                     elif isinstance(value, dict):
                         setattr(index, name, CountingDict(value))
+
+            def counting_under(index, wildcard, suffix):
+                # (The domain-suffix tables are built on the first wildcard lookup: their entries are counted as read.)
+                return CountingList(real_under(index, wildcard, suffix))
             routes = [{"name": f"a{i:04d}", "match": {"prefix": f"/a{i:04d}/"}, "direct_response": {"status": 410}}
                       for i in range(n)]
             vhosts = [{"name": f"secure-{i:04d}", "domains": [f"s{i:04d}.example.test"], "require_tls": "ALL",
                        "routes": []} for i in range(n)]
-            with mock.patch.object(ferrum_module._VhostHostIndex, "__init__", counting_init):
+            with mock.patch.object(ferrum_module._VhostHostIndex, "__init__", counting_init), \
+                    mock.patch.object(ferrum_module._VhostHostIndex, "_under", counting_under):
                 result, report, _ = self.envoy_with(routes, domains=["*.example.test", "*.example.test."],
                                                     extra_vhosts=vhosts,
                                                     route_config_fields={"ignore_port_in_host_matching": True})
@@ -3401,11 +3409,15 @@ class BarePathTest(unittest.TestCase):
 
     def test_nginx_http_level_mime_types_leaves_the_bare_path_answer_unknown(self):
         # An http-level `include mime.types` (NGINX's default nginx.conf) is taken as the types map, which Ferrum does
-        # not use, without being read; an error_page in it, which every location inherits, replaces NGINX's answer
-        # for a bare path (NGINX 1.31.10 answers /api with 418 for `error_page 301 = /replacement;` there). So a bare
-        # path NGINX would redirect gets the 404 guard with error trailing-slash-bare-path, naming the include and
-        # how to establish the answer, and no redirect.
-        for target in ("mime.types", "/etc/nginx/mime.types"):
+        # not use, without being read, and `include proxy_params` as the Debian/Ubuntu proxy headers; an error_page in
+        # either, which every location inherits, replaces NGINX's answer for a bare path (NGINX 1.31.10 answers /api
+        # with 418 for `error_page 301 = /replacement;` there, next to a types map or to proxy_set_header Host
+        # $http_host). So a bare path NGINX would redirect gets an exact route answering 503 (fail closed) with error
+        # trailing-slash-bare-path, naming the include and how to establish the answer, and no redirect.
+        remedies = {"mime.types": "removing a mime.types include",
+                    "proxy_params": "replacing a proxy_params include with its proxy_set_header directives"}
+        for target in ("mime.types", "/etc/nginx/mime.types", "proxy_params", "/etc/nginx/proxy_params",
+                       "/etc/nginx/mime.types; include proxy_params"):
             with self.subTest(include=target):
                 result, report, _ = nginx(f"""
                     http {{
@@ -3422,9 +3434,10 @@ class BarePathTest(unittest.TestCase):
                 errors = [item for item in report.ordered()
                           if item.code == "trailing-slash-bare-path" and item.severity == "error"]
                 self.assertEqual(len(errors), 1)
-                self.assertIn(f"includes {target}", errors[0].message)
-                self.assertIn("removing the include", errors[0].message)
-                self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-guard")
+                for name, remedy in remedies.items():
+                    self.assertEqual(name in target, remedy in errors[0].message, name)
+                self.assertIn(f"includes {target.split(';')[0]}", errors[0].message)
+                self.assertEqual(status(one_proxy(self, result.config, "=/api")), "refused")
         # Scoped to the bare-path answers it can change: without a trailing-slash prefix there is no diagnostic
         # (strict mode stays clean), and without the include the redirect is kept.
         result, report, _ = nginx("""
@@ -3435,10 +3448,46 @@ class BarePathTest(unittest.TestCase):
         """)
         self.assertEqual([item.code for item in report.ordered() if item.severity in ("error", "warning")], [])
         result, report, _ = nginx("""
+            http {
+              include proxy_params;
+              server { listen 8080; location = /healthz { return 200 "ok"; } }
+            }
+        """)
+        self.assertEqual([item.code for item in report.ordered() if item.severity in ("error", "warning")],
+                         ["nginx-proxy-params"])
+        result, report, _ = nginx("""
             http { server { listen 8080; location /api/ { proxy_pass http://echo-a:8080; } } }
         """)
         self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_nginx_unknown_scope_answer_does_not_depend_on_location_order(self):
+        # Under an unread http-level include or server-level include, NGINX's answer for /api is unknown for every
+        # location of the server: `location /api/` (passing requests on) and `location = /api/` share the node NGINX
+        # selects for /api (NGINX 1.31.10 redirects /api in both declaration orders when the include holds only the
+        # types map). The same exact route answering 503 is added whichever is converted first (on 9c2e57a, 404 with
+        # the prefix first and 503 with the exact one first); without the include both orders keep the redirect.
+        prefix = "location /api/ { proxy_pass http://echo-a:8080; }"
+        exact = 'location = /api/ { return 410 "Slash"; }'
+        for http_include, server_include in (("include /etc/nginx/mime.types;", ""), ("include proxy_params;", ""),
+                                             ("", "include extra.conf;")):
+            for first, second in ((prefix, exact), (exact, prefix)):
+                with self.subTest(http=http_include, server=server_include, first=first[:16]):
+                    result, report, _ = nginx(f"""
+                        http {{
+                          {http_include}
+                          server {{ listen 8080; {server_include} {first} {second} }}
+                        }}
+                    """)
+                    assert_structurally_valid(self, result.config)
+                    self.assertEqual(status(one_proxy(self, result.config, "=/api")), "refused")
+                    self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+                    self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        for first, second in ((prefix, exact), (exact, prefix)):
+            with self.subTest(control=first[:16]):
+                result, report, _ = nginx(f"http {{ server {{ listen 8080; {first} {second} }} }}")
+                self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+                self.assertNotIn("trailing-slash-bare-path", codes(report))
 
     def test_own_candidate_scan_stops_at_the_route_check_bound(self):
         # The bound is checked before each of the guard's own candidates is read: past it no candidate route is
@@ -3568,6 +3617,51 @@ class BarePathTest(unittest.TestCase):
         for index in built:
             if index._exact_under is not None:
                 # Only the guard's suffix (no host is under it): one key per table, no entries.
+                self.assertEqual(set(index._exact_under), {".guard.test"})
+                self.assertEqual(sum(map(len, index._exact_under.values())), 0)
+                self.assertEqual(set(index._wildcard_under), {".guard.test"})
+
+    def test_envoy_listener_index_builds_suffix_tables_only_for_wildcard_guards(self):
+        # The same for the virtual hosts of an Envoy listener (and the listener's preempting virtual hosts): no
+        # domain-suffix table before a wildcard guard asks, and then only its own suffix's (on 9c2e57a every ancestor
+        # suffix of every domain was kept, 129 MiB for 1,250 virtual hosts with four 90-label domains each).
+        import yaml as yaml_module
+        from unittest import mock
+        from helpers import read_fixture
+        from ferrum_migration import ferrum
+        built = []
+        inner = ferrum._VhostHostIndex.__init__
+
+        def recording(self, *args):
+            inner(self, *args)
+            built.append(self)
+
+        def convert(guard_host, n=200):
+            labels = ".".join(["x"] * 90)
+            doc = yaml_module.safe_load(read_fixture("envoy", "envoy.yaml"))
+            hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+            hcm["route_config"]["virtual_hosts"] = [
+                {"name": "guard", "domains": [guard_host],
+                 "routes": [{"match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]}] + [
+                {"name": f"v{k}", "domains": [f"{labels}.h{k}-{j}.test" for j in range(4)],
+                 "routes": [{"match": {"prefix": "/"}, "route": {"cluster": "users_service"}}]} for k in range(n)]
+            built.clear()
+            with mock.patch.object(ferrum._VhostHostIndex, "__init__", recording):
+                result, report, _ = migrate("envoy", yaml_module.safe_dump(doc))
+            assert_structurally_valid(self, result.config)
+            return result, report
+
+        result, _ = convert("guard.test")
+        self.assertTrue(built)
+        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-guard")
+        for index in built:
+            self.assertIsNone(index._exact_under)  # no wildcard lookup: nothing built per label
+            self.assertEqual(index._wildcard_under, {})
+        result, _ = convert("*.guard.test")
+        self.assertTrue(any(index._exact_under is not None for index in built))
+        for index in built:
+            if index._exact_under is not None:
+                # Only the guard's own suffix: one key per table (no other virtual host is under it).
                 self.assertEqual(set(index._exact_under), {".guard.test"})
                 self.assertEqual(sum(map(len, index._exact_under.values())), 0)
                 self.assertEqual(set(index._wildcard_under), {".guard.test"})

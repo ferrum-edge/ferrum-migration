@@ -247,9 +247,10 @@ class _Scope:
     limit_req_status: int | None = None
     #: add_header_inherit (not migrated) is set at this level or an enclosing one.
     add_header_inherit: bool = False
-    #: The http-level ``include`` of a file named mime.types, taken as the types map without being read (its
-    #: target, as a report label), inherited by every server and location; empty when there is none.
-    types_include: str = ""
+    #: The http-level ``include`` directives of files recognized by name (mime.types, proxy_params), taken as what
+    #: those files usually hold without being read, as (target as a report label, file name) pairs, inherited by
+    #: every server and location; empty when there is none.
+    unread_includes: tuple[tuple[str, str], ...] = ()
     #: This level itself has an ``include`` (not inherited): even one recognized by name is not read.
     own_include: bool = False
 
@@ -297,7 +298,7 @@ class _Nginx:
                        default_type=parent.default_type, charset=parent.charset,
                        problems=list(parent.problems), error_pages=parent.error_pages,
                        limit_req_status=parent.limit_req_status, add_header_inherit=parent.add_header_inherit,
-                       types_include=parent.types_include)
+                       unread_includes=parent.unread_includes)
         level: dict[str, list[list[str]]] = {}
         for directive in directives:
             name, args = directive.name, directive.args
@@ -322,13 +323,12 @@ class _Nginx:
                 child.own_include = True
                 target = args[0] if args else ""
                 base = target.rsplit("/", 1)[-1]
+                if base in ("mime.types", "proxy_params") and ref == "nginx http":
+                    # Taken as what the file usually holds without being read (NGINX's default configuration includes
+                    # mime.types in the http block). An error_page in it, which every location inherits, would change
+                    # NGINX's answer for a bare path: those answers are unknown (source_http_unread_includes).
+                    child.unread_includes += ((safe_label(target, 120) or base, base),)
                 if base == "mime.types":
-                    if ref == "nginx http" and not child.types_include:
-                        # NGINX's default configuration includes it in the http block: taken as the types map, which
-                        # Ferrum does not use, without being read. An error_page in it, which every location
-                        # inherits, would change NGINX's answer for a bare path: those answers are unknown
-                        # (source_http_types_include).
-                        child.types_include = safe_label(target, 120) or "mime.types"
                     continue
                 if base == "proxy_params":
                     level.setdefault("proxy_set_header", []).extend([[k, v] for k, v in PROXY_PARAMS])
@@ -2151,10 +2151,10 @@ class _Nginx:
         route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
         # A server-level include is not read, even one recognized by name (mime.types, proxy_params): it can hold a
         # `return` or `rewrite` that runs before location selection (NGINX 1.31.10 answers /api with 418 for an
-        # included `return 418`). (An http-level mime.types is taken as the types map, with warning
-        # nginx-mime-types-assumed.)
+        # included `return 418`). (An http-level mime.types or proxy_params is taken as what the file usually holds:
+        # source_http_unread_includes.)
         route.source_server_unsupported = bool(server_scope.problems) or server_scope.own_include
-        route.source_http_types_include = server_scope.types_include
+        route.source_http_unread_includes = server_scope.unread_includes
         # Rewrite-module directives run in order until a 'return': an 'if' block, a 'rewrite' or a 'break' before the
         # first 'return' can answer the request otherwise (another status, a redirect, another location, or, after
         # 'break', the location's content handler).

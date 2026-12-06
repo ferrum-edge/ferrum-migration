@@ -201,10 +201,11 @@ class RouteSpec:
     #: NGINX only: the server level has directives this conversion does not support (a ``rewrite``, for example) or
     #: an ``include`` it did not read (one recognized by name included), which can act before location selection.
     source_server_unsupported: bool = False
-    #: NGINX only: the http block's ``include`` of a file named mime.types (its target, as a report label), taken as
-    #: the types map without being read: an ``error_page`` in it, which every location inherits, can replace NGINX's
+    #: NGINX only: the http block's ``include`` directives of files recognized by name (``mime.types``, taken as the
+    #: types map, and ``proxy_params``, taken as the Debian/Ubuntu proxy headers) without being read, as (target as a
+    #: report label, file name) pairs: an ``error_page`` in one, which every location inherits, can replace NGINX's
     #: answer for a bare path. Empty when there is none.
-    source_http_types_include: str = ""
+    source_http_unread_includes: tuple[tuple[str, str], ...] = ()
     #: NGINX only: the location has an ``include`` the conversion did not read (its directives are unknown).
     source_location_unread: bool = False
     #: NGINX only: the location has an ``if`` block or a ``rewrite`` before its first ``return``, which can answer a

@@ -222,11 +222,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   looked up, which happens only when the listener's index of all its routes has a candidate outside the guard's
   own virtual host, found without reading the guard's own routes), past which every later guard's answer is
   unknown (404 with error `trailing-slash-bare-path`; NGINX's indexed 301 and `internal` 404 are still given, and
-  no further candidate of the guard's own or an alternate Envoy virtual host is read); index lookups read only the key lengths a table holds, and a wildcard guard host without a virtual host reads only routes whose hosts may overlap its own (indexed by domain suffix, built on the first wildcard lookup and only for the suffixes wildcard guards ask for), not routes on disjoint hosts. A
+  no further candidate of the guard's own or an alternate Envoy virtual host is read); index lookups read only the key lengths a table holds, and a wildcard guard host without a virtual host reads only routes whose hosts may overlap its own (indexed by domain suffix, built on the first wildcard lookup and only for the suffixes wildcard guards ask for, for routes and for an Envoy listener's virtual hosts), not routes on disjoint hosts. A
   location-level or server-level NGINX `include` is never taken as read for the bare path, `mime.types` and
-  `proxy_params` included (an http-level `include mime.types` is still taken as the types map, unread, but an
-  `error_page` in it would replace NGINX's 301 or 404, so each bare path answered from them gets the 404 guard with
-  error `trailing-slash-bare-path` naming the include; no diagnostic without such a bare path), while an unread
+  `proxy_params` included (an http-level `include mime.types` or `include proxy_params` is still taken as the types
+  map or the proxy headers, unread, but an `error_page` in it would replace NGINX's 301 or 404, so each bare path
+  answered from them, like each bare path of a server with an unread server-level include, gets an exact route
+  answering 503 with error `trailing-slash-bare-path` naming the cause, whichever location of its node is declared
+  first; no diagnostic without such a bare path), while an unread
   include in the other location of a node does not hide the 301 a read location establishes for the exact location
   selected for it, in a slot conflict too; an unread exact location of a node gets the 503 placeholder whichever
   location of the node is declared first. An `error_page` code with more

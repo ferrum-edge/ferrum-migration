@@ -3623,27 +3623,37 @@ def _undotted_host(host: str) -> str:
 class _VhostHostIndex:
     """The virtual hosts of one Envoy listener by exact host, by wildcard suffix, by the domain suffixes their exact
     hosts and wildcards fall under, and for any host (a catch-all or unknown hosts). Hosts are indexed as Ferrum
-    matches them (a dot ending one removed), since every authority spelling of a guard's host reaches the guard."""
+    matches them (a dot ending one removed), since every authority spelling of a guard's host reaches the guard.
+    The domain-suffix tables are built on the first wildcard lookup, and only for the suffixes wildcard guards can
+    ask for (``wanted``, the index's own wildcard suffixes, and any other suffix asked): exact hosts with many labels
+    cost nothing per label otherwise."""
 
-    def __init__(self) -> None:
+    def __init__(self, wanted: set[str] | None = None) -> None:
         self.every: list[str] = []
         self.any_host: list[str] = []
         #: Virtual hosts whose hosts are not known (domains this conversion cannot represent).
         self.unknown: list[str] = []
         self.by_exact: dict[str, list[str]] = {}
         self.by_suffix: dict[str, list[str]] = {}
-        #: Domain suffix ('.example.test') -> virtual hosts with an exact host under it ('a.example.test').
-        self.exact_under: dict[str, list[str]] = {}
+        #: Each indexed virtual host's position in ``every`` (the order the suffix tables keep).
+        self._position: dict[str, int] = {}
+        #: Domain suffix ('.example.test') -> virtual hosts with an exact host under it ('a.example.test'); built on
+        #: the first wildcard lookup (None before it).
+        self._exact_under: dict[str, list[str]] | None = None
         #: Domain suffix -> virtual hosts with a wildcard whose suffix ends with it ('*.a.example.test', and
         #: '*.example.test' itself, for '.example.test').
-        self.wildcard_under: dict[str, list[str]] = {}
+        self._wildcard_under: dict[str, list[str]] = {}
+        self._wanted = set(wanted or ())
 
     def add(self, key: str, hosts: list[str] | None, reachable: bool = True) -> None:
         """Index a virtual host by the hosts a request can select it by; one no request selects (``reachable``
         false) is not indexed."""
         if not reachable:
             return
+        self._position.setdefault(key, len(self.every))
         self.every.append(key)
+        self._exact_under = None  # rebuilt, with this virtual host, on the next wildcard lookup
+        self._wildcard_under = {}
         if not hosts:
             self.any_host.append(key)
             if hosts is None:
@@ -3651,15 +3661,39 @@ class _VhostHostIndex:
             return
         for host in dict.fromkeys(_undotted_host(host) for host in hosts):
             if host.startswith("*."):
-                suffix, under = host[1:], self.wildcard_under
-                self.by_suffix.setdefault(suffix, []).append(key)
+                self.by_suffix.setdefault(host[1:], []).append(key)
             else:
-                suffix, under = host, self.exact_under
                 self.by_exact.setdefault(host, []).append(key)
-            dot = suffix.find(".")
-            while dot != -1:
-                under.setdefault(suffix[dot:], []).append(key)
-                dot = suffix.find(".", dot + 1)
+
+    def _build_under(self, wanted: set[str]) -> None:
+        """Adds the virtual hosts under each suffix of ``wanted`` (not yet built) to the suffix tables, in the order
+        they were indexed (repeated once per host under the suffix): each host's own suffixes are sliced once and
+        kept only where wanted."""
+        assert self._exact_under is not None
+        for table, source, wildcard in ((self._exact_under, self.by_exact, False),
+                                        (self._wildcard_under, self.by_suffix, True)):
+            found: dict[str, list[str]] = {}
+            for name, keys in source.items():
+                # An exact host's suffixes start at each of its dots; a wildcard's suffix ('.a.example.test') at its
+                # own first dot too.
+                dot = 0 if wildcard else name.find(".")
+                while dot != -1:
+                    suffix = name[dot:]
+                    if suffix in wanted:
+                        found.setdefault(suffix, []).extend(keys)
+                    dot = name.find(".", dot + 1)
+            for suffix in wanted:
+                table[suffix] = sorted(found.get(suffix, ()), key=self._position.__getitem__)
+
+    def _under(self, wildcard: bool, suffix: str) -> list[str]:
+        """The virtual hosts with a wildcard (``wildcard``) or an exact host under ``suffix``."""
+        if self._exact_under is None:
+            self._exact_under = {}
+            self._wildcard_under = {}
+            self._build_under(set(self.by_suffix) | self._wanted | {suffix})
+        elif suffix not in self._exact_under:
+            self._build_under({suffix})
+        return (self._wildcard_under if wildcard else self._exact_under)[suffix]
 
     def more_specific_keys(self, guard_hosts: list[str]) -> Iterator[str]:
         """The virtual hosts Envoy selects instead of a virtual host whose hosts are ``guard_hosts`` (``[]`` for a
@@ -3674,8 +3708,8 @@ class _VhostHostIndex:
         yield from self.unknown
         for host in dict.fromkeys(_undotted_host(host) for host in guard_hosts):
             if host.startswith("*."):
-                yield from self.exact_under.get(host[1:], ())
-                yield from self.wildcard_under.get(host[1:], ())
+                yield from self._under(False, host[1:])
+                yield from self._under(True, host[1:])
             else:
                 yield from self.by_exact.get(host, ())
 
@@ -3697,8 +3731,8 @@ class _VhostHostIndex:
         for host in dict.fromkeys(_undotted_host(host) for host in guard_hosts):
             if host.startswith("*."):
                 suffix = host[1:]
-                yield from self.exact_under.get(suffix, ())
-                yield from self.wildcard_under.get(suffix, ())
+                yield from self._under(False, suffix)
+                yield from self._under(True, suffix)
                 dot = suffix.find(".", 1)
             else:
                 suffix = host
@@ -3794,8 +3828,13 @@ class _BarePathLookup:
                         self.self_preempting_vhosts[key] = f"{ref} {answer}"
                     if key not in self.preempting_vhost_answers:
                         self.preempting_vhost_answers[key] = f"{ref} {answer}"
-                        self.preempting_vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(
-                            key, hosts, reachable)
+                        listener = key.rsplit("|", 2)[0]
+                        if listener not in self.preempting_vhosts_by_listener:
+                            # (Asked for the wildcard suffixes of the listener's own virtual hosts: built at once.)
+                            routed = self.vhosts_by_listener.get(listener)
+                            self.preempting_vhosts_by_listener[listener] = _VhostHostIndex(
+                                set(routed.by_suffix) if routed is not None else None)
+                        self.preempting_vhosts_by_listener[listener].add(key, hosts, reachable)
         #: Routes that do not answer 404: where no precedence proves the answer, only these can change it.
         self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])],
                                                           self.by_host.wildcard_suffixes())
@@ -5057,16 +5096,29 @@ def _nginx_unread_scope(route: RouteSpec) -> str:
     """Why NGINX's answer for an NGINX route's bare path is unknown before its location is selected, as a phrase
     (empty when nothing makes it so): server-level directives the conversion does not support or read (a
     ``rewrite``, or an ``include``, even one recognized by name), which run before location selection, or the http
-    block's unread ``include`` of a mime.types file, which can hold an ``error_page`` every location inherits."""
+    block's unread ``include`` of a mime.types or proxy_params file, which can hold an ``error_page`` every location
+    inherits."""
     if route.source_server_unsupported:
         return ("its server has directives the conversion does not support or read (a rewrite or an include, for "
                 "example), which run before location selection and can answer it otherwise")
-    if route.source_http_types_include:
-        return (f"the http block includes {route.source_http_types_include}, which the conversion takes as the MIME "
-                "types map without reading it, and an error_page there, which every location inherits, would replace "
-                "NGINX's 301 or 404 (if that file holds only the types map, which Ferrum does not use, removing the "
-                "include from the configuration you convert establishes the answer)")
+    includes = route.source_http_unread_includes
+    if includes:
+        assumed = {"mime.types": "the MIME types map", "proxy_params": "the Debian/Ubuntu proxy_set_header defaults"}
+        remedy = {"mime.types": "removing a mime.types include (Ferrum does not use the types map)",
+                  "proxy_params": "replacing a proxy_params include with its proxy_set_header directives"}
+        kinds = sorted({kind for _, kind in includes})
+        return (f"the http block includes {_join_words([target for target, _ in includes])}, which the conversion "
+                f"takes as {_join_words([assumed[kind] for kind in kinds])} without reading "
+                f"{'it' if len(includes) == 1 else 'them'}, and an error_page there, which every location inherits, "
+                "would replace NGINX's 301 or 404 (if the file holds only that, "
+                f"{_join_words([remedy[kind] for kind in kinds])} in the configuration you convert establishes the "
+                "answer)")
     return ""
+
+
+def _join_words(words: list[str]) -> str:
+    """``words`` as an English list: ``a``, ``a and b``, ``a, b and c``."""
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
 
 
 def _redirect_error_pages(selected: RouteSpec) -> str:
@@ -5564,20 +5616,24 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-bare", hosts=list(guard_hosts), kind="exact",
                               path=bare)
         outcome = _bare_path_source_outcome(plan, lookup, route, bare, guard_hosts, port)
-        if redirect_only and cand.placeholder and _nginx_unread_scope(route):
+        unread_scope = _nginx_unread_scope(route) if plan.platform == "nginx" else ""
+        if unread_scope:
             # Server-level processing the conversion does not support (a rewrite, for example) runs before location
             # selection and can answer the bare path itself, and an unread http-level include can hold an
-            # error_page that replaces the answer: neither the redirect nor NGINX's 404 is certain.
+            # error_page that replaces the answer: neither a redirect nor NGINX's 404 is certain. The answer is the
+            # same for every location of the server (the scope is the server's), so whichever of a node's locations
+            # (`location /api/`, `location = /api/`, migrated or refused) is converted first adds the same 503.
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
                           kind_label="refused")
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             report.error("trailing-slash-bare-path", route.ref,
-                         f"NGINX selects this location for the bare path {bare} too, but its answer is unknown: "
-                         f"{_nginx_unread_scope(route)}; an exact route answering 503 was added for {bare} "
-                         "(fail closed).",
-                         "Resolve the server's refusal (for an http-level mime.types holding only the types map, "
-                         "remove that include from the configuration you convert) and convert again.")
+                         f"The source prefix ends with '/', so the bare path {bare} did not match it, but NGINX's "
+                         f"answer for {bare} is unknown: {unread_scope}; an exact route answering 503 was added for "
+                         f"{bare} (fail closed).",
+                         "Resolve the server's refusal (for an http-level mime.types or proxy_params holding only "
+                         "what the conversion takes it for, remove or inline that include in the configuration you "
+                         "convert) and convert again.")
             continue
         # The node's exact location has an unread include (whichever of its locations is converted first): NGINX
         # selects that location's configuration for the bare path, so its answer is unknown.

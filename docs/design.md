@@ -111,7 +111,8 @@ raises.
   wildcards under `.example.test`, and wildcards above it (`*.test`), never routes on disjoint hosts. The routes
   under a domain suffix are indexed only on the first wildcard lookup and only for the suffixes of the index's own
   wildcard hosts (and any other suffix a guard asks for), so exact hosts with many labels cost nothing per label
-  in a conversion without wildcard guards.
+  in a conversion without wildcard guards. The same holds for the virtual hosts of an Envoy listener (and its
+  preempting virtual hosts), indexed by domain suffix only on a wildcard guard's first lookup.
   * A translated regex route without a literal prefix is indexed by the literal suffix every match ends with,
     read atom by atom. A regex with neither stays a candidate for every guard.
   * Where no precedence rule applies, a first pass enumerates only routes that do not answer 404, and the first
@@ -166,14 +167,17 @@ raises.
 * **Includes are never read.** A location-level or server-level `include` is unread for the bare path even when
   the conversion recognizes the file by name (`mime.types`, `proxy_params`), since the file can hold any directive
   of that level (`internal` in a location; a `return` or `rewrite` in a server, which runs before location
-  selection). A server-level one makes every bare-path answer of the server unknown (404 guard with error
-  `trailing-slash-bare-path`). An http-level `include mime.types`, as in NGINX's default configuration, is taken
-  as the types map, which Ferrum does not use, without being read; since an `error_page` there, which every location
-  inherits, would replace NGINX's 301 or 404 for a bare path (NGINX 1.31.10 answers `/api` with 418 for an included
-  `error_page 301 = /replacement;`), every bare path the conversion would answer from NGINX's own redirect or 404
-  gets the 404 guard with error `trailing-slash-bare-path` naming the include. A configuration without
-  trailing-slash prefixes gets no diagnostic for it. Removing the include from the configuration converted, when
-  the file holds only the types map, establishes the answers. An unread include in the other location of the node does not matter when a read
+  selection). A server-level one makes every bare-path answer of the server unknown. An http-level
+  `include mime.types`, as in NGINX's default configuration, is taken as the types map, which Ferrum does not use,
+  and an http-level `include proxy_params` as the Debian/Ubuntu `proxy_set_header` defaults, without being read;
+  since an `error_page` in either, which every location inherits, would replace NGINX's 301 or 404 for a bare path
+  (NGINX 1.31.10 answers `/api` with 418 for an included `error_page 301 = /replacement;`), every bare path the
+  conversion would answer from NGINX's own redirect or 404 is unknown too. Such a bare path gets an exact route
+  answering 503 (fail closed) with error `trailing-slash-bare-path` naming the cause, the same whichever location of
+  its node (`location /api/` or `location = /api/`, migrated or refused) is declared first. A configuration without
+  trailing-slash prefixes gets no diagnostic for it. Removing a mime.types include, or replacing a proxy_params
+  include with its directives, in the configuration converted, when the file holds only that, establishes the
+  answers. An unread include in the other location of the node does not matter when a read
   location of the node passes requests on (so the node redirects) and the location selected for `/api` (the exact
   one when both exist) is read: `location = /api/ { proxy_pass ...; }` beside `location /api/ { include ...; }`
   keeps the 301, in a slot conflict too (reported as the lost 301). When the node's exact location has an unread
