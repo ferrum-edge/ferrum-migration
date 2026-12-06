@@ -78,13 +78,12 @@ then, releases go to GitHub only.
 Why the order matters: a workflow triggered by a tag push is loaded from the tagged revision,
 so anyone who can push a `v*` tag decides which `release.yml` runs, including its `validate`
 checks. Those checks cannot authorize a release. PyPI's trusted publisher verifies GitHub OIDC
-claims for this repository and the `release.yml` workflow (plus the `environment` claim when
-an environment is configured on PyPI), not the contents of the workflow file. The controls
-that decide who can publish are therefore outside the workflow: the tag rulesets (who can
-create a `v*` tag, and that no tag can be moved), the `pypi` GitHub environment's `v*`
-deployment tag restriction (enforced by GitHub for jobs targeting `pypi`, and relied on by
-PyPI only when the PyPI trusted publisher is bound to `pypi`), and optionally required
-reviewers on the `pypi` environment (not enabled on this repository).
+claims for this repository, the `release.yml` workflow, and the bound `pypi` environment, not the
+contents of the workflow file. The controls that decide who can publish are therefore outside
+the workflow: the tag rulesets (who can create a `v*` tag, and that no tag can be moved), the
+`pypi` GitHub environment's `v*` deployment tag restriction (enforced by GitHub for jobs
+targeting `pypi` and required on PyPI by binding the trusted publisher to `pypi`), and
+optionally required reviewers on the `pypi` environment (not enabled on this repository).
 
 1. **Tag ruleset "release tags: creation"** (required before the first release): target tags matching
    `v*`, enforcement *Active*, rule *Restrict creations*, with only release maintainers
@@ -116,16 +115,15 @@ reviewers on the `pypi` environment (not enabled on this repository).
    deployment tag restriction on jobs targeting `pypi`, and binding the PyPI trusted publisher
    to `pypi` (step 5) makes PyPI require that environment claim on the OIDC token alongside
    the `v*` tag creation and immutability rulesets (steps 1 and 2).
-5. **PyPI project and trusted publisher.** On PyPI, add a *pending* trusted publisher (Account
-   settings, Publishing) for the project `ferrum-migration`: owner `ferrum-edge`, repository
-   `ferrum-migration`, workflow `release.yml`, and optionally environment `pypi`. GitHub enforces
-   the `v*` deployment tag restriction on jobs targeting the `pypi` environment; setting
-   environment `pypi` on PyPI additionally requires the OIDC token's `environment` claim to be
-   `pypi`, whereas leaving the environment field unset (`(Any)`) does not require an
-   `environment` claim (though `release.yml` still runs its publish job in the `pypi`
-   environment). The first successful upload
-   creates the project. Before this, confirm that publishing a PolyForm Noncommercial package
-   on PyPI is acceptable to you under PyPI's terms of use; the package metadata declares
+5. **PyPI project and trusted publisher** (required before PyPI). On PyPI, add a *pending*
+   trusted publisher (Account settings, Publishing) for the project `ferrum-migration`: owner
+   `ferrum-edge`, repository `ferrum-migration`, workflow `release.yml`, and environment `pypi`.
+   Although PyPI marks the environment field optional, bind it to `pypi` before enabling
+   `PYPI_PUBLISH`: GitHub enforces the `v*` deployment tag restriction only on jobs targeting
+   `pypi`, and binding `pypi` makes PyPI require that `environment` OIDC claim (leaving it unset
+   as `(Any)` allows tokens from jobs outside the protected environment). The first successful
+   upload creates the project. Before this, confirm that publishing a PolyForm Noncommercial
+   package on PyPI is acceptable to you under PyPI's terms of use; the package metadata declares
    `License-Expression: PolyForm-Noncommercial-1.0.0`.
 6. **Repository variable `PYPI_PUBLISH`, last.** Settings, Secrets and variables, Actions,
    Variables: `PYPI_PUBLISH` = `true` only after steps 1, 2, 4 and 5. Any other value (`TRUE`
