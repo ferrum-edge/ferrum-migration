@@ -2725,6 +2725,8 @@ class _BarePathLookup:
         #: Every NGINX prefix or exact location name: a location named like the bare path itself is selected for it
         #: before the slash-terminated node's redirect is considered.
         self.nginx_location_names: set[tuple[str | None, str]] = set()
+        #: NGINX location tree nodes with a location whose include the conversion did not read.
+        self.nginx_unread_names: set[tuple[str | None, str]] = set()
         if plan.platform == "nginx":
             for _, other in live:
                 if other.kind in ("exact", "prefix") and other.path:
@@ -2733,6 +2735,8 @@ class _BarePathLookup:
                     self.nginx_locations.setdefault(name, {}).setdefault(other.kind, other)
                     if other.source_auto_redirect:
                         self.nginx_redirect_names.add(name)
+                    if other.source_location_unread:
+                        self.nginx_unread_names.add(name)
 
     def candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str]) -> list[RouteSpec]:
         """Routes that may match ``bare`` for a guard on ``guard_hosts``, in source order (a superset)."""
@@ -2825,6 +2829,28 @@ def _proven_bare_path_winner(plan: Plan, route: RouteSpec, matches: list[RouteSp
     return None
 
 
+def _nginx_static_winner_certain(static: list[RouteSpec], bare: str) -> bool:
+    """Whether NGINX certainly selects one of the static (exact or prefix) locations ``static`` for ``bare`` without
+    trying regex locations: an exact location that certainly matches, or a single longest certainly matching prefix
+    location with ``^~`` that no longer prefix location may outrank."""
+    if any(other.kind not in ("exact", "prefix") or other.path is None for other in static):
+        return False
+    if any(other.kind == "exact" and _source_surely_matches_bare(other, bare) for other in static):
+        return True
+
+    def length(other: RouteSpec) -> int:
+        return len(other.path or "") + (1 if other.trailing_slash else 0)
+
+    prefixes = [other for other in static if other.kind == "prefix"]
+    sure = [other for other in prefixes if _source_surely_matches_bare(other, bare)]
+    if not sure:
+        return False
+    floor = max(length(other) for other in sure)
+    longest = [other for other in sure if length(other) == floor]
+    possible = [other for other in prefixes if length(other) >= floor]
+    return len(longest) == 1 and len(possible) == 1 and bool(getattr(longest[0], "caret", False))
+
+
 def _nginx_selectable_nested_parent(matches: list[RouteSpec], bare: str) -> RouteSpec | None:
     """A location with (unmigrated) nested locations that NGINX may select for ``bare``, else ``None``.
 
@@ -2889,6 +2915,12 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     route the source selects, or one that may match) is reported as that route's answer rather than as the source's
     404 for no route. See ``_BareOutcome``.
     """
+    if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_unread_names \
+            and (route.source_vhost, bare) not in lookup.nginx_location_names:
+        # The node named {bare}/ is considered for the request first, and an unread include in one of its locations
+        # can make it redirect, answer 404 (internal) or reject the request before either.
+        return ("route", f"a location named {bare}/ includes a file this conversion did not read, which can make "
+                         f"NGINX redirect {bare}, answer it with 404 or answer otherwise", False, None, ())
     if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_redirect_names \
             and (route.source_vhost, bare) not in lookup.nginx_location_names:
         # ngx_http_core_find_static_location: a request for the location name without its trailing '/' selects an
@@ -2950,9 +2982,19 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                                       "whose body and headers can differ", True, None, ())
         return _SOURCE_404
     matches: list[RouteSpec] = []
-    for other in lookup.candidates(route, bare, guard_hosts):
-        if relevant(other):
-            matches.append(other)
+    found = lookup.candidates(route, bare, guard_hosts)
+    if plan.platform == "nginx":
+        # NGINX tries regex locations only when no exact location matches and the longest matching prefix location
+        # is not '^~': with such a certain static winner, the regex candidates are not evaluated at all.
+        static = [other for other in found if other.kind != "regex" and relevant(other)]
+        if _nginx_static_winner_certain(static, bare):
+            matches = static
+        else:
+            static_ids = {id(other) for other in static}
+            matches = [other for other in found
+                       if (id(other) in static_ids if other.kind != "regex" else relevant(other))]
+    else:
+        matches = [other for other in found if relevant(other)]
     if plan.platform == "nginx":
         parent = _nginx_selectable_nested_parent(matches, bare)
         if parent is not None:
@@ -3388,9 +3430,11 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                      mode: str = "both") -> None:
     lookup = _BarePathLookup(plan)
     copy_budget = _BARE_PATH_COPY_BUDGET
-    # Guards inheriting the same headers (and, for a 404, the same source response) share one prepared response and
-    # its serialized size: (404: owner kept alive so its id stays unique; prepared, dropped labels, charge).
-    prepared_404: dict[tuple, tuple] = {}
+    # Guards inheriting the same 'add_header ... always' set share one prepared header list (whatever 404 response
+    # each copies): (headers, dropped labels). Response sizes are kept per response object (owner kept alive so its
+    # id stays unique). A redirect's headers are shared per add_header list and Location length.
+    prepared_404_headers: dict[tuple, tuple[dict[str, str], tuple[str, ...]]] = {}
+    response_sizes: dict[int, tuple[dict, int]] = {}
     prepared_301: dict[tuple, tuple] = {}
     #: Whether a source 404 response is representable, by response object (validated once however many guards share it).
     winner_problems: dict[int, tuple[dict, str | None]] = {}
@@ -3401,13 +3445,34 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             hit = winner_problems[id(termination)] = (termination, validate_termination_config(termination))
         return hit[1]
 
-    def guard_404(response: dict, header_sets: tuple) -> tuple[dict, list[str], int]:
-        key = (id(response), header_sets)
-        hit = prepared_404.get(key)
+    def response_size(response: dict) -> int:
+        hit = response_sizes.get(id(response))
         if hit is None:
-            prepared, dropped = _nginx_404_guard_headers(response, header_sets) if header_sets else (response, [])
-            hit = prepared_404[key] = (response, prepared, dropped, len(json.dumps(prepared, sort_keys=True)))
-        return hit[1], list(hit[2]), hit[3]
+            hit = response_sizes[id(response)] = (response, len(json.dumps(response, sort_keys=True)))
+        return hit[1]
+
+    def guard_404(response: dict, header_sets: tuple) -> tuple[dict, list[str], int]:
+        """The guard's response with the 'always' headers, the labels of those it cannot send, and its size."""
+        if not header_sets:
+            return response, [], response_size(response)
+        if response.get("headers"):
+            # (A response with headers of its own, which the 'always' headers are checked against: not shared.)
+            prepared, dropped = _nginx_404_guard_headers(response, header_sets)
+            return prepared, dropped, len(json.dumps(prepared, sort_keys=True))
+        hit = prepared_404_headers.get(header_sets)
+        if hit is None:
+            base: dict = {"status_code": 404}
+            prepared, dropped = _nginx_404_guard_headers(base, header_sets)
+            hit = prepared_404_headers[header_sets] = (dict(prepared.get("headers") or {}), tuple(dropped))
+        headers, dropped_labels = hit
+        if not headers:
+            return response, list(dropped_labels), response_size(response)
+        result = {**response, "headers": headers}  # shared headers: deep-copied once the guard keeps the response
+        if validate_termination_config(result):
+            # Together with this response's body the headers exceed what a termination holds: checked one by one.
+            prepared, dropped = _nginx_404_guard_headers(response, header_sets)
+            return prepared, dropped, len(json.dumps(prepared, sort_keys=True))
+        return result, list(dropped_labels), len(json.dumps(result, sort_keys=True))
 
     def redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str], int]:
         # The copied headers depend on the location's add_header entries and on the size of its Location value only
@@ -3451,7 +3516,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         # slash path keeps its refusal), unless the server's processing or admission is not preserved (checked below).
         prefix_redirect_only = (plan.platform == "nginx" and cand.placeholder and route.kind == "prefix"
                                 and route.trailing_slash and route.prefix_semantics == "string"
-                                and bool(route.path) and route.path != "/" and route.source_auto_redirect)
+                                and bool(route.path) and route.path != "/" and route.source_auto_redirect
+                                and (route.source_vhost, route.path) not in lookup.nginx_location_names)
         redirect_only = exact_redirect_only or prefix_redirect_only
         if (cand.placeholder and not redirect_only) \
                 or not (exact_redirect_only or (route.kind == "prefix" and route.trailing_slash
@@ -3643,8 +3709,10 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                              "in the source, and convert again.")
             continue
         if prefix_redirect_only:
-            continue  # NGINX does not redirect the bare path here: the refused placeholder keeps answering it
-        if exact_redirect_only and cand.placeholder:
+            selected = lookup.nginx_redirect_location(route.source_vhost, route.path + "/")
+            if outcome[0] == "redirect" or selected is None or not selected.source_internal:
+                continue  # not a proven answer: the refused placeholder keeps answering the bare path (fail closed)
+        if redirect_only and cand.placeholder:
             # NGINX selects this refused exact location for the bare path. The find-config phase answers an external
             # request for an internal one with 404 before the location's handlers run; otherwise the location itself
             # would answer, so the bare path is refused too.
@@ -3754,6 +3822,14 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
         grpc_note = _ENVOY_GRPC_404_NOTE if plan.platform in ("envoy", "istio") else _GRPC_404_NOTE
+        if plan.platform == "envoy" and any(plugin.name == "grpc_web" for plugin in route.plugins):
+            report.warning("trailing-slash-bare-path-response", route.ref,
+                           f"Envoy's grpc_web filter applies to {route.path}: a gRPC-Web request (content-type "
+                           "application/grpc-web or application/grpc-web-text) gets the 404 from Envoy as HTTP 404 "
+                           "with grpc-status in the response headers, while the exact route added for it answers "
+                           "HTTP 200 with the status in a gRPC-Web trailer frame.",
+                           f"If gRPC-Web clients call {route.path}, add an explicit route for it in the source and "
+                           "convert again.")
         if plan.platform == "nginx" and not copied and (winner is None or winner.termination is None
                                                          or winner.source_special_response):
             # NGINX's own 404 page; a 'return 404 "text"' that was not copied is reported above instead.

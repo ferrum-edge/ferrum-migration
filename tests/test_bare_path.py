@@ -978,6 +978,39 @@ class BarePathTest(unittest.TestCase):
         guards = [p for p in result.config["proxies"] if str(p.get("listen_path", "")).startswith("=/api-")]
         self.assertEqual(len(guards), 400)
 
+    def test_nginx_regex_locations_are_not_evaluated_after_a_certain_caret_winner(self):
+        # A matching `^~ /asset-` location is selected for every /asset-NNNN, so NGINX never tries the regex
+        # locations: unanchored ones (`~ feature-NNNN`, not narrowed by any suffix) are not evaluated either (N x N
+        # evaluations before).
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+
+        def run(n, extra=""):
+            locations = "".join(f"    location ^~ /asset-{i:04d}/ {{ return 410; }}\n"
+                                f"    location ~ feature-{i:04d} {{ return 418 Feature; }}\n" for i in range(n))
+            config = ("http {\n  server {\n    listen 8080;\n    client_max_body_size 0;\n"
+                      '    location ^~ /asset- { return 404 "Retired"; }\n' + extra + locations + "  }\n}\n")
+            real = ferrum_module._regex_verdict
+            calls = [0]
+
+            def counting(pattern, path):
+                calls[0] += 1
+                return real(pattern, path)
+
+            with mock.patch.object(ferrum_module, "_regex_verdict", side_effect=counting):
+                result, report, _ = nginx(config)
+            return calls[0], result, report
+
+        calls, result, report = run(100)
+        self.assertLess(calls, 1000)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        guard = self.guard_termination(result.config, "=/asset-0007")
+        self.assertEqual(guard["status_code"], 404)
+        # Control: for /other no static location certainly wins, so NGINX tries the regex locations and they are
+        # evaluated (once each).
+        calls, _, _ = run(20, "    location ^~ /other/ { return 410; }\n")
+        self.assertGreaterEqual(calls, 20)
+
     def test_kong_disabled_routes_are_not_bare_path_candidates(self):
         # Routes of a disabled Kong service are never selected, so they are not indexed for bare-path lookups: with
         # many slash prefixes and many host-scoped `/` routes on a disabled service, no guard visits them (before,
@@ -1352,6 +1385,21 @@ class BarePathTest(unittest.TestCase):
         if http_filter is not None:
             hcm["http_filters"].insert(0, http_filter)
         return migrate("envoy", yaml.safe_dump(doc))
+
+    def test_envoy_grpc_web_bare_path_difference_is_reported(self):
+        # With grpc_web, Envoy 1.39 answers a gRPC-Web POST to /bare from the proven direct 404 with HTTP 404 and
+        # grpc-status in the headers; the guard (Edge v1.0.1) answers HTTP 200 with a trailer frame: reported.
+        grpc_web = {"name": "envoy.filters.http.grpc_web", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb"}}
+        routes = [{"name": "api", "match": {"prefix": "/bare/"}, "route": {"cluster": "users_service"}},
+                  {"name": "rest", "match": {"safe_regex": {"regex": "^/bare$"}},
+                   "direct_response": {"status": 404, "body": {"inline_string": "Retired endpoint"}}}]
+        report = self.envoy_with(routes, grpc_web)[1]
+        messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"]
+        self.assertTrue(any("gRPC-Web" in m for m in messages), messages)
+        # Control: without the filter, nothing about gRPC-Web.
+        report = self.envoy_with(routes)[1]
+        self.assertFalse(any("gRPC-Web" in c.message for c in report.caveats))
 
     def test_refused_404_response_is_not_copied_to_the_guard(self):
         big = "x" * (1024 * 1024)
@@ -2248,6 +2296,37 @@ class BarePathTest(unittest.TestCase):
 
         self.assertEqual(validations(10), validations(40))
 
+    def test_distinct_404_responses_share_the_inherited_header_preparation(self):
+        # Each bare path /item-NNNN-v1 is answered by its own `return 404 "Retired NNNN"`, and every one inherits the
+        # same N server-level 'add_header ... always' headers: the headers are prepared once for all responses (the
+        # labels of those past Ferrum's header limit included), not once per response (N x N retained before).
+        from unittest import mock
+        import ferrum_migration.ferrum as emitter
+
+        def run(n):
+            headers = "".join(f"add_header X-H{i:04d} v always;\n" for i in range(n))
+            locations = "".join(f'location /item-{i:04d}-v1/ {{ return 410; }}\n'
+                                f'location /item-{i:04d} {{ return 404 "Retired {i:04d}"; }}\n' for i in range(n))
+            config = ("http {\n server {\n listen 8080;\n client_max_body_size 0;\n" + headers + locations
+                      + " }\n}\n")
+            original = emitter._nginx_404_guard_headers
+            with mock.patch.object(emitter, "_nginx_404_guard_headers", side_effect=original) as prepared, \
+                    mock.patch.object(emitter._HeaderAdder, "problem", autospec=True,
+                                      side_effect=emitter._HeaderAdder.problem) as checks:
+                result, report, _ = nginx(config)
+            return prepared.call_count, checks.call_count, result, report
+
+        small = run(40)
+        large = run(160)
+        self.assertEqual(small[0], 1)
+        self.assertEqual(large[0], 1)
+        self.assertLessEqual(large[1], 160)
+        assert_structurally_valid(self, large[2].config)
+        guard = self.guard_termination(large[2].config, "=/item-0007-v1")
+        self.assertEqual((guard["status_code"], guard.get("body")), (404, "Retired 0007"))
+        self.assertEqual(guard["headers"].get("x-h0000"), "v")
+        self.assertIn("nginx-bare-path-404-headers", codes(large[3], "warning"))
+
     def test_shared_bare_path_headers_are_prepared_once(self):
         # Guards inheriting one server's 'add_header' set share one prepared response and its size: the work does not
         # grow with the number of guards, before or after the copy budget runs out.
@@ -2355,6 +2434,56 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("nginx-bare-path-redirect", codes(report))
         bare = [proxy for proxy in proxies(result.config) if proxy.get("listen_path") == "=/api"]
         self.assertEqual(len(bare), 1, bare)
+
+    def test_nginx_unread_location_include_leaves_the_bare_path_refused(self):
+        # An include the conversion does not read can hold `internal` (NGINX 1.31 then answers both /inc and /inc/
+        # with 404) or anything else the find-config phase acts on: no redirect is added for the bare path, which
+        # stays refused (the prefix placeholder's 503), and an exact location's bare path is reported.
+        def run(location):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {location}
+                    location / {{ proxy_pass http://127.0.0.1:9000; }}
+                  }}
+                }}
+            """)
+        result, report, _ = run("location /inc/ { include /etc/nginx/review-local.inc; proxy_pass http://127.0.0.1:1; }")
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        self.assertEqual(self.guard_termination(result.config, "/inc")["status_code"], 503)
+        self.assertFalse(any(proxy.get("listen_path") == "=/inc" for proxy in proxies(result.config)))
+        result, report, _ = run("location = /inc/ { include /etc/nginx/review-local.inc; proxy_pass http://127.0.0.1:1; }")
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("did not read", caveat.message)
+
+    def test_nginx_refused_internal_prefix_location_answers_its_bare_path_with_404(self):
+        # NGINX 1.31 answers GET /api (and /api/) with 404 for an internal location: the bare path gets the 404 (with
+        # the 'always' headers), the slash path keeps the refused placeholder. An error_page for 404 can change
+        # that answer: reported.
+        def run(extra=""):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    add_header X-Route-Version 7 always;
+                    location /api/ {{ internal; limit_except GET {{ deny all; }} proxy_pass http://127.0.0.1:1; {extra} }}
+                    location / {{ proxy_pass http://127.0.0.1:9000; }}
+                  }}
+                }}
+            """)
+        result, report, _ = run()
+        guard = self.guard_termination(result.config)
+        self.assertEqual(guard["status_code"], 404)
+        self.assertEqual(guard.get("headers", {}).get("x-route-version"), "7")
+        self.assertEqual(self.guard_termination(result.config, "/api")["status_code"], 503)
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        result, report, _ = run("error_page 404 = /x;")
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
 
     def test_nginx_server_rewrite_before_a_refused_exact_location_is_uncertain(self):
         # NGINX 1.31 answers GET /api with 204: the server-level rewrite runs before location selection, so the
