@@ -195,6 +195,23 @@ def _named_domains(route_config: dict) -> bool:
     return False
 
 
+def _scheme_overwrite(config: dict) -> str | None:
+    """The scheme a connection manager's ``scheme_header_transformation`` sets (``scheme_to_overwrite``): ``http`` or
+    ``https``, ``None`` when unset (or empty), and ``unknown`` for a value Envoy rejects (read as possibly ``http``).
+    Envoy sets the request's scheme and X-Forwarded-Proto to it after its forwarded-header handling, so it is the
+    value ``require_tls`` reads (Envoy 1.39.1: ``http`` redirects every request, ``https`` none, on TLS and plaintext
+    listeners alike, whatever the client sends)."""
+    transformation = config.get("scheme_header_transformation")
+    if transformation is None:
+        return None
+    if not isinstance(transformation, dict):
+        return "unknown"
+    value = transformation.get("scheme_to_overwrite")
+    if value is None or value == "":
+        return None
+    return value if value in ("http", "https") else "unknown"
+
+
 def _require_tls(value: Any) -> str | None:
     """A virtual host's ``require_tls`` as its enum name (``NONE`` when unset), from the name (any case) or the enum
     number Envoy also accepts (0, 1, 2); ``None`` for a value Envoy rejects."""
@@ -598,6 +615,8 @@ class _Envoy:
                   # remote address without trusted hops), which require_tls reads: http there redirects.
                   "forwarded_proto_kept": config.get("use_remote_address") is not True
                                           or bool(config.get("xff_num_trusted_hops")),
+                  # The scheme the connection manager sets on every request after that, if any.
+                  "scheme_overwrite": _scheme_overwrite(config),
                   # Virtual hosts that may answer before or without the routes this conversion reads (filled per
                   # virtual host; one list shared by the routes of this configuration).
                   "preempting_vhosts": []}
@@ -695,7 +714,25 @@ class _Envoy:
                               "it is read as ALL.")
             require_tls = "ALL"
         requires_tls = tls or require_tls == "ALL"
-        if not tls and require_tls in ("ALL", "EXTERNAL_ONLY"):
+        overwrite = shared.get("scheme_overwrite")
+        if overwrite == "https":
+            # The connection manager sets X-Forwarded-Proto to https on every request, so require_tls never
+            # redirects (Envoy 1.39.1: 404, not 301, on TLS and plaintext listeners, whatever the client sends).
+            if not tls and require_tls in ("ALL", "EXTERNAL_ONLY"):
+                self.report.warning("envoy-require-tls", ref,
+                                    "The connection manager's scheme_header_transformation sets X-Forwarded-Proto "
+                                    "to https, so Envoy never redirects for require_tls here and serves this "
+                                    "virtual host's routes over plaintext, while the converted routes are not served "
+                                    "over plaintext (read as requiring HTTPS).")
+        elif tls and require_tls in ("ALL", "EXTERNAL_ONLY") and overwrite is not None:
+            # The connection manager sets X-Forwarded-Proto to http on every request (or to a value Envoy rejects):
+            # require_tls redirects every request before matching routes, this virtual host's own included (Envoy
+            # 1.39.1: 301 with and without a client X-Forwarded-Proto, and with use_remote_address).
+            shared["preempting_vhosts"].append(
+                (vhost_key, reachable_hosts, not unreachable, ref,
+                 "redirects every request to HTTPS (require_tls; the connection manager's "
+                 "scheme_header_transformation sets X-Forwarded-Proto to http) before matching routes", True))
+        elif not tls and require_tls in ("ALL", "EXTERNAL_ONLY"):
             # Envoy redirects a plaintext request to HTTPS once it selects this virtual host, before its routes
             # (with or without any): another virtual host's guard must not assume a 404 there.
             shared["preempting_vhosts"].append(

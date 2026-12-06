@@ -1599,6 +1599,52 @@ class BarePathTest(unittest.TestCase):
 
         self.assertEqual(alternate(100), 0)
         self.assertEqual(alternate(800), 0)
+
+        # With a vhost_header every virtual host of the listener can be selected, and its routes are looked up in one
+        # listener index: the guard's own virtual host's entries there are skipped, not read (every index entry read
+        # is counted: 10,100 at N = 100 before, all of them the guard's own regex routes), and the copied 404 is
+        # still not proven (error).
+        def own_entries(n):
+            routes = [{"name": f"item-{i:04d}", "match": {"prefix": f"/api/item-{i:04d}/"},
+                       "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}} for i in range(n)]
+            routes.append({"name": "api", "match": {"safe_regex": {"regex": "/api/item-[0-9]+"}},
+                           "direct_response": {"status": 404, "body": {"inline_string": "Retired API"}}})
+            routes += [{"name": f"feature-{i:04d}", "match": {"safe_regex": {"regex": f"/.*feature-{i:04d}.*"}},
+                        "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}} for i in range(n)]
+            real_init = ferrum_module._BarePathLookup.__init__
+            read = [0]
+
+            class CountingList(list):
+                def __iter__(self):
+                    for item in list.__iter__(self):
+                        read[0] += 1
+                        yield item
+
+                def __getitem__(self, position):
+                    read[0] += 1
+                    return list.__getitem__(self, position)
+
+            def init(lookup, plan):
+                real_init(lookup, plan)
+                for index in lookup.routes_by_listener.values():
+                    for owner in (index, index.regex):
+                        if owner is None:
+                            continue
+                        owner.always = CountingList(owner.always)
+                        for table in (owner.by_prefix, owner.by_prefix_folded, owner.by_suffix,
+                                      owner.by_suffix_folded):
+                            for key in table:
+                                table[key] = CountingList(table[key])
+
+            with mock.patch.object(ferrum_module._BarePathLookup, "__init__", init):
+                result, report, _ = self.envoy_with(routes, domains=["api.example.test"],
+                                                    route_config_fields={"vhost_header": "x-tenant-host"})
+            errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+            self.assertEqual(len(errors), n)
+            return read[0]
+
+        for n in (100, 400, 800):
+            self.assertLessEqual(own_entries(n), 40 * n)
         # With other virtual hosts on the listener, only those whose hosts can overlap the guard's are read: a
         # virtual host for another name adds nothing per guard.
         other = {"name": "other", "domains": ["other.example.test"], "routes": [
@@ -2018,6 +2064,44 @@ class BarePathTest(unittest.TestCase):
                             if c.code == "trailing-slash-bare-path" and c.severity == "error"]
                 self.assertEqual(any("own virtual host" in m and "X-Forwarded-Proto" in m for m in messages), error,
                                  messages)
+        # The connection manager's scheme_header_transformation sets the scheme and X-Forwarded-Proto after that:
+        # Envoy 1.39.1 answers 301 for every request to `secure.example.test` with `http` (with use_remote_address,
+        # and whatever the client sends), and 404 with `https` (even with a client `X-Forwarded-Proto: http`).
+        for hcm_fields, error in (
+                ({"use_remote_address": True, "scheme_header_transformation": {"scheme_to_overwrite": "http"}}, True),
+                ({"scheme_header_transformation": {"scheme_to_overwrite": "http"}}, True),
+                ({"useRemoteAddress": True, "schemeHeaderTransformation": {"schemeToOverwrite": "http"}}, True),
+                ({"scheme_header_transformation": {"scheme_to_overwrite": "https"}}, False),
+                ({"use_remote_address": True, "xff_num_trusted_hops": 1,
+                  "scheme_header_transformation": {"scheme_to_overwrite": "https"}}, False),
+                ({"use_remote_address": True, "scheme_header_transformation": {"scheme_to_overwrite": ""}}, False)):
+            with self.subTest(overwrite=hcm_fields):
+                result, report, _ = tls_listener([{"name": "any", "domains": ["*"], "routes": api}, secure],
+                                                 hcm_fields)
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("secure" in m and "X-Forwarded-Proto" in m for m in messages), error, messages)
+                if error:
+                    self.assertTrue(any("scheme_header_transformation" in m for m in messages), messages)
+                else:
+                    self.assertEqual(messages, [])
+        overwrite_http = {"use_remote_address": True,
+                          "scheme_header_transformation": {"scheme_to_overwrite": "http"}}
+        result, report, _ = tls_listener([{"name": "own", "domains": ["*"], "require_tls": "ALL", "routes": api}],
+                                         overwrite_http)
+        self.assertTrue(any("own virtual host" in c.message and "scheme_header_transformation" in c.message
+                            for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error"))
+        # On a plaintext listener `https` suppresses the redirect too (Envoy 1.39.1: 404 for secure.example.test),
+        # reported for the require_tls virtual host itself; `http` keeps it.
+        for overwrite, error in (("https", False), ("http", True)):
+            with self.subTest(plaintext_overwrite=overwrite):
+                result, report, _ = self.envoy_with(api, extra_vhosts=[secure], hcm_fields={
+                    "scheme_header_transformation": {"scheme_to_overwrite": overwrite}})
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("secure" in m for m in messages), error, messages)
+                self.assertEqual(any("scheme_header_transformation" in c.message for c in report.caveats
+                                     if c.code == "envoy-require-tls"), not error)
 
     def test_envoy_more_specific_lookup_stops_at_the_first_answer(self):
         # A wildcard virtual host (`*.example.test` and `*.example.test.`, ports ignored) with N disjoint `/aNNNN/`
@@ -2879,6 +2963,45 @@ class BarePathTest(unittest.TestCase):
             with self.subTest(control=fallback):
                 result, report, _ = run(fallback)
                 self.assertFalse([c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/api/" in c.ref])
+                self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+
+    def test_nginx_limit_except_on_the_selected_fallback_keeps_the_404_uncertain(self):
+        # NGINX 1.31.10 selects the limit_except block's configuration for the methods it excludes when it selects
+        # the location: GET /api gets the fallback's 404 "Gone", POST /api 403 from `deny all`. Edge v1.0.1 answered
+        # 404 for both from the guard, so the 404 is not certain (error), whether the location is selected or only
+        # may be. An internal location answers 404 before that.
+        def run(fallback, extra=""):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location /api/ {{ return 410 "slash"; }}
+                    {fallback}
+                    {extra}
+                  }}
+                }}
+            """)
+
+        for fallback in ('location ^~ /ap { limit_except GET { deny all; } return 404 "Gone"; }',
+                         'location / { limit_except GET HEAD { deny all; } return 404 "Gone"; }'):
+            with self.subTest(fallback=fallback):
+                result, report, _ = run(fallback)
+                self.assertNotIn("trailing-slash-prefix", codes(report, "info"))
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/api/" in c.ref)
+                self.assertEqual(caveat.severity, "error")
+                self.assertIn("limit_except", caveat.message)
+                self.assertNotIn("Gone", json.dumps(self.guard_termination(result.config)))
+        # Controls: the same fallback without limit_except, limit_except in another location, and an internal one.
+        for fallback, extra in (('location ^~ /ap { return 404 "Gone"; }', ""),
+                                ('location ^~ /ap { return 404 "Gone"; }',
+                                 'location /other/ { limit_except GET { deny all; } return 204; }'),
+                                ('location ^~ /ap { internal; limit_except GET { deny all; } return 404 "Gone"; }',
+                                 "")):
+            with self.subTest(control=fallback, extra=extra):
+                result, report, _ = run(fallback, extra)
+                self.assertFalse([c for c in report.caveats if c.code == "trailing-slash-bare-path"
+                                  and c.severity == "error" and "/api/" in c.ref])
                 self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
 
     def test_nginx_bare_path_redirect_is_confined_to_its_listeners(self):

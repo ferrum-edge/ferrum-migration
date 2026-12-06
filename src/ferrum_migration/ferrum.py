@@ -2675,6 +2675,10 @@ class _BarePathIndex:
             else:
                 yield from itertools.takewhile(lambda entry: entry[0] < before, entries)
 
+    def buckets(self, bare: str) -> list[list[tuple[int, RouteSpec]]]:
+        """The non-empty buckets of ``candidates`` (regex routes included), each in source order (read-only)."""
+        return self._buckets(bare)
+
     def _buckets(self, bare: str, regex: bool = True) -> list[list[tuple[int, RouteSpec]]]:
         """The non-empty index buckets that may hold routes matching ``bare``, each in source order."""
         buckets = [self.always] if self.always else []
@@ -2856,6 +2860,9 @@ class _BarePathLookup:
         #: Envoy only: every route of each listener in one index, for a lookup where every virtual host can be
         #: selected (a vhost_header): one path lookup per guard, whatever the number of virtual hosts.
         self.routes_by_listener: dict[str, _BarePathIndex] = {}
+        #: Envoy only: per virtual host, the first and last source order of its routes when they are contiguous in
+        #: its listener's index (no other virtual host's route between them).
+        self.vhost_order_range: dict[str, tuple[int, int]] = {}
         #: Envoy only: the virtual hosts of each listener that may answer before or without the routes this conversion
         #: reads (a ``require_tls`` redirect on a plaintext listener, an unread match tree), indexed the same way,
         #: with what each does, described for the report.
@@ -2877,7 +2884,26 @@ class _BarePathLookup:
                     key, first.source_vhost_reachable_hosts, not first.source_vhost_unreachable)
                 if not first.source_vhost_unreachable:
                     by_listener.setdefault(listener, []).extend(routes)
-            self.routes_by_listener = {key: _BarePathIndex(routes) for key, routes in by_listener.items()}
+            # (In source order: every bucket then is, whatever the order of the virtual hosts' route lists.)
+            self.routes_by_listener = {key: _BarePathIndex(sorted(routes, key=operator.itemgetter(0)))
+                                       for key, routes in by_listener.items()}
+            # Each virtual host's routes in its listener's index, as a range of source order when no other virtual
+            # host's route lies inside it (every bucket is in source order): a listener-wide lookup for a guard skips
+            # its own virtual host's entries by bisection instead of reading them.
+            for routes in by_listener.values():
+                runs: dict[str, list[int]] = {}
+                interleaved: set[str] = set()
+                previous = None
+                for order, other in sorted(routes, key=operator.itemgetter(0)):
+                    key = other.source_vhost
+                    if key != previous and key in runs:
+                        interleaved.add(key)
+                    previous = key
+                    bounds = runs.setdefault(key, [order, order])
+                    bounds[1] = order
+                for key, (low, high) in runs.items():
+                    if key not in interleaved:
+                        self.vhost_order_range[key] = (low, high)
             # One list per route configuration, shared by its routes: each is read once.
             read_lists: set[int] = set()
             for _, other in live:
@@ -3013,10 +3039,18 @@ class _BarePathLookup:
                 if key != route.source_vhost:
                     return self.preempting_vhost_answers[key]
         if by_header or not guard_hosts:
-            for other in self.routes_by_listener.get(listener, _EMPTY_BARE_PATH_INDEX).iter_candidates(bare):
-                if other.source_vhost != route.source_vhost and matching.ports_compatible(port, other.listen_port) \
-                        and _source_may_match_bare(other, bare):
-                    return f"{other.ref} can match it"
+            own = self.vhost_order_range.get(route.source_vhost)
+            for bucket in self.routes_by_listener.get(listener, _EMPTY_BARE_PATH_INDEX).buckets(bare):
+                # The guard's own virtual host's entries are skipped by bisection when they are contiguous (they
+                # were read and discarded per guard before).
+                low, high = (bisect.bisect_left(bucket, own[0], key=operator.itemgetter(0)),
+                             bisect.bisect_right(bucket, own[1], key=operator.itemgetter(0))) if own else (0, 0)
+                for position in itertools.chain(range(low), range(high, len(bucket))):
+                    other = bucket[position][1]
+                    if other.source_vhost != route.source_vhost \
+                            and matching.ports_compatible(port, other.listen_port) \
+                            and _source_may_match_bare(other, bare):
+                        return f"{other.ref} can match it"
             return None
         index = self.vhosts_by_listener.get(listener)
         if index is None:
@@ -3350,6 +3384,16 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
         if unread is not None:
             return ("route", f"NGINX {'selects' if winner is not None else 'may select'} {unread.ref} for it, which "
                              "includes a file this conversion did not read and can answer otherwise", False, None, ())
+        # A selected location's limit_except block applies to the methods it excludes before the location's own
+        # handlers run (NGINX 1.31.10: 403 for POST under `limit_except GET { deny all; }`, the location's 404 for
+        # GET). An internal location answers 404 before that.
+        limited = (winner if winner.source_limit_except and not winner.source_internal else None) \
+            if winner is not None else next((other for other in matches
+                                             if other.source_limit_except and not other.source_internal), None)
+        if limited is not None:
+            return ("route", f"NGINX {'selects' if winner is not None else 'may select'} {limited.ref} for it, whose "
+                             "limit_except block applies to the methods it excludes and can answer them otherwise "
+                             "(403 for deny all, for example)", False, None, ())
     if route_404_answers and winner is not None:
         return ("route", f"it was answered by {winner.ref}, the route the source selects for it", True, None, ())
     if route_404_answers and matches:

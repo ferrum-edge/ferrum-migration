@@ -2121,6 +2121,9 @@ class _Nginx:
         # passes requests on; the find-config phase runs before `return` (rewrite) and `deny` (access).
         route.source_auto_redirect = any(d.name in AUTO_REDIRECT_DIRECTIVES for d in block)
         route.source_internal = any(d.name == "internal" for d in block)
+        # NGINX switches to the limit_except block's configuration for the methods it excludes when it selects the
+        # location (ngx_http_update_location_config), so those requests can get another answer (403 for `deny all`).
+        route.source_limit_except = any(d.name == "limit_except" for d in block)
         # An include the conversion did not read can hold anything the find-config phase acts on (internal, a
         # passing directive that makes the node redirect, client_max_body_size): the bare-path answer is unknown.
         route.source_location_unread = any(problem.startswith("an include directive was not followed")

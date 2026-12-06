@@ -88,7 +88,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   one matching on headers, so its response is no longer copied as an unconditional answer; on a TLS listener a
   `require_tls` virtual host (another, or the guard's own) whose connection manager keeps a client's
   X-Forwarded-Proto (no `use_remote_address`, or trusted hops) redirects requests sending `X-Forwarded-Proto: http`
-  (Envoy 1.39.1), which makes the answer uncertain too; a `vhost_header` on a route configuration with only a `*`
+  (Envoy 1.39.1), which makes the answer uncertain too, as does one whose connection manager's
+  `scheme_header_transformation` sets the scheme to `http` (every request redirects), while one setting `https`
+  never redirects, on TLS and plaintext listeners alike (on a plaintext listener that is warning
+  `envoy-require-tls`, as the converted routes are not served over plaintext); a `vhost_header` on a route configuration with only a `*`
   virtual host is no selection reason (Envoy returns the catch-all before reading the header); a copied Envoy 404
   under an active HCM compressor is reported as sent uncompressed (Envoy compresses it and adds
   `Vary: Accept-Encoding`); an
@@ -138,7 +141,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   (413; an `error_page` for 413 there is error `trailing-slash-bare-path`, as is a server
   `error_page` for `limit_req`'s status, 503 or `limit_req_status`, or for the static handler's 301
   or 405 when no location matches, or an `if` block, a `rewrite` or a `break` before the answering location's
-  `return`, which can answer otherwise) and, when
+  `return`, which can answer otherwise, or a `limit_except` block in it, which NGINX applies to the methods it
+  excludes, such as 403 for a POST under `limit_except GET { deny all; }`) and, when
   no location matches, the server's effective `limit_req` and the implicit static handler (a file
   under the document root, a 301 for a directory of that name, 405 for other methods), which warning `nginx-bare-path-404` reports, and a regex route in a small ASCII subset, evaluated with
   a bounded matcher, that cannot match the bare path does not count. Candidate routes are looked

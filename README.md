@@ -195,7 +195,7 @@ rather than opening routes or downgrading security:
   `return 404 "text"`, which NGINX sends as it is; an `internal` location NGINX selects for the bare
   path answers it with NGINX's 404 whatever its own `return`, so its `error_page` for 404 counts
   too, and so does an `error_page` for 413 where NGINX's `client_max_body_size` check answers first), a location
-  NGINX may select for it with an `if` block, a `rewrite` or a `break` before its `return` (they can answer otherwise; after `break` the content handler answers), NGINX server-level
+  NGINX may select for it with an `if` block, a `rewrite` or a `break` before its `return` (they can answer otherwise; after `break` the content handler answers) or with a `limit_except` block (NGINX applies it to the methods it excludes: 403 for a POST under `limit_except GET { deny all; }`), NGINX server-level
   access rules that can deny (allow-only rules cannot) when no location matches it, an Envoy virtual host selected by
   the request authority's port as well as its host (a domain with a port matches only that port, and one without a
   port only authorities without one, unless the route configuration sets `ignore_port_in_host_matching: true` or the
@@ -205,7 +205,9 @@ rather than opening routes or downgrading security:
   configuration sets `vhost_header` (Envoy selects it by that request header), when another virtual host such
   requests may reach (hosts compared without a dot ending them, as Ferrum matches them, among the domains a request
   authority can select) requires TLS on a plaintext listener (`require_tls` redirects before route matching; on a
-  TLS listener, for `X-Forwarded-Proto: http` when the connection manager keeps the client's header), uses
+  TLS listener, for `X-Forwarded-Proto: http` when the connection manager keeps the client's header, and on any
+  listener for every request when its `scheme_header_transformation` sets the scheme to `http`, never when it sets
+  `https`), uses
   an unread match tree (`matcher`) or has a route that may match the bare path,
   or the guard would copy this virtual host's own 404 response (otherwise those requests get Envoy's own 404 for no
   route, as the guard answers), a more specific Envoy virtual host (over a `*` catch-all or a wildcard) that requires

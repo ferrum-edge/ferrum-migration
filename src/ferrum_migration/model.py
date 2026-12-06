@@ -206,6 +206,9 @@ class RouteSpec:
     #: NGINX only: the location has an ``if`` block or a ``rewrite`` before its first ``return``, which can answer a
     #: request before that return does.
     source_rewrite_preempts: bool = False
+    #: NGINX only: the location has a ``limit_except`` block, whose configuration NGINX selects for the methods it
+    #: excludes when it selects the location (before the location's own handlers run).
+    source_limit_except: bool = False
     source_server_add_headers_unknown: bool = False
     #: NGINX only: the server level's effective ``add_header`` entries (name, value[, always]).
     source_server_add_headers: list[list[str]] | None = None
