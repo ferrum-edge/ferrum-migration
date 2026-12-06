@@ -148,6 +148,9 @@ class RouteSpec:
     #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.
     opened_protocol_refusal: str | None = None
     https_redirect_fold: tuple[str, str] | None = None
+    #: True when the source automatically redirects the bare path of a trailing-slash prefix to ``path + "/"``
+    #: (NGINX prefix location ending in ``/`` with ``proxy_pass``/``grpc_pass`` and no bare-path location).
+    bare_path_redirect: bool = False
     # Maintained by the emitter.
     path_ok: bool = True
     trailing_slash: bool = False

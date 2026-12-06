@@ -221,7 +221,12 @@ rather than opening routes or downgrading security:
 * **Prefix semantics are guarded.** The source prefix matchers listed below match plain strings,
   so `/api` also matches `/apix`, while Ferrum matches by path segment. Where a broader route has a different
   policy, a `request_termination` guard (`trigger.path_prefix`) is added so `/apix` cannot
-  reach it. Trailing-slash prefixes get an exact 404 route for the bare path. Routes are never
+  reach it. Trailing-slash prefixes get an exact route for the bare path: for NGINX prefix
+  locations with `proxy_pass`/`grpc_pass` (and no explicit bare-path location in the same
+  server), an exact `301` redirect to `path/` (`nginx-bare-path-redirect` warning); for all
+  other trailing-slash prefixes, an exact `404` guard (fail closed), with a
+  `trailing-slash-bare-path` error (exit 4) whenever another source route could match the bare
+  path and an informational `trailing-slash-prefix` note only when no other source route could. Routes are never
   widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
   prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`

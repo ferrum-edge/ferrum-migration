@@ -1476,9 +1476,15 @@ class _Nginx:
                 self._emit_dropped_tls_host_placeholders(info["index"], ref, info["label"], dropped_tls_exact, [])
             self.report.warning("nginx-no-locations", ref, "Server has no locations (static files); skipped.")
             return
+        static_loc_paths = {
+            loc.args[-1]
+            for loc in locations
+            if len(loc.args) == 1 or (len(loc.args) == 2 and loc.args[0] in ("=", "^~"))
+        }
         routes = []
         for location in locations:
-            route = self._location(location, scope, base, allow_https_redirect=not tls_ports)
+            route = self._location(location, scope, base, allow_https_redirect=not tls_ports,
+                                   static_loc_paths=static_loc_paths)
             if route is not None:
                 routes.append(route)
         if routes and not tls_ports and all(getattr(route, "https_redirect", False) for route in routes):
@@ -1506,7 +1512,8 @@ class _Nginx:
             sec_scope = replace(scope, problems=list(https_fb_problems if sec_tls else http_fb_problems))
             sec_routes = []
             for location in locations:
-                sec_route = self._location(location, sec_scope, sec_base, allow_https_redirect=False)
+                sec_route = self._location(location, sec_scope, sec_base, allow_https_redirect=False,
+                                           static_loc_paths=static_loc_paths)
                 if sec_route is not None:
                     sec_routes.append(sec_route)
             if sec_routes:
@@ -2017,7 +2024,8 @@ class _Nginx:
     # ------------------------------------------------------------ locations
 
     def _location(self, location: Directive, server_scope: _Scope, base: dict,
-                  *, allow_https_redirect: bool = False) -> RouteSpec | None:
+                  *, allow_https_redirect: bool = False,
+                  static_loc_paths: set[str] | None = None) -> RouteSpec | None:
         args = location.args
         if len(args) == 1:
             modifier, path = None, args[0]
@@ -2059,6 +2067,14 @@ class _Nginx:
             route.refuse(problem)
         returns = [d for d in block if d.name == "return"]
         proxy = next((d for d in block if d.name in ("proxy_pass", "grpc_pass")), None)
+        if (
+            route.kind == "prefix"
+            and path != "/"
+            and path.endswith("/")
+            and proxy is not None
+            and path[:-1] not in (static_loc_paths or ())
+        ):
+            route.bare_path_redirect = True
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:
             self.report.warning("nginx-access-rules", ref, note)
