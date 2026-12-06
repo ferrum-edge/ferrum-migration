@@ -101,9 +101,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches (or when the route that certainly matches the bare path may not match every percent-encoded
   spelling of it the guard receives: Envoy 1.39.1 aborts `/ap%69` and `/%61pi` with the filter's 503 when only
-  `^/api$` matches `/api`; not when a route at or after it certainly matches every spelling, such as an
-  unconditional `/` route or a later `^/.*$`, nor when the connection manager sets `normalize_path`, which decodes
-  the escapes of unreserved characters before routing, and the bare path has no other character but `/`), an HCM health_check filter not in pass-through mode that may match it (a `:path`
+  `^/api$` matches `/api`; not when the routes that certainly match the spellings they match, read in order, match
+  every spelling together, such as an unconditional `/` route, a later `^/.*$`, or `^/api$` and a later
+  `^/.*[0-9].*$`; under the connection manager's `normalize_path`, which decodes the escapes of unreserved characters
+  before routing and keeps others as written, only the other characters are escaped, so a bare path of unreserved
+  characters has no other spelling; and also when Envoy may select no virtual host for a request for the guard's
+  hosts, such as `api.example.test:8080` or `api.example.test.` for a virtual host of `api.example.test` without
+  `ignore_port_in_host_matching` or `strip_trailing_host_dot`: no route matches it, so the filter-level abort
+  applies), an HCM health_check filter not in pass-through mode that may match it (a `:path`
   matcher is read against every request the guard receives: the bare path with any characters but `/`
   percent-encoded, such as `/ap%69`, which Ferrum decodes before routing, and with a query; an encoded `/`, which
   Ferrum answers with 400, never reaches the guard), an
@@ -117,8 +122,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   answers `/ap%69`), or a route that matches the bare path without matching every spelling of it, with a later
   route that may match a spelling it does not match; the example spelling in the report satisfies both, and
   does not depend on the hash seed; a route that answers a bodyless 404 nothing preempts answers as no route does,
-  and is read past; the scan stops at a route that certainly matches every spelling; spellings of a bare path of
-  unreserved characters under `normalize_path` are not reported). The proven
+  and is read past; a spelling the routes before a later route certainly match together does not reach it, and
+  the scan stops once they match every spelling; under `normalize_path` only escapes of characters that are not
+  unreserved are spellings). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it
@@ -146,7 +152,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   warning `trailing-slash-bare-path-spelling`: Ferrum decodes percent-escapes in the request path before
   routing, so the guard sends it to other spellings of the bare path, such as `/ap%69` (or `/%2D` for `/-`),
   which Envoy matches as received and can route elsewhere; not for a bare path of unreserved characters under
-  Envoy's `normalize_path`, which decodes those escapes before routing); for Kong, such a response for a bare path with
+  Envoy's `normalize_path`, which decodes those escapes before routing, and with an escaped reserved character,
+  such as `/a%3Ab`, for a bare path with one); for Kong, such a response for a bare path with
   an RFC 3986 reserved character (such as `:` or `@`) is the same warning, since Kong's router decodes only
   unreserved characters (`/retired%3Aitem/next` misses the route Kong 3.10 selects for `/retired:item/next`). Envoy's `grpc_web` filter in the HTTP
   connection manager, for any of its routes, is reported for every 404 bare-path guard, whether or not a

@@ -2565,8 +2565,7 @@ class BarePathTest(unittest.TestCase):
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
         self.assertIn("HCM fault filter can abort a request that writes /api with percent-escapes (such as '/%61pi')",
                       caveat.message)
-        self.assertIn("(which envoy route 'exact' in", caveat.message)
-        self.assertIn("does not match) can match no route", caveat.message)
+        self.assertIn("(which no route read certainly matches) can match no route", caveat.message)
         self.assertNotIn("trailing-slash-prefix", codes(report))
         # Without the filter-level abort, the same routes answer every spelling with Envoy's 404 (no error).
         report = self.envoy_with([api, either, exact])[1]
@@ -2611,6 +2610,102 @@ class BarePathTest(unittest.TestCase):
         report = self.envoy_with([api, either, exact, everything], fault)[1]
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
         self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+
+    def test_envoy_fault_abort_reaches_requests_no_virtual_host_matches(self):
+        # One virtual host for api.example.test (normalize_path true), an HCM fault filter aborting with 503 at 100%,
+        # and `/api/` (410), `^/ap(i|x)$` and `^/.*$` (bodyless 404s), all with empty per-route overrides. Envoy
+        # 1.39.1 answers /api with 404 for Host api.example.test, but with the filter's 503 for api.example.test:8080
+        # and api.example.test. (no virtual host, so no route, matches them); Edge v1.0.1 sends the guard's 404 for
+        # all three. Reported (error). With ignore_port_in_host_matching and strip_trailing_host_dot, Envoy answers
+        # all three with 404: nothing to report.
+        typed = "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault"
+        fault = {"name": "envoy.filters.http.fault", "typed_config": {
+            "@type": typed, "abort": {"http_status": 503, "percentage": {"numerator": 100, "denominator": "HUNDRED"}}}}
+
+        def route(name, match, status):
+            return {"name": name, "match": match, "direct_response": {"status": status},
+                    "typed_per_filter_config": {"envoy.filters.http.fault": {"@type": typed}}}
+
+        routes = [route("api", {"prefix": "/api/"}, 410), route("either", {"safe_regex": {"regex": "^/ap(i|x)$"}}, 404),
+                  route("everything", {"safe_regex": {"regex": "^/.*$"}}, 404)]
+        report = self.envoy_with(routes, fault, domains=["api.example.test"], hcm_fields={"normalize_path": True})[1]
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
+        self.assertIn("reach no virtual host, so no route matches them, and the HCM fault filter can abort them",
+                      caveat.message)
+        report = self.envoy_with(routes, fault, domains=["api.example.test"],
+                                 hcm_fields={"normalize_path": True, "strip_trailing_host_dot": True},
+                                 route_config_fields={"ignore_port_in_host_matching": True})[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        # Without the filter-level abort, such requests get Envoy's own 404 for no route, as from the guard.
+        report = self.envoy_with(routes, domains=["api.example.test"], hcm_fields={"normalize_path": True})[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+
+    def test_envoy_spellings_covered_jointly_by_later_routes_are_routed(self):
+        # normalize_path false, the HCM abort, empty per-route overrides: `/api/` (410), `^/api$` and `^/.*[0-9].*$`
+        # (bodyless 404s). `^/api$` matches /api and the second regex every escaped spelling (each escape of a, p or i
+        # holds a digit): Envoy 1.39.1 answers /api, /%61pi, /ap%69 and /%61%70%69 with 404. No error. Without the
+        # second regex, the escaped requests get 503 (reported; covered in the test above).
+        typed = "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault"
+        fault = {"name": "envoy.filters.http.fault", "typed_config": {
+            "@type": typed, "abort": {"http_status": 503, "percentage": {"numerator": 100, "denominator": "HUNDRED"}}}}
+
+        def route(name, match, status):
+            return {"name": name, "match": match, "direct_response": {"status": status},
+                    "typed_per_filter_config": {"envoy.filters.http.fault": {"@type": typed}}}
+
+        api = route("api", {"prefix": "/api/"}, 410)
+        report = self.envoy_with([api, route("exact", {"safe_regex": {"regex": "^/api$"}}, 404),
+                                  route("digit", {"safe_regex": {"regex": "^/.*[0-9].*$"}}, 404)], fault)[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # Later routes that cover the spellings only together (a regex with a literal '%' is refused, so `[^a-z]`
+        # stands in for it): those starting /%61 by `^/[^a-z]6.*$`, /ap%69 by `^/ap[^a-z]69$`, and those starting
+        # /a%70 (/a%70i, /a%70%69) by `^/a[^a-z]70.*$` only when it is added.
+        head = [api, route("either", {"safe_regex": {"regex": "^/ap(i|x)$"}}, 404),
+                route("exact", {"safe_regex": {"regex": "^/api$"}}, 404),
+                route("first", {"safe_regex": {"regex": "^/[^a-z]6.*$"}}, 404),
+                route("third", {"safe_regex": {"regex": "^/ap[^a-z]69$"}}, 404)]
+        report = self.envoy_with(head, fault)[1]
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
+        self.assertIn("(such as '/a%70i')", caveat.message)
+        report = self.envoy_with(head + [route("second", {"safe_regex": {"regex": "^/a[^a-z]70.*$"}}, 404)], fault)[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # Without the filter: a spelling the earlier routes match together does not reach a later route, so no 404
+        # warning for `^/.*$` (418) after them, but one when the earlier routes leave /a%70i to it.
+        for entry in head:
+            entry.pop("typed_per_filter_config", None)
+        teapot = {"name": "teapot", "match": {"safe_regex": {"regex": "^/.*$"}}, "direct_response": {"status": 418}}
+        second = {"name": "second", "match": {"safe_regex": {"regex": "^/a[^a-z]70.*$"}},
+                  "direct_response": {"status": 404}}
+        report = self.envoy_with(head + [second, teapot])[1]
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        report = self.envoy_with(head + [teapot])[1]
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("(such as '/a%70i')", caveat.message)
+
+    def test_envoy_normalize_path_leaves_only_reserved_escapes(self):
+        # normalize_path true: Envoy 1.39.1 decodes /%61:b to /a:b before routing, and keeps /a%3Ab and /a%3ab as
+        # written. `/a:b/` (410) and `^/[^a]61:b$` (418): Envoy answers /a:b, /%61:b, /a%3Ab and /%61%3A%62 with
+        # 404 (nothing to report); `^/a[^:]3Ab$` (418) answers /a%3Ab and /%61%3A%62 (reported, with '/a%3Ab').
+        def route(name, match, status):
+            return {"name": name, "match": match, "direct_response": {"status": status}}
+
+        normalized = {"normalize_path": True}
+        colon = route("colon", {"prefix": "/a:b/"}, 410)
+        report = self.envoy_with([colon, route("teapot", {"safe_regex": {"regex": "^/[^a]61:b$"}}, 418)],
+                                 hcm_fields=normalized)[1]
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        for regex, example in (("^/a[^:]3Ab$", "/a%3Ab"), ("^/a[^:]3ab$", "/a%3ab")):
+            with self.subTest(regex=regex):
+                report = self.envoy_with([colon, route("teapot", {"safe_regex": {"regex": regex}}, 418)],
+                                         hcm_fields=normalized)[1]
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+                self.assertIn(f"(such as {example!r})", caveat.message)
+        # A proven winner: the spelling named is one that reaches routing (the reserved character escaped).
+        report = self.envoy_with([colon, route("exact", {"safe_regex": {"regex": "^/a:b$"}}, 404)],
+                                 hcm_fields=normalized)[1]
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-spelling")
+        self.assertIn("so /a%3Ab matches too", caveat.message)
 
     def test_envoy_spelling_scan_cap_honors_a_later_route_that_matches_every_spelling(self):
         # `/api/` (410), bodyless 404s `^/ap(i|x)$` and `^/.*$`, then N 418 routes `^/ap[0...0i]$`. Envoy 1.39.1

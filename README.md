@@ -218,9 +218,12 @@ rather than opening routes or downgrading security:
   Envoy `local_reply_config`, an HCM fault filter
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven; the abort still applies to a percent-encoded
-  spelling of the bare path that the matching route may not match, which can match no route, unless that route
-  or a later one matches every spelling, as an unconditional `/` route or a later `^/.*$` does, or the connection
-  manager's `normalize_path` decodes every escape the spelling can hold: those of unreserved characters), an HCM health_check filter not in pass-through mode whose header
+  spelling of the bare path that the matching route may not match, which can match no route, unless the routes
+  that certainly match the spellings they match match every spelling together, as an unconditional `/` route or a
+  later `^/.*$` does (under the connection manager's `normalize_path`, which decodes the escapes of unreserved
+  characters before routing, only escapes of other characters are spellings), and to a request for the guard's
+  hosts that Envoy may route to no virtual host, such as one with a port or a trailing dot that the virtual host's
+  domains do not match), an HCM health_check filter not in pass-through mode whose header
   matchers do not exclude it (a `:path` matcher is read against the bare path with any characters but `/`
   percent-encoded, such as `/ap%69`, which Ferrum decodes to it, and with a query; Ferrum answers an encoded `/`
   with 400), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
