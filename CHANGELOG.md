@@ -49,6 +49,15 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `%REQ(Idempotency-Key)%` still migrate, while credential-bearing sources Edge rejects on load
   (such as `$http_x_hub_signature_256`, `$http_x_upstream_jwt`, `$http_x_client_pwd` and
   `$http_x_bearer`) are refused instead of emitting an invalid template.
+- **Trailing-slash prefix routes (`/api/`)** no longer emit an unconditional bare-path `404` with
+  exit `0` when another source route or NGINX's automatic redirect would have served `/api`:
+  - NGINX prefix locations ending in `/` with `proxy_pass`/`grpc_pass` (and no explicit
+    bare-path location in the same server) now emit an exact `301` redirect (`Location: /api/`)
+    with warning `nginx-bare-path-redirect`.
+  - Other trailing-slash prefixes keep the fail-closed exact `404` guard, but now report error
+    `trailing-slash-bare-path` (exit `4`) naming the shadowed source route whenever any other
+    source route could match the bare path; informational `trailing-slash-prefix` (exit `0`) is
+    emitted only when no other source route could match it.
 
 ## [1.0.1] - 2026-12-06
 

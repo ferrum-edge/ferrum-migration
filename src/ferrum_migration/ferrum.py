@@ -181,7 +181,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     )
     staged_report = Report(report.platform, report.input_label)
     _add_scope_closures(plan, candidates, staged_report)
-    _add_trailing_slash_placeholders(candidates, staged_report)
+    _add_trailing_slash_placeholders(plan, candidates, mode, staged_report)
     _add_divergence_guards(plan, candidates, staged_report)
     candidates = _finalize_https_redirects(plan, routes, candidates, mode, options, report, staged_report,
                                            pre_closure_state)
@@ -256,7 +256,7 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
     rebuilt = _drop_off_protocol_slot_conflicts(plan, rebuilt, mode)
     rebuilt = _resolve_conflicts(rebuilt, report)
     _add_scope_closures(plan, rebuilt, report)
-    _add_trailing_slash_placeholders(rebuilt, report)
+    _add_trailing_slash_placeholders(plan, rebuilt, mode, report)
     _add_divergence_guards(plan, rebuilt, report)
     return rebuilt
 
@@ -2382,17 +2382,212 @@ def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> 
                     "source never falls through to other hosts' routes but Ferrum does.")
 
 
-def _add_trailing_slash_placeholders(candidates: list[_Cand], report: Report) -> None:
+def _bare_path_index_key(route: RouteSpec) -> str:
+    """Lowercased literal prefix key for indexing routes that could match a bare path (``""`` = any path)."""
+    if not route.path_ok or route.kind == "hostonly" or not isinstance(route.path, str):
+        return ""
+    if route.kind == "regex":
+        if util.regex_alternation_unproven(route.path):
+            return ""
+        return util.regex_literal_prefix(route.path).lower()
+    if route.kind == "prefix":
+        source_prefix = (route.path + "/") if route.trailing_slash else route.path
+        return source_prefix.lower()
+    if route.kind == "exact":
+        return route.path.lower()
+    return ""
+
+
+def _route_may_match_bare_path(other: RouteSpec, bare: str) -> bool:
+    """Whether ``other`` could match ``bare`` in the source (conservative: uncertain shapes answer True)."""
+    if not other.path_ok or other.kind == "hostonly" or not isinstance(other.path, str):
+        return True
+    if other.kind == "exact":
+        return (bare.lower() == other.path.lower()) if other.case_insensitive else (bare == other.path)
+    if other.kind == "prefix":
+        source_prefix = (other.path + "/") if other.trailing_slash else other.path
+        probe = bare.lower() if other.case_insensitive else bare
+        pref = source_prefix.lower() if other.case_insensitive else source_prefix
+        if other.prefix_semantics == "segment":
+            if other.trailing_slash:
+                return probe.startswith(pref)
+            if pref == "/":
+                return True
+            return probe == pref or probe.startswith(pref + "/")
+        return probe.startswith(pref)
+    if other.kind == "regex":
+        if util.regex_alternation_unproven(other.path):
+            return True
+        lit = util.regex_literal_prefix(other.path)
+        if not lit:
+            return True
+        if other.case_insensitive:
+            return bare.lower().startswith(lit.lower())
+        return bare.startswith(lit)
+    return True
+
+
+def _bare_path_host_shadowed(
+    route: RouteSpec,
+    guard_hosts: list[str],
+    other: RouteSpec,
+    closed_hosts: frozenset[str],
+) -> bool:
+    """Whether an exact bare-path guard on ``guard_hosts`` can intercept a request that ``other`` would serve."""
+    if route.source_server_index is not None and other.source_server_index is not None \
+            and route.source_server_index != other.source_server_index:
+        return False
+    if other.hosts is None:
+        return True
+    if not guard_hosts:
+        # A catch-all guard (tier 2) only runs when no higher-tier (exact/wildcard) route matched.
+        return not other.hosts
+    if not other.hosts:
+        # Guard is on named/wildcard hosts (tier 0/1) while other is catch-all (tier 2):
+        # shadowed unless every guard host is closed in a source virtual host / server block.
+        return any(h not in closed_hosts for h in guard_hosts)
+    for host in guard_hosts:
+        g_tier = matching.single_host_tier(host)
+        for other_host in other.hosts:
+            if not matching.host_overlap(host, other_host):
+                continue
+            o_tier = matching.single_host_tier(other_host)
+            if g_tier > o_tier:
+                # Ferrum runs the higher-priority tier (exact before wildcard) before the guard.
+                continue
+            if g_tier < o_tier and host in closed_hosts:
+                # Source closed host scope never falls through to a broader wildcard scope.
+                continue
+            return True
+    return False
+
+
+class _BarePathIndex:
+    """Linear-time lookup for non-skipped source routes that could match a bare path on overlapping hosts."""
+
+    def __init__(self, plan: Plan) -> None:
+        self._by_key: dict[tuple[str, str], list[RouteSpec]] = {}
+        self._catchall_by_key: dict[str, list[RouteSpec]] = {}
+        self._unrep_by_key: dict[str, list[RouteSpec]] = {}
+        self._wild_by_key: dict[tuple[str, str], list[RouteSpec]] = {}
+        self._wild_by_parent: dict[tuple[str, str], list[RouteSpec]] = {}
+        self._present_lengths: set[int] = set()
+        raw_closed: dict[int | None, set[str]] = {}
+        for scope in plan.host_scopes:
+            bucket = raw_closed.setdefault(scope.listen_port, set())
+            for raw_host in scope.hosts:
+                norm = util.normalize_host(raw_host)
+                if norm:
+                    bucket.add(norm)
+        base_closed = frozenset(raw_closed.get(None, ()))
+        self._closed_hosts: dict[int | None, frozenset[str]] = {None: base_closed}
+        for port, hosts_set in raw_closed.items():
+            if port is not None:
+                self._closed_hosts[port] = base_closed | hosts_set
+        for route in plan.routes:
+            if route.skip or route.synthetic_marker:
+                continue
+            pkey = _bare_path_index_key(route)
+            self._present_lengths.add(len(pkey))
+            if route.hosts is None:
+                self._unrep_by_key.setdefault(pkey, []).append(route)
+                continue
+            if not route.hosts:
+                self._catchall_by_key.setdefault(pkey, []).append(route)
+                continue
+            for host in route.hosts:
+                if host.startswith("*."):
+                    suffix = host[1:]
+                    self._wild_by_key.setdefault((pkey, suffix), []).append(route)
+                    dot = suffix.find(".", 1)
+                    while dot != -1:
+                        self._wild_by_parent.setdefault((pkey, suffix[dot:]), []).append(route)
+                        dot = suffix.find(".", dot + 1)
+                else:
+                    self._by_key.setdefault((pkey, host), []).append(route)
+
+    def _prefix_keys(self, bare: str) -> list[str]:
+        low = bare.lower()
+        keys: list[str] = []
+        if 0 in self._present_lengths:
+            keys.append("")
+        for length in range(1, len(low) + 1):
+            if length in self._present_lengths:
+                keys.append(low[:length])
+        return keys
+
+    def first_match(self, cand: _Cand, guard_hosts: list[str], bare: str, mode: str) -> RouteSpec | None:
+        route = cand.route
+        port = cand.listen_port
+        opened = FRONTEND_MODES[mode]
+        closed = self._closed_hosts.get(port, self._closed_hosts[None])
+        all_closed = bool(guard_hosts) and all(h in closed for h in guard_hosts)
+        seen: set[int] = {id(route)}
+        for pkey in self._prefix_keys(bare):
+            buckets: list[list[RouteSpec]] = []
+            unrep = self._unrep_by_key.get(pkey)
+            if unrep:
+                buckets.append(unrep)
+            if not all_closed:
+                catchall = self._catchall_by_key.get(pkey)
+                if catchall:
+                    buckets.append(catchall)
+            for host in guard_hosts:
+                if host.startswith("*."):
+                    suffix = host[1:]
+                    w = self._wild_by_key.get((pkey, suffix))
+                    if w:
+                        buckets.append(w)
+                    wp = self._wild_by_parent.get((pkey, suffix))
+                    if wp:
+                        buckets.append(wp)
+                    dot = suffix.find(".", 1)
+                    while dot != -1:
+                        w_anc = self._wild_by_key.get((pkey, suffix[dot:]))
+                        if w_anc:
+                            buckets.append(w_anc)
+                        dot = suffix.find(".", dot + 1)
+                else:
+                    ex = self._by_key.get((pkey, host))
+                    if ex:
+                        buckets.append(ex)
+                    dot = host.find(".")
+                    while dot != -1:
+                        w_anc = self._wild_by_key.get((pkey, host[dot:]))
+                        if w_anc:
+                            buckets.append(w_anc)
+                        dot = host.find(".", dot + 1)
+            for bucket in buckets:
+                for other in bucket:
+                    oid = id(other)
+                    if oid in seen:
+                        continue
+                    seen.add(oid)
+                    if not matching.ports_compatible(port, other.listen_port):
+                        continue
+                    other_protos = _effective_protocols(other)
+                    if other_protos is not None and not (other_protos & opened):
+                        continue
+                    if not _bare_path_host_shadowed(route, guard_hosts, other, closed):
+                        continue
+                    if _route_may_match_bare_path(other, bare):
+                        return other
+        return None
+
+
+def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: str, report: Report) -> None:
     exact_indexes: dict[str, _PortHostIndex] = {}
     for cand in candidates:
         if cand.listen_path and cand.listen_path.startswith("="):
             exact_indexes.setdefault(cand.listen_path, _PortHostIndex()).add(cand)
+    bare_index: _BarePathIndex | None = None
     for cand in list(candidates):
         route = cand.route
         if cand.placeholder or route.kind != "prefix" or not route.trailing_slash \
                 or route.prefix_semantics != "string":
             continue
-        exact = "=" + (route.path or "/")
+        bare = route.path or "/"
+        exact = "=" + bare
         if len(exact.encode("utf-8")) > util.MAX_LISTEN_PATH_LENGTH:
             _fail_close(cand, f"trailing-slash prefix bare-path exact guard exceeds {util.MAX_LISTEN_PATH_LENGTH} bytes")
             continue
@@ -2403,20 +2598,20 @@ def _add_trailing_slash_placeholders(candidates: list[_Cand], report: Report) ->
             if idx is not None and idx.catchall.get(port):
                 continue
             if idx is not None and idx.all_by_port.get(port):
-                _fail_close(cand, f"a named exact route for {route.path} prevents adding a catch-all bare-path guard")
+                _fail_close(cand, f"a named exact route for {bare} prevents adding a catch-all bare-path guard")
                 report.error("trailing-slash-guard-conflict", route.ref,
-                             f"The source prefix ends with '/', so bare {route.path} did not match it, but an "
-                             f"existing named exact route on {route.path} prevents emitting a catch-all 404 guard "
+                             f"The source prefix ends with '/', so bare {bare} did not match it, but an "
+                             f"existing named exact route on {bare} prevents emitting a catch-all bare-path guard "
                              "in Ferrum. This route was refused (fail closed).",
                              "Add an explicit bare-path route or separate the conflicting host scopes, then convert again.")
                 continue
             guard_hosts = []
         else:
             if idx is not None and idx.catchall.get(port):
-                _fail_close(cand, f"a catch-all exact route for {route.path} prevents adding a host-scoped bare-path guard")
+                _fail_close(cand, f"a catch-all exact route for {bare} prevents adding a host-scoped bare-path guard")
                 report.error("trailing-slash-guard-conflict", route.ref,
-                             f"The source prefix ends with '/', so bare {route.path} did not match it, but an "
-                             f"existing catch-all exact route on {route.path} prevents emitting a host-scoped 404 "
+                             f"The source prefix ends with '/', so bare {bare} did not match it, but an "
+                             f"existing catch-all exact route on {bare} prevents emitting a host-scoped bare-path "
                              "guard in Ferrum (and Ferrum checks the named host tier before catch-all). This route "
                              "was refused (fail closed).",
                              "Add an explicit host-scoped bare-path route or separate the conflicting scopes, then convert again.")
@@ -2448,25 +2643,62 @@ def _add_trailing_slash_placeholders(candidates: list[_Cand], report: Report) ->
                         continue
                     guard_hosts.append(host)
             if blocked:
-                _fail_close(cand, f"an overlapping narrower wildcard exact route for {route.path} prevents adding a "
+                _fail_close(cand, f"an overlapping narrower wildcard exact route for {bare} prevents adding a "
                                   "valid bare-path guard")
                 report.error("trailing-slash-guard-conflict", route.ref,
-                             f"The source prefix ends with '/', so bare {route.path} did not match it, but a "
-                             f"narrower wildcard exact route on {route.path} overlaps this route's wildcard host in "
-                             "Ferrum and prevents emitting a valid bare-path 404 guard. This route was refused (fail closed).",
+                             f"The source prefix ends with '/', so bare {bare} did not match it, but a "
+                             f"narrower wildcard exact route on {bare} overlaps this route's wildcard host in "
+                             "Ferrum and prevents emitting a valid bare-path guard. This route was refused (fail closed).",
                              "Add explicit bare-path routes or separate the overlapping wildcard hosts, then convert again.")
                 continue
             if not guard_hosts:
                 continue
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-bare", hosts=list(guard_hosts), kind="exact",
-                              path=route.path)
+                              path=bare)
+        if route.bare_path_redirect:
+            target = f"{bare}/"
+            redirect_term = {"status_code": 301, "headers": {"location": target}, "body": ""}
+            if validate_termination_config(redirect_term) is None:
+                guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
+                              termination=redirect_term, kind_label="exact-guard")
+                candidates.append(guard)
+                exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+                report.warning("nginx-bare-path-redirect", route.ref,
+                               f"The source prefix ends with '/', so NGINX redirects bare {bare} to {target} "
+                               f"(HTTP 301). Added an exact 301 route for {bare} with a relative Location header; "
+                               "query strings and location-level response headers or error_page rules are not "
+                               "carried onto the redirect.")
+                continue
+            guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
+                          termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
+            candidates.append(guard)
+            exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            report.error("trailing-slash-bare-path", route.ref,
+                         f"The source prefix ends with '/', so NGINX redirects bare {bare} to {target} (HTTP 301), "
+                         f"but the redirect Location header could not be represented; added a fail-closed 404 guard "
+                         f"on {bare} instead.",
+                         f"Add an explicit bare-path route for {bare} or adjust the path before converting again.")
+            continue
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                       termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
-        report.info("trailing-slash-prefix", route.ref,
-                    f"The source prefix ends with '/', so the bare path {route.path} did not match it. Ferrum "
-                    f"matches {route.path} itself; an exact route answering 404 was added for the bare path.")
+        if bare_index is None:
+            bare_index = _BarePathIndex(plan)
+        shadowed = bare_index.first_match(cand, guard_hosts, bare, mode)
+        if shadowed is not None:
+            report.error("trailing-slash-bare-path", route.ref,
+                         f"The source prefix ends with '/', so bare {bare} did not match this route, but another "
+                         f"source route ({shadowed.ref}) could match {bare}. Ferrum's prefix {bare} matches the bare "
+                         f"path itself, so an exact 404 guard was added (fail closed), shadowing {shadowed.ref} on "
+                         f"{bare}.",
+                         f"Add an explicit exact route for {bare} with the intended behavior before converting again, "
+                         "or verify that answering 404 on the bare path is acceptable.")
+        else:
+            report.info("trailing-slash-prefix", route.ref,
+                        f"The source prefix ends with '/', so the bare path {bare} did not match it and no other "
+                        f"source route could match {bare}. Ferrum matches {bare} itself; an exact route answering "
+                        "404 was added for the bare path.")
 
 
 def _fingerprint(cand: _Cand) -> str:

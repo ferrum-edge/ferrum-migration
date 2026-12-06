@@ -254,7 +254,9 @@ its own sticky cookie (`Max-Age=<ttl_seconds>`, or none for `session_cookie`) to
 Ferrum forwards `backend_path` followed by the request path after the listen path, inserting `/`
 only when neither side has one, and `/` when both are empty (`with_backend_path_parts` and
 `backend_path_layout` in Edge `src/proxy/mod.rs`). A source prefix ending in `/` becomes a listen
-path without it (plus an exact 404 for the bare path), so its remainder keeps that slash. Each
+path without it (plus an exact bare-path route: `301` for NGINX `proxy_pass`/`grpc_pass`
+locations, or `404` otherwise — with error `trailing-slash-bare-path` when another source route
+could match the bare path), so its remainder keeps that slash. Each
 source sets the `backend_path` that reproduces its own composition:
 
 | Source | Composition | `backend_path` |
