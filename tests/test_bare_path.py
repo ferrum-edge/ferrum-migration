@@ -1720,9 +1720,8 @@ class BarePathTest(unittest.TestCase):
                 (["api.example.test."], dot, ignored, {dotted}),
                 (["api.example.test.", "api.example.test:8080"], dot, ignored, {port, dotted}),
                 (["api.example.test.:8080"], dot, None, {port, dotted}),
-                # Another header selects the virtual host, the catch-all one included.
-                (["api.example.test"], dot, dict(ignored, vhost_header="x-tenant-host"), {header}),
-                (["*"], None, {"vhost_header": "x-tenant-host"}, {header})):
+                # Another header selects the virtual host (the catch-all one too, next to a named one: below).
+                (["api.example.test"], dot, dict(ignored, vhost_header="x-tenant-host"), {header})):
             with self.subTest(domains=domains, hcm=hcm_fields, route_config=route_config_fields):
                 # Envoy allows one '*' domain per route configuration: no catch-all next to a '*' virtual host.
                 result, report, _ = self.envoy_with(routes, domains=domains,
@@ -1735,14 +1734,26 @@ class BarePathTest(unittest.TestCase):
                             if c.code == "trailing-slash-bare-path" and c.severity == "error"]
                 self.assertEqual(len(messages), 1, messages)
                 self.assertEqual({r for r in (port, trailing, header, dotted) if r in messages[0]}, reasons, messages)
+        # With a vhost_header and a named virtual host beside the catch-all, Envoy selects by the header: the
+        # catch-all's 404 is not copied.
+        named = {"name": "rest", "domains": ["other.example.test"], "routes": [
+            {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 418}}]}
+        result, report, _ = self.envoy_with(routes, domains=["*"], extra_vhosts=[named],
+                                            route_config_fields={"vhost_header": "x-tenant-host"})
+        self.assertNotIn("Retired API", json.dumps(self.guard_termination(result.config)))
+        self.assertTrue(any(header in c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"))
         # Controls: ports ignored in host matching and trailing dots removed (or a catch-all virtual host without a
-        # vhost_header; an empty vhost_header is unset): the proven 404 is copied, without an error.
+        # vhost_header; an empty vhost_header is unset; and a vhost_header on a route configuration with only the
+        # catch-all, which Envoy returns before reading the header: Envoy 1.39.1 sends the custom 404 with the header
+        # absent and with `x-tenant-host: other.test`): the proven 404 is copied, without an error.
         for domains, hcm_fields, route_config_fields in (
                 (["api.example.test"], dot, ignored),
                 (["api.example.test.", "api.example.test"], dot, ignored),  # the undotted domain takes every request
                 (["api.example.test"], dict(dot, strip_any_host_port=True), None),
                 (["*"], None, None),
-                (["*"], None, {"vhost_header": ""})):
+                (["*"], None, {"vhost_header": ""}),
+                (["*"], None, {"vhost_header": "x-tenant-host"})):
             with self.subTest(domains=domains, hcm=hcm_fields, route_config=route_config_fields):
                 # Envoy allows one '*' domain per route configuration: no catch-all next to a '*' virtual host.
                 result, report, _ = self.envoy_with(routes, domains=domains,
@@ -1964,6 +1975,111 @@ class BarePathTest(unittest.TestCase):
             {"name": "secure", "domains": ["api.example.test:8888"], "require_tls": "ALL", "routes": []}],
             route_config_fields=ignore_ports)
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+
+    def test_envoy_tls_listener_require_tls_reads_the_forwarded_proto(self):
+        # On a TLS listener Envoy's require_tls checks X-Forwarded-Proto, which the connection manager keeps from the
+        # client unless it sets use_remote_address without trusted hops: Envoy 1.39.1 answers 301 for `GET /api`
+        # with `X-Forwarded-Proto: http` on `secure.example.test` (a more specific `require_tls: ALL` virtual host
+        # without routes next to a `*` `/api/` 410), and 404 without the header or for another host; with
+        # use_remote_address 404 always, and with it plus xff_num_trusted_hops: 1 the 301 again. The same for the
+        # guard's own virtual host when it requires TLS (301 with the header). Edge v1.0.1 answers 404.
+        import yaml
+        from helpers import read_fixture
+        api = [{"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}}]
+
+        def tls_listener(vhosts, hcm_fields=None):
+            doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+            chain = doc["static_resources"]["listeners"][0]["filter_chains"][0]
+            chain["transport_socket"] = {"name": "envoy.transport_sockets.tls", "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+                "common_tls_context": {"tls_certificates": [{
+                    "certificate_chain": {"filename": "/etc/envoy/cert.pem"},
+                    "private_key": {"filename": "/etc/envoy/key.pem"}}]}}}
+            hcm = chain["filters"][0]["typed_config"]
+            hcm.update(hcm_fields or {})
+            hcm["route_config"]["virtual_hosts"] = vhosts
+            return migrate("envoy", yaml.safe_dump(doc))
+        secure = {"name": "secure", "domains": ["secure.example.test"], "require_tls": "ALL", "routes": []}
+        for hcm_fields, error in ((None, True), ({"use_remote_address": True}, False),
+                                  ({"use_remote_address": True, "xff_num_trusted_hops": 1}, True)):
+            with self.subTest(hcm=hcm_fields):
+                result, report, _ = tls_listener([{"name": "any", "domains": ["*"], "routes": api}, secure],
+                                                 hcm_fields)
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("X-Forwarded-Proto" in m and "secure" in m for m in messages), error, messages)
+                if not error:
+                    self.assertEqual(messages, [])
+        for value, error in (("ALL", True), ("EXTERNAL_ONLY", True), ("NONE", False)):
+            with self.subTest(own=value):
+                result, report, _ = tls_listener([{"name": "own", "domains": ["*"], "require_tls": value,
+                                                   "routes": api}])
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("own virtual host" in m and "X-Forwarded-Proto" in m for m in messages), error,
+                                 messages)
+
+    def test_envoy_more_specific_lookup_stops_at_the_first_answer(self):
+        # A wildcard virtual host (`*.example.test` and `*.example.test.`, ports ignored) with N disjoint `/aNNNN/`
+        # routes beside N `require_tls` virtual hosts for exact hosts under it: each guard reads virtual hosts lazily
+        # and stops at the first that answers (it materialized all N per guard before: 640,000 at N = 800).
+        # Every entry read from the index's lists is counted, so an eager lookup that builds its whole answer counts
+        # all of it even when its caller reads only the first key.
+        from unittest import mock
+        from ferrum_migration import ferrum as ferrum_module
+        real_init = ferrum_module._VhostHostIndex.__init__
+
+        def overlapping(n):
+            visited = [0]
+
+            class CountingList(list):
+                def __iter__(self):
+                    for item in super().__iter__():
+                        visited[0] += 1
+                        yield item
+
+            class CountingDict(dict):
+                def setdefault(self, key, default=None):
+                    return super().setdefault(key, CountingList(default or ()))
+
+            def counting_init(index):
+                real_init(index)
+                for name, value in list(vars(index).items()):
+                    if isinstance(value, list):
+                        setattr(index, name, CountingList(value))
+                    elif isinstance(value, dict):
+                        setattr(index, name, CountingDict(value))
+            routes = [{"name": f"a{i:04d}", "match": {"prefix": f"/a{i:04d}/"}, "direct_response": {"status": 410}}
+                      for i in range(n)]
+            vhosts = [{"name": f"secure-{i:04d}", "domains": [f"s{i:04d}.example.test"], "require_tls": "ALL",
+                       "routes": []} for i in range(n)]
+            with mock.patch.object(ferrum_module._VhostHostIndex, "__init__", counting_init):
+                result, report, _ = self.envoy_with(routes, domains=["*.example.test", "*.example.test."],
+                                                    extra_vhosts=vhosts,
+                                                    route_config_fields={"ignore_port_in_host_matching": True})
+            self.assertEqual(sum(c.code == "trailing-slash-bare-path" and c.severity == "error"
+                                 for c in report.caveats), n)
+            return visited[0]
+        for n in (100, 400, 800):
+            self.assertLessEqual(overlapping(n), 2 * n)
+
+    def test_envoy_compressed_404_is_reported_when_copied(self):
+        # With the connection manager's gzip compressor, Envoy 1.39.1 compresses an 1,800-byte text/plain direct 404
+        # selected for the bare path (Content-Encoding: gzip and Vary: Accept-Encoding for a client accepting gzip;
+        # Vary alone otherwise), while the copied guard response is sent uncompressed: a response difference.
+        gzip = {"name": "envoy.filters.http.compressor", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor",
+            "compressor_library": {"name": "gzip", "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"}}}}
+        routes = [{"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}},
+                  {"name": "bare", "match": {"safe_regex": {"regex": "^/api$"}},
+                   "direct_response": {"status": 404, "body": {"inline_string": "R" * 1800}}}]
+        result, report, _ = self.envoy_with(routes, gzip)
+        self.assertTrue(any("compress" in c.message and "Vary" in c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path-response"))
+        result, report, _ = self.envoy_with(routes)
+        self.assertFalse(any("compress" in c.message for c in report.caveats
+                             if c.code == "trailing-slash-bare-path-response"))
 
     def test_envoy_vhost_header_reachability_follows_the_route_configuration_port_stripping(self):
         # With a vhost_header, Envoy compares that header's value with the domains after the route configuration's

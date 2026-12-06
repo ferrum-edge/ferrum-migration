@@ -204,7 +204,8 @@ rather than opening routes or downgrading security:
   `strip_trailing_host_dot: true`) or by a domain ending in a dot, and any Envoy virtual host when the route
   configuration sets `vhost_header` (Envoy selects it by that request header), when another virtual host such
   requests may reach (hosts compared without a dot ending them, as Ferrum matches them, among the domains a request
-  authority can select) requires TLS on a plaintext listener (`require_tls` redirects before route matching), uses
+  authority can select) requires TLS on a plaintext listener (`require_tls` redirects before route matching; on a
+  TLS listener, for `X-Forwarded-Proto: http` when the connection manager keeps the client's header), uses
   an unread match tree (`matcher`) or has a route that may match the bare path,
   or the guard would copy this virtual host's own 404 response (otherwise those requests get Envoy's own 404 for no
   route, as the guard answers), a more specific Envoy virtual host (over a `*` catch-all or a wildcard) that requires

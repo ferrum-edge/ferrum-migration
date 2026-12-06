@@ -85,7 +85,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   longer suffix, anything over the catch-all) that requires TLS on a plaintext listener or has a match tree makes
   the answer uncertain too (Envoy 1.39.1 redirects `GET /api` for `api.example.test` next to a `*` `/api/` route), an
   Envoy route matching on `cookies` (or on any other `match` field the conversion does not read) is refused like
-  one matching on headers, so its response is no longer copied as an unconditional answer, an
+  one matching on headers, so its response is no longer copied as an unconditional answer; on a TLS listener a
+  `require_tls` virtual host (another, or the guard's own) whose connection manager keeps a client's
+  X-Forwarded-Proto (no `use_remote_address`, or trusted hops) redirects requests sending `X-Forwarded-Proto: http`
+  (Envoy 1.39.1), which makes the answer uncertain too; a `vhost_header` on a route configuration with only a `*`
+  virtual host is no selection reason (Envoy returns the catch-all before reading the header); a copied Envoy 404
+  under an active HCM compressor is reported as sent uncompressed (Envoy compresses it and adds
+  `Vary: Accept-Encoding`); an
   Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location

@@ -184,6 +184,17 @@ _READ_ROUTE_MATCH_FIELDS = frozenset({
     "filter_state", "cel_expr"})
 
 
+def _named_domains(route_config: dict) -> bool:
+    """Whether a route configuration has a virtual host domain other than the ``*`` catch-all: without one Envoy
+    returns the catch-all (or no virtual host) before reading a ``vhost_header`` (``RouteMatcher::findVirtualHost``)."""
+    for vhost in seq(route_config.get("virtual_hosts")):
+        if isinstance(vhost, dict):
+            domains = vhost.get("domains")
+            if not isinstance(domains, list) or any(domain != "*" for domain in domains):
+                return True
+    return False
+
+
 def _require_tls(value: Any) -> str | None:
     """A virtual host's ``require_tls`` as its enum name (``NONE`` when unset), from the name (any case) or the enum
     number Envoy also accepts (0, 1, 2); ``None`` for a value Envoy rejects."""
@@ -578,9 +589,15 @@ class _Envoy:
                   # The connection manager removes the authority's port when it is the listener's port.
                   "listener_port_stripped": config.get("strip_matching_host_port") is True,
                   "listener_port": source_port,
-                  # Envoy selects the virtual host by this request header instead of the authority.
+                  # Envoy selects the virtual host by this request header instead of the authority, unless the
+                  # route configuration has only a catch-all: then it returns that one before reading the header.
                   "vhost_header": route_config.get("vhost_header")
-                                  if isinstance(route_config.get("vhost_header"), str) else None,
+                                  if isinstance(route_config.get("vhost_header"), str)
+                                  and _named_domains(route_config) else None,
+                  # A TLS listener's connection manager keeps a client's X-Forwarded-Proto (unless it uses the
+                  # remote address without trusted hops), which require_tls reads: http there redirects.
+                  "forwarded_proto_kept": config.get("use_remote_address") is not True
+                                          or bool(config.get("xff_num_trusted_hops")),
                   # Virtual hosts that may answer before or without the routes this conversion reads (filled per
                   # virtual host; one list shared by the routes of this configuration).
                   "preempting_vhosts": []}
@@ -683,7 +700,16 @@ class _Envoy:
             # (with or without any): another virtual host's guard must not assume a 404 there.
             shared["preempting_vhosts"].append(
                 (vhost_key, reachable_hosts, not unreachable, ref,
-                 "redirects plaintext requests to HTTPS (require_tls) before matching routes"))
+                 "redirects plaintext requests to HTTPS (require_tls) before matching routes", False))
+        elif tls and require_tls in ("ALL", "EXTERNAL_ONLY") and shared.get("forwarded_proto_kept"):
+            # On a TLS listener Envoy checks the request's X-Forwarded-Proto, which the connection manager keeps from
+            # the client here: http redirects to HTTPS before matching routes, this virtual host's own included
+            # (Envoy 1.39.1: 301 with `X-Forwarded-Proto: http`, 404 without; none with use_remote_address and no
+            # trusted hops).
+            shared["preempting_vhosts"].append(
+                (vhost_key, reachable_hosts, not unreachable, ref,
+                 "redirects requests whose X-Forwarded-Proto is http to HTTPS (require_tls; the connection manager "
+                 "keeps a client's X-Forwarded-Proto) before matching routes", True))
         if vhost.get("matcher") is not None:
             # A match tree (instead of routes) selects this virtual host's routes; it is not read, so it may answer.
             self.report.error("envoy-vhost-matcher", ref,
@@ -693,7 +719,7 @@ class _Envoy:
             shared["preempting_vhosts"].append(
                 (vhost_key, reachable_hosts, not unreachable, ref,
                  "selects its routes with a match tree (matcher), which this conversion does not read, so it may "
-                 "answer"))
+                 "answer", False))
         if not tls and require_tls == "EXTERNAL_ONLY":
             requires_tls = True
             self.report.warning("envoy-require-tls", ref, "require_tls EXTERNAL_ONLY is treated as HTTPS-only.")
@@ -961,6 +987,13 @@ class _Envoy:
                     and not (seq(raw.get("response_headers_to_add")) or seq(mapping(vhost).get("response_headers_to_add"))
                              or shared.get("response_add")):
                 spec.source_bodyless = True
+            if spec.termination is not None and spec.termination.get("body") \
+                    and any(plugin.name == "compression" for plugin in shared.get("hcm_plugins", [])):
+                # The connection manager's compressor runs on the direct response too (Envoy 1.39.1: gzip and Vary:
+                # Accept-Encoding on an 1,800-byte text/plain 404).
+                spec.note_response("Envoy's compressor filter compresses it for clients that accept the configured "
+                                   "encoding when its Content-Type and length qualify, and adds Vary: "
+                                   "Accept-Encoding, while the translated response is sent uncompressed")
             if body_format is not None:
                 spec.note_response("Envoy formats this direct response's body with its body_format (which can "
                                    "include request values) and derives the Content-Type from that format, while "

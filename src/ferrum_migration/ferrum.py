@@ -2781,22 +2781,23 @@ class _VhostHostIndex:
                 under.setdefault(suffix[dot:], []).append(key)
                 dot = suffix.find(".", dot + 1)
 
-    def more_specific_keys(self, guard_hosts: list[str]) -> list[str]:
+    def more_specific_keys(self, guard_hosts: list[str]) -> Iterator[str]:
         """The virtual hosts Envoy selects instead of a virtual host whose hosts are ``guard_hosts`` (``[]`` for a
         ``*`` catch-all) for some request for those hosts: Envoy selects an exact domain before a suffix wildcard, a
         longer suffix before a shorter one, and a catch-all last. For a catch-all every other virtual host; for a
         wildcard the exact hosts and wildcards under its suffix (an equal suffix included); for an exact host one
-        listing it too; and in every case those with unknown hosts."""
+        listing it too; and in every case those with unknown hosts. Lazily, possibly repeated: a caller that needs
+        one stops at it."""
         if not guard_hosts:
-            return self.every
-        found = list(self.unknown)
+            yield from self.every
+            return
+        yield from self.unknown
         for host in dict.fromkeys(_undotted_host(host) for host in guard_hosts):
             if host.startswith("*."):
-                found.extend(self.exact_under.get(host[1:], ()))
-                found.extend(self.wildcard_under.get(host[1:], ()))
+                yield from self.exact_under.get(host[1:], ())
+                yield from self.wildcard_under.get(host[1:], ())
             else:
-                found.extend(self.by_exact.get(host, ()))
-        return list(dict.fromkeys(found))
+                yield from self.by_exact.get(host, ())
 
     def keys(self, guard_hosts: list[str], every: bool = False) -> list[str]:
         """The virtual hosts whose hosts can overlap ``guard_hosts`` (each once), or all of them with ``every`` or
@@ -2805,21 +2806,27 @@ class _VhostHostIndex:
         for exact hosts and wildcards under its suffix, and for wildcards covering its suffix."""
         if every or not guard_hosts:
             return self.every
-        found = list(self.any_host)
+        return list(dict.fromkeys(self.iter_keys(guard_hosts)))
+
+    def iter_keys(self, guard_hosts: list[str], every: bool = False) -> Iterator[str]:
+        """:meth:`keys`, lazily and possibly repeated (for a caller that stops at the first one it needs)."""
+        if every or not guard_hosts:
+            yield from self.every
+            return
+        yield from self.any_host
         for host in dict.fromkeys(_undotted_host(host) for host in guard_hosts):
             if host.startswith("*."):
                 suffix = host[1:]
-                found.extend(self.exact_under.get(suffix, ()))
-                found.extend(self.wildcard_under.get(suffix, ()))
+                yield from self.exact_under.get(suffix, ())
+                yield from self.wildcard_under.get(suffix, ())
                 dot = suffix.find(".", 1)
             else:
                 suffix = host
-                found.extend(self.by_exact.get(host, ()))
+                yield from self.by_exact.get(host, ())
                 dot = host.find(".")
             while dot != -1:
-                found.extend(self.by_suffix.get(suffix[dot:], ()))
+                yield from self.by_suffix.get(suffix[dot:], ())
                 dot = suffix.find(".", dot + 1)
-        return list(dict.fromkeys(found))
 
 
 class _BarePathLookup:
@@ -2854,6 +2861,9 @@ class _BarePathLookup:
         #: with what each does, described for the report.
         self.preempting_vhosts_by_listener: dict[str, _VhostHostIndex] = {}
         self.preempting_vhost_answers: dict[str, str] = {}
+        #: Envoy only: the virtual hosts that may also answer their own requests before routes (a ``require_tls``
+        #: redirect on a TLS listener whose connection manager keeps a client's X-Forwarded-Proto), described.
+        self.self_preempting_vhosts: dict[str, str] = {}
         if plan.platform == "envoy":
             by_listener: dict[str, list[tuple[int, RouteSpec]]] = {}
             for key, routes in grouped.items():
@@ -2875,7 +2885,9 @@ class _BarePathLookup:
                 if not preempting or id(preempting) in read_lists:
                     continue
                 read_lists.add(id(preempting))
-                for key, hosts, reachable, ref, answer in preempting:
+                for key, hosts, reachable, ref, answer, own in preempting:
+                    if own:
+                        self.self_preempting_vhosts[key] = f"{ref} {answer}"
                     if key not in self.preempting_vhost_answers:
                         self.preempting_vhost_answers[key] = f"{ref} {answer}"
                         self.preempting_vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(
@@ -2997,7 +3009,7 @@ class _BarePathLookup:
         by_header = route.source_vhost_by_header
         preempting = self.preempting_vhosts_by_listener.get(listener)
         if preempting is not None:
-            for key in preempting.keys(guard_hosts, by_header):
+            for key in preempting.iter_keys(guard_hosts, by_header):
                 if key != route.source_vhost:
                     return self.preempting_vhost_answers[key]
         if by_header or not guard_hosts:
@@ -3174,6 +3186,10 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                                        route_404_answers)
     if plan.platform != "envoy":
         return outcome
+    own = lookup.self_preempting_vhosts.get(route.source_vhost) if route.source_vhost is not None else None
+    if own is not None:
+        return ("route", f"Envoy's own virtual host for these hosts answers first: {own} and can answer otherwise",
+                False, None, ())
     if not route.source_vhost_selection:
         # Envoy selects this virtual host for every authority its domains match, except where another one matches
         # more specifically (an exact domain over a wildcard, a longer suffix, anything over a catch-all): one of

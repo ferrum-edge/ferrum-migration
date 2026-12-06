@@ -164,9 +164,11 @@ class RouteSpec:
     #: Envoy only: the virtual hosts of the route's listener that may answer a request before or without routes this
     #: conversion reads (on a plaintext listener, a ``require_tls`` redirect to HTTPS before route matching; a match
     #: tree, ``matcher``, which is not read), as (``source_vhost`` key, the hosts a request can select it by or
-    #: ``None`` when unknown, whether some request authority selects it at all, report ref, what it does); one list
-    #: shared by the route configuration's routes, complete once it is read.
-    source_listener_preempting_vhosts: list[tuple[str, list[str] | None, bool, str, str]] = field(default_factory=list)
+    #: ``None`` when unknown, whether some request authority selects it at all, report ref, what it does, whether it
+    #: also answers its own routes' requests first: a TLS listener's ``require_tls`` redirect for a client's
+    #: X-Forwarded-Proto); one list shared by the route configuration's routes, complete once it is read.
+    source_listener_preempting_vhosts: list[tuple[str, list[str] | None, bool, str, str, bool]] = \
+        field(default_factory=list)
     #: Envoy only: the hosts of this route's virtual host that a request authority can select it by (a domain with a
     #: port is never selected when request ports are stripped, a domain ending in a dot never once the connection
     #: manager strips that dot), ``[]`` for a catch-all, ``None`` when unknown.
