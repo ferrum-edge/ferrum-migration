@@ -10,6 +10,17 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Security
+
+- Kong services with `enabled: false` are no longer migrated as live forwarding routes. Their
+  routes are omitted before precedence analysis with a value-free warning
+  (`kong-service-disabled`) and counted under `skipped_source_routes`, matching Kong's behavior
+  of treating disabled services' routes as non-existent. Non-boolean `enabled` values fail closed
+  (`kong-service-enabled-invalid`), as do top-level routes with unresolved service references
+  (`kong-route-service-unresolved`), remaining regex routes alongside omitted disabled routes
+  (`kong-disabled-service-regex`), and mixed disabled `expression` routes
+  (`kong-router-flavor-mixed`).
+
 ### Added
 
 - **`ferrum.env`**: `convert` also writes the profile's settings as an env file for

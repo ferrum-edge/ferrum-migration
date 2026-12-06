@@ -1,0 +1,23 @@
+# Synthetic Kong DB-less declarative config. Loopback only; the harness fills its upper-case placeholders.
+_format_version: "3.0"
+services:
+  - name: legacy-admin
+    url: http://127.0.0.1:${ECHO_A_PORT}
+    enabled: false
+    routes:
+      - name: legacy-admin-route
+        hosts:
+          - app.example.test
+        paths:
+          - /legacy-admin
+        strip_path: true
+  - name: public-web
+    url: http://127.0.0.1:${ECHO_B_PORT}
+    enabled: true
+    routes:
+      - name: public-root
+        hosts:
+          - app.example.test
+        paths:
+          - /
+        strip_path: false

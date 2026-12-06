@@ -36,6 +36,7 @@ constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 | Kong | Ferrum | Notes |
 |---|---|---|
 | service `url` / `protocol`, `host`, `port`, `path` | `backend_scheme`/`backend_host`/`backend_port`, `backend_path` | grpc/ws → http, grpcs/wss → https; tcp/tls/udp refused |
+| service `enabled` | `true`/absent: migrated; `false`: routes omitted (warning `kong-service-disabled`); non-boolean: **refused** (placeholder, error `kong-service-enabled-invalid`) | Kong excludes routes of services with `enabled: false` from its router (`kong/runloop/handler.lua`). Omitting them before precedence analysis lets remaining routes match as in Kong; remaining regex routes (`kong-disabled-service-regex`), disabled `expression` routes alongside other routes (`kong-router-flavor-mixed`), and top-level routes with unresolved `service` references (`kong-route-service-unresolved`) fail closed |
 | service host naming an upstream | `upstream_id` | one Ferrum upstream per (upstream, TLS posture) |
 | `connect/read/write_timeout`, `retries` | `backend_*_timeout_ms`, `retry` (connect failures) | timeouts approximate: Kong read/write timeouts are idle bounds between two successive operations |
 | `tls_verify` absent/false | verification **on** (warning) | no opt-out; insecure backend TLS is never emitted |

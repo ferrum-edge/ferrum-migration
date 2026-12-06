@@ -1,0 +1,25 @@
+{
+  "id": "kong-disabled-service",
+  "adapter": "kong-dbless",
+  "title": "Kong service with enabled: false is omitted so its paths fall through to remaining routes",
+  "source": "kong.yaml",
+  "allow_rejection": false,
+  "claims": [
+    "a Kong service with enabled: false is omitted (not forwarded to the disabled backend)",
+    "paths that belonged to the disabled service fall through to the remaining catch-all route",
+    "normal requests to enabled services continue to forward"
+  ],
+  "not_claimed": [
+    "Kong string-prefix matching of non-slash sibling paths",
+    "upstream Host header (preserve_host is false on both sides)"
+  ],
+  "source_semantics": "Kong 3.x Admin API and runloop: a service with enabled: false behaves as if any routes attached to it do not exist, so requests match the next matching route (or answer 404 when none matches).",
+  "probes": [
+    {"id": "disabled-subpath-reaches-fallback", "host": "app.example.test", "path": "/legacy-admin/secret",
+     "expect": {"forward": {"backend": "b", "path": "/legacy-admin/secret"}}},
+    {"id": "disabled-bare-reaches-fallback", "host": "app.example.test", "path": "/legacy-admin",
+     "expect": {"forward": {"backend": "b", "path": "/legacy-admin"}}},
+    {"id": "other-reaches-fallback", "host": "app.example.test", "path": "/other",
+     "expect": {"forward": {"backend": "b", "path": "/other"}}}
+  ]
+}

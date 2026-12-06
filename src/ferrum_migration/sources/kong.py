@@ -154,6 +154,11 @@ class _Kong:
         self.filter_chain_services: set[str] = set()
         self.service_inline_filter_chains: set[str] = set()
         self.filter_chain_routes: set[int] = set()
+        self.disabled_services: set[str] = set()
+        self.invalid_enabled_services: set[str] = set()
+        self.unresolved_service_routes: set[int] = set()
+        self.disabled_routes_skipped: bool = False
+        self.disabled_expression_routes: bool = False
 
     # ------------------------------------------------------------ indexing
 
@@ -213,6 +218,7 @@ class _Kong:
         for index, (route, service_key, ref) in enumerate(self.routes):
             self._build_route(route, service_key, ref, index)
         check_route_budget(len(self.plan.routes), self.ctx.limits)
+        self._check_disabled_service_interactions()
         self._check_regex_overlaps()
         self._build_consumers(consumers)
         self._note_certificates()
@@ -235,8 +241,25 @@ class _Kong:
                 raise InputError("duplicate Kong service name/id")
             self.services.append((key, service))
             self.service_map[key] = service
+            if "enabled" in service:
+                raw_enabled = service["enabled"]
+                if raw_enabled is False:
+                    self.disabled_services.add(key)
+                    self.report.warning(
+                        "kong-service-disabled",
+                        f"kong service '{safe_label(key)}'",
+                        "Service has enabled: false; Kong treats its routes as non-existent, so its routes were omitted.",
+                    )
+                elif raw_enabled is not True:
+                    self.invalid_enabled_services.add(key)
+                    self.report.error(
+                        "kong-service-enabled-invalid",
+                        f"kong service '{safe_label(key)}'",
+                        "Service has a non-boolean enabled field; its routes are refused (fail closed).",
+                        "Set enabled to a YAML/JSON boolean (true or false) and convert again.",
+                    )
             svc_fc_active, _svc_fc_bad = _active_filter_chains(service.get("filter_chains"))
-            if svc_fc_active:
+            if svc_fc_active and key not in self.disabled_services:
                 self.service_inline_filter_chains.add(key)
             if isinstance(service.get("name"), str):
                 self.service_by_name.setdefault(service["name"], []).append(key)
@@ -304,6 +327,9 @@ class _Kong:
                 raise InputError("every Kong route must be a mapping")
             has_service = "service" in route and route.get("service") is not None
             service_key = self._resolve_service_ref(route.get("service")) if has_service else None
+            route_idx = len(self.routes)
+            if has_service and service_key is None:
+                self.unresolved_service_routes.add(route_idx)
             self._register_route(route, service_key)
 
     def _add_global_refusal(self, reason: str) -> None:
@@ -605,6 +631,8 @@ class _Kong:
                 route_idx = self._resolve_route_ref(entry.get("route"))
                 service_key = self._resolve_service_ref(entry.get("service"))
                 if route_idx is not None and service_key is not None and self.routes[route_idx][1] == service_key:
+                    if service_key in self.disabled_services:
+                        continue
                     self.filter_chain_routes.add(route_idx)
                     self.report.error("kong-filter-chain-unsupported", fc_ref,
                                       "Kong Wasm filter_chains are not supported; the attached route is refused "
@@ -617,6 +645,8 @@ class _Kong:
             elif has_route:
                 route_idx = self._resolve_route_ref(entry.get("route"))
                 if route_idx is not None:
+                    if self.routes[route_idx][1] in self.disabled_services:
+                        continue
                     self.filter_chain_routes.add(route_idx)
                     self.report.error("kong-filter-chain-unsupported", fc_ref,
                                       "Kong Wasm filter_chains are not supported; the attached route is refused "
@@ -629,6 +659,8 @@ class _Kong:
             elif has_service:
                 service_key = self._resolve_service_ref(entry.get("service"))
                 if service_key is not None:
+                    if service_key in self.disabled_services:
+                        continue
                     self.filter_chain_services.add(service_key)
                     self.report.error("kong-filter-chain-unsupported", fc_ref,
                                       "Kong Wasm filter_chains are not supported; routes on the attached service are "
@@ -1333,6 +1365,12 @@ class _Kong:
 
     def _build_route(self, route: dict, service_key: str | None, ref: str, index: int) -> None:
         name = str(route.get("name") or route.get("id") or f"route-{index + 1}")
+        if service_key is not None and service_key in self.disabled_services:
+            self.disabled_routes_skipped = True
+            if route.get("expression"):
+                self.disabled_expression_routes = True
+            self.plan.routes.append(RouteSpec(ref=ref, name=name, skip=True, skip_reason="service disabled"))
+            return
         raw_protocols = route.get("protocols")
         protocols = str_list(raw_protocols)
         protocol_invalid = raw_protocols is not None and protocols is None
@@ -1367,6 +1405,13 @@ class _Kong:
             extra.append("hosts/methods/paths with unexpected types")
             hosts, methods, paths = hosts or [], methods or [], paths or []
         plugins, termination, plugin_refusals = self._effective_plugins(index, service_key, frozenset(protocols))
+        if service_key is not None and service_key in self.invalid_enabled_services:
+            plugin_refusals.append("service has a non-boolean enabled field")
+        if index in self.unresolved_service_routes:
+            plugin_refusals.append("route references an unknown, malformed or ambiguous service")
+            self.report.error("kong-route-service-unresolved", ref,
+                              "Route references an unknown, malformed or ambiguous service; route refused "
+                              "(fail closed).")
         route_fc_active, _route_fc_bad = _active_filter_chains(route.get("filter_chains"))
         svc_fc_active = service_key is not None and service_key in self.service_inline_filter_chains
         has_route_fc = route_fc_active or index in self.filter_chain_routes
@@ -1488,6 +1533,36 @@ class _Kong:
                 spec.retry = backend_info.get("retry")
                 spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in plugins]
             self.plan.routes.append(spec)
+
+    def _check_disabled_service_interactions(self) -> None:
+        """Fail closed when omitting disabled-service routes interacts with regex routes or mixed router flavors."""
+        if not self.disabled_routes_skipped:
+            return
+        remaining = [r for r in self.plan.routes if not r.skip]
+        if not remaining:
+            return
+        if self.disabled_expression_routes:
+            for route in remaining:
+                route.refuse("disabled service uses expressions-router routes alongside other routes")
+            self.report.error(
+                "kong-router-flavor-mixed",
+                "-",
+                "A disabled service defines expressions-router routes alongside other routes; mixed Kong router "
+                "flavors cannot be proven equivalent, so remaining routes are refused (fail closed).",
+                "Remove disabled expressions-router routes or separate router flavors, then convert again.",
+            )
+        for route in remaining:
+            if route.kind == "regex":
+                route.refuse("remaining regex route cannot be proven unaffected after omitting disabled service routes")
+                route.extra_conditions = True
+                self.report.error(
+                    "kong-disabled-service-regex",
+                    route.ref,
+                    "A disabled service's routes were omitted alongside a regex route; Kong regex routing after "
+                    "omitting disabled routes is not emulated, so this regex route and overlapping routes are "
+                    "refused (fail closed).",
+                    "Remove disabled services or replace overlapping regex routes before converting again.",
+                )
 
     def _check_regex_overlaps(self) -> None:
         """Kong and Ferrum order regex vs prefix paths differently: refuse overlapping pairs."""
