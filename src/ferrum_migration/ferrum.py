@@ -2718,6 +2718,45 @@ def _proven_bare_path_winner(plan: Plan, route: RouteSpec, matches: list[RouteSp
     return None
 
 
+def _nginx_selectable_nested_parent(matches: list[RouteSpec], bare: str) -> RouteSpec | None:
+    """A location with (unmigrated) nested locations that NGINX may select for ``bare``, else ``None``.
+
+    An exact location (which cannot nest) ends the search. Otherwise the longest matching prefix location is
+    selected, then searched for nested locations; unless it is ``^~``, regex locations are tried in source order
+    until one matches, and a selected regex location is searched for nested locations too. Prefix locations
+    shorter than one that certainly matches, and regex locations after one that certainly matches (or after a
+    certain ``^~`` winner), are never selected."""
+    def nested(other: RouteSpec) -> bool:
+        return "nested locations are not migrated" in other.refusals
+
+    if any(other.kind not in ("exact", "prefix", "regex") or other.path is None for other in matches):
+        return next((other for other in matches if nested(other)), None)
+    if any(other.kind == "exact" and _source_surely_matches_bare(other, bare) for other in matches):
+        return None
+
+    def length(other: RouteSpec) -> int:
+        return len(other.path or "") + (1 if other.trailing_slash else 0)
+
+    prefixes = [other for other in matches if other.kind == "prefix"]
+    sure = [other for other in prefixes if _source_surely_matches_bare(other, bare)]
+    floor = max((length(other) for other in sure), default=0)
+    possible = [other for other in prefixes if length(other) >= floor]
+    for other in possible:
+        if nested(other):
+            return other
+    longest = [other for other in sure if length(other) == floor]
+    if len(longest) == 1 and len(possible) == 1 and getattr(longest[0], "caret", False):
+        return None  # a certain ^~ winner: no regex location is tried
+    for other in matches:
+        if other.kind != "regex":
+            continue
+        if nested(other):
+            return other
+        if _source_surely_matches_bare(other, bare):
+            break
+    return None
+
+
 #: A bare-path decision: (kind, text, certain, winner, header_sets). Kind "redirect" (NGINX 301), "route" (another
 #: answer, reported), "404" (the source's 404) or "404-exceptions" (NGINX's 404, with the requests it answers
 #: otherwise in text); winner is the route proven to answer a 404, whose response the guard copies; header_sets holds,
@@ -2774,12 +2813,12 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         if relevant(other):
             matches.append(other)
     if plan.platform == "nginx":
-        for other in matches:
-            if "nested locations are not migrated" in other.refusals:
-                # ngx_http_core_find_location searches the selected location's nested locations next (exact,
-                # prefix, then regex); they are not migrated, so whatever location NGINX ends up in is unknown.
-                return ("route", f"NGINX may select a location nested in {other.ref} for it (nested locations are "
-                                 "not migrated), which can answer otherwise", False, None, ())
+        parent = _nginx_selectable_nested_parent(matches, bare)
+        if parent is not None:
+            # ngx_http_core_find_location searches the nested locations of the location it selects (the longest
+            # prefix, or a matching regex) next; they are not migrated, so the location that answers is unknown.
+            return ("route", f"NGINX may select a location nested in {parent.ref} for it (nested locations are not "
+                             "migrated), which can answer otherwise", False, None, ())
     covered = False  # some source route certainly matches the bare path (which one may be unknown)
     if plan.platform in _FIRST_MATCH_PLATFORMS and route.source_order_scope is not None \
             and all(other.source_order_scope == route.source_order_scope for other in matches):
@@ -3008,12 +3047,26 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
     route for the bare path: keep the location and report the lost redirect."""
     if (route.source_vhost, bare) in lookup.nginx_location_names:
         return  # NGINX selects the location named like the bare path in this server; no redirect was lost
+    selected = lookup.nginx_redirect_location(route.source_vhost, bare + "/")
+    if selected is not None and selected.source_internal:
+        # The find-config phase answers 404 for the internal location before any redirect.
+        report.error("trailing-slash-guard-conflict", route.ref,
+                     f"NGINX answers an external request for {bare} with 404 (it selects the internal location "
+                     f"{selected.ref}, and the find-config phase answers 404 before any redirect), but an exact route "
+                     f"for {bare} in another server prevents adding that 404 for this server's hosts in Ferrum, so "
+                     f"{bare} is answered by Ferrum's other routes instead.",
+                     f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
+        return
     report.error("nginx-bare-path-redirect-lost", route.ref,
                  f"NGINX answers a request for {bare} with a 301 redirect to {bare}/ (this location passes requests "
                  f"on), but an exact route for {bare} in another server prevents adding that redirect for this "
                  f"server's hosts in Ferrum, so {bare} is answered by Ferrum's other routes instead.",
                  f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
 
+
+_GRPC_404_NOTE = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12 from Ferrum "
+                  "instead of the 404.")
+_NGINX_HTML_404_NOTE = "NGINX sends its built-in HTML 404 page (text/html); Ferrum's 404 body is JSON."
 
 #: Total serialized bytes of source 404 responses copied to bare-path guards in one conversion. Each guard carries its
 #: own copy, so many guards sharing one large fallback response would multiply it; past this budget a guard answers
@@ -3151,7 +3204,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                            f"redirect to {location}. An exact route answering 301 with 'Location: {location}' was "
                            "added. NGINX keeps the query string in the redirect (an absolute URL by default, relative "
                            f"with 'absolute_redirect off'); Ferrum's is relative and drops it ({bare}?a=1 is "
-                           f"redirected to {location}). {body_note}A "
+                           f"redirected to {location}). NGINX's 301 carries its built-in HTML body (text/html); "
+                           "Ferrum's has an empty body. "
+                           f"{body_note}A "
                            "native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 13 "
                            "from Ferrum instead of the 301 (the Location header is still sent).",
                            f"If clients call {bare} with a query string, a request body or gRPC, add an explicit "
@@ -3202,15 +3257,18 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                    "the source and convert again.")
                 report.info("trailing-slash-prefix", route.ref,
                             f"NGINX selects this internal location for {bare} too and answers an external request "
-                            f"for it with 404; an exact route answering 404 was added for {bare}.")
+                            f"for it with 404; an exact route answering 404 was added for {bare}. "
+                            f"{_NGINX_HTML_404_NOTE} {_GRPC_404_NOTE}")
             else:
-                response = REFUSED_TERMINATION
+                # Selected internal location with an error_page for 404 (the only other outcome here): the same 404
+                # guard and error as when a migrated sibling prefix location adds the route for this node.
+                response = NOT_FOUND_TERMINATION
                 report.error("trailing-slash-bare-path", route.ref,
-                             f"NGINX selects this location for the bare path {bare} too ({outcome[1] or 'it answers'}"
-                             f"), and the location is not migrated, so an exact route answering 503 was added for "
-                             f"{bare} as well (fail closed).",
-                             f"Resolve this location's refusal, or add an explicit location for {bare} in the source, "
-                             "and convert again.")
+                             f"The bare path {bare} did not match this location's name, but the source may not have "
+                             f"answered it with 404: {outcome[1]}. An exact route answering 404 was added for {bare} "
+                             "(fail closed): requests for it now get 404.",
+                             f"If clients request {bare}, add an explicit location for it in the source and convert "
+                             "again, or confirm it is unused.")
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=response,
                           kind_label="exact-guard")
             candidates.append(guard)
@@ -3280,8 +3338,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=response, kind_label="exact-guard")
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
-        grpc_note = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12 from "
-                     "Ferrum instead of the 404.")
+        grpc_note = _GRPC_404_NOTE
+        if plan.platform == "nginx" and not copied:
+            grpc_note = f"{_NGINX_HTML_404_NOTE} {grpc_note}"
         answer = f"{winner.ref}'s 404 response" if copied and winner is not None else "404"
         if outcome[4] and response.get("headers"):
             answer += f" with the add_header ... always headers ({', '.join(sorted(response['headers']))})"

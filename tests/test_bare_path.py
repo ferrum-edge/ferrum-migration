@@ -394,6 +394,25 @@ class BarePathTest(unittest.TestCase):
                 # Both explicit locations stay.
                 self.assertEqual([status(p) for p in proxies(result.config, "=/docs/")], ["migrated"])
                 self.assertEqual([status(p) for p in proxies(result.config, "=/docs")], ["terminated"])
+        # An internal exact location answers its bare path with 404 (NGINX 1.31), not a redirect: the conflict is
+        # reported as a lost 404.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080 default_server;
+                location = /docs { return 204; }
+              }
+              server {
+                listen 8080;
+                server_name named.example.test;
+                location = /docs/ { internal; proxy_pass http://echo-a:8080; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("nginx-bare-path-redirect-lost", codes(report))
+        message = next(c.message for c in report.caveats if c.code == "trailing-slash-guard-conflict")
+        self.assertIn("404", message)
 
     def test_nginx_longest_prefix_404_is_the_sources_answer(self):
         result, report, _ = nginx("""
@@ -1289,13 +1308,36 @@ class BarePathTest(unittest.TestCase):
         result, report, _ = run("internal; proxy_pass http://127.0.0.1:8080;")
         assert_structurally_valid(self, result.config)
         self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
-        # Its error_page for 404 can change that answer: the bare path is refused with the location.
-        result, report, _ = run("internal; error_page 404 = /x; proxy_pass http://127.0.0.1:8080;")
-        self.assertEqual(self.guard_termination(result.config)["status_code"], 503)
-        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # NGINX's 404 is its built-in HTML page; Ferrum's is JSON, and gRPC gets 200 with grpc-status 12.
+        message = next(c.message for c in report.caveats if c.code == "trailing-slash-prefix")
+        self.assertIn("HTML", message)
+        self.assertIn("grpc-status 12", message)
+        # Its error_page for 404 can change that answer (NGINX 1.31 sends the replacement's response): a 404 guard
+        # with error trailing-slash-bare-path, whichever location of the shared node is declared first.
+        exact = "location = /api/ { internal; error_page 404 = /x; proxy_pass http://127.0.0.1:8080; }"
+        prefix = 'location /api/ { return 410 "Retired"; }'
+        for first, second in ((exact, prefix), (prefix, exact)):
+            with self.subTest(first=first):
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{
+                        listen 8080;
+                        client_max_body_size 0;
+                        {first}
+                        {second}
+                        location / {{ proxy_pass http://127.0.0.1:9000; }}
+                      }}
+                    }}
+                """)
+                assert_structurally_valid(self, result.config)
+                self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+                self.assertIn("trailing-slash-bare-path", codes(report, "error"))
         # A refused location that redirects: the 301 is kept (it leads to the refused placeholder).
         result, report, _ = run("proxy_pass http://127.0.0.1:8080; limit_except GET { deny all; }")
         self.assertEqual(self.guard_termination(result.config)["status_code"], 301)
+        # NGINX's 301 has its built-in HTML body; Ferrum's is empty.
+        message = next(c.message for c in report.caveats if c.code == "nginx-bare-path-redirect")
+        self.assertIn("HTML", message)
         # Control: a location named like the bare path is selected instead and keeps its own answer.
         for extra in ('location = /api { return 200 "bare"; }', 'location /api { return 200 "bare"; }'):
             with self.subTest(extra=extra):
@@ -1325,6 +1367,39 @@ class BarePathTest(unittest.TestCase):
         # Control: without nested locations the 404 is the source's answer.
         report = run("return 404;")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
+        # A longer prefix location that certainly matches is selected instead of the parent, whose nested locations
+        # are then never searched: NGINX 1.31 answers GET /nested with the 404 of ^~ /nest.
+        for modifier in ("^~ ", ""):
+            with self.subTest(modifier=modifier):
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{
+                        listen 8080;
+                        client_max_body_size 0;
+                        location /nested/ {{ return 410 "Retired"; }}
+                        location {modifier}/nest {{ return 404 "from selected prefix"; }}
+                        location / {{ location = /nested {{ return 201; }} return 404; }}
+                      }}
+                    }}
+                """)
+                self.assertNotIn("trailing-slash-bare-path", codes(report))
+                self.assertIn("from selected prefix", json.dumps(self.guard_termination(result.config, "=/nested")))
+        # A regex location that may be selected carries nested locations: unknown (synthetic routes; the NGINX
+        # translator refuses a server mixing such regex and prefix locations).
+        not_found = {"status_code": 404, "headers": {}, "body": ""}
+        for nested_regex, expected_error in ((True, True), (False, False)):
+            with self.subTest(nested_regex=nested_regex):
+                api = spec("api", "/api", trailing_slash=True, termination={"status_code": 410, "headers": {},
+                                                                              "body": ""})
+                rx = spec("rx", "/a.*", kind="regex")
+                if nested_regex:
+                    rx.refusals.append("nested locations are not migrated")
+                root = spec("root", "/", termination=not_found)
+                for route in (api, rx, root):
+                    route.source_vhost = "server-1"
+                _, report = emit_plan("nginx", [api, rx, root])
+                messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path"]
+                self.assertEqual(any("nested" in m for m in messages), expected_error, messages)
 
     def test_istio_direct_response_headers_are_reported_when_copied(self):
         def run(headers):
@@ -1355,6 +1430,25 @@ class BarePathTest(unittest.TestCase):
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
         self.assertIn("headers.response", caveat.message)
         self.assertNotIn("trailing-slash-bare-path-response", codes(run("")))
+
+    def test_nginx_inherited_add_headers_are_kept_once_per_scope(self):
+        headers = "".join(f"add_header X-H{i} v{i} always;\n" for i in range(50))
+        locations = "".join(f"location /p{i}/ {{ proxy_pass http://127.0.0.1:8080; }}\n" for i in range(50))
+        _, _, plan = nginx(f"""
+            http {{
+              server {{
+                listen 8080;
+                client_max_body_size 0;
+                {headers}
+                {locations}
+              }}
+            }}
+        """)
+        # Every location inherits the server's list: one shared list, not a copy per location.
+        lists = {id(route.source_add_headers) for route in plan.routes} \
+            | {id(route.source_server_add_headers) for route in plan.routes}
+        self.assertEqual(len(lists), 1)
+        self.assertEqual(len(plan.routes[0].source_add_headers), 50)
 
     def test_copied_404_responses_share_one_budget(self):
         # Every guard carries its own copy of the fallback's response: the total is bounded, past which guards answer

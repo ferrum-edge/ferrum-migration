@@ -2094,8 +2094,9 @@ class _Nginx:
         route.source_internal = any(d.name == "internal" for d in block)
         route.source_error_pages = _error_page_statuses(scope.arrays.get("error_page", []))
         route.source_server_error_pages = _error_page_statuses(server_scope.arrays.get("error_page", []))
-        route.source_add_headers = [list(entry) for entry in scope.arrays.get("add_header", [])]
-        route.source_server_add_headers = [list(entry) for entry in server_scope.arrays.get("add_header", [])]
+        # The scope's own lists (shared with every location that inherits them; read-only from here on).
+        route.source_add_headers = scope.arrays.get("add_header")
+        route.source_server_add_headers = server_scope.arrays.get("add_header")
         route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
         default_body = 1024 * 1024
         route.source_body_limit = scope.body_size if scope.body_size is not None else default_body

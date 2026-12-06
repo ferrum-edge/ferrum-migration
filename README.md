@@ -156,19 +156,23 @@ rather than opening routes or downgrading security:
   location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`, `grpc_pass`...,
   unless the location NGINX selects for `/api`, the exact one when both exist, is `internal`: NGINX
   then answers 404;
-  warning `nginx-bare-path-redirect`, which also notes that Ferrum answers a native gRPC request
+  warning `nginx-bare-path-redirect`, which also notes that NGINX's 301 has its built-in HTML body
+  while Ferrum's is empty, and that Ferrum answers a native gRPC request
   with HTTP 200 and `grpc-status: 13` instead of the 301; when another server's exact `/api`
-  prevents it, error `nginx-bare-path-redirect-lost` for an exact `location = /api/`, or the
+  prevents it, error `nginx-bare-path-redirect-lost` for an exact `location = /api/` (error
+  `trailing-slash-guard-conflict` when that location is `internal`, which NGINX answers with 404), or the
   prefix location is refused with error `trailing-slash-guard-conflict`; the location's static `add_header` headers are
   sent with it, others are listed in warning `nginx-bare-path-redirect-headers`, and an
   `error_page` for 301 there is error `nginx-bare-path-error-page`), and 404 elsewhere; a refused
   location keeps its refusal (a refused exact `location = /api/`, which NGINX still selects for
   `/api`, also gets its bare-path route: the 301 when it redirects, 404 when it is `internal`, else
-  a 503 placeholder with error `trailing-slash-bare-path`). When another source route in the same source virtual host could
+  404 with error `trailing-slash-bare-path` when that `internal` location has an `error_page` for
+  404, which can change the answer, whichever location of the node is declared first). When another source route in the same source virtual host could
   have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
   `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is any NGINX `error_page`
-  for 404 that applies to the bare path, or a candidate location with nested locations (they are not
-  migrated, and NGINX searches the selected location's nested locations next) (it can answer with another status; it does not apply to a
+  for 404 that applies to the bare path, or a location NGINX may select for it (the longest matching
+  prefix, or a regex location tried before one that certainly matches) with nested locations (they
+  are not migrated, and NGINX searches the selected location's nested locations next) (it can answer with another status; it does not apply to a
   `return 404 "text"`, which NGINX sends as it is; an `internal` location NGINX selects for the bare
   path answers it with NGINX's 404 whatever its own `return`, so its `error_page` for 404 counts
   too, and so does an `error_page` for 413 where NGINX's `client_max_body_size` check answers first), NGINX server-level
@@ -189,7 +193,8 @@ rather than opening routes or downgrading security:
   Content-Type NGINX picks from the bare path's extension, NGINX `gzip on` or `charset`,
   Envoy `response_headers_to_add` or `body_format` on a direct response, Istio `headers.response` on a
   `directResponse`) warning `trailing-slash-bare-path-response`
-  says so. Ferrum answers a native
+  says so. Where NGINX's own 404 page answers (nothing copied), the report notes that it is HTML while
+  Ferrum's 404 body is JSON. Ferrum answers a native
   gRPC request with HTTP 200 and `grpc-status: 12` instead. An Envoy health_check filter in
   pass-through mode that may match the bare path is reported in warning
   `trailing-slash-bare-path-404` (503 while Envoy's health check is failed). For NGINX, warning `nginx-bare-path-404`
