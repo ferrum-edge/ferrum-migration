@@ -751,6 +751,13 @@ class BarePathTest(unittest.TestCase):
         _, report, _ = run("[{name: key-auth}, {name: request-termination, config: {status_code: 404}}]")
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("kong route 'web'", caveat.message)
+        # A plugin this conversion refuses runs before it as well: bot-detection answers 403 to a denied user agent
+        # (Kong 3.10).
+        _, report, _ = run("[{name: bot-detection, config: {deny: [curl]}}, "
+                           "{name: request-termination, config: {status_code: 404}}]")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertEqual(caveat.severity, "error")
+        self.assertIn("kong route 'web'", caveat.message)
         # Control: an unconditional 404 termination is the source's 404.
         _, report, _ = run("[{name: request-termination, config: {status_code: 404}}]")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
@@ -1478,23 +1485,56 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("429", message)
 
     def test_bare_path_header_diagnostics_stay_bounded(self):
-        headers = "".join(f"add_header X-H{i} $host always;\n" for i in range(60))
-        locations = "".join(f'location /p{i}/ {{ return 410 "Retired"; }}\n' for i in range(100))
-        _, report, _ = nginx(f"""
-            http {{
-              server {{
+        def run(headers, location):
+            locations = "".join(f"location /p{i}/ {{ {location} }}\n" for i in range(100))
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {headers}
+                    {locations}
+                  }}
+                }}
+            """)[1]
+
+        many = "".join(f"add_header X-H{i} $host always;\n" for i in range(60))
+        long_name = "add_header X-Ferrum-" + "a" * 1000 + " v always;\n"
+        for headers, location, code in ((many, 'return 410 "Retired";', "nginx-bare-path-404-headers"),
+                                        (long_name, 'return 410 "Retired";', "nginx-bare-path-404-headers"),
+                                        (many, "proxy_pass http://127.0.0.1:8080;", "nginx-bare-path-redirect-headers"),
+                                        (long_name, "proxy_pass http://127.0.0.1:8080;",
+                                         "nginx-bare-path-redirect-headers")):
+            with self.subTest(headers=headers[:30], location=location):
+                caveats = [c for c in run(headers, location).caveats if c.code == code]
+                self.assertEqual(len(caveats), 100)
+                if headers is many:
+                    self.assertIn("and 50 more", caveats[0].message)
+                # The shared list is spelled out once; later guards refer to it.
+                for caveat in caveats[1:]:
+                    self.assertIn("the same", caveat.message)
+                self.assertTrue(all("a" * 120 not in c.message for c in caveats))
+                self.assertLess(sum(len(c.message) for c in caveats), 100 * 400)
+
+    def test_nginx_server_rewrite_before_a_refused_exact_location_is_uncertain(self):
+        # NGINX 1.31 answers GET /api with 204: the server-level rewrite runs before location selection, so the
+        # exact location's automatic redirect never happens.
+        result, report, _ = nginx("""
+            http {
+              server {
                 listen 8080;
                 client_max_body_size 0;
-                {headers}
-                {locations}
-              }}
-            }}
+                rewrite ^/api$ /replacement last;
+                location = /replacement { return 204; }
+                location = /api/ { proxy_pass http://127.0.0.1:8080; }
+              }
+            }
         """)
-        caveats = [c for c in report.caveats if c.code == "nginx-bare-path-404-headers"]
-        self.assertEqual(len(caveats), 100)
-        for caveat in caveats:
-            self.assertIn("and 50 more", caveat.message)
-            self.assertLess(len(caveat.message), 1200)
+        assert_structurally_valid(self, result.config)
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 503)
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("rewrite", caveat.message)
 
     def test_nginx_add_header_inherit_leaves_the_copied_headers_unknown(self):
         result, report, _ = nginx("""

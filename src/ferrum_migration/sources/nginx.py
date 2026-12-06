@@ -2114,6 +2114,7 @@ class _Nginx:
         route.source_add_headers = scope.arrays.get("add_header")
         route.source_server_add_headers = server_scope.arrays.get("add_header")
         route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
+        route.source_server_unsupported = bool(server_scope.problems)
         route.source_server_rate_limit_status = 503 if server_scope.limit_req_status is None \
             else server_scope.limit_req_status
         route.source_add_headers_unknown = scope.add_header_inherit

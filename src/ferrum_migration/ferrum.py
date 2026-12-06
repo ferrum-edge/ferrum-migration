@@ -2991,11 +2991,18 @@ _UNKNOWN_HEADERS_NOTE = ("the add_header headers (add_header_inherit, which is n
 _MAX_LISTED_HEADERS = 10
 
 
+#: Longest rendering of one listed header entry (its label and the reason it is not sent).
+_MAX_LISTED_ENTRY = 100
+
+
 def _listed(labels: list[str]) -> str:
-    """A bounded, comma-separated rendering of header labels for a caveat."""
+    """A bounded, comma-separated rendering of header labels for a caveat: at most ``_MAX_LISTED_HEADERS`` entries
+    of at most ``_MAX_LISTED_ENTRY`` characters each (a reason can repeat an input name), the rest counted."""
+    shown = [label if len(label) <= _MAX_LISTED_ENTRY else label[:_MAX_LISTED_ENTRY - 3] + "..."
+             for label in labels[:_MAX_LISTED_HEADERS]]
     if len(labels) <= _MAX_LISTED_HEADERS:
-        return ", ".join(labels)
-    return ", ".join(labels[:_MAX_LISTED_HEADERS]) + f" and {len(labels) - _MAX_LISTED_HEADERS} more"
+        return ", ".join(shown)
+    return ", ".join(shown) + f" and {len(labels) - _MAX_LISTED_HEADERS} more"
 
 
 def _header_set(entries: list[list[str]] | None, unknown: bool) -> tuple:
@@ -3115,6 +3122,17 @@ _BARE_PATH_COPY_BUDGET = 1024 * 1024
 def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report) -> None:
     lookup = _BarePathLookup(plan)
     copy_budget = _BARE_PATH_COPY_BUDGET
+    # Guards that share an inherited header set would repeat the same list in every caveat: it is listed once, then
+    # referred to by the route whose caveat lists it.
+    listed_for: dict[tuple[str, ...], str] = {}
+
+    def listed(labels: list[str], ref: str) -> str:
+        key = tuple(labels)
+        if key in listed_for:
+            return f"the same {len(labels)} header(s) as listed for {listed_for[key]}"
+        listed_for[key] = ref
+        return _listed(labels)
+
     exact_indexes: dict[str, _PortHostIndex] = {}
     for cand in candidates:
         if cand.listen_path and cand.listen_path.startswith("="):
@@ -3214,6 +3232,20 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-bare", hosts=list(guard_hosts), kind="exact",
                               path=bare)
         outcome = _bare_path_source_outcome(plan, lookup, route, bare, guard_hosts, port)
+        if exact_redirect_only and cand.placeholder and route.source_server_unsupported:
+            # Server-level processing the conversion does not support (a rewrite, for example) runs before location
+            # selection and can answer the bare path itself: neither the redirect nor NGINX's 404 is certain.
+            guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
+                          kind_label="exact-guard")
+            candidates.append(guard)
+            exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            report.error("trailing-slash-bare-path", route.ref,
+                         f"NGINX selects this location for the bare path {bare} too, but this server has directives "
+                         "the conversion does not support (a rewrite, for example), which run before location "
+                         f"selection and can answer {bare} otherwise; an exact route answering 503 was added for "
+                         f"{bare} (fail closed).",
+                         "Resolve the server's refusal and convert again.")
+            continue
         if outcome[0] == "redirect":
             location = bare + "/"
             source = lookup.nginx_redirect_location(route.source_vhost, location) or route
@@ -3252,7 +3284,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             if dropped:
                 report.warning("nginx-bare-path-redirect-headers", route.ref,
                                f"NGINX sends the add_header headers of {source.ref} with its 301 redirect for {bare}; "
-                               f"the added redirect route does not send: {_listed(dropped)}.",
+                               f"the added redirect route does not send: {listed(dropped, route.ref)}.",
                                f"If clients rely on these headers for {bare}, add an explicit route for it in the "
                                "source and convert again.")
             if limit and 413 in (source.source_error_pages or ()):
@@ -3290,7 +3322,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 if dropped_headers:
                     report.warning("nginx-bare-path-404-headers", route.ref,
                                    f"NGINX sends 'add_header ... always' headers with its 404 for {bare}; the exact "
-                                   f"route added for it does not send: {_listed(dropped_headers)}.",
+                                   f"route added for it does not send: {listed(dropped_headers, route.ref)}.",
                                    f"If clients rely on these headers for {bare}, add an explicit location for it in "
                                    "the source and convert again.")
                 report.info("trailing-slash-prefix", route.ref,
@@ -3370,7 +3402,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             if dropped_headers:
                 report.warning("nginx-bare-path-404-headers", route.ref,
                                f"NGINX sends 'add_header ... always' headers with its 404 for {route.path}; the exact "
-                               f"route added for it does not send: {_listed(dropped_headers)}.",
+                               f"route added for it does not send: {listed(dropped_headers, route.ref)}.",
                                f"If clients rely on these headers for {route.path}, add an explicit location for it "
                                "in the source and convert again.")
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=response, kind_label="exact-guard")

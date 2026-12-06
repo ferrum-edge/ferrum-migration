@@ -29,7 +29,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   location is refused with error `trailing-slash-guard-conflict`. A refused exact `location = /api/`,
   which NGINX still selects for `/api`, gets that bare-path route too: the 301 when it redirects,
   404 when it is `internal` (with error `trailing-slash-bare-path` when its `error_page` for 404
-  can change that answer, whichever location of the node is declared first). The redirect carries the static `add_header`
+  can change that answer, whichever location of the node is declared first; a 503 with that error when the server has
+  directives the conversion does not support, such as a `rewrite`, which run before location selection). The redirect carries the static `add_header`
   headers in effect for that location (others are listed in warning
   `nginx-bare-path-redirect-headers`), and an `error_page` for 301 there is error
   `nginx-bare-path-error-page`. When another source route (such as a `/` fallback,
@@ -43,7 +44,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `return`), unless an NGINX `error_page` for 404 applies to it (a `return 404` without text, or an
   `internal` location;
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
-  plugins run before, or on a TLS-only route (426 for plaintext), is not a certain 404 either, nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
+  plugins run before (translated or refused ones), or on a TLS-only route (426 for plaintext), is not a certain 404 either, nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
   location matches, an Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
@@ -55,7 +56,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`), with the NGINX `add_header ...
   always` headers in effect for the answering configuration (others listed in warning
-  `nginx-bare-path-404-headers`, credential-like values included, at most ten names per caveat;
+  `nginx-bare-path-404-headers`, credential-like values included, at most ten names per caveat, a
+  list shared by several routes spelled out once;
   with `add_header_inherit`, which is not migrated, nothing is copied to the 404 or the 301; the route's other plugins are
   not copied, and where its translated response differs from the source's, such as NGINX's HTML
   page for `return 404` without text, a non-`text/plain` `default_type`, a Content-Type taken from

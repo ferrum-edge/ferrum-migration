@@ -167,7 +167,8 @@ rather than opening routes or downgrading security:
   location keeps its refusal (a refused exact `location = /api/`, which NGINX still selects for
   `/api`, also gets its bare-path route: the 301 when it redirects, 404 when it is `internal`, else
   404 with error `trailing-slash-bare-path` when that `internal` location has an `error_page` for
-  404, which can change the answer, whichever location of the node is declared first). When another source route in the same source virtual host could
+  404, which can change the answer, whichever location of the node is declared first; a 503 with that error when the server has
+  directives the conversion does not support, such as a `rewrite`, which run before location selection). When another source route in the same source virtual host could
   have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
   `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is any NGINX `error_page`
   for 404 that applies to the bare path, a server `error_page` for NGINX's own answers when no
@@ -182,7 +183,8 @@ rather than opening routes or downgrading security:
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header
   matchers do not exclude it, an Envoy fault abort that applies to a direct 404 route, or a Kong 404
-  termination that other plugins on the route (authentication, for example) run before or on a
+  termination that other plugins on the route (authentication, for example, or a plugin the
+  conversion refuses, such as `bot-detection`) run before or on a
   TLS-only route (Kong answers a plaintext request with 426). The 404
   termination of the route the source's precedence proves to answer it (an NGINX `return 404 "text"`,
   for example) is copied to the guard when that route is migrated (otherwise the guard answers
@@ -190,7 +192,8 @@ rather than opening routes or downgrading security:
   NGINX the guard also sends the static `add_header ... always` headers in effect for the answering
   configuration (headers without `always` are not sent with a 404), and lists the rest in warning
   `nginx-bare-path-404-headers` (credential-like values are never copied; each caveat lists at most
-  ten header names and counts the rest; with `add_header_inherit`, which is not migrated, no
+  ten header entries of at most 100 characters and counts the rest, and a list shared by several
+  routes is spelled out once and referred to afterwards; with `add_header_inherit`, which is not migrated, no
   header is copied to the 404 or the 301 and the caveat says which headers NGINX sends is unknown). Other plugins of that
   route are not copied, and where the translated response itself differs from the source's (NGINX's
   built-in HTML page for `return 404` without text, a `default_type` other than `text/plain`, a

@@ -175,6 +175,9 @@ class RouteSpec:
     #: NGINX only: ``add_header_inherit`` (not migrated) is in effect for the location (or its server level), so which
     #: ``add_header`` entries NGINX sends is unknown.
     source_add_headers_unknown: bool = False
+    #: NGINX only: the server level has directives this conversion does not support (a ``rewrite``, for example),
+    #: which can act before location selection.
+    source_server_unsupported: bool = False
     source_server_add_headers_unknown: bool = False
     #: NGINX only: the server level's effective ``add_header`` entries (name, value[, always]).
     source_server_add_headers: list[list[str]] | None = None
