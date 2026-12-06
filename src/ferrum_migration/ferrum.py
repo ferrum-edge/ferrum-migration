@@ -3220,6 +3220,9 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                                        route_404_answers)
     if plan.platform != "envoy":
         return outcome
+    if route.source_hcm_pre_route is not None:
+        # Before route lookup, for every virtual host: whatever the routes answer, the request may not reach them.
+        return ("route", route.source_hcm_pre_route, False, None, ())
     own = lookup.self_preempting_vhosts.get(route.source_vhost) if route.source_vhost is not None else None
     if own is not None:
         return ("route", f"Envoy's own virtual host for these hosts answers first: {own} and can answer otherwise",

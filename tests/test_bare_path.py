@@ -2091,8 +2091,8 @@ class BarePathTest(unittest.TestCase):
                                          overwrite_http)
         self.assertTrue(any("own virtual host" in c.message and "scheme_header_transformation" in c.message
                             for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error"))
-        # On a plaintext listener `https` suppresses the redirect too (Envoy 1.39.1: 404 for secure.example.test),
-        # reported for the require_tls virtual host itself; `http` keeps it.
+        # On a plaintext listener `https` suppresses the redirect too (Envoy 1.39.1: 404 for secure.example.test);
+        # `http` keeps it.
         for overwrite, error in (("https", False), ("http", True)):
             with self.subTest(plaintext_overwrite=overwrite):
                 result, report, _ = self.envoy_with(api, extra_vhosts=[secure], hcm_fields={
@@ -2100,8 +2100,64 @@ class BarePathTest(unittest.TestCase):
                 messages = [c.message for c in report.caveats
                             if c.code == "trailing-slash-bare-path" and c.severity == "error"]
                 self.assertEqual(any("secure" in m for m in messages), error, messages)
-                self.assertEqual(any("scheme_header_transformation" in c.message for c in report.caveats
-                                     if c.code == "envoy-require-tls"), not error)
+        # ... and the require_tls virtual host's routes answer plaintext requests there (Envoy 1.39.1: 418 from its
+        # `/` route for GET /api on secure.example.test), so they are converted for plaintext like any other: the
+        # route is not refused, and Ferrum prefers it to the catch-all's guard for that host.
+        teapot = dict(secure, routes=[{"name": "teapot", "match": {"prefix": "/"},
+                                       "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}}])
+        retired = api + [{"name": "retired", "match": {"safe_regex": {"regex": "^/api$"}},
+                          "direct_response": {"status": 404, "body": {"inline_string": "Retired API"}}}]
+        for overwrite, served in (("https", True), (None, False)):
+            with self.subTest(plaintext_named_route=overwrite):
+                fields = {"scheme_header_transformation": {"scheme_to_overwrite": overwrite}} if overwrite else None
+                result, report, _ = self.envoy_with(retired, extra_vhosts=[teapot], hcm_fields=fields)
+                teapot_refused = any(c.code == "route-refused" and "teapot" in c.ref for c in report.caveats)
+                live = [p for p in proxies(result.config) if "secure.example.test" in (p.get("hosts") or [])]
+                self.assertEqual(bool(live) and not teapot_refused, served, (live, teapot_refused))
+        # EXTERNAL_ONLY redirects only external-classified requests (Envoy 1.39.1: an internal peer gets the route's
+        # 404 under an http overwrite), so the reason says so; ALL redirects every request.
+        for value, wording in (("ALL", "redirects every request to HTTPS"),
+                               ("EXTERNAL_ONLY", "classifies as external")):
+            with self.subTest(overwrite_wording=value):
+                result, report, _ = tls_listener([{"name": "own", "domains": ["*"], "require_tls": value,
+                                                   "routes": api}], overwrite_http)
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertTrue(any(wording in m for m in messages), messages)
+                if value == "EXTERNAL_ONLY":
+                    self.assertFalse(any("redirects every request to HTTPS" in m for m in messages), messages)
+
+    def test_envoy_connection_manager_processing_before_route_lookup_keeps_the_404_uncertain(self):
+        # An original IP detection extension that rejects (custom_header with reject_with_status): Envoy 1.39.1
+        # answers GET /api with 400 without the header and 404 with an address; Edge v1.0.1 answers 404. Early
+        # header mutations, not read, change headers before route lookup. Controls: custom_header without
+        # reject_with_status and the xff extension do not reject.
+        api = [{"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}}]
+        custom = "type.googleapis.com/envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig"
+        xff = "type.googleapis.com/envoy.extensions.http.original_ip_detection.xff.v3.XffConfig"
+
+        def detection(typed):
+            return {"original_ip_detection_extensions": [{"name": "detect", "typed_config": typed}]}
+        for fields, error in (
+                (detection({"@type": custom, "header_name": "x-original-ip",
+                            "reject_with_status": {"code": "BadRequest"}}), True),
+                (detection({"@type": "type.googleapis.com/example.v3.Unknown"}), True),
+                ({"early_header_mutation_extensions": [{"name": "mutate", "typed_config": {
+                    "@type": "type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3."
+                             "HeaderMutation"}}]}, True),
+                (detection({"@type": custom, "header_name": "x-original-ip"}), False),
+                (detection({"@type": xff, "xff_num_trusted_hops": 1}), False),
+                (None, False)):
+            with self.subTest(fields=fields):
+                result, report, _ = self.envoy_with(api, hcm_fields=fields)
+                errors = [c.message for c in report.caveats
+                          if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(bool(errors), error, errors)
+                self.assertEqual("envoy-hcm-pre-route" in codes(report, "warning"), error)
+                if error:
+                    self.assertTrue(all("before route lookup" in m for m in errors), errors)
+                else:
+                    self.assertIn("trailing-slash-prefix", codes(report, "info"))
 
     def test_envoy_more_specific_lookup_stops_at_the_first_answer(self):
         # A wildcard virtual host (`*.example.test` and `*.example.test.`, ports ignored) with N disjoint `/aNNNN/`

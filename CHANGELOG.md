@@ -89,9 +89,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `require_tls` virtual host (another, or the guard's own) whose connection manager keeps a client's
   X-Forwarded-Proto (no `use_remote_address`, or trusted hops) redirects requests sending `X-Forwarded-Proto: http`
   (Envoy 1.39.1), which makes the answer uncertain too, as does one whose connection manager's
-  `scheme_header_transformation` sets the scheme to `http` (every request redirects), while one setting `https`
-  never redirects, on TLS and plaintext listeners alike (on a plaintext listener that is warning
-  `envoy-require-tls`, as the converted routes are not served over plaintext); a `vhost_header` on a route configuration with only a `*`
+  `scheme_header_transformation` sets the scheme to `http` (every request redirects, every external one for
+  `EXTERNAL_ONLY`), while one setting `https` never redirects, on TLS and plaintext listeners alike (its routes are
+  then converted for plaintext too, as Envoy serves them); connection-manager processing before route lookup (an
+  `original_ip_detection_extensions` entry that can reject, such as custom_header with `reject_with_status`, which
+  answers 400 without the header, or one not read, and `early_header_mutation_extensions`) makes the answer
+  uncertain too and is warning `envoy-hcm-pre-route`; a `vhost_header` on a route configuration with only a `*`
   virtual host is no selection reason (Envoy returns the catch-all before reading the header); a copied Envoy 404
   under an active HCM compressor is reported as sent uncompressed (Envoy compresses it and adds
   `Vary: Accept-Encoding`); an

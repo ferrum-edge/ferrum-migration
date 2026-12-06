@@ -215,6 +215,9 @@ class RouteSpec:
     #: Envoy only: the HTTP connection manager's local_reply_config can rewrite locally generated responses (the
     #: 404 for a request that matches no route).
     source_local_reply: bool = False
+    #: Envoy only: connection-manager processing that can answer or change the request before route lookup
+    #: (an original IP detection extension that can reject, early header mutations), described.
+    source_hcm_pre_route: str | None = None
     #: Envoy only: the HTTP connection manager's fault filter has an abort (or a configuration this tool cannot
     #: read), which Envoy also applies to a request that matches no route.
     source_fault_abort: bool = False

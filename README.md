@@ -206,12 +206,15 @@ rather than opening routes or downgrading security:
   requests may reach (hosts compared without a dot ending them, as Ferrum matches them, among the domains a request
   authority can select) requires TLS on a plaintext listener (`require_tls` redirects before route matching; on a
   TLS listener, for `X-Forwarded-Proto: http` when the connection manager keeps the client's header, and on any
-  listener for every request when its `scheme_header_transformation` sets the scheme to `http`, never when it sets
-  `https`), uses
+  listener for every request (every external one for `EXTERNAL_ONLY`) when its `scheme_header_transformation` sets
+  the scheme to `http`, never when it sets `https`, whose routes then answer plaintext requests and are converted
+  so), uses
   an unread match tree (`matcher`) or has a route that may match the bare path,
   or the guard would copy this virtual host's own 404 response (otherwise those requests get Envoy's own 404 for no
   route, as the guard answers), a more specific Envoy virtual host (over a `*` catch-all or a wildcard) that requires
   TLS on a plaintext listener or uses an unread match tree, an
+  Envoy connection manager's processing before route lookup (an `original_ip_detection_extensions` entry that can
+  reject or is not read, `early_header_mutation_extensions`; warning `envoy-hcm-pre-route`), an
   Envoy `local_reply_config`, an HCM fault filter
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header

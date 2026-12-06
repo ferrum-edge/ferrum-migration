@@ -195,6 +195,31 @@ def _named_domains(route_config: dict) -> bool:
     return False
 
 
+def _hcm_pre_route_answer(config: dict) -> str | None:
+    """Connection-manager processing that can answer a request with another status, or change it, before route
+    lookup, described for the report; ``None`` when there is none. An ``original_ip_detection_extensions`` entry can
+    reject a request whose client address it cannot detect (custom_header with ``reject_with_status``: Envoy 1.39.1
+    answers 400 without the header and routes the request with it); the ``xff`` extension and custom_header without
+    ``reject_with_status`` do not reject, and any other extension is not read. ``early_header_mutation_extensions``
+    change request headers before route lookup (not read)."""
+    for entry in seq(config.get("original_ip_detection_extensions")):
+        typed = mapping(mapping(entry).get("typed_config"))
+        kind = typed.get("@type")
+        kind = kind.rsplit("/", 1)[-1] if isinstance(kind, str) else ""
+        if kind == "envoy.extensions.http.original_ip_detection.xff.v3.XffConfig":
+            continue
+        if kind == "envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig" \
+                and typed.get("reject_with_status") is None:
+            continue
+        return ("the connection manager's original IP detection extension (original_ip_detection_extensions) can "
+                "reject it with another status before route lookup, when it cannot detect the client address")
+    if seq(config.get("early_header_mutation_extensions")):
+        return ("the connection manager's early header mutation extensions (early_header_mutation_extensions), which "
+                "this conversion does not read, change request headers before route lookup, so it can reach another "
+                "route")
+    return None
+
+
 def _scheme_overwrite(config: dict) -> str | None:
     """The scheme a connection manager's ``scheme_header_transformation`` sets (``scheme_to_overwrite``): ``http`` or
     ``https``, ``None`` when unset (or empty), and ``unknown`` for a value Envoy rejects (read as possibly ``http``).
@@ -455,6 +480,13 @@ class _Envoy:
         if config.get("use_remote_address") or config.get("xff_num_trusted_hops"):
             self.report.warning("envoy-xff", ref, "Client-IP trust settings (use_remote_address/xff_num_trusted_hops) "
                                 "are not migrated; configure FERRUM_TRUSTED_PROXIES.")
+        pre_route_answer = _hcm_pre_route_answer(config)
+        if pre_route_answer is not None:
+            self.report.warning("envoy-hcm-pre-route", ref,
+                                "The connection manager's original_ip_detection_extensions (one that can reject "
+                                "requests, or one this conversion does not read) or early_header_mutation_extensions "
+                                "are not migrated: Envoy can answer or change requests before route lookup, which "
+                                "the converted routes do not.")
         cors_enabled = False
         filter_refusal = None
         buffer_limit = None
@@ -591,6 +623,7 @@ class _Envoy:
                   "cors_index": cors_index,
                   "grpc_web_index": grpc_web_index,
                   "has_local_reply": has_local_reply,
+                  "pre_route_answer": pre_route_answer,
                   "hcm_fault_abort": hcm_fault_abort,
                   "health_checks": health_checks,
                   # Envoy matches the request authority's port against the domains unless the route configuration
@@ -713,39 +746,43 @@ class _Envoy:
             self.report.error("envoy-require-tls", ref, "require_tls is not NONE, EXTERNAL_ONLY or ALL (or 0, 1, 2); "
                               "it is read as ALL.")
             require_tls = "ALL"
-        requires_tls = tls or require_tls == "ALL"
         overwrite = shared.get("scheme_overwrite")
         if overwrite == "https":
             # The connection manager sets X-Forwarded-Proto to https on every request, so require_tls never
-            # redirects (Envoy 1.39.1: 404, not 301, on TLS and plaintext listeners, whatever the client sends).
-            if not tls and require_tls in ("ALL", "EXTERNAL_ONLY"):
-                self.report.warning("envoy-require-tls", ref,
-                                    "The connection manager's scheme_header_transformation sets X-Forwarded-Proto "
-                                    "to https, so Envoy never redirects for require_tls here and serves this "
-                                    "virtual host's routes over plaintext, while the converted routes are not served "
-                                    "over plaintext (read as requiring HTTPS).")
-        elif tls and require_tls in ("ALL", "EXTERNAL_ONLY") and overwrite is not None:
+            # redirects (Envoy 1.39.1: 404, not 301, on TLS and plaintext listeners, whatever the client sends) and
+            # this virtual host's routes answer plaintext requests: they are converted as such.
+            require_tls = "NONE"
+        requires_tls = tls or require_tls == "ALL"
+        # EXTERNAL_ONLY redirects only requests the connection manager classifies as external (Envoy 1.39.1: an
+        # internal-classified peer gets the route's answer).
+        which = "every request" if require_tls == "ALL" else \
+            "every request the connection manager classifies as external"
+        if tls and require_tls in ("ALL", "EXTERNAL_ONLY") and overwrite is not None:
             # The connection manager sets X-Forwarded-Proto to http on every request (or to a value Envoy rejects):
-            # require_tls redirects every request before matching routes, this virtual host's own included (Envoy
-            # 1.39.1: 301 with and without a client X-Forwarded-Proto, and with use_remote_address).
+            # require_tls redirects before matching routes, this virtual host's own included (Envoy 1.39.1: 301
+            # with and without a client X-Forwarded-Proto, and with use_remote_address).
             shared["preempting_vhosts"].append(
                 (vhost_key, reachable_hosts, not unreachable, ref,
-                 "redirects every request to HTTPS (require_tls; the connection manager's "
+                 f"redirects {which} to HTTPS (require_tls; the connection manager's "
                  "scheme_header_transformation sets X-Forwarded-Proto to http) before matching routes", True))
         elif not tls and require_tls in ("ALL", "EXTERNAL_ONLY"):
             # Envoy redirects a plaintext request to HTTPS once it selects this virtual host, before its routes
             # (with or without any): another virtual host's guard must not assume a 404 there.
+            plaintext = "plaintext requests" if require_tls == "ALL" else \
+                "plaintext requests the connection manager classifies as external"
             shared["preempting_vhosts"].append(
                 (vhost_key, reachable_hosts, not unreachable, ref,
-                 "redirects plaintext requests to HTTPS (require_tls) before matching routes", False))
+                 f"redirects {plaintext} to HTTPS (require_tls) before matching routes", False))
         elif tls and require_tls in ("ALL", "EXTERNAL_ONLY") and shared.get("forwarded_proto_kept"):
             # On a TLS listener Envoy checks the request's X-Forwarded-Proto, which the connection manager keeps from
             # the client here: http redirects to HTTPS before matching routes, this virtual host's own included
             # (Envoy 1.39.1: 301 with `X-Forwarded-Proto: http`, 404 without; none with use_remote_address and no
             # trusted hops).
+            forwarded = "requests whose X-Forwarded-Proto is http" if require_tls == "ALL" else \
+                "requests whose X-Forwarded-Proto is http and that the connection manager classifies as external"
             shared["preempting_vhosts"].append(
                 (vhost_key, reachable_hosts, not unreachable, ref,
-                 "redirects requests whose X-Forwarded-Proto is http to HTTPS (require_tls; the connection manager "
+                 f"redirects {forwarded} to HTTPS (require_tls; the connection manager "
                  "keeps a client's X-Forwarded-Proto) before matching routes", True))
         if vhost.get("matcher") is not None:
             # A match tree (instead of routes) selects this virtual host's routes; it is not read, so it may answer.
@@ -774,6 +811,7 @@ class _Envoy:
             spec.source_vhost_reachable_hosts = reachable_hosts
             spec.source_vhost_unreachable = unreachable
             spec.source_local_reply = bool(shared.get("has_local_reply"))
+            spec.source_hcm_pre_route = shared.get("pre_route_answer")
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
             spec.source_grpc_web = shared.get("grpc_web_index") is not None
             spec.source_health_checks = shared.get("health_checks") or None
