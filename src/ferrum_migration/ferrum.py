@@ -2693,15 +2693,24 @@ def _proven_bare_path_winner(plan: Plan, route: RouteSpec, matches: list[RouteSp
         if exacts:
             return exacts[0] if len(exacts) == 1 else None
         prefixes = [other for other in matches if other.kind == "prefix"]
-        if not prefixes:
-            return None
-        lengths = sorted((len(other.path or "") + (1 if other.trailing_slash else 0), index)
-                         for index, other in enumerate(prefixes))
-        if len(lengths) > 1 and lengths[-1][0] == lengths[-2][0]:
-            return None
-        longest = prefixes[lengths[-1][1]]
-        if any(other.kind == "regex" for other in matches) and not getattr(longest, "caret", False):
-            return None
+        longest = None
+        if prefixes:
+            lengths = sorted((len(other.path or "") + (1 if other.trailing_slash else 0), index)
+                             for index, other in enumerate(prefixes))
+            if len(lengths) > 1 and lengths[-1][0] == lengths[-2][0]:
+                return None
+            longest = prefixes[lengths[-1][1]]
+            if getattr(longest, "caret", False):
+                return longest
+        regexes = [other for other in matches if other.kind == "regex"]
+        if regexes:
+            # NGINX tries regex locations in source order (``matches`` keeps it, without proven misses) and selects
+            # the first one that matches. Nested locations, which it tries first under their parent, are not
+            # migrated, so a candidate carrying them leaves the order unknown.
+            if any("nested locations are not migrated" in other.refusals for other in matches):
+                return None
+            first = regexes[0]
+            return first if _source_surely_matches_bare(first, bare) else None
         return longest
     return None
 
@@ -2824,10 +2833,23 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                 return ("route", f"NGINX applies the error_page for 404 of {other.ref} to it, which can change the "
                                  "response status", False, None, ())
         no_location = winner is None and not any(
-            other.kind in ("exact", "prefix") and _source_surely_matches_bare(other, bare) for other in matches)
+            other.kind in ("exact", "prefix", "regex") and _source_surely_matches_bare(other, bare)
+            for other in matches)
         if no_location and 404 in (route.source_server_error_pages or ()):
             return ("route", "NGINX applies this server's error_page for 404 to it when no location matches it, "
                              "which can change the response status", False, None, ())
+        # NGINX checks a declared Content-Length against client_max_body_size when it selects the location (the
+        # server's configuration when none matches); the error_page for 413 there answers instead.
+        limited = [other for other in ([winner] if winner is not None else matches) if other.source_body_limit]
+        if no_location and route.source_server_body_limit:
+            limited.append(None)
+        for other in limited:
+            pages = route.source_server_error_pages if other is None else other.source_error_pages
+            if 413 in (pages or ()):
+                where = "this server" if other is None else other.ref
+                return ("route", f"NGINX applies the error_page for 413 of {where} to a request whose Content-Length "
+                                 "exceeds its client_max_body_size, which can answer it with another status",
+                        False, None, ())
         if no_location and route.source_server_access_control:
             return ("route", "when no location matches it, NGINX applies this server's access rules (allow/deny or "
                              "auth_basic) to it, which can answer 403 or 401", False, None, ())
@@ -2884,8 +2906,8 @@ def _nginx_404_exceptions(route: RouteSpec, winner: RouteSpec | None, matches: l
     parts = []
     if limits - {0}:
         sizes = ", ".join(_format_bytes(size) for size in sorted(limits - {0}))
-        parts.append(f"NGINX checks client_max_body_size ({sizes}) before answering, so a request with a larger "
-                     "body gets 413 there")
+        parts.append(f"NGINX checks client_max_body_size ({sizes}) before answering, so a request whose "
+                     "Content-Length exceeds it gets 413 there (a chunked body is not checked at that point)")
     if no_location and route.source_server_rate_limit:
         parts.append("when no location matches it, NGINX applies this server's limit_req to it, so a request over "
                      "the rate gets 503 (or the limit_req_status) there")
@@ -2983,8 +3005,15 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
                  f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
 
 
+#: Total serialized bytes of source 404 responses copied to bare-path guards in one conversion. Each guard carries its
+#: own copy, so many guards sharing one large fallback response would multiply it; past this budget a guard answers
+#: Ferrum's generic 404 (warning ``trailing-slash-bare-path-response``).
+_BARE_PATH_COPY_BUDGET = 1024 * 1024
+
+
 def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report) -> None:
     lookup = _BarePathLookup(plan)
+    copy_budget = _BARE_PATH_COPY_BUDGET
     exact_indexes: dict[str, _PortHostIndex] = {}
     for cand in candidates:
         if cand.listen_path and cand.listen_path.startswith("="):
@@ -3083,7 +3112,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             headers, dropped = _nginx_redirect_headers(source, location)
             limit = source.source_body_limit if source.source_body_limit is not None else 1024 * 1024
             body_note = (f"NGINX also checks client_max_body_size ({_format_bytes(limit)}) before redirecting, so a "
-                         "request with a larger body gets 413 there but 301 here. ") if limit else ""
+                         "request whose Content-Length exceeds it gets 413 there but 301 here. ") if limit else ""
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                           termination={"status_code": 301, "headers": headers, "body": ""},
                           kind_label="exact-redirect")
@@ -3105,6 +3134,14 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                f"the added redirect route does not send: {', '.join(dropped)}.",
                                f"If clients rely on these headers for {bare}, add an explicit route for it in the "
                                "source and convert again.")
+            if limit and 413 in (source.source_error_pages or ()):
+                report.error("nginx-bare-path-error-page", route.ref,
+                             f"NGINX applies the error_page for 413 of {source.ref} to a request for {bare} whose "
+                             f"Content-Length exceeds its client_max_body_size ({_format_bytes(limit)}), checked "
+                             "before the redirect, so that response (its status, headers or body can differ) "
+                             f"replaces the 301 redirect to {location}; Ferrum answers it with the 301 redirect.",
+                             f"Remove the error_page for 413 from that location, or add an explicit route for {bare} "
+                             "in the source, and convert again.")
             if 301 in (source.source_error_pages or ()):
                 report.error("nginx-bare-path-error-page", route.ref,
                              f"NGINX applies the error_page for 301 of {source.ref} to its redirect for {bare}, so "
@@ -3121,7 +3158,17 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         response: dict = NOT_FOUND_TERMINATION
         copied = False
         if outcome[0] in ("404", "404-exceptions") and winner is not None and winner.termination is not None:
-            if winner.refusals or validate_termination_config(winner.termination):
+            size = len(json.dumps(winner.termination, sort_keys=True)) if not winner.refusals else 0
+            if not winner.refusals and not validate_termination_config(winner.termination) and size > copy_budget:
+                report.warning("trailing-slash-bare-path-response", route.ref,
+                               f"The source answered the bare path {route.path} with the 404 response of "
+                               f"{winner.ref}, but the responses already copied to other bare-path routes reach this "
+                               f"conversion's copy budget ({_format_bytes(_BARE_PATH_COPY_BUDGET)} in total), so the "
+                               f"exact route added for {route.path} answers Ferrum's generic 404 instead: same status, "
+                               "but the body and headers differ.",
+                               f"If clients depend on that response body for {route.path}, add an explicit route for "
+                               "it in the source (or shorten the response) and convert again.")
+            elif winner.refusals or validate_termination_config(winner.termination):
                 report.warning("trailing-slash-bare-path-response", route.ref,
                                f"The source answered the bare path {route.path} with the 404 response of "
                                f"{winner.ref}, which this conversion refuses, so the exact route added for "
@@ -3132,6 +3179,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             else:
                 response = copy.deepcopy(winner.termination)
                 copied = True
+                copy_budget -= size
                 if plan.platform == "nginx" and winner.source_type_from_uri and "." in bare.rsplit("/", 1)[-1]:
                     report.warning("trailing-slash-bare-path-response", route.ref,
                                    f"NGINX sends {winner.ref}'s 404 for {route.path} with the Content-Type its types "

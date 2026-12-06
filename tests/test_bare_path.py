@@ -1270,6 +1270,126 @@ class BarePathTest(unittest.TestCase):
         _, report, _ = run("proxy_pass http://127.0.0.1:8080;")
         self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
 
+    def test_copied_404_responses_share_one_budget(self):
+        # Every guard carries its own copy of the fallback's response: the total is bounded, past which guards answer
+        # Ferrum's generic 404 with a warning.
+        body = "x" * (200 * 1024)
+        routes = [{"name": f"p{i}", "match": {"prefix": f"/p{i}/"}, "route": {"cluster": "users_service"}}
+                  for i in range(12)]
+        routes.append({"name": "rest", "match": {"prefix": "/"},
+                       "direct_response": {"status": 404, "body": {"inline_string": body}}})
+        result, report, _ = self.envoy_with(routes)
+        assert_structurally_valid(self, result.config)
+        copies = sum(1 for i in range(12) if body in json.dumps(self.guard_termination(result.config, f"=/p{i}")))
+        self.assertGreater(copies, 0)
+        self.assertLessEqual(copies * len(body), 1024 * 1024)
+        self.assertLess(copies, 12)
+        messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"]
+        self.assertTrue(any("budget" in m for m in messages), messages)
+        for i in range(12):
+            self.assertEqual(self.guard_termination(result.config, f"=/p{i}")["status_code"], 404)
+
+    def test_nginx_error_page_for_413_is_an_error(self):
+        def run(api, root=""):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    location /api/ {{ {api} }}
+                    {root}
+                    location = /replacement {{ client_max_body_size 0; return 200 "Replacement"; }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 answers a POST /api with a 2-byte Content-Length with the error_page's 200, before the 301.
+        report = run("client_max_body_size 1; error_page 413 = /replacement; proxy_pass http://127.0.0.1:9000;")
+        caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-error-page")
+        self.assertIn("413", caveat.message)
+        self.assertIn("Content-Length", next(c for c in report.caveats if c.code == "nginx-bare-path-redirect").message)
+        # The location answering the bare path's 404 has one too.
+        report = run('client_max_body_size 0; return 410 "Retired";',
+                     'location / { client_max_body_size 1; error_page 413 = /replacement; return 404 "Gone"; }')
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/api/" in c.ref)
+        self.assertIn("413", caveat.message)
+        # Controls: no body limit, or no error_page for 413.
+        report = run("client_max_body_size 0; error_page 413 = /replacement; proxy_pass http://127.0.0.1:9000;")
+        self.assertNotIn("nginx-bare-path-error-page", codes(report))
+        report = run('client_max_body_size 0; return 410 "Retired";',
+                     'location / { client_max_body_size 1; return 404 "Gone"; }')
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertIn("Content-Length", next(c for c in report.caveats if c.code == "nginx-bare-path-404").message)
+
+    def test_nginx_allow_only_rules_keep_the_404(self):
+        def run(rules):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {rules}
+                    location /api/ {{ return 410 "Retired"; }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 answers GET /api with 404 under 'allow all'.
+        for rules in ("allow all;", "allow 10.0.0.0/8;", "allow 10.0.0.0/8; allow all; deny 10.1.0.0/16;"):
+            with self.subTest(rules=rules):
+                self.assertNotIn("trailing-slash-bare-path", codes(run(rules), "error"))
+        for rules in ("deny all;", "allow 10.0.0.0/8; deny all;"):
+            with self.subTest(rules=rules):
+                caveat = next(c for c in run(rules).caveats if c.code == "trailing-slash-bare-path")
+                self.assertIn("access rules", caveat.message)
+
+    def test_nginx_regex_location_selected_for_the_bare_path(self):
+        def run(regexes):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location ^~ /api/ {{ return 410 "Retired"; }}
+                    {regexes}
+                  }}
+                }}
+            """)
+
+        # NGINX 1.31 selects the regex location for GET /api and sends its 404 body.
+        result, report, _ = run('location ~ ^/api$ { return 404 "From regex"; }')
+        self.assertIn("From regex", json.dumps(self.guard_termination(result.config)))
+        self.assertNotIn("nginx-bare-path-404", codes(report))
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # A proven miss is not a candidate: no location matches, so the static handler note stays.
+        result, report, _ = run('location ~ ^/other$ { return 404 "From regex"; }')
+        self.assertNotIn("From regex", json.dumps(self.guard_termination(result.config)))
+        self.assertIn("static handler", next(c for c in report.caveats if c.code == "nginx-bare-path-404").message)
+        # An earlier regex that may match (not provably) leaves the selection unproven: nothing is copied.
+        result, report, _ = run('location ~ ^/api\\b { return 404 "Earlier"; }\n'
+                                'location ~ ^/api$ { return 404 "From regex"; }')
+        self.assertNotIn("From regex", json.dumps(self.guard_termination(result.config)))
+        self.assertNotIn("Earlier", json.dumps(self.guard_termination(result.config)))
+
+    def test_nginx_inherited_charset_of_a_copied_404_is_reported(self):
+        def run(server_level):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {server_level}
+                    location /api/ {{ return 410 "Retired"; }}
+                    location / {{ return 404 "Gone"; }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 sends Content-Type: text/plain; charset=utf-8 for GET /api.
+        caveat = next(c for c in run("charset utf-8;").caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("charset=utf-8", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run("charset off;")))
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run("")))
+
     def test_nginx_internal_location_selected_for_the_bare_path_answers_404(self):
         def run(root):
             return nginx(f"""

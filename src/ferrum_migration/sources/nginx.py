@@ -228,6 +228,7 @@ class _Scope:
     gzip_disable: list[str] = field(default_factory=list)
     gzip_http_version: str | None = None
     default_type: str | None = None
+    charset: str | None = None
     problems: list[str] = field(default_factory=list)
 
 
@@ -271,7 +272,7 @@ class _Nginx:
                        gzip_proxied=list(parent.gzip_proxied) if parent.gzip_proxied is not None else None,
                        gzip_disable=list(parent.gzip_disable),
                        gzip_http_version=parent.gzip_http_version,
-                       default_type=parent.default_type,
+                       default_type=parent.default_type, charset=parent.charset,
                        problems=list(parent.problems))
         level: dict[str, list[list[str]]] = {}
         for directive in directives:
@@ -314,6 +315,8 @@ class _Nginx:
                                         f"{safe_label(name, 40)} has an invalid or oversized duration and was ignored.")
             elif name == "default_type" and args:
                 child.default_type = args[0]
+            elif name == "charset" and args:
+                child.charset = args[0]
             elif name == "auth_basic" and args:
                 child.auth_basic = args[0]
             elif name == "auth_basic_user_file" and args:
@@ -2097,7 +2100,7 @@ class _Nginx:
         default_body = 1024 * 1024
         route.source_body_limit = scope.body_size if scope.body_size is not None else default_body
         route.source_server_body_limit = server_scope.body_size if server_scope.body_size is not None else default_body
-        route.source_server_access_control = bool(server_scope.arrays.get("access")) \
+        route.source_server_access_control = _access_can_deny(server_scope.arrays.get("access", [])) \
             or (server_scope.auth_basic is not None and server_scope.auth_basic != "off")
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:
@@ -2161,6 +2164,12 @@ class _Nginx:
                 # A return with text is sent with the location's default_type as its Content-Type.
                 route.note_response(f"NGINX sends it with Content-Type {safe_label(route.source_default_type, 60)} "
                                     "(default_type), while the translated response is text/plain")
+            if scope is not None and scope.charset is not None and scope.charset.lower() != "off":
+                # The charset filter adds the parameter for MIME types in charset_types (text/plain and text/html by
+                # default).
+                route.note_response(f"NGINX can add '; charset={safe_label(scope.charset, 40)}' to its Content-Type "
+                                    "(charset, for types in charset_types such as text/plain), while the translated "
+                                    "response has none")
             if scope is not None and scope.gzip == "on":
                 # The gzip filter runs on every response body, a returned one included (gzip_types, gzip_min_length
                 # and the client's Accept-Encoding decide); the translated termination is never compressed.
@@ -2695,6 +2704,19 @@ def _cidr_overlaps(a: str, b: str) -> bool:
     except ValueError:
         return True
     return net_a.version == net_b.version and net_a.overlaps(net_b)
+
+
+def _access_can_deny(entries: list[list[str]]) -> bool:
+    """Whether effective allow/deny rules can deny a request: a ``deny`` rule is reached before any ``allow all``
+    (NGINX applies the first rule that matches; with only allow rules, or none, every request passes)."""
+    for entry in entries:
+        if len(entry) < 2:
+            return True  # unreadable: assume it can deny
+        if entry[0] == "deny":
+            return True
+        if entry[0] == "allow" and entry[1] == "all":
+            return False
+    return False
 
 
 def _access_policy(entries: list[list[str]]) -> tuple[dict | None, bool, list[str], str | None]:
