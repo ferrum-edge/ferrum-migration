@@ -55,7 +55,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`), with the NGINX `add_header ...
   always` headers in effect for the answering configuration (others listed in warning
-  `nginx-bare-path-404-headers`, credential-like values included; the route's other plugins are
+  `nginx-bare-path-404-headers`, credential-like values included, at most ten names per caveat;
+  with `add_header_inherit`, which is not migrated, nothing is copied to the 404 or the 301; the route's other plugins are
   not copied, and where its translated response differs from the source's, such as NGINX's HTML
   page for `return 404` without text, a non-`text/plain` `default_type`, a Content-Type taken from
   the bare path's extension, NGINX `gzip on` or `charset`, or Envoy
@@ -64,7 +65,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   request gets HTTP 200 with `grpc-status: 12` from Ferrum instead (noted in the report, with
   NGINX's built-in HTML 404 page versus Ferrum's JSON body where nothing is copied). For
   NGINX, the 404 holds except for a `Content-Length` over the answering `client_max_body_size`
-  (413; an `error_page` for 413 there is error `trailing-slash-bare-path`) and, when
+  (413; an `error_page` for 413 there is error `trailing-slash-bare-path`, as is a server
+  `error_page` for `limit_req`'s status, 503 or `limit_req_status`, or for the static handler's 301
+  or 405 when no location matches) and, when
   no location matches, the server's effective `limit_req` and the implicit static handler (a file
   under the document root, a 301 for a directory of that name, 405 for other methods), which warning `nginx-bare-path-404` reports, and a regex route in a small ASCII subset, evaluated with
   a bounded matcher, that cannot match the bare path does not count. Candidate routes are looked

@@ -230,6 +230,13 @@ class _Scope:
     default_type: str | None = None
     charset: str | None = None
     problems: list[str] = field(default_factory=list)
+    #: Status codes the effective error_page directives handle, normalized once per configuration level (shared by
+    #: every level that inherits them).
+    error_pages: frozenset[int] = frozenset()
+    #: limit_req_status in effect (None: the default 503; 0: unreadable).
+    limit_req_status: int | None = None
+    #: add_header_inherit (not migrated) is set at this level or an enclosing one.
+    add_header_inherit: bool = False
 
 
 class _Nginx:
@@ -273,7 +280,8 @@ class _Nginx:
                        gzip_disable=list(parent.gzip_disable),
                        gzip_http_version=parent.gzip_http_version,
                        default_type=parent.default_type, charset=parent.charset,
-                       problems=list(parent.problems))
+                       problems=list(parent.problems), error_pages=parent.error_pages,
+                       limit_req_status=parent.limit_req_status, add_header_inherit=parent.add_header_inherit)
         level: dict[str, list[list[str]]] = {}
         for directive in directives:
             name, args = directive.name, directive.args
@@ -286,6 +294,10 @@ class _Nginx:
                 self.report.warning("nginx-directive-omitted", ref,
                                     "error_page is not migrated: Ferrum sends its own error responses, so NGINX's "
                                     "error pages, and any status or redirect they set, are not reproduced.")
+            elif name == "limit_req_status":
+                # Kept only to judge synthesized bare-path responses (an error_page for it answers instead).
+                value = args[0] if len(args) == 1 else ""
+                child.limit_req_status = int(value) if value.isascii() and value.isdigit() else 0
             elif name in INHERITED_ARRAYS:
                 level.setdefault(name, []).append(args)
             elif name == "include":
@@ -362,6 +374,10 @@ class _Nginx:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
             child.arrays[name] = entries
+        if "error_page" in level:
+            child.error_pages = _error_page_statuses(level["error_page"])
+        if any(directive.name == "add_header_inherit" for directive in directives):
+            child.add_header_inherit = True
         return child
 
     # ----------------------------------------------------------------- run
@@ -2092,12 +2108,16 @@ class _Nginx:
         # passes requests on; the find-config phase runs before `return` (rewrite) and `deny` (access).
         route.source_auto_redirect = any(d.name in AUTO_REDIRECT_DIRECTIVES for d in block)
         route.source_internal = any(d.name == "internal" for d in block)
-        route.source_error_pages = _error_page_statuses(scope.arrays.get("error_page", []))
-        route.source_server_error_pages = _error_page_statuses(server_scope.arrays.get("error_page", []))
+        route.source_error_pages = scope.error_pages
+        route.source_server_error_pages = server_scope.error_pages
         # The scope's own lists (shared with every location that inherits them; read-only from here on).
         route.source_add_headers = scope.arrays.get("add_header")
         route.source_server_add_headers = server_scope.arrays.get("add_header")
         route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
+        route.source_server_rate_limit_status = 503 if server_scope.limit_req_status is None \
+            else server_scope.limit_req_status
+        route.source_add_headers_unknown = scope.add_header_inherit
+        route.source_server_add_headers_unknown = server_scope.add_header_inherit
         default_body = 1024 * 1024
         route.source_body_limit = scope.body_size if scope.body_size is not None else default_body
         route.source_server_body_limit = server_scope.body_size if server_scope.body_size is not None else default_body

@@ -170,7 +170,9 @@ rather than opening routes or downgrading security:
   404, which can change the answer, whichever location of the node is declared first). When another source route in the same source virtual host could
   have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
   `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is any NGINX `error_page`
-  for 404 that applies to the bare path, or a location NGINX may select for it (the longest matching
+  for 404 that applies to the bare path, a server `error_page` for NGINX's own answers when no
+  location matches it (`limit_req`'s status, 503 or `limit_req_status`, or the static handler's 301
+  or 405), or a location NGINX may select for it (the longest matching
   prefix, or a regex location tried before one that certainly matches) with nested locations (they
   are not migrated, and NGINX searches the selected location's nested locations next) (it can answer with another status; it does not apply to a
   `return 404 "text"`, which NGINX sends as it is; an `internal` location NGINX selects for the bare
@@ -187,7 +189,9 @@ rather than opening routes or downgrading security:
   Ferrum's generic 404 and warning `trailing-slash-bare-path-response` says the body differs); for
   NGINX the guard also sends the static `add_header ... always` headers in effect for the answering
   configuration (headers without `always` are not sent with a 404), and lists the rest in warning
-  `nginx-bare-path-404-headers` (credential-like values are never copied). Other plugins of that
+  `nginx-bare-path-404-headers` (credential-like values are never copied; each caveat lists at most
+  ten header names and counts the rest; with `add_header_inherit`, which is not migrated, no
+  header is copied to the 404 or the 301 and the caveat says which headers NGINX sends is unknown). Other plugins of that
   route are not copied, and where the translated response itself differs from the source's (NGINX's
   built-in HTML page for `return 404` without text, a `default_type` other than `text/plain`, a
   Content-Type NGINX picks from the bare path's extension, NGINX `gzip on` or `charset`,

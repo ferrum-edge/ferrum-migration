@@ -2789,7 +2789,7 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                 return ("route", f"NGINX answers it with 404 because it selects the internal location {selected.ref}, "
                                  "and that location's error_page for 404 can change the response status", False, None,
                         ())
-            header_sets = tuple({_always_headers(selected.source_add_headers): None})
+            header_sets = tuple({_header_set(selected.source_add_headers, selected.source_add_headers_unknown): None})
             return ("404", "", True, None, () if header_sets == ((),) else header_sets)
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
                             "requests on", True, None, ())
@@ -2836,7 +2836,7 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         if 404 in (winner.source_error_pages or ()):
             return ("route", f"NGINX answers it with 404 because it selects the internal location {winner.ref}, and "
                              "that location's error_page for 404 can change the response status", False, None, ())
-        header_sets = tuple({_always_headers(winner.source_add_headers): None})
+        header_sets = tuple({_header_set(winner.source_add_headers, winner.source_add_headers_unknown): None})
         return ("404", "", True, None, () if header_sets == ((),) else header_sets)
     if winner is not None:
         if not _answers_404(winner):
@@ -2899,15 +2899,29 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                 return ("route", f"NGINX applies the error_page for 413 of {where} to a request whose Content-Length "
                                  "exceeds its client_max_body_size, which can answer it with another status",
                         False, None, ())
+        if no_location:
+            # NGINX's own answers to a request no location matches (limit_req's status, the static handler's 301 for a
+            # directory and 405 for other methods) go through the server's error_page for that status.
+            statuses = {301, 405}
+            if route.source_server_rate_limit:
+                statuses.add(route.source_server_rate_limit_status)
+            pages = set(route.source_server_error_pages or ())
+            replaced = sorted(pages & statuses) if 0 not in statuses else sorted(pages)
+            if replaced:
+                return ("route", "when no location matches it, NGINX applies this server's error_page for "
+                                 f"{', '.join(str(code) for code in replaced[:10])} to its own answers (limit_req's "
+                                 "status, the static handler's 301 or 405), which can answer it with another status",
+                        False, None, ())
         if no_location and route.source_server_access_control:
             return ("route", "when no location matches it, NGINX applies this server's access rules (allow/deny or "
                              "auth_basic) to it, which can answer 403 or 401", False, None, ())
         exceptions = _nginx_404_exceptions(route, winner, matches, no_location)
         # NGINX sends 'add_header ... always' entries with its 404 (other entries only with 2xx/3xx responses).
-        responders = [other.source_add_headers for other in ([winner] if winner is not None else matches)]
+        responders = [_header_set(other.source_add_headers, other.source_add_headers_unknown)
+                      for other in ([winner] if winner is not None else matches)]
         if no_location:
-            responders.append(route.source_server_add_headers)
-        header_sets = tuple({_always_headers(entries): None for entries in responders})
+            responders.append(_header_set(route.source_server_add_headers, route.source_server_add_headers_unknown))
+        header_sets = tuple({entries: None for entries in responders})
         if header_sets == ((),):
             header_sets = ()
         return ("404-exceptions" if exceptions else "404", exceptions, True, winner, header_sets)
@@ -2958,14 +2972,34 @@ def _nginx_404_exceptions(route: RouteSpec, winner: RouteSpec | None, matches: l
         parts.append(f"NGINX checks client_max_body_size ({sizes}) before answering, so a request whose "
                      "Content-Length exceeds it gets 413 there (a chunked body is not checked at that point)")
     if no_location and route.source_server_rate_limit:
+        status = route.source_server_rate_limit_status
         parts.append("when no location matches it, NGINX applies this server's limit_req to it, so a request over "
-                     "the rate gets 503 (or the limit_req_status) there")
+                     f"the rate gets {status if status else 'the limit_req_status'} there")
     if no_location:
         parts.append("when no location matches it, NGINX's implicit static handler answers it: it serves a file of "
                      "that name under the server's document root if one exists, redirects (301) to the path with "
                      "'/' if a directory of that name exists there, and answers methods other than "
                      "GET, HEAD and POST with 405")
     return "; ".join(parts)
+
+
+#: Stands for a header set NGINX's add_header_inherit (not migrated) decides: nothing is copied.
+_UNKNOWN_HEADER_SET = (("\x00add_header_inherit", ""),)
+_UNKNOWN_HEADERS_NOTE = ("the add_header headers (add_header_inherit, which is not migrated, decides which ones NGINX "
+                         "sends)")
+#: Most header labels listed in one bare-path caveat; the rest are counted.
+_MAX_LISTED_HEADERS = 10
+
+
+def _listed(labels: list[str]) -> str:
+    """A bounded, comma-separated rendering of header labels for a caveat."""
+    if len(labels) <= _MAX_LISTED_HEADERS:
+        return ", ".join(labels)
+    return ", ".join(labels[:_MAX_LISTED_HEADERS]) + f" and {len(labels) - _MAX_LISTED_HEADERS} more"
+
+
+def _header_set(entries: list[list[str]] | None, unknown: bool) -> tuple:
+    return _UNKNOWN_HEADER_SET if unknown else _always_headers(entries)
 
 
 def _always_headers(entries: list[list[str]] | None) -> tuple:
@@ -2980,6 +3014,8 @@ def _nginx_404_guard_headers(response: dict, header_sets: tuple) -> tuple[dict, 
     With one candidate set, its static headers are added (an empty value adds no header, as in NGINX); the labels of
     headers that cannot be sent are returned. With several sets (which location answers is not proven), none are
     added and every header name is returned."""
+    if _UNKNOWN_HEADER_SET in header_sets:
+        return response, [_UNKNOWN_HEADERS_NOTE]
     if len(header_sets) > 1:
         names = sorted({safe_label(name, 40) for entries in header_sets for name, _value in entries})
         return response, [f"{name} (sent only by some of the locations that may answer it)" for name in names]
@@ -3018,6 +3054,8 @@ def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str,
     configured headers that cannot be sent."""
     headers = {"location": location}
     dropped: list[str] = []
+    if source.source_add_headers_unknown:
+        return headers, [_UNKNOWN_HEADERS_NOTE]
     for entry in source.source_add_headers or ():
         label = safe_label(entry[0] if entry else "", 40)
         if len(entry) < 2 or "$" in entry[1]:
@@ -3214,7 +3252,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             if dropped:
                 report.warning("nginx-bare-path-redirect-headers", route.ref,
                                f"NGINX sends the add_header headers of {source.ref} with its 301 redirect for {bare}; "
-                               f"the added redirect route does not send: {', '.join(dropped)}.",
+                               f"the added redirect route does not send: {_listed(dropped)}.",
                                f"If clients rely on these headers for {bare}, add an explicit route for it in the "
                                "source and convert again.")
             if limit and 413 in (source.source_error_pages or ()):
@@ -3252,7 +3290,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 if dropped_headers:
                     report.warning("nginx-bare-path-404-headers", route.ref,
                                    f"NGINX sends 'add_header ... always' headers with its 404 for {bare}; the exact "
-                                   f"route added for it does not send: {', '.join(dropped_headers)}.",
+                                   f"route added for it does not send: {_listed(dropped_headers)}.",
                                    f"If clients rely on these headers for {bare}, add an explicit location for it in "
                                    "the source and convert again.")
                 report.info("trailing-slash-prefix", route.ref,
@@ -3332,7 +3370,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             if dropped_headers:
                 report.warning("nginx-bare-path-404-headers", route.ref,
                                f"NGINX sends 'add_header ... always' headers with its 404 for {route.path}; the exact "
-                               f"route added for it does not send: {', '.join(dropped_headers)}.",
+                               f"route added for it does not send: {_listed(dropped_headers)}.",
                                f"If clients rely on these headers for {route.path}, add an explicit location for it "
                                "in the source and convert again.")
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=response, kind_label="exact-guard")
@@ -3343,7 +3381,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             grpc_note = f"{_NGINX_HTML_404_NOTE} {grpc_note}"
         answer = f"{winner.ref}'s 404 response" if copied and winner is not None else "404"
         if outcome[4] and response.get("headers"):
-            answer += f" with the add_header ... always headers ({', '.join(sorted(response['headers']))})"
+            answer += f" with the add_header ... always headers ({_listed(sorted(response['headers']))})"
         if outcome[0] == "404":
             report.info("trailing-slash-prefix", route.ref,
                         f"The source prefix ends with '/', so the bare path {route.path} did not match it, and the "

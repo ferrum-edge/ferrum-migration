@@ -169,6 +169,13 @@ class RouteSpec:
     #: NGINX only: the server level has an effective ``limit_req`` (own or inherited from ``http``), which can
     #: answer a request that matches no location (503, or ``limit_req_status``) before the static handler does.
     source_server_rate_limit: bool = False
+    #: NGINX only: the status the server level's limit_req answers with (``limit_req_status``, default 503; 0 when it
+    #: cannot be read).
+    source_server_rate_limit_status: int = 503
+    #: NGINX only: ``add_header_inherit`` (not migrated) is in effect for the location (or its server level), so which
+    #: ``add_header`` entries NGINX sends is unknown.
+    source_add_headers_unknown: bool = False
+    source_server_add_headers_unknown: bool = False
     #: NGINX only: the server level's effective ``add_header`` entries (name, value[, always]).
     source_server_add_headers: list[list[str]] | None = None
     #: Envoy only: the HTTP connection manager's local_reply_config can rewrite locally generated responses (the

@@ -1450,6 +1450,87 @@ class BarePathTest(unittest.TestCase):
         self.assertEqual(len(lists), 1)
         self.assertEqual(len(plan.routes[0].source_add_headers), 50)
 
+    def test_nginx_error_page_for_the_servers_own_answers_is_an_error(self):
+        def run(server):
+            return nginx(f"""
+                http {{
+                  limit_req_zone $binary_remote_addr zone=z:1m rate=1r/m;
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {server}
+                    location /api/ {{ return 410 "Retired"; }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 answers the second GET /api over the rate from the error_page for limit_req's status.
+        for server in ("limit_req zone=z; limit_req_status 429; error_page 429 = /busy;",
+                       "limit_req zone=z; error_page 503 = /busy;",
+                       "error_page 405 = /busy;"):
+            with self.subTest(server=server):
+                caveat = next(c for c in run(server).caveats if c.code == "trailing-slash-bare-path")
+                self.assertIn("error_page", caveat.message)
+        # Control: an error_page for another status leaves the 404 (with the limiter's status in the exceptions).
+        report = run("limit_req zone=z; limit_req_status 429; error_page 503 = /busy;")
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        message = next(c.message for c in report.caveats if c.code == "nginx-bare-path-404")
+        self.assertIn("429", message)
+
+    def test_bare_path_header_diagnostics_stay_bounded(self):
+        headers = "".join(f"add_header X-H{i} $host always;\n" for i in range(60))
+        locations = "".join(f'location /p{i}/ {{ return 410 "Retired"; }}\n' for i in range(100))
+        _, report, _ = nginx(f"""
+            http {{
+              server {{
+                listen 8080;
+                client_max_body_size 0;
+                {headers}
+                {locations}
+              }}
+            }}
+        """)
+        caveats = [c for c in report.caveats if c.code == "nginx-bare-path-404-headers"]
+        self.assertEqual(len(caveats), 100)
+        for caveat in caveats:
+            self.assertIn("and 50 more", caveat.message)
+            self.assertLess(len(caveat.message), 1200)
+
+    def test_nginx_add_header_inherit_leaves_the_copied_headers_unknown(self):
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                client_max_body_size 0;
+                add_header X-Route-Label inherited always;
+                location = /api/ { add_header_inherit off; proxy_pass http://127.0.0.1:8080; }
+                location = /b/ { proxy_pass http://127.0.0.1:8080; }
+              }
+            }
+        """)
+        # NGINX 1.31 sends the 301 for /api without the header, and the 301 for /b with it.
+        self.assertNotIn("x-route-label", self.guard_termination(result.config)["headers"])
+        self.assertEqual(self.guard_termination(result.config, "=/b")["headers"].get("x-route-label"), "inherited")
+        messages = [c.message for c in report.caveats if c.code == "nginx-bare-path-redirect-headers"]
+        self.assertTrue(any("add_header_inherit" in m for m in messages), messages)
+
+    def test_nginx_inherited_error_pages_are_kept_once_per_scope(self):
+        locations = "".join(f"location /p{i}/ {{ proxy_pass http://127.0.0.1:8080; }}\n" for i in range(20))
+        _, _, plan = nginx(f"""
+            http {{
+              server {{
+                listen 8080;
+                client_max_body_size 0;
+                error_page 500 502 503 504 /50x.html;
+                {locations}
+              }}
+            }}
+        """)
+        sets = {id(route.source_error_pages) for route in plan.routes} \
+            | {id(route.source_server_error_pages) for route in plan.routes}
+        self.assertEqual(len(sets), 1)
+        self.assertEqual(plan.routes[0].source_error_pages, frozenset({500, 502, 503, 504}))
+
     def test_copied_404_responses_share_one_budget(self):
         # Every guard carries its own copy of the fallback's response: the total is bounded, past which guards answer
         # Ferrum's generic 404 with a warning.
