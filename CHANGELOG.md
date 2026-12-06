@@ -222,10 +222,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   looked up, which happens only when the listener's index of all its routes has a candidate outside the guard's
   own virtual host, found without reading the guard's own routes), past which every later guard's answer is
   unknown (404 with error `trailing-slash-bare-path`; NGINX's indexed 301 and `internal` 404 are still given, and
-  no alternate Envoy virtual host is scanned); index lookups read only the key lengths a table holds. A
-  location-level NGINX `include` is never taken as read for the bare path, `mime.types` and `proxy_params`
-  included, while an unread include in the other location of a node does not hide the 301 a read location
-  establishes for the exact location selected for it. An `error_page` code with more
+  no further candidate of the guard's own or an alternate Envoy virtual host is read); index lookups read only the key lengths a table holds. A
+  location-level or server-level NGINX `include` is never taken as read for the bare path, `mime.types` and
+  `proxy_params` included (an http-level `include mime.types` is still taken as the types map), while an unread
+  include in the other location of a node does not hide the 301 a read location establishes for the exact location
+  selected for it, in a slot conflict too; an unread exact location of a node gets the 503 placeholder whichever
+  location of the node is declared first. An `error_page` code with more
   than three significant digits, which NGINX rejects, is an input error; such a `limit_req_status`
   is unreadable (its status is not known). A bare-path answer taken from an NGINX location's server (its
   301, or the 404 for a refused exact location) is replaced by a 503 placeholder with error

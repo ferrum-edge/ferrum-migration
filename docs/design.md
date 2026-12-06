@@ -123,8 +123,9 @@ raises.
     for cost one more. Past the bound, every later guard's answer is unknown (the indexed NGINX answers, its 301
     and the 404 of an `internal` location, are still given), so it answers 404 with error
     `trailing-slash-bare-path`, and the pass stays bounded however many guards share however many candidates. The
-    bound is checked before and during the scan of alternate Envoy virtual hosts too, and a guard whose own scan
-    spends it reports it rather than an answer that the remaining scan could change.
+    bound is checked before each of the guard's own candidates is read and before and during the scan of alternate
+    Envoy virtual hosts, and a guard whose scan reaches it reports it rather than an answer that the rest of the
+    scan could change.
 
 #### NGINX
 
@@ -156,13 +157,16 @@ raises.
   read can hold the passing directive that makes its node redirect `/api` (or `internal`), so the answer is
   unknown: unless a location named `/api` is selected instead, the exact route for `/api` is a 503 placeholder,
   with error `trailing-slash-bare-path`, whatever the server's admission.
-* **Includes are never read.** A location-level `include` is unread for the bare path even when the conversion
-  recognizes the file by name (`mime.types`, `proxy_params`), since the file can hold any location directive
-  (`internal`, for example). An unread include in the other location of the node does not matter when a read
+* **Includes are never read.** A location-level or server-level `include` is unread for the bare path even when
+  the conversion recognizes the file by name (`mime.types`, `proxy_params`), since the file can hold any directive
+  of that level (`internal` in a location; a `return` or `rewrite` in a server, which runs before location
+  selection). A server-level one makes every bare-path answer of the server unknown (404 guard with error
+  `trailing-slash-bare-path`). An http-level `include mime.types`, as in NGINX's default configuration, is still
+  taken as the types map. An unread include in the other location of the node does not matter when a read
   location of the node passes requests on (so the node redirects) and the location selected for `/api` (the exact
   one when both exist) is read: `location = /api/ { proxy_pass ...; }` beside `location /api/ { include ...; }`
-  keeps the 301. A migrated exact location whose bare-path answer stays unknown gets the 503 placeholder and the
-  error.
+  keeps the 301, in a slot conflict too (reported as the lost 301). When the node's exact location has an unread
+  include, `/api` gets the 503 placeholder with the error whichever location of the node is declared first.
 * **Internal locations.** When the location NGINX selects for `/api` is `internal` (the exact one when both
   exist), the guard answers 404. The same holds when ordinary location selection picks an `internal` location for
   the bare path: its configured answer never runs. Its `error_page` for 404 is error `trailing-slash-bare-path`.
@@ -209,7 +213,7 @@ raises.
     `internal` location has no `error_page` for 404;
   * the answer is called unknown when the location selected for the bare path, or a location of the node whose
     redirect is not otherwise known, includes a file the conversion did not read, or when
-    the server has directives the conversion does not support (such as a `rewrite`) that run before location
+    the server has directives the conversion does not support or read (such as a `rewrite` or an `include`) that run before location
     selection;
   * the message names the `error_page` instead when the redirecting location's `error_page` for 301, its
     `error_page` for 413 (for a request whose Content-Length exceeds its `client_max_body_size`, checked before

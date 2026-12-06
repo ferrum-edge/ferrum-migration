@@ -3346,19 +3346,103 @@ class BarePathTest(unittest.TestCase):
         self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
         self.assertIn("nginx-bare-path-redirect", codes(report))
         # The exact location itself unread, the prefix one passing requests on: the location selected for /api is
-        # unread, so the answer is unknown (503 with an error).
+        # unread, so the answer is unknown: 503 with an error, whichever location is declared first, for an include
+        # recognized by name or not, and whatever the exact location's own directive.
+        for include in ("/case/local.conf", "/case/mime.types"):
+            for own in ("proxy_pass http://echo-a:8080;", "return 410;"):
+                exact_location = f"location = /api/ {{ include {include}; {own} }}"
+                prefix_location = "location /api/ { proxy_pass http://echo-a:8080; }"
+                for order in ((exact_location, prefix_location), (prefix_location, exact_location)):
+                    with self.subTest(include=include, own=own, exact_first=order[0] is exact_location):
+                        result, report, _ = nginx("http { server { listen 8080; " + " ".join(order) + " } }")
+                        assert_structurally_valid(self, result.config)
+                        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "refused")
+                        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+                        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        # The same node proof in a slot conflict: another server's `location = /api` blocks the redirect of the
+        # default server (NGINX 1.31.10: 301 there, 204 in the named server), which is reported as the lost 301.
         result, report, _ = nginx("""
             http {
               server {
-                listen 8080;
-                location = /api/ { include /case/local.conf; proxy_pass http://echo-a:8080; }
-                location /api/ { proxy_pass http://echo-a:8080; }
+                listen 8080 default_server;
+                location = /api/ { proxy_pass http://echo-a:8080; }
+                location /api/ { include /case/local.conf; }
               }
+              server { listen 8080; server_name named.example.test; location = /api { return 204; } }
             }
         """)
         assert_structurally_valid(self, result.config)
-        self.assertNotEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
-        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        lost = [c for c in report.caveats if c.code == "nginx-bare-path-redirect-lost"]
+        self.assertEqual(len(lost), 1)
+        self.assertIn("301 redirect", lost[0].message)
+        self.assertNotIn("unknown", lost[0].message)
+
+    def test_nginx_server_level_include_leaves_the_bare_path_answer_unknown(self):
+        # A server-level include is not read, even one recognized by name: it can hold a `return` that runs in the
+        # server rewrite phase, before location selection (NGINX 1.31.10 answers /api with 418 for an included
+        # `return 418 ...;`). The bare path gets the 404 guard with an error, not the redirect. An http-level
+        # `include mime.types`, as NGINX's default configuration has, is still taken as the types map.
+        for include in ("/case/mime.types", "mime.types", "proxy_params", "/case/local.conf"):
+            with self.subTest(include=include):
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{
+                        listen 8080;
+                        include {include};
+                        location /api/ {{ proxy_pass http://echo-a:8080; }}
+                        location / {{ return 204; }}
+                      }}
+                    }}
+                """)
+                assert_structurally_valid(self, result.config)
+                self.assertNotIn("nginx-bare-path-redirect", codes(report))
+                self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+                for proxy in proxies(result.config, "=/api"):
+                    self.assertNotEqual(status(proxy), "exact-redirect")
+        result, report, _ = nginx("""
+            http {
+              include mime.types;
+              server { listen 8080; location /api/ { proxy_pass http://echo-a:8080; } location / { return 204; } }
+            }
+        """)
+        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+
+    def test_own_candidate_scan_stops_at_the_route_check_bound(self):
+        # The bound is checked before each of the guard's own candidates is read: past it no candidate route is
+        # checked against the bare path (on a266c01, 61 and 1,021 checks after the bound for Envoy with 32 and 512
+        # regexes, 29 and 509 for NGINX, whose guard was reported as an ordinary 404), and the guard reports it.
+        from unittest import mock
+        from helpers import read_fixture
+        from ferrum_migration import ferrum
+        late = [0]
+        inner = ferrum._source_may_match_bare
+
+        def counting(*args, **kwargs):
+            if ferrum._route_checks_spent():
+                late[0] += 1
+            return inner(*args, **kwargs)
+        n = 64
+        locations = "location ^~ /svc-0000/ { return 410; } " + " ".join(
+            f"location ~ ^/svc-[0-9]*Q{k:04d}$ {{ return 418; }}" for k in range(n))
+        doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        virtual_host = hcm["route_config"]["virtual_hosts"][0]
+        virtual_host["routes"] = [{"name": "p", "match": {"prefix": "/svc-0000/"}, "route": {"cluster": "users_service"}}] + [
+            {"name": f"x{k}", "match": {"safe_regex": {"regex": f"/svc-[0-9]*Q{k:04d}"}}, "direct_response": {"status": 418}}
+            for k in range(n)]
+        hcm["route_config"]["virtual_hosts"] = [virtual_host]
+        for platform, convert in (("nginx", lambda: nginx("http { server { listen 8080; " + locations + " } }")),
+                                  ("envoy", lambda: migrate("envoy", yaml.safe_dump(doc)))):
+            with self.subTest(platform=platform):
+                late[0] = 0
+                with mock.patch.object(ferrum, "_MAX_ROUTE_CHECKS", 5), \
+                        mock.patch.object(ferrum, "_source_may_match_bare", counting):
+                    result, report, _ = convert()
+                assert_structurally_valid(self, result.config)
+                self.assertEqual(late[0], 0)
+                errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
+                self.assertEqual(len(errors), 1)
+                self.assertIn("bound of 5 route checks", errors[0].message)
 
     def test_compiled_regex_programs_stay_compact_across_virtual_hosts(self):
         # Eight virtual hosts, each with a proxying /api/ prefix and sixteen distinct direct-response regexes whose

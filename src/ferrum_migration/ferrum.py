@@ -2643,6 +2643,16 @@ def _charge_guard_work(scope: "_GuardWork") -> None:
         caches["_route_checks"][0] -= spent // _WORK_PER_ROUTE_CHECK
 
 
+class _RouteChecksSpent(Exception):
+    """Raised when a guard's scan of candidate routes reaches the conversion's bound (:data:`_MAX_ROUTE_CHECKS`)."""
+
+
+def _route_bound_outcome(bare: str) -> "_BareOutcome":
+    """The outcome of a guard whose answer the conversion's bound on route checks leaves unknown."""
+    return ("route", f"whether a source route answers {bare} is unknown: this conversion's bare-path analysis "
+                     f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks", False, None, ())
+
+
 def _route_checks_spent() -> bool:
     """Whether the conversion's bound on route checks (:data:`_MAX_ROUTE_CHECKS`) is spent."""
     caches = _CONVERSION_CACHES.get()
@@ -3959,6 +3969,14 @@ def _nginx_redirect_read(lookup: _BarePathLookup, vhost: str | None, name: str) 
     return selected is not None and not selected.source_location_unread
 
 
+def _nginx_exact_unread(lookup: _BarePathLookup, vhost: str | None, name: str) -> RouteSpec | None:
+    """The exact location ``= name`` of an NGINX location tree node when it has an include the conversion did not
+    read: NGINX selects its configuration for the bare path whenever the node answers it, so that answer is unknown
+    whichever location of the node is converted first."""
+    exact = lookup.nginx_locations.get((vhost, name), {}).get("exact")
+    return exact if exact is not None and exact.source_location_unread else None
+
+
 def _answers_404(route: RouteSpec) -> bool:
     """Whether the route certainly answers 404 (a 404 termination that no other plugin can preempt)."""
     return route.termination is not None and route.termination.get("status_code") == 404 \
@@ -4113,8 +4131,12 @@ def _bare_path_guard_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
                              guard_hosts: list[str], port: int | None, exclude: tuple[RouteSpec, ...],
                              excluded_methods: frozenset[str], route_404_answers: bool) -> _BareOutcome:
     """:func:`_bare_path_source_outcome` within the guard's work scope."""
-    outcome = _bare_path_vhost_outcome(plan, lookup, route, bare, guard_hosts, port, exclude, excluded_methods,
-                                       route_404_answers)
+    try:
+        outcome = _bare_path_vhost_outcome(plan, lookup, route, bare, guard_hosts, port, exclude, excluded_methods,
+                                           route_404_answers)
+    except _RouteChecksSpent:
+        # The scan of the guard's own candidates reached the bound: no further candidate was read.
+        return _route_bound_outcome(bare)
     if plan.platform != "envoy":
         return outcome
     if _route_checks_spent():
@@ -4122,8 +4144,7 @@ def _bare_path_guard_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
         # names another route that may answer stays).
         if outcome[0] == "route" and not outcome[2]:
             return outcome
-        return ("route", f"whether a source route answers {bare} is unknown: this conversion's bare-path analysis "
-                         f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks", False, None, ())
+        return _route_bound_outcome(bare)
     if route.source_hcm_pre_route is not None:
         # Before route lookup, for every virtual host: whatever the routes answer, the request may not reach them.
         return ("route", route.source_hcm_pre_route, False, None, ())
@@ -4177,6 +4198,13 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
     route the source selects, or one that may match) is reported as that route's answer rather than as the source's
     404 for no route. See ``_BareOutcome``.
     """
+    if plan.platform == "nginx" and route.source_server_unsupported:
+        # Server-level directives the conversion does not support or read (a rewrite, or an include, even one it
+        # recognizes by name) run in the server rewrite phase, before location selection and its redirect: NGINX
+        # 1.31.10 answers /api with 418 for an included `return 418` in the server.
+        return ("route", "its server has directives the conversion does not support or read (a rewrite or an "
+                         "include, for example), which run before location selection and can answer it otherwise",
+                False, None, ())
     if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_unread_names \
             and (route.source_vhost, bare) not in lookup.nginx_location_names \
             and not _nginx_redirect_read(lookup, route.source_vhost, bare + "/"):
@@ -4206,10 +4234,11 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
                             "requests on", True, None, ())
     if _route_checks_spent():
         # The indexed NGINX decisions above stay; scanning the candidate routes is what the bound stops.
-        return ("route", f"whether a source route answers {bare} is unknown: this conversion's bare-path analysis "
-                         f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks before this guard", False, None, ())
+        return _route_bound_outcome(bare)
 
     def in_scope(other: RouteSpec) -> bool:
+        if _route_checks_spent():
+            raise _RouteChecksSpent  # the bound is checked before each candidate is read (caught by the caller)
         if other is route or any(other is skipped for skipped in exclude) or other.source_never_selected \
                 or (route.source_vhost is not None and other.source_vhost != route.source_vhost):
             return False
@@ -4940,7 +4969,7 @@ def _nginx_node_answer(lookup: _BarePathLookup, route: RouteSpec, bare: str) -> 
         return None
     if route.source_server_unsupported:
         return "server", None
-    if (vhost, bare + "/") in lookup.nginx_unread_names:
+    if (vhost, bare + "/") in lookup.nginx_unread_names and not _nginx_redirect_read(lookup, vhost, bare + "/"):
         return "unknown", None
     if (vhost, bare + "/") not in lookup.nginx_redirect_names:
         return None
@@ -4977,7 +5006,8 @@ def _conflict_answer(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare
         return "404 guard"
     if answer[0] == "server":
         return (f"guard for NGINX's answer to {bare}, which is unknown (this server has directives the conversion does "
-                "not support, such as a rewrite, which run before location selection and can answer it otherwise)")
+                "not support or read, such as a rewrite or an include, which run before location selection and can "
+                "answer it otherwise)")
     if answer[0] == "unknown":
         return (f"guard for NGINX's answer to {bare}, which is unknown (a location named {bare}/ includes a file the "
                 "conversion did not read, which can make NGINX redirect it, answer 404 or answer otherwise)")
@@ -5001,8 +5031,8 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
     conflict = (f"an exact route for {bare} in another server prevents adding a guard for this server's hosts in "
                 f"Ferrum, so {bare} is answered by Ferrum's other routes instead.")
     if kind in ("server", "unknown"):
-        cause = ("this server has directives the conversion does not support (a rewrite, for example), which run "
-                 "before location selection and can answer it otherwise" if kind == "server" else
+        cause = ("this server has directives the conversion does not support or read (a rewrite or an include, for "
+                 "example), which run before location selection and can answer it otherwise" if kind == "server" else
                  f"a location named {bare}/ includes a file the conversion did not read, which can make NGINX "
                  "redirect it, answer 404 or answer otherwise")
         report.error("trailing-slash-guard-conflict", route.ref, f"NGINX's answer to {bare} is unknown ({cause}), and "
@@ -5463,14 +5493,20 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                          f"{bare} (fail closed).",
                          "Resolve the server's refusal and convert again.")
             continue
-        if exact_unread:
+        # The node's exact location has an unread include (whichever of its locations is converted first): NGINX
+        # selects that location's configuration for the bare path, so its answer is unknown.
+        node_exact = _nginx_exact_unread(lookup, route.source_vhost, bare + "/") \
+            if plan.platform == "nginx" and (route.source_vhost, bare) not in lookup.nginx_location_names else None
+        if exact_unread or node_exact is not None:
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
                           kind_label="refused")
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            subject = "This location includes" if node_exact is None or node_exact is route \
+                else f"The exact location {node_exact.ref}, which NGINX selects for {bare}, includes"
             report.error("trailing-slash-bare-path", route.ref,
-                         f"This location includes a file the conversion did not read, which can make NGINX redirect "
-                         f"the bare path {bare} to {route.path} (a passing directive such as proxy_pass), answer it "
+                         f"{subject} a file the conversion did not read, which can make NGINX redirect "
+                         f"the bare path {bare} to {bare}/ (a passing directive such as proxy_pass), answer it "
                          f"with 404 ('internal') or leave it to another location; an exact route answering 503 was "
                          f"added for {bare} (fail closed).",
                          f"Inline the include (or add an explicit location for {bare}) and convert again.")

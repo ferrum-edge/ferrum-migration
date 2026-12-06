@@ -198,8 +198,8 @@ class RouteSpec:
     #: NGINX only: ``add_header_inherit`` (not migrated) is in effect for the location (or its server level), so which
     #: ``add_header`` entries NGINX sends is unknown.
     source_add_headers_unknown: bool = False
-    #: NGINX only: the server level has directives this conversion does not support (a ``rewrite``, for example),
-    #: which can act before location selection.
+    #: NGINX only: the server level has directives this conversion does not support (a ``rewrite``, for example) or
+    #: an ``include`` it did not read (one recognized by name included), which can act before location selection.
     source_server_unsupported: bool = False
     #: NGINX only: the location has an ``include`` the conversion did not read (its directives are unknown).
     source_location_unread: bool = False

@@ -247,6 +247,8 @@ class _Scope:
     limit_req_status: int | None = None
     #: add_header_inherit (not migrated) is set at this level or an enclosing one.
     add_header_inherit: bool = False
+    #: This level itself has an ``include`` (not inherited): even one recognized by name is not read.
+    own_include: bool = False
 
 
 class _Nginx:
@@ -313,6 +315,7 @@ class _Nginx:
             elif name in INHERITED_ARRAYS:
                 level.setdefault(name, []).append(args)
             elif name == "include":
+                child.own_include = True
                 target = args[0] if args else ""
                 base = target.rsplit("/", 1)[-1]
                 if base == "mime.types":
@@ -2136,7 +2139,10 @@ class _Nginx:
         route.source_add_headers = scope.arrays.get("add_header")
         route.source_server_add_headers = server_scope.arrays.get("add_header")
         route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
-        route.source_server_unsupported = bool(server_scope.problems)
+        # A server-level include is not read, even one recognized by name (mime.types, proxy_params): it can hold a
+        # `return` or `rewrite` that runs before location selection (NGINX 1.31.10 answers /api with 418 for an
+        # included `return 418`).
+        route.source_server_unsupported = bool(server_scope.problems) or server_scope.own_include
         # Rewrite-module directives run in order until a 'return': an 'if' block, a 'rewrite' or a 'break' before the
         # first 'return' can answer the request otherwise (another status, a redirect, another location, or, after
         # 'break', the location's content handler).
