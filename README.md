@@ -35,9 +35,22 @@ It writes, into a private output directory:
   with a `resource_counts` truncation seal.
 * `ferrum.conf`: `KEY=value` settings for the run mode you pick (`file`, `database`, `cp`, `dp`).
   It contains no secrets. Values from the source (certificate, key and client CA paths, bind
-  address) are quoted when Ferrum's parser needs it. A value that cannot be read back unchanged
-  (line breaks or other non-printable characters) rejects the input (exit 3) before anything is
-  written.
+  address) must be readable back unchanged by Ferrum's parser and must also fit `ferrum.env`
+  (below); a value that does not (line breaks, other non-printable characters, or anything the env
+  file cannot carry) rejects the input (exit 3) before anything is written.
+* `ferrum.env`: the same settings as environment variables (`KEY=value`, no quoting), for
+  `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`. **Ferrum Edge reads `ferrum.conf` only for
+  settings the environment does not set**, and the official Ferrum Edge image sets
+  `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443` in its
+  environment. Run with `ferrum.conf` alone, even with the mode selected on the command line
+  (`--mode file`), that image would reopen a listener the profile disables, for example serving
+  HTTPS-only (including mTLS) routes over plaintext without a client certificate. Apply
+  `ferrum.env` to the Ferrum process (see [Run the output](#run-the-output)). Env files have no
+  portable quoting or escaping (Compose's default parser interpolates `$`, handles `\`, strips
+  quotes and drops ` #` comments; Docker and Kubernetes keep every character), so a value containing
+  whitespace, a quote, `$`, `\`, `#` or a backtick, or a line over 4096 bytes (`kubectl create
+  configmap --from-env-file` silently drops longer lines), cannot be written and rejects the input
+  (exit 3).
 * `migration-report.md` and `migration-report.json`: every caveat, refusal and safe omission,
   plus next steps. These never contain credential values.
 
@@ -100,8 +113,62 @@ ferrum-migrate convert envoy.yaml  --from envoy   --out ./ferrum-out
 ferrum-migrate convert istio.yaml  --from istio   --out ./ferrum-out
 
 # then, with a ferrum-edge binary:
-cd ferrum-out && ferrum-edge validate --settings ferrum.conf --spec resources.yaml
+cd ferrum-out && ferrum-edge validate --mode file --settings ferrum.conf --spec resources.yaml
 ```
+
+### Run the output
+
+Environment variables take precedence over `ferrum.conf`. On a host, run Ferrum in a shell where no
+`FERRUM_*` variable is set except secret `*_FILE` settings (for example
+`FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`, which Ferrum reads only from the environment):
+
+```bash
+cd ferrum-out && ferrum-edge run --mode file --settings ferrum.conf --spec resources.yaml
+```
+
+In a container, apply `ferrum.env` so its values replace the image's built-in `FERRUM_MODE` and
+`FERRUM_PROXY_*` environment. The output directory and files are private to you (modes 0700 and
+0600) and the image runs as UID 65532 by default, so run the container as your user. This assumes
+the container sees the files with their host owner, as with rootful Docker and an unmapped bind
+mount; with rootless Docker or `userns-remap`, IDs are translated, so make the mounted files
+privately readable by the user the container actually runs as:
+
+```bash
+docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \
+    -v "$PWD/ferrum-out":/cfg:ro docker.io/ferrumedge/ferrum-edge:v1.0.1 \
+    run --mode file --settings /cfg/ferrum.conf --spec /cfg/resources.yaml
+```
+
+Also mount the certificate files at the paths the profile names (readable by that user), pass secret
+`*_FILE` variables with `-e` and mount their files, and publish the ports the profile sets. With
+Compose, list the file under `env_file` and set `user:` the same way.
+
+Nothing else may set the variables `ferrum.env` sets. Remove or reconcile Compose `environment:`
+entries (they win over `env_file`), Kubernetes `env` entries and later `envFrom` sources (they win
+over earlier ones), and Ferrum's `FERRUM_*_SOURCE` aliases, which win over the `*_PATH` settings the
+profile writes (for example `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE` over
+`FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH`). When you change an active setting later (database
+type, gRPC bind address, certificate or CA paths), change it in `ferrum.env` as well as
+`ferrum.conf`: the environment wins.
+
+In Kubernetes, create a ConfigMap from it (`kubectl create configmap ferrum-settings
+--from-env-file=ferrum.env`) and reference it with `envFrom`; do not also set the same variables in
+`env`. When the profile disables a listener, the report says so (`settings-env-precedence`: a
+warning when the plaintext listener is disabled, info when HTTPS is).
+
+With `--run-mode cp`, `ferrum.env` configures the control plane only: it carries no listener,
+frontend TLS or client CA setting. Repeat the conversion with the same input and options (for example
+`--tls-only`), changing only `--run-mode cp` to `--run-mode dp` and writing to a fresh directory, and
+apply that run's `ferrum.env` to every data plane before it serves the imported resources. When the migrated
+routes were served on one protocol only, the report and next steps also name the listener variable
+every data plane must set (`FERRUM_PROXY_HTTP_PORT=0` for HTTPS-only, `FERRUM_PROXY_HTTPS_PORT=0` for
+plaintext-only).
+
+Deploy the files of one successful run together. Files are replaced one by one, so a failed
+`--force` run can leave new files next to old ones, and an old `ferrum.env` would override a new
+`ferrum.conf`. Convert into a fresh directory, deploy its resources, `ferrum.conf` and `ferrum.env`
+together, and recreate the container or Pods when the env file changes (environment variables are
+read at start).
 
 Options:
 
@@ -265,7 +332,8 @@ rather than opening routes or downgrading security:
   plaintext listener is disabled (`FERRUM_PROXY_HTTP_PORT=0`) and plaintext-only routes are refused. This
   holds even when the source's HTTPS listener was not migrated (Envoy RDS, skipped listeners). A route
   without that information refuses the whole plan (`frontend-protocol-unknown`). The rendered `ferrum.conf`
-  is checked against the decision before anything is written.
+  is checked against the decision before anything is written, and `ferrum.env` carries exactly the same
+  settings, because environment variables (including the official image's) override `ferrum.conf`.
 * **Traefik controls outside the input are never assumed.** The file provider input is dynamic configuration
   only. The entryPoints a router is attached to can add TLS, client certificate options, prepended middlewares,
   redirections, forwarded-header trust and bind restrictions; another provider can define the `default` TLS

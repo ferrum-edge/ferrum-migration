@@ -11,10 +11,10 @@ import yaml
 from helpers import fixture_path
 
 from ferrum_migration.cli import main
-from ferrum_migration.envprofile import KNOWN_SETTINGS, conf_value
+from ferrum_migration.envprofile import KNOWN_SETTINGS, RUN_MODES, active_settings, conf_value
 from ferrum_migration.errors import InputError
 
-OUTPUT_FILES = ("resources.yaml", "ferrum.conf", "migration-report.json", "migration-report.md")
+OUTPUT_FILES = ("resources.yaml", "ferrum.conf", "ferrum.env", "migration-report.json", "migration-report.md")
 FIXTURES = {
     "kong": ("kong", "kong.yaml"),
     "nginx": ("nginx", "nginx.conf"),
@@ -509,6 +509,176 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(code, 3)
                 self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH", err)
                 self.assertNotIn("client\nca.pem", err)
+        self.assertFalse(os.path.exists(self.out_dir()))
+
+    def test_env_file_carries_exactly_the_profile_settings(self):
+        # Ferrum gives environment variables precedence over ferrum.conf, and the official image sets FERRUM_MODE and
+        # both proxy ports in its environment: ferrum.env must reproduce every active setting, unquoted, so applying
+        # it as environment keeps the listener decision.
+        for platform, parts in FIXTURES.items():
+            for mode in RUN_MODES:
+                with self.subTest(platform=platform, mode=mode):
+                    out = self.out_dir(f"{platform}-{mode}")
+                    run_cli("convert", fixture_path(*parts), "--from", platform, "--out", out, "--run-mode", mode,
+                            *EXTRA_ARGS.get(platform, ()))
+                    conf, env = self.read(out, "ferrum.conf"), self.read(out, "ferrum.env")
+                    self.assertEqual(active_settings(env), active_settings(conf))
+                    # Independent of active_settings: read the file as `docker run --env-file` does (split at the
+                    # first '=', nothing trimmed or unquoted) and require values every loader reads literally.
+                    literal = [line.split("=", 1) for line in env.splitlines() if line and not line.startswith("#")]
+                    self.assertEqual([(k, v) for k, v in literal], active_settings(conf))
+                    for key, value in literal:
+                        self.assertRegex(key, r"^FERRUM_[A-Z0-9_]+$")
+                        self.assertRegex(value, r"^[^\s\"'`$\\#]+$")
+                    self.assertIn(("FERRUM_MODE", mode), active_settings(env))
+                    self.assertTrue(set(conf_keys(env)) <= KNOWN_SETTINGS)
+                    self.assertFalse(any(value[:1] in "\"'" for _key, value in active_settings(env)))
+                    if os.name == "posix":
+                        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(out, "ferrum.env")).st_mode), 0o600)
+                    steps = json.loads(self.read(out, "migration-report.json"))["next_steps"]
+                    self.assertTrue(any("--env-file ferrum.env" in step and "FERRUM_PROXY_HTTP_PORT=8000" in step
+                                        for step in steps), steps)
+
+    def test_disabled_listener_warns_that_environment_overrides_the_profile(self):
+        out = self.out_dir()
+        code, _stdout, _stderr = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out)
+        self.assertEqual(code, 0)
+        env = dict(active_settings(self.read(out, "ferrum.env")))
+        self.assertEqual((env["FERRUM_MODE"], env["FERRUM_PROXY_HTTP_PORT"]), ("file", "0"))
+        report = json.loads(self.read(out, "migration-report.json"))
+        found = [c for c in report["caveats"] if c["code"] == "settings-env-precedence"]
+        self.assertEqual([c["severity"] for c in found], ["warning"])
+        self.assertIn("FERRUM_PROXY_HTTP_PORT=8000", found[0]["message"])
+        self.assertIn("--env-file ferrum.env", found[0]["action"])
+        steps = " ".join(report["next_steps"])
+        self.assertIn("ferrum-edge run --mode file --settings ferrum.conf --spec resources.yaml", steps)
+        self.assertIn("ferrum-edge validate --mode file --settings ferrum.conf --spec resources.yaml", steps)
+        # HTTPS disabled (plaintext-only source): reported, at info level. Both listeners open: nothing to report.
+        code, stdout, _stderr = run_cli("check", fixture_path("envoy", "envoy.yaml"), "--from", "envoy", "--json")
+        found = [c for c in json.loads(stdout)["caveats"] if c["code"] == "settings-env-precedence"]
+        self.assertEqual([c["severity"] for c in found], ["info"])
+        code, stdout, _stderr = run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong", "--json")
+        self.assertNotIn("settings-env-precedence", {c["code"] for c in json.loads(stdout)["caveats"]})
+        # A control plane opens no proxy listener and its ferrum.env is for the control plane only: the report
+        # states what every data plane must set instead (warning for HTTPS-only, info for plaintext-only).
+        for platform, parts, severity, needle in (("nginx", ("nginx", "nginx.conf"), "warning", "FERRUM_PROXY_HTTP_PORT=0"),
+                                                  ("envoy", ("envoy", "envoy.yaml"), "info", "FERRUM_PROXY_HTTPS_PORT=0")):
+            with self.subTest(cp=platform):
+                code, stdout, _stderr = run_cli("check", fixture_path(*parts), "--from", platform, "--json",
+                                                "--run-mode", "cp")
+                data = json.loads(stdout)
+                found = [c for c in data["caveats"] if c["code"] == "settings-env-precedence"]
+                self.assertEqual([c["severity"] for c in found], [severity])
+                self.assertIn(needle, found[0]["message"])
+                steps = " ".join(data["next_steps"])
+                self.assertIn("control-plane process only", steps)
+                self.assertIn(f"Every data plane that loads these resources must open only the", steps)
+                self.assertIn(needle, steps)
+        # mTLS source as a control plane: the CA lives only in the data-plane profile, so the handoff points there.
+        path = os.path.join(self.temp.name, "mtls.conf")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
+                         " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
+                         " ssl_client_certificate /etc/synthetic/ca.pem;\n ssl_verify_client on;\n"
+                         " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
+        cp_out, dp_out = self.out_dir("mtls-cp"), self.out_dir("mtls-dp")
+        run_cli("convert", path, "--from", "nginx", "--out", cp_out, "--run-mode", "cp")
+        run_cli("convert", path, "--from", "nginx", "--out", dp_out, "--run-mode", "dp")
+        cp_steps = " ".join(json.loads(self.read(cp_out, "migration-report.json"))["next_steps"])
+        self.assertIn("--run-mode dp", cp_steps)
+        self.assertIn("client CA", cp_steps)
+        self.assertNotIn("Provide the frontend certificate and key paths in ferrum.conf", cp_steps)
+        self.assertNotIn("CLIENT_CA", self.read(cp_out, "ferrum.env"))
+        self.assertIn(("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH", "/etc/synthetic/ca.pem"),
+                      active_settings(self.read(dp_out, "ferrum.env")))
+        code, stdout, _stderr = run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong", "--json",
+                                        "--run-mode", "cp")
+        data = json.loads(stdout)
+        self.assertNotIn("settings-env-precedence", {c["code"] for c in data["caveats"]})
+        self.assertNotIn("Every data plane", " ".join(data["next_steps"]))
+        self.assertIn("--run-mode dp", " ".join(data["next_steps"]))
+        # The data-plane profile depends on the conversion options: --tls-only makes the Kong fixture HTTPS-only, so the
+        # handoff tells operators to repeat the conversion with the same options.
+        kong = fixture_path("kong", "kong.yaml")
+        code, stdout, _stderr = run_cli("check", kong, "--from", "kong", "--json", "--run-mode", "cp", "--tls-only")
+        data = json.loads(stdout)
+        self.assertIn("same input and the same options", " ".join(data["next_steps"]))
+        found = [c for c in data["caveats"] if c["code"] == "settings-env-precedence"]
+        self.assertEqual([c["severity"] for c in found], ["warning"])
+        self.assertIn("same input and options", found[0]["action"])
+        with_flag, without_flag = self.out_dir("kong-dp-tls"), self.out_dir("kong-dp")
+        run_cli("convert", kong, "--from", "kong", "--out", with_flag, "--run-mode", "dp", "--tls-only")
+        run_cli("convert", kong, "--from", "kong", "--out", without_flag, "--run-mode", "dp")
+        self.assertIn(("FERRUM_PROXY_HTTP_PORT", "0"), active_settings(self.read(with_flag, "ferrum.env")))
+        self.assertNotIn(("FERRUM_PROXY_HTTP_PORT", "0"), active_settings(self.read(without_flag, "ferrum.env")))
+        code, stdout, _stderr = run_cli("check", kong, "--from", "kong", "--json", "--tls-only")
+        found = [c for c in json.loads(stdout)["caveats"] if c["code"] == "settings-env-precedence"]
+        self.assertIn("--tls-only", found[0]["message"])
+        # Host and container instructions keep secret *_FILE variables and run as the output's owner.
+        steps = " ".join(report["next_steps"])
+        self.assertIn('docker run --user "$(id -u):$(id -g)" --env-file ferrum.env', steps)
+        self.assertIn("FERRUM_BASIC_AUTH_HMAC_SECRET_FILE", steps)
+        # Other sources of the same variables must be reconciled, later edits go to ferrum.env too, and the container
+        # command can be pasted as written.
+        self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE", steps)
+        self.assertIn("Compose `environment:`", steps)
+        self.assertIn("docker.io/ferrumedge/ferrum-edge:v1.0.1 run --mode file", steps)
+        self.assertIn("change it in ferrum.env too", self.read(out, "ferrum.conf"))
+        self.assertIn("FERRUM_*_SOURCE", self.read(out, "ferrum.env"))
+
+    def test_value_that_needs_quoting_cannot_be_written_to_the_env_file(self):
+        # ferrum.conf can quote it, but env files have no portable quoting: reject rather than drop the setting.
+        path = os.path.join(self.temp.name, "nginx.conf")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
+                         " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
+                         ' ssl_client_certificate "/etc/synthetic/client ca #1.pem";\n ssl_verify_client on;\n'
+                         " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
+        for command in (("convert", path, "--from", "nginx", "--out", self.out_dir()), ("check", path, "--from", "nginx")):
+            with self.subTest(command=command[0]):
+                code, _out, err = run_cli(*command)
+                self.assertEqual(code, 3)
+                self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH", err)
+                self.assertIn("ferrum.env", err)
+                self.assertNotIn("client ca #1", err)
+        self.assertFalse(os.path.exists(self.out_dir()))
+
+    def test_values_compose_would_change_are_not_written_to_the_env_file(self):
+        # Compose's default env_file parser interpolates $, handles backslashes, strips quotes and drops ' #'
+        # comments; Docker and Kubernetes read the same bytes literally. Such values reject the input instead.
+        from ferrum_migration.envprofile import render_env
+        from ferrum_migration.errors import InputError
+        for value in ("/etc/ca$1.pem", "/etc/ca${HOME}.pem", "C:\\ca.pem", "/etc/ca#1.pem", "/etc/ca`x`.pem",
+                      "/etc/my ca.pem", "'/etc/ca.pem'", '"/etc/ca.pem"'):
+            with self.subTest(value=value):
+                with self.assertRaises(InputError) as raised:
+                    render_env(f"FERRUM_MODE=file\nFERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH={value}\n", "file")
+                self.assertNotIn(value, str(raised.exception))
+        self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH=/etc/ca-1.pem",
+                      render_env("FERRUM_MODE=file\nFERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH=/etc/ca-1.pem\n", "file"))
+
+    def test_env_file_lines_are_bounded_for_every_loader(self):
+        # kubectl create configmap --from-env-file drops a line over Go's 64 KiB scanner buffer (and every line after
+        # it) without an error; lines are capped at 4096 bytes, newline included.
+        from ferrum_migration.envprofile import MAX_ENV_LINE_BYTES, render_env
+        from ferrum_migration.errors import InputError
+        key = "FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH"
+        room = MAX_ENV_LINE_BYTES - len(key) - 2  # '=' and newline
+        fits = "/" + "a" * (room - 1)
+        self.assertIn(f"{key}={fits}\n", render_env(f"FERRUM_MODE=file\n{key}={fits}\n", "file"))
+        with self.assertRaises(InputError):
+            render_env(f"FERRUM_MODE=file\n{key}={fits}a\n", "file")
+        with self.assertRaises(InputError):  # counted in UTF-8 bytes
+            render_env(f"FERRUM_MODE=file\n{key}={fits[:-1]}\u00e9\n", "file")
+        path = os.path.join(self.temp.name, "nginx.conf")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
+                         " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
+                         f" ssl_client_certificate /etc/{'c' * 5000}.pem;\n ssl_verify_client on;\n"
+                         " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
+        code, _out, err = run_cli("convert", path, "--from", "nginx", "--out", self.out_dir())
+        self.assertEqual(code, 3)
+        self.assertIn("too long for ferrum.env", err)
         self.assertFalse(os.path.exists(self.out_dir()))
 
     def test_resources_file_over_ferrum_limit_writes_nothing(self):
