@@ -179,7 +179,9 @@ rather than opening routes or downgrading security:
   an `include` the conversion did not read leaves the bare path refused or reported, as does one in a
   location NGINX selects or may select for the bare path (the 404 guard stays), and an exact
   `location = /api/` whose unread `include` may hold its only passing directive gets a 503 route for `/api`
-  with error `trailing-slash-bare-path`, unless a location named `/api` is selected instead; else
+  with error `trailing-slash-bare-path`, unless a location named `/api` is selected instead, as does a 301 or
+  internal 404 whose route the requests of a host scope the conversion could not close (`scope-closure-skipped`)
+  would reach; else
   404 with error `trailing-slash-bare-path` when that `internal` location has an `error_page` for
   404, which can change the answer, whichever location of the node is declared first; a 503 with that error when the server has
   directives the conversion does not support, such as a `rewrite`, which run before location selection). When another source route in the same source virtual host could

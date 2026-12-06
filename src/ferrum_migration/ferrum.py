@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import bisect
 import copy
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
@@ -187,8 +188,8 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
         if has_deferred_redirects else None
     )
     staged_report = Report(report.platform, report.input_label)
-    _add_scope_closures(plan, candidates, staged_report)
-    _add_trailing_slash_placeholders(plan, candidates, staged_report, mode)
+    failed_scopes = _add_scope_closures(plan, candidates, staged_report)
+    _add_trailing_slash_placeholders(plan, candidates, staged_report, mode, failed_scopes)
     _add_divergence_guards(plan, candidates, staged_report)
     candidates = _finalize_https_redirects(plan, routes, candidates, mode, options, report, staged_report,
                                            pre_closure_state)
@@ -262,8 +263,8 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
     rebuilt = _build_candidates(routes)
     rebuilt = _drop_off_protocol_slot_conflicts(plan, rebuilt, mode)
     rebuilt = _resolve_conflicts(rebuilt, report)
-    _add_scope_closures(plan, rebuilt, report)
-    _add_trailing_slash_placeholders(plan, rebuilt, report, mode)
+    failed_scopes = _add_scope_closures(plan, rebuilt, report)
+    _add_trailing_slash_placeholders(plan, rebuilt, report, mode, failed_scopes)
     _add_divergence_guards(plan, rebuilt, report)
     return rebuilt
 
@@ -2278,6 +2279,22 @@ def _add_regex_closure(scope, hosts: list[str], candidates: list[_Cand], regex_i
     return True
 
 
+def _scope_parent_suffixes(hosts: list[str]) -> set[str]:
+    """The suffixes (``.example.test``) of the wildcard patterns that cover a host of ``hosts`` without being one of
+    them: unmatched requests for those hosts fall through to such a wildcard's routes in Ferrum."""
+    host_set = set(hosts)
+    parent_suffixes: set[str] = set()
+    for h in hosts:
+        s = h[1:] if h.startswith("*.") else h
+        dot = s.find(".", 1 if h.startswith("*.") else 0)
+        while dot != -1:
+            parent = s[dot:]
+            if ("*" + parent) not in host_set:
+                parent_suffixes.add(parent)
+            dot = s.find(".", dot + 1)
+    return parent_suffixes
+
+
 class _LiveFallthroughIndex:
     """Index live non-placeholder candidates by port and covering host pattern for O(1) fallthrough refusal."""
 
@@ -2314,23 +2331,7 @@ class _LiveFallthroughIndex:
             if bucket:
                 hit_indices.update(bucket)
                 bucket.clear()
-        parent_suffixes: set[str] = set()
-        for h in hosts:
-            if h.startswith("*."):
-                s = h[1:]
-                dot = s.find(".", 1)
-                while dot != -1:
-                    parent = s[dot:]
-                    if ("*" + parent) not in host_set:
-                        parent_suffixes.add(parent)
-                    dot = s.find(".", dot + 1)
-            else:
-                dot = h.find(".")
-                while dot != -1:
-                    parent = h[dot:]
-                    if ("*" + parent) not in host_set:
-                        parent_suffixes.add(parent)
-                    dot = h.find(".", dot + 1)
+        parent_suffixes = _scope_parent_suffixes(hosts)
         if parent_suffixes:
             for port in self._ports_for(scope.listen_port, self.wild_by_port):
                 wmap = self.wild_by_port[port]
@@ -2351,7 +2352,10 @@ class _LiveFallthroughIndex:
         return count
 
 
-def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> None:
+def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> list:
+    """Close every host scope (see the module notes); returns the scopes that could not be closed, whose unmatched
+    requests reach catch-all and covering wildcard routes in Ferrum (their live targets refused here)."""
+    failed: list = []
     _refuse_nested_wildcard_scopes(plan, candidates, report)
     scopes = sorted(plan.host_scopes, key=lambda s: matching.host_tier(s.hosts))
     host_only_idx = _PortHostIndex()
@@ -2387,6 +2391,7 @@ def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> 
             if live_fallthrough_idx is None:
                 live_fallthrough_idx = _LiveFallthroughIndex(candidates)
             refused = live_fallthrough_idx.refuse_targets(scope, hosts)
+            failed.append((scope, hosts))
             report.error("scope-closure-skipped", scope.ref,
                          "Another host-only route overlaps this scope's hosts (or its host list cannot be split within "
                          "Ferrum's 100-host limit), so no default 404 route could be added, and no regex closure fits "
@@ -2406,6 +2411,7 @@ def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> 
         report.info("scope-closure", scope.ref,
                     "Added a host-only route answering 404 for paths this scope does not route, because the "
                     "source never falls through to other hosts' routes but Ferrum does.")
+    return failed
 
 
 def _source_may_match_bare(other: RouteSpec, bare: str) -> bool:
@@ -2640,36 +2646,40 @@ class _BarePathIndex:
             else:
                 self.by_prefix.setdefault(key, []).append((order, other))
 
-    def candidates(self, bare: str, regex: bool = True) -> list[tuple[int, RouteSpec]]:
+    def candidates(self, bare: str, regex: bool = True, before: int | None = None) -> list[tuple[int, RouteSpec]]:
         """``(source order, route)`` for routes that may match ``bare`` (a superset: callers confirm each one); with
-        ``regex=False``, only the routes that are not regex routes."""
-        return list(self._entries(bare, regex))
+        ``regex=False``, only the routes that are not regex routes; with ``before``, only routes earlier in source
+        order (each bucket is in source order, so the rest of a bucket is not traversed)."""
+        return list(self._entries(bare, regex, before))
 
     def iter_candidates(self, bare: str) -> Iterator[RouteSpec]:
         """The routes of ``candidates`` in no particular order, produced lazily (for an early exit)."""
         for _, other in self._entries(bare):
             yield other
 
-    def _entries(self, bare: str, regex: bool = True) -> Iterator[tuple[int, RouteSpec]]:
+    def _entries(self, bare: str, regex: bool = True, before: int | None = None) -> Iterator[tuple[int, RouteSpec]]:
+        def cut(entries):
+            return entries if before is None else itertools.takewhile(lambda entry: entry[0] < before, entries)
+
         if regex and self.regex is not None:
-            yield from self.regex._entries(bare)
-        yield from self.always
+            yield from self.regex._entries(bare, before=before)
+        yield from cut(self.always)
         for index in range(len(bare) + 1):
-            yield from self.by_prefix.get(bare[:index], ())
+            yield from cut(self.by_prefix.get(bare[:index], ()))
         folded = bare.lower()
         for index in range(len(folded) + 1):
-            yield from self.by_prefix_folded.get(folded[:index], ())
+            yield from cut(self.by_prefix_folded.get(folded[:index], ()))
         if self.by_suffix:
             for index in range(len(bare) + 1):
-                yield from self.by_suffix.get(bare[index:], ())
+                yield from cut(self.by_suffix.get(bare[index:], ()))
         if self.by_suffix_folded:
             if not bare.isascii():
                 # Case folding of non-ASCII text differs between engines: every case-insensitive one may match.
                 for entries in self.by_suffix_folded.values():
-                    yield from entries
+                    yield from cut(entries)
             else:
                 for index in range(len(folded) + 1):
-                    yield from self.by_suffix_folded.get(folded[index:], ())
+                    yield from cut(self.by_suffix_folded.get(folded[index:], ()))
 
 
 _EMPTY_BARE_PATH_INDEX = _BarePathIndex([])
@@ -2725,6 +2735,12 @@ class _BarePathLookup:
             if other.source_vhost is not None:
                 grouped.setdefault(other.source_vhost, []).append((order, other))
         self.by_vhost = {key: _BarePathIndex(routes) for key, routes in grouped.items()}
+        #: The order scope (one ordered route list) shared by every route of a source virtual host, when they share one.
+        self.vhost_order_scope: dict[str, str] = {}
+        for key, routes in grouped.items():
+            scopes = {other.source_order_scope for _, other in routes}
+            if len(scopes) == 1 and None not in scopes:
+                self.vhost_order_scope[key] = next(iter(scopes))
         self.by_host = _HostScopedBarePathIndex(live)
         #: Routes that do not answer 404: where no precedence proves the answer, only these can change it.
         self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])])
@@ -2767,6 +2783,33 @@ class _BarePathLookup:
             normalized = self._interned_header_sets.setdefault(normalized, normalized)
             hit = self._header_sets[id(entries)] = (entries, normalized)
         return hit[1]
+
+    def ordered_candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str],
+                           relevant: Any) -> list[RouteSpec] | None:
+        """For a route whose source virtual host is one ordered list (Envoy): the relevant candidates in source order
+        up to and including the first one that certainly matches ``bare`` (later routes never answer it, so they are
+        neither fetched nor evaluated); ``None`` when the virtual host is not one ordered list."""
+        if route.source_vhost is None or route.source_order_scope is None \
+                or self.vhost_order_scope.get(route.source_vhost) != route.source_order_scope:
+            return None
+        index = self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX)
+        # The first certain match among the routes that are not regex routes bounds the regex routes to fetch.
+        cutoff = None
+        for order, other in sorted(index.candidates(bare, regex=False), key=lambda item: item[0]):
+            if relevant(other) and _source_surely_matches_bare(other, bare):
+                cutoff = order + 1
+                break
+        matches: list[RouteSpec] = []
+        last = -1
+        for order, other in sorted(index.candidates(bare, before=cutoff), key=lambda item: item[0]):
+            if order == last:
+                continue
+            last = order
+            if relevant(other):
+                matches.append(other)
+                if _source_surely_matches_bare(other, bare):
+                    break
+        return matches
 
     def candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str], regex: bool = True) -> list[RouteSpec]:
         """Routes that may match ``bare`` for a guard on ``guard_hosts``, in source order (a superset); with
@@ -3025,7 +3068,22 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             matches = [other for other in lookup.candidates(route, bare, guard_hosts)
                        if (id(other) in static_ids if other.kind != "regex" else relevant(other))]
     else:
-        matches = [other for other in lookup.candidates(route, bare, guard_hosts) if relevant(other)]
+        ordered = lookup.ordered_candidates(route, bare, guard_hosts, relevant) \
+            if plan.platform in _FIRST_MATCH_PLATFORMS else None
+        found = lookup.candidates(route, bare, guard_hosts) if ordered is None else []
+        if ordered is not None:
+            matches = ordered
+        elif plan.platform in _FIRST_MATCH_PLATFORMS and route.source_order_scope is not None \
+                and all(other.source_order_scope == route.source_order_scope for other in found):
+            # One ordered list, in source order: routes after the first one that certainly matches never answer the
+            # bare path, so they are not evaluated (a regex route's verdict included).
+            for other in found:
+                if relevant(other):
+                    matches.append(other)
+                    if _source_surely_matches_bare(other, bare):
+                        break
+        else:
+            matches = [other for other in found if relevant(other)]
     if plan.platform == "nginx":
         parent = _nginx_selectable_nested_parent(matches, bare)
         if parent is not None:
@@ -3477,8 +3535,24 @@ def _bare_path_admission_problem(plan: Plan, route: RouteSpec, mode: str) -> str
 
 
 def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report,
-                                     mode: str = "both") -> None:
+                                     mode: str = "both", failed_scopes: list | None = None) -> None:
     lookup = _BarePathLookup(plan)
+    # Host scopes that could not be closed: their unmatched requests reach a catch-all exact route on their port (or
+    # any port, for a scope without one), and a wildcard one covering a parent of their hosts, as they reach the
+    # routes refused for them. By port: (the first such scope's ref, the parent suffixes of their hosts).
+    failed_reach: dict[int | None, tuple[str, set[str]]] = {}
+    for scope, hosts in failed_scopes or ():
+        entry = failed_reach.setdefault(scope.listen_port, (scope.ref, set()))
+        entry[1].update(_scope_parent_suffixes(hosts))
+
+    def failed_scope_reaching(port: int | None, hosts: list[str]) -> str | None:
+        for scope_port in ((port, None) if port is not None else tuple(failed_reach)):
+            entry = failed_reach.get(scope_port)
+            if entry is None:
+                continue
+            if not hosts or any(host.startswith("*.") and host[1:] in entry[1] for host in hosts):
+                return entry[0]
+        return None
     copy_budget = _BARE_PATH_COPY_BUDGET
     # Guards inheriting the same 'add_header ... always' sets share one preparation, keyed by the identity of the
     # interned sets (kept alive by the lookup): the headers that can be sent, the labels of those that cannot, a
@@ -3752,6 +3826,10 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                          f"Inline the include (or add an explicit location for {bare}) and convert again.")
             continue
         admission = _bare_path_admission_problem(plan, route, mode)
+        failed_scope = failed_scope_reaching(port, guard_hosts) if not admission and failed_reach else None
+        if failed_scope is not None:
+            admission = (f"the conversion could not close the host scope of {failed_scope}, so Ferrum would send it "
+                         "to requests for those hosts too, which NGINX answers from their own server")
         if admission and (outcome[0] == "redirect" or (redirect_only and cand.placeholder)):
             # The answer comes from this location's server (its 301, or the 404 for its internal location, with that
             # server's headers), but Ferrum would send it to requests that server never admitted.

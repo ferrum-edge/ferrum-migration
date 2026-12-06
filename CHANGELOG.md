@@ -36,7 +36,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   error `trailing-slash-bare-path`; so does an unread `include` in a location NGINX selects, or may select,
   for the bare path otherwise, which keeps the 404 guard; an exact `location = /api/` whose only passing
   directive may be in its unread `include` gets a 503 route for `/api` with that error, unless a location
-  named `/api` is selected instead),
+  named `/api` is selected instead; so does a redirect or internal 404 whose catch-all or wildcard route the
+  requests of a host scope the conversion could not close would reach, `scope-closure-skipped`),
   404 when it is `internal` (with error `trailing-slash-bare-path` when its `error_page` for 404
   can change that answer, whichever location of the node is declared first; a 503 with that error when the server has
   directives the conversion does not support, such as a `rewrite`, which run before location selection). The redirect carries the static `add_header`
@@ -111,7 +112,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   prepared sends none of them (all listed), a shared source 404 is validated once, and NGINX regex locations are neither fetched from the index nor evaluated for a
   bare path that an exact or `^~` location certainly wins, so for these shapes the bare-path pass grows
   linearly with the number of guards (its work per guard still grows with the routes that may match
-  that one bare path). An `error_page` code with more
+  that one bare path); in an Envoy or Istio ordered route list, the routes after the first one that
+  certainly matches the bare path are not evaluated for it. An `error_page` code with more
   than three significant digits, which NGINX rejects, is an input error; such a `limit_req_status`
   is unreadable (its status is not known). A bare-path answer taken from an NGINX location's server (its
   301, or the 404 for a refused exact location) is replaced by a 503 placeholder with error

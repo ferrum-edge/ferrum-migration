@@ -1458,6 +1458,42 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("where Envoy sends that 404 for it", warning)
         self.assertIn("reported separately", warning)
 
+    def test_envoy_routes_after_a_certain_match_are_not_evaluated(self):
+        # One Envoy virtual host: N literal `/api/item-NNNN/` routes (410), then `path_separated_prefix: /api` (a
+        # 404 with a body, which certainly matches every `/api/item-NNNN` bare path), then N `/.*feature-NNNN.*`
+        # regex routes (418), which other paths still reach. Every guard copies the 404 and the regex routes after
+        # the certain match are not evaluated for it (quadratic before).
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+
+        def run(n):
+            routes = [{"name": f"item-{i:04d}", "match": {"prefix": f"/api/item-{i:04d}/"},
+                       "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}} for i in range(n)]
+            routes.append({"name": "api", "match": {"path_separated_prefix": "/api"},
+                           "direct_response": {"status": 404, "body": {"inline_string": "Retired API"}}})
+            routes += [{"name": f"feature-{i:04d}", "match": {"safe_regex": {"regex": f"/.*feature-{i:04d}.*"}},
+                        "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}} for i in range(n)]
+            real = ferrum_module._regex_verdict
+            calls = [0]
+
+            def counting(pattern, path):
+                calls[0] += 1
+                return real(pattern, path)
+
+            with mock.patch.object(ferrum_module, "_regex_verdict", side_effect=counting):
+                result, report, _ = self.envoy_with(routes)
+            self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+            for i in (0, n - 1):
+                self.assertEqual(self.guard_termination(result.config, f"=/api/item-{i:04d}")["status_code"], 404)
+                self.assertIn("Retired API", json.dumps(self.guard_termination(result.config,
+                                                                               f"=/api/item-{i:04d}")))
+            # The regex routes stay live for the paths they match.
+            self.assertTrue(any(proxy.get("listen_path") == "~/.*feature-0000.*" for proxy in proxies(result.config)))
+            return calls[0]
+
+        self.assertLess(run(100), 1000)
+        self.assertLess(run(400), 4000)
+
     def test_refused_404_response_is_not_copied_to_the_guard(self):
         big = "x" * (1024 * 1024)
         result, report, _ = self.envoy_with([
@@ -2634,6 +2670,46 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("nginx-bare-path-redirect", codes(report))
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("did not read", caveat.message)
+
+    def test_bare_path_redirect_is_refused_where_a_host_scope_could_not_be_closed(self):
+        # The `*.example.test` scope cannot be closed (the `a.example.test` host-only route overlaps it), so its
+        # unmatched requests reach the default server's catch-all routes, which are refused. NGINX 1.31.10 answers
+        # GET /docs for b.example.test with 404 from the wildcard server; the default server's 301 (with its
+        # add_header) must not reach it: the bare path gets a 503 route with an error, the location live or refused.
+        def run(location_extra="", wildcard=True):
+            wildcard_server = ("server { listen 8080; server_name *.example.test; "
+                               'location /special/ { return 200 "wild"; } }') if wildcard else ""
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080 default_server;
+                    absolute_redirect off;
+                    location = /docs/ {{
+                      add_header X-Default-Route default;
+                      proxy_pass http://127.0.0.1:9000;
+                      {location_extra}
+                    }}
+                    location ~ ^/.*$ {{ return 204; }}
+                  }}
+                  server {{ listen 8080; server_name a.example.test; return 200 "a"; }}
+                  {wildcard_server}
+                }}
+            """)
+        for extra in ("", "limit_except GET { deny all; }"):
+            with self.subTest(extra=extra):
+                result, report, _ = run(extra)
+                self.assertIn("scope-closure-skipped", codes(report, "error"))
+                self.assertNotIn("nginx-bare-path-redirect", codes(report))
+                guard = self.guard_termination(result.config, "=/docs")
+                self.assertEqual(guard["status_code"], 503)
+                self.assertNotIn("x-default-route", json.dumps(guard).lower())
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                self.assertIn("could not close the host scope", caveat.message)
+        # Control: without the wildcard server every scope is closed, and the redirect is added.
+        result, report, _ = run(wildcard=False)
+        self.assertNotIn("scope-closure-skipped", codes(report))
+        self.assertIn("nginx-bare-path-redirect", codes(report))
+        self.assertEqual(self.guard_termination(result.config, "=/docs")["status_code"], 301)
 
     def test_nginx_unread_include_can_hold_the_only_passing_directive_of_an_exact_slash_location(self):
         # NGINX 1.31.10 redirects GET /inc to /inc/ (301) when the unread include of `location = /inc/` holds
