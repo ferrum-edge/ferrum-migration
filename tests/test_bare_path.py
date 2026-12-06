@@ -201,6 +201,23 @@ class BarePathTest(unittest.TestCase):
         """)
         assert_structurally_valid(self, result.config)
         self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        # The other direction with a refused prefix sibling: NGINX 1.31 redirects /api (the node passes requests on
+        # through the prefix location) before limit_except runs, to the live exact location's 410.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                server_name api.example.com;
+                location = /api/ { return 410; }
+                location /api/ { proxy_pass http://echo-a:8080; limit_except GET { deny all; } }
+                location / { proxy_pass http://echo-c:8080; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
+        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        self.assertEqual(status(one_proxy(self, result.config, "=/api/")), "terminated")
 
     def test_nginx_explicit_exact_bare_location_keeps_precedence(self):
         result, report, _ = nginx("""
@@ -849,6 +866,20 @@ class BarePathTest(unittest.TestCase):
         self.assertEqual(caveat.severity, "warning")
         self.assertIn("grouped", caveat.message)
         self.assertIn("own 404 response", caveat.message)
+        # Body-less 404 routes where the grouped one also sends a response header (Envoy 1.39 sends it with the 404):
+        # the same warning.
+        vhost["routes"][1]["direct_response"] = {"status": 404}
+        vhost["routes"][1]["response_headers_to_add"] = [{"header": {"key": "x-route-version", "value": "7"}}]
+        vhost["routes"][2]["direct_response"] = {"status": 404}
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("grouped", caveat.message)
+        # Control: without that header the body-less 404s are the source's 404 (no warning).
+        del vhost["routes"][1]["response_headers_to_add"]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
 
     def test_regex_verdict_is_three_way(self):
         from ferrum_migration.ferrum import _regex_certainly_matches, _regex_certainly_misses

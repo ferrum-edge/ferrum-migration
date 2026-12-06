@@ -3003,7 +3003,10 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         # one with its own body or headers can send a response the guard cannot copy (the status is the same).
         for other in matches:
             termination = other.termination or {}
-            if termination.get("body") or termination.get("headers") or termination.get("message"):
+            # (The source can also send headers the translated termination lacks, such as Envoy's
+            # response_headers_to_add or Istio's response header operations: source_response_note.)
+            if termination.get("body") or termination.get("headers") or termination.get("message") \
+                    or other.source_response_note:
                 return ("404-exceptions", f"{other.ref}, which can match it, answers with its own 404 response, whose "
                                           "body and headers can differ", True, None, ())
     return ("404", "", True, winner, ())
@@ -3359,10 +3362,13 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             exact_indexes.setdefault(cand.listen_path, _PortHostIndex()).add(cand)
     for cand in list(candidates):
         route = cand.route
-        # An NGINX `location = /api/` that passes requests on also redirects /api (shared location node); Ferrum's
-        # exact /api/ does not match /api, so only the redirect is added for it, never a 404 guard.
-        exact_redirect_only = (plan.platform == "nginx" and route.kind == "exact" and route.source_auto_redirect
-                               and bool(route.path) and route.path != "/" and route.path.endswith("/"))
+        # An NGINX `location = /api/` whose location tree node redirects /api (it passes requests on, or its prefix
+        # sibling `location /api/` does, even a refused one) is selected for /api; Ferrum's exact /api/ does not match
+        # /api, so only the redirect is added for it, never a 404 guard.
+        exact_redirect_only = (plan.platform == "nginx" and route.kind == "exact" and bool(route.path)
+                               and route.path != "/" and route.path.endswith("/")
+                               and (route.source_auto_redirect
+                                    or (route.source_vhost, route.path) in lookup.nginx_redirect_names))
         if (cand.placeholder and not exact_redirect_only) \
                 or not (exact_redirect_only or (route.kind == "prefix" and route.trailing_slash
                                                 and route.prefix_semantics == "string")):

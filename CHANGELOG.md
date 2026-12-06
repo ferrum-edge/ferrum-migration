@@ -14,7 +14,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 - The exact route added for the bare path of a trailing-slash prefix (`/api` for `/api/`) no
   longer reports a silent 404 as informational when the source served that path. For a migrated
-  NGINX location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`,
+  NGINX location named `/api/` (prefix or exact, which share one location node: a migrated exact
+  location redirects too when its prefix sibling passes requests on, even a refused one) that passes requests on (`proxy_pass`,
   `grpc_pass`..., even with `return` or `deny`), it now answers NGINX's 301 redirect to `/api/`
   (unless the location NGINX selects for `/api`, the exact one when both exist, is `internal`, which
   NGINX answers with 404)
@@ -58,7 +59,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   rule, such as Kong, the answering route is proven when it is the only route that may match and it
   certainly matches on every host of the guard, and a 404 route that only may answer is warning `trailing-slash-bare-path-404`
   because its response can differ from the 404 for no route; so is, in an ordered Envoy or Istio list where the
-  answering route is not proven, a route that may answer with its own 404 body or headers), with the NGINX `add_header ...
+  answering route is not proven, a route that may answer with its own 404 body or headers, including headers
+  only the source sends, such as Envoy's `response_headers_to_add`), with the NGINX `add_header ...
   always` headers in effect for the answering configuration (others listed in warning
   `nginx-bare-path-404-headers`, credential-like values included, at most ten names per caveat, a
   list shared by several routes spelled out once;

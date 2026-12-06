@@ -200,7 +200,8 @@ rather than opening routes or downgrading security:
   for example, or for a source without a precedence rule, such as Kong, the only route that may match
   when it certainly matches on every host of the guard; a 404 route that only may answer is warning `trailing-slash-bare-path-404`,
   as its response can differ from the 404 for no route, and so is, in an ordered Envoy or Istio list where the
-  answering route is not proven, a route that may answer with its own 404 body or headers) is copied to the guard when that route is migrated (otherwise the guard answers
+  answering route is not proven, a route that may answer with its own 404 body or headers, including headers
+  only the source sends, such as Envoy's `response_headers_to_add`) is copied to the guard when that route is migrated (otherwise the guard answers
   Ferrum's generic 404 and warning `trailing-slash-bare-path-response` says the body differs); for
   NGINX the guard also sends the static `add_header ... always` headers in effect for the answering
   configuration (headers without `always` are not sent with a 404), and lists the rest in warning
