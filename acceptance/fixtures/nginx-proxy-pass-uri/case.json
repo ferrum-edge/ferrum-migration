@@ -10,19 +10,22 @@
     "proxy_pass with URI /inner/ forwards /svc/ as /inner/ (the trailing slash is kept)",
     "proxy_pass with URI /deep/ under location /dbl forwards /dbl/x as /deep//x and /dbl as /deep/",
     "location = /exact forwards only the exact path",
+    "a request for /svc (the location /svc/ without its trailing slash) is answered 301 and not forwarded",
     "a server without location / does not gain a broad fallback route"
   ],
   "not_claimed": [
     "default_server / server_name fallback for other Host values (all probes use the configured name)",
-    "the automatic 301 for /svc without a trailing slash",
+    "the Location header and query string of the automatic 301 for /svc (NGINX sends an absolute URL that keeps the query; Ferrum a relative /svc/)",
     "upstream Host header ($proxy_host vs Ferrum target authority)"
   ],
-  "source_semantics": "nginx http_proxy: when proxy_pass carries a URI, the part of the normalized request URI matching the location is replaced by it; without a URI the original request URI is passed; '=' locations match exactly; with no matching location nginx serves from root and answers 404. Documentation-inferred unless the upstream differential runs.",
+  "source_semantics": "nginx http_proxy: when proxy_pass carries a URI, the part of the normalized request URI matching the location is replaced by it; without a URI the original request URI is passed; '=' locations match exactly; with no matching location nginx's static handler serves from root, which answers 404 to the GET probes here (no such file). Documentation-inferred unless the upstream differential runs.",
   "probes": [
     {"id": "uri-replaced", "path": "/svc/x/y?q=1",
      "expect": {"forward": {"backend": "a", "path": "/inner/x/y?q=1"}}},
     {"id": "uri-replaced-bare", "path": "/svc/",
      "expect": {"forward": {"backend": "a", "path": "/inner/"}}},
+    {"id": "bare-path-redirect", "path": "/svc",
+     "expect": {"deny": true, "status": [301]}},
     {"id": "uri-doubled-slash", "path": "/dbl/x",
      "expect": {"forward": {"backend": "b", "path": "/deep//x"}}},
     {"id": "uri-bare-trailing-slash", "path": "/dbl",

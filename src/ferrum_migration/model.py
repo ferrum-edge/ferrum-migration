@@ -137,6 +137,9 @@ class RouteSpec:
     refusals: list[str] = field(default_factory=list)
     extra_conditions: bool = False
     client_cas: list[str] = field(default_factory=list)
+    #: The source required a client-certificate policy this conversion cannot reproduce (the route is refused for
+    #: it), so its server's admission cannot be enforced in Ferrum.
+    client_admission_unenforceable: bool = False
     case_insensitive: bool = False
     protocols: frozenset[str] | None = None
     skip: bool = False
@@ -145,17 +148,139 @@ class RouteSpec:
     synthetic_marker: bool = False
     #: Optional declaration index of the source virtual server (used to preserve duplicate-vhost order).
     source_server_index: int | None = None
+    #: Identity of the source virtual host (NGINX server block, Envoy virtual_host) when the source selects one
+    #: virtual host per request before evaluating its routes: routes of other virtual hosts never answered requests
+    #: this route's virtual host received. ``None``: unknown (every host-overlapping route may have answered).
+    source_vhost: str | None = None
+    #: Identity of the ordered route list (Envoy virtual host, Istio VirtualService binding) whose first matching
+    #: route answers a request; routes of other lists for the same hosts are evaluated in an unknown order.
+    source_order_scope: str | None = None
+    #: Envoy only: why Envoy may send requests for the converted hosts to another virtual host (one phrase per reason,
+    #: completing "Envoy selects its virtual host ..."): the authority's port, a trailing dot, or a ``vhost_header``.
+    #: Empty: every request for the converted hosts reaches this virtual host.
+    source_vhost_selection: tuple[str, ...] = ()
+    #: Envoy only: the route configuration selects virtual hosts by a request header (``vhost_header``).
+    source_vhost_by_header: bool = False
+    #: Envoy only: the virtual hosts of the route's listener that may answer a request before or without routes this
+    #: conversion reads (on a plaintext listener, a ``require_tls`` redirect to HTTPS before route matching; a match
+    #: tree, ``matcher``, which is not read), as (``source_vhost`` key, the hosts a request can select it by or
+    #: ``None`` when unknown, whether some request authority selects it at all, report ref, what it does, whether it
+    #: also answers its own routes' requests first: a TLS listener's ``require_tls`` redirect for a client's
+    #: X-Forwarded-Proto); one list shared by the route configuration's routes, complete once it is read.
+    source_listener_preempting_vhosts: list[tuple[str, list[str] | None, bool, str, str, bool]] = \
+        field(default_factory=list)
+    #: Envoy only: the hosts of this route's virtual host that a request authority can select it by (a domain with a
+    #: port is never selected when request ports are stripped, a domain ending in a dot never once the connection
+    #: manager strips that dot), ``[]`` for a catch-all, ``None`` when unknown.
+    source_vhost_reachable_hosts: list[str] | None = None
+    #: Envoy only: no request authority selects this route's virtual host (each of its domains is unreachable).
+    source_vhost_unreachable: bool = False
+    #: NGINX only: the location passes requests on (``proxy_pass``, ``grpc_pass``, ``fastcgi_pass``...), so NGINX
+    #: answers its name without the trailing '/' with a 301 redirect (``auto_redirect``), whatever else it does.
+    source_auto_redirect: bool = False
+    #: NGINX only: the status codes the location's effective ``error_page`` directives handle (numeric values);
+    #: ``source_server_error_pages`` holds the server level's, used when no location matches.
+    source_error_pages: frozenset[int] | None = None
+    source_server_error_pages: frozenset[int] | None = None
+    #: NGINX only: the effective ``client_max_body_size`` of the location and of its server level, in bytes (0:
+    #: unlimited); NGINX answers 413 for a larger body before the location's own answer.
+    source_body_limit: int | None = None
+    source_server_body_limit: int | None = None
+    #: NGINX only: the server level has access rules (allow/deny, auth_basic), which answer a request that matches
+    #: no location before the static handler does.
+    source_server_access_control: bool = False
+    #: NGINX only: the server level has an effective ``limit_req`` (own or inherited from ``http``), which can
+    #: answer a request that matches no location (503, or ``limit_req_status``) before the static handler does.
+    source_server_rate_limit: bool = False
+    #: NGINX only: the status the server level's limit_req answers with (``limit_req_status``, default 503; 0 when it
+    #: cannot be read).
+    source_server_rate_limit_status: int = 503
+    #: NGINX only: ``add_header_inherit`` (not migrated) is in effect for the location (or its server level), so which
+    #: ``add_header`` entries NGINX sends is unknown.
+    source_add_headers_unknown: bool = False
+    #: NGINX only: the server level has directives this conversion does not support (a ``rewrite``, for example),
+    #: which can act before location selection.
+    source_server_unsupported: bool = False
+    #: NGINX only: the location has an ``include`` the conversion did not read (its directives are unknown).
+    source_location_unread: bool = False
+    #: NGINX only: the location has an ``if`` block or a ``rewrite`` before its first ``return``, which can answer a
+    #: request before that return does.
+    source_rewrite_preempts: bool = False
+    #: NGINX only: the location has a ``limit_except`` block, whose configuration NGINX selects for the methods it
+    #: excludes when it selects the location (before the location's own handlers run).
+    source_limit_except: bool = False
+    source_server_add_headers_unknown: bool = False
+    #: NGINX only: the server level's effective ``add_header`` entries (name, value[, always]).
+    source_server_add_headers: list[list[str]] | None = None
+    #: Envoy only: the HTTP connection manager's local_reply_config can rewrite locally generated responses (the
+    #: 404 for a request that matches no route).
+    source_local_reply: bool = False
+    #: Envoy only: connection-manager processing that can answer or change the request before route lookup
+    #: (an original IP detection extension that can reject, early header mutations), described.
+    source_hcm_pre_route: str | None = None
+    #: Envoy only: the HTTP connection manager's fault filter has an abort (or a configuration this tool cannot
+    #: read), which Envoy also applies to a request that matches no route.
+    source_fault_abort: bool = False
+    #: Envoy only: the HTTP connection manager sets ``normalize_path: true``, so Envoy decodes percent-encoded
+    #: unreserved characters (letters, digits, '-', '.', '_' and '~') before routing; other escapes stay encoded.
+    source_path_normalized: bool = False
+    #: Envoy only: the HTTP connection manager runs the grpc_web filter (for every route of it, forwarding or not), so
+    #: Envoy answers a gRPC-Web request's local 404 with grpc-status in the HTTP 404 response headers.
+    source_grpc_web: bool = False
+    #: The termination answers only after other plugins that can reject the request first (Kong runs
+    #: authentication and similar plugins before request-termination), or the source answers some requests the route
+    #: matches with another status first (Kong's 426 for a plaintext request to a TLS-only route), so its status is
+    #: not certain.
+    termination_preemptible: bool = False
+    #: The source never selects this route for a request (Kong leaves out the routes of a disabled service), so it
+    #: neither answers nor shadows a bare path in the source.
+    source_never_selected: bool = False
+    #: Envoy and Istio only: the source sends the route's direct response without a body and without a Content-Type
+    #: header (no inline body, no body_format, no response header operations; not 204, 205 or 304), while the
+    #: translated termination sends an empty body with Content-Type: text/plain.
+    source_bodyless: bool = False
+    #: How the source's own response for the route differs from its translated termination (for example NGINX's
+    #: generated error page, or Envoy response headers the termination does not send), or ``None``.
+    source_response_note: str | None = None
+    #: NGINX only: the termination is an error status NGINX answers through its special-response handler (a
+    #: ``return`` without text), to which ``error_page`` applies; a ``return`` with text is sent as it is.
+    source_special_response: bool = False
+    #: NGINX only: the effective ``default_type`` (``None``: not set, so NGINX's own ``text/plain``).
+    source_default_type: str | None = None
+    #: NGINX only: a ``return`` with text, whose Content-Type NGINX takes from the request URI's extension (``types``)
+    #: before ``default_type``.
+    source_type_from_uri: bool = False
+    #: NGINX only: the location has ``internal`` (an external request that selects it gets 404).
+    source_internal: bool = False
+    #: Envoy only: each active HCM health_check filter as (headers matchers, pass_through): it answers matching
+    #: requests itself before routing (200, or 503 while failed), or in pass-through mode only while Envoy's health
+    #: check is failed (503) (``None``: no such filter).
+    source_health_checks: list[tuple[list, bool]] | None = None
+    #: NGINX only: the location's effective ``add_header`` entries (name, value[, always]).
+    source_add_headers: list[list[str]] | None = None
     #: Optional refusal applied only if one of the route's protocols is opened by the emitted frontend profile.
     opened_protocol_refusal: str | None = None
+    #: The refusals (also in ``refusals``) about which requests reach this route's server at all: a bare-path answer
+    #: taken from that server cannot be confined to the requests it admitted.
+    admission_refusals: list[str] = field(default_factory=list)
     https_redirect_fold: tuple[str, str] | None = None
     # Maintained by the emitter.
     path_ok: bool = True
     trailing_slash: bool = False
     placeholder_emitted: bool = False
 
-    def refuse(self, reason: str) -> None:
+    def refuse(self, reason: str, admission: bool = False) -> None:
+        """Refuse the route; ``admission`` marks a reason about which requests reach its server at all (listeners,
+        TLS handshake admission, host names, client certificates) rather than how this location handles them."""
         if reason not in self.refusals:
             self.refusals.append(reason)
+        if admission and reason not in self.admission_refusals:
+            self.admission_refusals.append(reason)
+
+    def note_response(self, note: str) -> None:
+        """Add a way the source's own response differs from the translated termination (``source_response_note``)."""
+        self.source_response_note = note if not self.source_response_note else \
+            f"{self.source_response_note}; {note}"
 
 
 @dataclass

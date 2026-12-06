@@ -366,6 +366,9 @@ class _Istio:
             for route in routes:
                 route.client_cas = list(group["client_cas"])
                 route.protocols = frontends
+                # Istio evaluates one VirtualService's http routes in order; merged VirtualServices for the same host
+                # come in an order the input does not fix.
+                route.source_order_scope = f"{ref}|{gateway_ref}|{listen_port}|{id(routes)}"
                 for reason in group["refusals"] + refusals:
                     route.refuse(reason)
             apply_first_match_order(routes, self.report)
@@ -797,6 +800,15 @@ class _Istio:
             else:
                 spec.termination = {"status_code": status, "content_type": "text/plain",
                                     "body": str(body.get("string", ""))}
+            raw_headers = entry.get("headers")
+            response_ops = bool(raw_headers) and (not isinstance(raw_headers, dict) or bool(raw_headers.get("response")))
+            if spec.termination is not None and not spec.termination.get("body") and not response_ops \
+                    and spec.termination.get("status_code") not in (204, 205, 304):
+                spec.source_bodyless = True
+            if response_ops:
+                spec.note_response("Istio also applies the route's headers.response operations (set, add, remove; "
+                                   "Content-Type included) to this direct response, which the translated response "
+                                   "does not apply")
             return
         if entry.get("redirect"):
             redirect = mapping(entry["redirect"])

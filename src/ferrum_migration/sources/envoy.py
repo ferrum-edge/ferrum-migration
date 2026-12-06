@@ -174,6 +174,99 @@ def _kind(item: Any) -> str:
     return _EXACT_NAME_KINDS.get(name.lower(), name or "unknown")
 
 
+
+#: Envoy ``RouteMatch`` fields this conversion reads: the path specifiers and ``case_sensitive``, and the conditions it
+#: refuses by name (``headers``, ``query_parameters``, ``cookies``, ``grpc``, ``runtime_fraction``, ``tls_context``,
+#: ``dynamic_metadata``, ``filter_state``, ``cel_expr``). A route matching on any other field is refused.
+_READ_ROUTE_MATCH_FIELDS = frozenset({
+    "prefix", "path", "safe_regex", "path_separated_prefix", "path_match_policy", "connect_matcher", "case_sensitive",
+    "headers", "query_parameters", "cookies", "grpc", "runtime_fraction", "tls_context", "dynamic_metadata",
+    "filter_state", "cel_expr"})
+
+
+def _named_domains(route_config: dict) -> bool:
+    """Whether a route configuration has a virtual host domain other than the ``*`` catch-all: without one Envoy
+    returns the catch-all (or no virtual host) before reading a ``vhost_header`` (``RouteMatcher::findVirtualHost``)."""
+    for vhost in seq(route_config.get("virtual_hosts")):
+        if isinstance(vhost, dict):
+            domains = vhost.get("domains")
+            if not isinstance(domains, list) or any(domain != "*" for domain in domains):
+                return True
+    return False
+
+
+def _hcm_pre_route_answer(config: dict) -> str | None:
+    """Connection-manager processing that can answer a request with another status, or change it, before route
+    lookup, described for the report; ``None`` when there is none. An ``original_ip_detection_extensions`` entry can
+    reject a request whose client address it cannot detect (custom_header with ``reject_with_status``: Envoy 1.39.1
+    answers 400 without the header and routes the request with it); the ``xff`` extension and custom_header without
+    ``reject_with_status`` do not reject, and any other extension is not read. ``early_header_mutation_extensions``
+    change request headers before route lookup (not read)."""
+    for entry in seq(config.get("original_ip_detection_extensions")):
+        typed = mapping(mapping(entry).get("typed_config"))
+        kind = typed.get("@type")
+        kind = kind.rsplit("/", 1)[-1] if isinstance(kind, str) else ""
+        if kind == "envoy.extensions.http.original_ip_detection.xff.v3.XffConfig":
+            continue
+        if kind == "envoy.extensions.http.original_ip_detection.custom_header.v3.CustomHeaderConfig" \
+                and typed.get("reject_with_status") is None:
+            continue
+        return ("the connection manager's original IP detection extension (original_ip_detection_extensions) can "
+                "reject it with another status before route lookup, when it cannot detect the client address")
+    if seq(config.get("early_header_mutation_extensions")):
+        return ("the connection manager's early header mutation extensions (early_header_mutation_extensions), which "
+                "this conversion does not read, change request headers before route lookup, so it can reach another "
+                "route")
+    return None
+
+
+def _scheme_overwrite(config: dict) -> str | None:
+    """The scheme a connection manager's ``scheme_header_transformation`` sets (``scheme_to_overwrite``): ``http`` or
+    ``https``, ``None`` when unset (or empty), and ``unknown`` for a value Envoy rejects (read as possibly ``http``).
+    Envoy sets the request's scheme and X-Forwarded-Proto to it after its forwarded-header handling, so it is the
+    value ``require_tls`` reads (Envoy 1.39.1: ``http`` redirects every request, ``https`` none, on TLS and plaintext
+    listeners alike, whatever the client sends)."""
+    transformation = config.get("scheme_header_transformation")
+    if transformation is None:
+        return None
+    if not isinstance(transformation, dict):
+        return "unknown"
+    value = transformation.get("scheme_to_overwrite")
+    if value is None or value == "":
+        return None
+    return value if value in ("http", "https") else "unknown"
+
+
+def _require_tls(value: Any) -> str | None:
+    """A virtual host's ``require_tls`` as its enum name (``NONE`` when unset), from the name (any case) or the enum
+    number Envoy also accepts (0, 1, 2); ``None`` for a value Envoy rejects."""
+    if value is None:
+        return "NONE"
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return {0: "NONE", 1: "EXTERNAL_ONLY", 2: "ALL"}.get(value)
+    if isinstance(value, str) and value.upper() in ("NONE", "EXTERNAL_ONLY", "ALL"):
+        return value.upper()
+    return None
+
+
+def _dotted_domain(domain: str) -> str:
+    """An Envoy virtual host domain with a dot ending its host part (``a.test:8080`` -> ``a.test.:8080``)."""
+    host, colon, port = domain.rpartition(":")
+    if not (colon and port.isdigit()):
+        host, port = domain, ""
+    return (host if host.endswith(".") else host + ".") + (f":{port}" if port else "")
+
+
+def _undotted_domain(domain: str) -> str:
+    """An Envoy virtual host domain without the dot ending its host part (``a.test.:8080`` -> ``a.test:8080``)."""
+    host, colon, port = domain.rpartition(":")
+    if not (colon and port.isdigit()):
+        host, port = domain, ""
+    return (host[:-1] if host.endswith(".") else host) + (f":{port}" if port else "")
+
+
 class _Envoy:
     def __init__(self, root: dict, ctx: SourceContext) -> None:
         self.root = root
@@ -182,6 +275,9 @@ class _Envoy:
         self.plan = Plan(platform=PLATFORM)
         self.clusters: dict[str, dict] = {}
         self.has_runtime = bool(root.get("layered_runtime") or root.get("runtime"))
+        #: Whether the bootstrap's runtime establishes http_connection_manager.normalize_path at 100 (path
+        #: normalization on for a connection manager that does not set normalize_path).
+        self.runtime_normalize_path = _runtime_feature_always_on(root, "http_connection_manager.normalize_path")
         self.redirect_vhosts: list[tuple[str, list[str] | None, int | None, list[RouteSpec]]] = []
         self._cors_origin_cache: dict[int, tuple[Any, list[Any], str | None, str]] = {}
         self._cors_config_cache: dict[tuple, tuple[Any, dict | None, str | None]] = {}
@@ -319,7 +415,7 @@ class _Envoy:
             return
         config = mapping(hcms[0].get("typed_config"))
         start = len(self.plan.routes)
-        self._hcm(config, ref, listen_port, info["tls"])
+        self._hcm(config, ref, listen_port, info["tls"], source_port=info["port"])
         for route in self.plan.routes[start:]:
             route.client_cas = list(client_cas)
             if client_ca_problem:
@@ -380,13 +476,20 @@ class _Envoy:
 
     # -------------------------------------------------------------------- HCM
 
-    def _hcm(self, config: dict, ref: str, listen_port: int | None, tls: bool) -> None:
+    def _hcm(self, config: dict, ref: str, listen_port: int | None, tls: bool, source_port: Any = None) -> None:
         if config.get("rds") or config.get("scoped_routes"):
             self.report.error("envoy-rds", ref, "RDS/scoped routes are dynamic and not migrated.")
             return
         if config.get("use_remote_address") or config.get("xff_num_trusted_hops"):
             self.report.warning("envoy-xff", ref, "Client-IP trust settings (use_remote_address/xff_num_trusted_hops) "
                                 "are not migrated; configure FERRUM_TRUSTED_PROXIES.")
+        pre_route_answer = _hcm_pre_route_answer(config)
+        if pre_route_answer is not None:
+            self.report.warning("envoy-hcm-pre-route", ref,
+                                "The connection manager's original_ip_detection_extensions (one that can reject "
+                                "requests, or one this conversion does not read) or early_header_mutation_extensions "
+                                "are not migrated: Envoy can answer or change requests before route lookup, which "
+                                "the converted routes do not.")
         cors_enabled = False
         filter_refusal = None
         buffer_limit = None
@@ -396,6 +499,7 @@ class _Envoy:
         active_compressor_count = 0
         hcm_fault: PluginSpec | None = None
         hcm_fault_error: str | None = None
+        health_checks: list[tuple[list, bool]] = []
         hcm_filter_kinds: dict[str, str] = {}
         fault_filter_count = 0
         cors_filter_count = 0
@@ -432,6 +536,19 @@ class _Envoy:
                 cors_enabled = True
             elif kind in ("grpc_stats", "health_check"):
                 self.report.warning("envoy-http-filter-omitted", ref, f"HTTP filter {kind} is not migrated.")
+                if kind == "health_check":
+                    # It answers matching requests itself before routing; in pass-through mode (without a cache) only
+                    # while Envoy's health check is failed (503, for example after POST /healthcheck/fail). Envoy
+                    # builds the cache only for a cache_time of at least 1 ms (truncated, as Envoy reads it): a zero
+                    # one is no cache (an unreadable one is read as a cache: conservative).
+                    pass_through = typed.get("pass_through_mode")
+                    if isinstance(pass_through, dict):
+                        pass_through = pass_through.get("value")
+                    matchers = seq(typed.get("headers")) if isinstance(typed.get("headers"), list) \
+                        else [{"unreadable": True}]
+                    cache_time = typed.get("cache_time")
+                    no_cache = cache_time is None or util.proto_duration_ms(cache_time) == 0
+                    health_checks.append((matchers, pass_through is True and no_cache))
             elif kind == "buffer":
                 # Envoy's buffer filter buffers the entire request body before forwarding or running local replies
                 # (returning HTTP 413 on oversized chunked uploads), whereas Ferrum request_size_limiting streams
@@ -490,6 +607,9 @@ class _Envoy:
                                 "validators when compressing, whereas Ferrum Edge v1.0.1 requires a matching Content-Type "
                                 "and skips strong-ETag responses by default.")
         route_config = mapping(config.get("route_config"))
+        # Envoy's fault filter uses its filter-level config when no route matches, so an abort there can answer a
+        # request the route table answers 404 (an unreadable config may abort too).
+        hcm_fault_abort = bool(hcm_fault_error) or (hcm_fault is not None and "abort" in hcm_fault.config)
         has_local_reply = bool(config.get("local_reply_config"))
         if has_local_reply:
             self.report.warning("envoy-local-reply", ref,
@@ -509,7 +629,43 @@ class _Envoy:
                   "fault_index": fault_index,
                   "cors_index": cors_index,
                   "grpc_web_index": grpc_web_index,
-                  "has_local_reply": has_local_reply}
+                  "has_local_reply": has_local_reply,
+                  "pre_route_answer": pre_route_answer,
+                  "hcm_fault_abort": hcm_fault_abort,
+                  # RFC 3986 normalization before routing, which decodes percent-encoded unreserved characters.
+                  # Unset (absent, or null: an unset BoolValue wrapper), Envoy reads the runtime key
+                  # http_connection_manager.normalize_path once, when it loads the connection manager (default 0):
+                  # on only where the bootstrap's runtime establishes 100.
+                  "path_normalized": config.get("normalize_path") is True
+                                     or (config.get("normalize_path") is None and self.runtime_normalize_path),
+                  "health_checks": health_checks,
+                  # Envoy matches the request authority's port against the domains unless the route configuration
+                  # or the connection manager drops it first.
+                  "host_ports_ignored": route_config.get("ignore_port_in_host_matching") is True
+                                        or config.get("strip_any_host_port") is True,
+                  # The route configuration's own port stripping, which also applies to a vhost_header value (the
+                  # connection manager's rewrites apply to the authority only).
+                  "route_ports_ignored": route_config.get("ignore_port_in_host_matching") is True,
+                  # Envoy compares the authority as received, a trailing dot included, unless the connection manager
+                  # removes the dot first.
+                  "host_dot_stripped": config.get("strip_trailing_host_dot") is True,
+                  # The connection manager removes the authority's port when it is the listener's port.
+                  "listener_port_stripped": config.get("strip_matching_host_port") is True,
+                  "listener_port": source_port,
+                  # Envoy selects the virtual host by this request header instead of the authority, unless the
+                  # route configuration has only a catch-all: then it returns that one before reading the header.
+                  "vhost_header": route_config.get("vhost_header")
+                                  if isinstance(route_config.get("vhost_header"), str)
+                                  and _named_domains(route_config) else None,
+                  # A TLS listener's connection manager keeps a client's X-Forwarded-Proto (unless it uses the
+                  # remote address without trusted hops), which require_tls reads: http there redirects.
+                  "forwarded_proto_kept": config.get("use_remote_address") is not True
+                                          or bool(config.get("xff_num_trusted_hops")),
+                  # The scheme the connection manager sets on every request after that, if any.
+                  "scheme_overwrite": _scheme_overwrite(config),
+                  # Virtual hosts that may answer before or without the routes this conversion reads (filled per
+                  # virtual host; one list shared by the routes of this configuration).
+                  "preempting_vhosts": []}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
@@ -542,8 +698,116 @@ class _Envoy:
         if host_problem:
             self.report.error("envoy-domains", ref, f"Domains not representable ({host_problem}).")
             hosts = None
-        requires_tls = tls or str(vhost.get("require_tls", "NONE")).upper() == "ALL"
-        if not tls and str(vhost.get("require_tls", "NONE")).upper() == "EXTERNAL_ONLY":
+        # Requests for the converted hosts that Envoy may send to another virtual host. With a vhost_header, Envoy
+        # selects every virtual host by that header, which the converted hosts do not match on. Otherwise a catch-all
+        # ('*') virtual host takes any authority; one with domains is selected by the authority's port unless ports
+        # are ignored (a domain with a port only for that port, one without only for authorities without a port,
+        # while the converted host matches whatever the port), and by the authority as received, so a host ending in
+        # a dot matches none of its domains unless the connection manager removes the dot.
+        selection: list[str] = []
+        if shared.get("vhost_header"):
+            selection.append(f"by the request header {safe_label(shared['vhost_header'])} instead of the authority "
+                             "(the route configuration sets vhost_header), while Ferrum matches the request's host")
+        elif hosts:
+            if not shared.get("host_ports_ignored") or any(":" in domain for domain in raw_domains or ()):
+                selection.append(
+                    "by the request authority's port as well as the host (a domain with a port matches only that "
+                    "port, and unless the route configuration sets ignore_port_in_host_matching or the connection "
+                    "manager sets strip_any_host_port, a domain without a port matches only authorities without "
+                    "one), while Ferrum matches the host whatever the port")
+            # A dotted authority selects this virtual host when every domain a dotless one selects is also listed with
+            # the dot (its port kept).
+            listed = {domain.lower() for domain in raw_domains or ()}
+            if not shared.get("host_dot_stripped") and any(
+                    _dotted_domain(domain) not in listed for domain in listed if _undotted_domain(domain) == domain):
+                selection.append(
+                    "by the authority as received, so a host ending in a dot (such as example.com.) does not match a "
+                    "domain without one unless the connection manager sets strip_trailing_host_dot")
+            # A domain ending in a dot (its port kept) whose undotted spelling is not also listed.
+            if any(_undotted_domain(domain) not in listed for domain in listed if _undotted_domain(domain) != domain):
+                selection.append(
+                    "by the domains as configured, so a domain ending in a dot (such as example.com.) matches only "
+                    "authorities ending in one, and none once the connection manager strips that dot "
+                    "(strip_trailing_host_dot), while Ferrum matches the host without the dot")
+        # The hosts a request can select this virtual host by: Envoy compares the domains as configured with the
+        # authority after the connection manager and route configuration have stripped what they strip. With a
+        # vhost_header Envoy compares them with that header's value instead, which the connection manager does not
+        # rewrite, while the route configuration's ignore_port_in_host_matching still removes its port.
+        reachable_hosts: list[str] | None = hosts
+        unreachable = False
+        by_header = bool(shared.get("vhost_header"))
+        if hosts:
+            reachable: list[str] = []
+            for domain in raw_domains or ():
+                host, colon, port_text = domain.lower().rpartition(":")
+                if not (colon and port_text.isdigit()):
+                    host, port_text = domain.lower(), ""
+                if by_header:
+                    if port_text and shared.get("route_ports_ignored"):
+                        continue  # the header value's port is removed before the domains are compared
+                elif (port_text and shared.get("host_ports_ignored")) or \
+                        (port_text and shared.get("listener_port_stripped") and int(port_text) == shared.get("listener_port")) or \
+                        (host.endswith(".") and shared.get("host_dot_stripped")):
+                    continue  # the request authority never carries that port (a trailing dot) here
+                if host not in reachable:
+                    reachable.append(host)
+            reachable_hosts, unreachable = reachable, not reachable
+        vhost_key = f"{listener_ref}|{index}|{id(vhost)}"
+        require_tls = _require_tls(vhost.get("require_tls"))
+        if require_tls is None:
+            # Envoy rejects the configuration; read it as requiring TLS (fail closed).
+            self.report.error("envoy-require-tls", ref, "require_tls is not NONE, EXTERNAL_ONLY or ALL (or 0, 1, 2); "
+                              "it is read as ALL.")
+            require_tls = "ALL"
+        overwrite = shared.get("scheme_overwrite")
+        if overwrite == "https":
+            # The connection manager sets X-Forwarded-Proto to https on every request, so require_tls never
+            # redirects (Envoy 1.39.1: 404, not 301, on TLS and plaintext listeners, whatever the client sends) and
+            # this virtual host's routes answer plaintext requests: they are converted as such.
+            require_tls = "NONE"
+        requires_tls = tls or require_tls == "ALL"
+        # EXTERNAL_ONLY redirects only requests the connection manager classifies as external (Envoy 1.39.1: an
+        # internal-classified peer gets the route's answer).
+        which = "every request" if require_tls == "ALL" else \
+            "every request the connection manager classifies as external"
+        if tls and require_tls in ("ALL", "EXTERNAL_ONLY") and overwrite is not None:
+            # The connection manager sets X-Forwarded-Proto to http on every request (or to a value Envoy rejects):
+            # require_tls redirects before matching routes, this virtual host's own included (Envoy 1.39.1: 301
+            # with and without a client X-Forwarded-Proto, and with use_remote_address).
+            shared["preempting_vhosts"].append(
+                (vhost_key, reachable_hosts, not unreachable, ref,
+                 f"redirects {which} to HTTPS (require_tls; the connection manager's "
+                 "scheme_header_transformation sets X-Forwarded-Proto to http) before matching routes", True))
+        elif not tls and require_tls in ("ALL", "EXTERNAL_ONLY"):
+            # Envoy redirects a plaintext request to HTTPS once it selects this virtual host, before its routes
+            # (with or without any): another virtual host's guard must not assume a 404 there.
+            plaintext = "plaintext requests" if require_tls == "ALL" else \
+                "plaintext requests the connection manager classifies as external"
+            shared["preempting_vhosts"].append(
+                (vhost_key, reachable_hosts, not unreachable, ref,
+                 f"redirects {plaintext} to HTTPS (require_tls) before matching routes", False))
+        elif tls and require_tls in ("ALL", "EXTERNAL_ONLY") and shared.get("forwarded_proto_kept"):
+            # On a TLS listener Envoy checks the request's X-Forwarded-Proto, which the connection manager keeps from
+            # the client here: http redirects to HTTPS before matching routes, this virtual host's own included
+            # (Envoy 1.39.1: 301 with `X-Forwarded-Proto: http`, 404 without; none with use_remote_address and no
+            # trusted hops).
+            forwarded = "requests whose X-Forwarded-Proto is http" if require_tls == "ALL" else \
+                "requests whose X-Forwarded-Proto is http and that the connection manager classifies as external"
+            shared["preempting_vhosts"].append(
+                (vhost_key, reachable_hosts, not unreachable, ref,
+                 f"redirects {forwarded} to HTTPS (require_tls; the connection manager "
+                 "keeps a client's X-Forwarded-Proto) before matching routes", True))
+        if vhost.get("matcher") is not None:
+            # A match tree (instead of routes) selects this virtual host's routes; it is not read, so it may answer.
+            self.report.error("envoy-vhost-matcher", ref,
+                              "The virtual host selects its routes with a match tree (matcher), which is not "
+                              "migrated: its requests are not routed by the converted configuration.",
+                              "Rewrite the match tree as a routes list and convert again.")
+            shared["preempting_vhosts"].append(
+                (vhost_key, reachable_hosts, not unreachable, ref,
+                 "selects its routes with a match tree (matcher), which this conversion does not read, so it may "
+                 "answer", False))
+        if not tls and require_tls == "EXTERNAL_ONLY":
             requires_tls = True
             self.report.warning("envoy-require-tls", ref, "require_tls EXTERNAL_ONLY is treated as HTTPS-only.")
         routes: list[RouteSpec] = []
@@ -552,6 +816,19 @@ class _Envoy:
                 continue
             spec = self._route(raw, route_index, name, ref, hosts, listen_port, requires_tls, tls, cors_enabled,
                                vhost, shared)
+            # Envoy picks one virtual host per request (by domain) and evaluates only its routes, in order.
+            spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
+            spec.source_vhost_selection = tuple(selection)
+            spec.source_vhost_by_header = bool(shared.get("vhost_header"))
+            spec.source_listener_preempting_vhosts = shared["preempting_vhosts"]
+            spec.source_vhost_reachable_hosts = reachable_hosts
+            spec.source_vhost_unreachable = unreachable
+            spec.source_local_reply = bool(shared.get("has_local_reply"))
+            spec.source_hcm_pre_route = shared.get("pre_route_answer")
+            spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
+            spec.source_path_normalized = bool(shared.get("path_normalized"))
+            spec.source_grpc_web = shared.get("grpc_web_index") is not None
+            spec.source_health_checks = shared.get("health_checks") or None
             if filter_refusal:
                 spec.refuse(filter_refusal)
             if buffer_limit and buffer_limit > 0:
@@ -672,11 +949,19 @@ class _Envoy:
                                 "case_sensitive: false: Ferrum matches this path case-sensitively. Only the "
                                 "exact-case path is routed here; other case variants answer 404 or a fail-closed "
                                 "response, and routes that could receive them were refused.")
-        for key in ("headers", "query_parameters", "grpc", "runtime_fraction", "tls_context", "dynamic_metadata",
-                    "filter_state", "cel_expr"):
-            if match.get(key):
+        for key in ("headers", "query_parameters", "cookies", "grpc", "runtime_fraction", "tls_context",
+                    "dynamic_metadata", "filter_state", "cel_expr"):
+            # Presence decides for message fields: an empty 'grpc: {}' restricts the route to gRPC requests.
+            value = match.get(key)
+            if value is not None and value != []:
                 spec.extra_conditions = True
                 spec.refuse(f"matches on {key}, which Ferrum cannot express")
+        for key in match:
+            # Any other match field (a newer Envoy condition, or another spelling) is a condition this conversion
+            # does not read: the route may not match every request its path matches (fail closed).
+            if key not in _READ_ROUTE_MATCH_FIELDS and match.get(key) is not None and match.get(key) != []:
+                spec.extra_conditions = True
+                spec.refuse(f"matches on {safe_label(str(key))}, which this conversion does not read")
         # Per-route/vhost filter config is keyed by the exact HCM filter name (including disabled filters) and can
         # re-enable an authentication filter for this route only. Resolve every key against hcm_filter_kinds and its
         # override @type rather than matching substrings on the filter name.
@@ -687,6 +972,9 @@ class _Envoy:
             ("hcm_error", shared["hcm_fault_error"]) if shared.get("hcm_fault_error")
             else ("hcm_plugin", shared.get("hcm_fault"))
         )
+        #: A per-route override this conversion does not read can enable or change a decoder filter that answers
+        #: before the router (a buffer limit's 413, for example).
+        unread_filter_override = False
         for source, label in ((shared, "route configuration"), (vhost, "virtual host"), (raw, "route")):
             per_filter = mapping(source.get("typed_per_filter_config"))
             others = []
@@ -727,10 +1015,12 @@ class _Envoy:
                     continue
                 others.append(key_str)
             if others:
+                unread_filter_override = True
                 names = ", ".join(safe_label(key, 80) for key in others[:3])
                 spec.refuse(f"{label} typed_per_filter_config for HTTP filter(s) {names} can enable or change a "
                             "filter for this route, which is not migrated")
         effective_fault: PluginSpec | None = None
+        refusals_before_fault = len(spec.refusals)
         if winning_fault[0] == "hcm_plugin":
             effective_fault = winning_fault[1]
         elif winning_fault[0] == "hcm_error":
@@ -767,8 +1057,36 @@ class _Envoy:
             fault_label, fault_key = winning_fault[1]
             spec.refuse(f"{fault_label} typed_per_filter_config for HTTP filter(s) {safe_label(fault_key, 80)} "
                         "can enable or change a filter for this route, which is not migrated")
+        # The fault filter runs before the router's direct response: an effective abort (or a fault configuration
+        # that cannot be read) can answer instead of it.
+        fault_may_answer = (effective_fault is not None and "abort" in effective_fault.config) \
+            or len(spec.refusals) > refusals_before_fault or unread_filter_override
         if raw.get("direct_response") is not None:
             self._direct_response(spec, mapping(raw.get("direct_response")))
+            if fault_may_answer:
+                spec.termination_preemptible = True
+            if seq(raw.get("response_headers_to_add")) or seq(mapping(vhost).get("response_headers_to_add")) \
+                    or shared.get("response_add"):
+                spec.note_response("Envoy also sends the response_headers_to_add headers of the route, virtual host "
+                                   "or route configuration with this direct response, which the translated response "
+                                   "does not send")
+            body_format = mapping(raw.get("direct_response")).get("body_format")
+            if spec.termination is not None and not spec.termination.get("body") and body_format is None \
+                    and spec.termination.get("status_code") not in (204, 205, 304) \
+                    and not (seq(raw.get("response_headers_to_add")) or seq(mapping(vhost).get("response_headers_to_add"))
+                             or shared.get("response_add")):
+                spec.source_bodyless = True
+            if spec.termination is not None and spec.termination.get("body") \
+                    and any(plugin.name == "compression" for plugin in shared.get("hcm_plugins", [])):
+                # The connection manager's compressor runs on the direct response too (Envoy 1.39.1: gzip and Vary:
+                # Accept-Encoding on an 1,800-byte text/plain 404).
+                spec.note_response("Envoy's compressor filter compresses it for clients that accept the configured "
+                                   "encoding when its Content-Type and length qualify, and adds Vary: "
+                                   "Accept-Encoding, while the translated response is sent uncompressed")
+            if body_format is not None:
+                spec.note_response("Envoy formats this direct response's body with its body_format (which can "
+                                   "include request values) and derives the Content-Type from that format, while "
+                                   "the translated response sends the inline text as text/plain")
             if shared.get("has_local_reply"):
                 spec.refuse("direct_response under HCM local_reply_config cannot be proven equivalent "
                             "(local_reply_config can rewrite status, body, or content type)")
@@ -1668,6 +1986,73 @@ def _parse_envoy_compressor(typed: dict) -> tuple[str, Any]:
     cfg, err = compression_config([algo], min_content_length=min_len, content_types=content_types,
                                   allow_ranges=False, remove_accept_encoding=remove_ae)
     return ("plugin", (cfg, dropped_wild)) if cfg is not None else ("refuse", err)
+
+
+def _runtime_feature_always_on(root: dict, key: str) -> bool:
+    """Whether Envoy's runtime, as the bootstrap configures it, certainly enables the feature ``key`` for every check
+    of ``featureEnabled(key, 0)``: its value is a number of at least 100 (a percentage) in the last static layer that
+    sets it, and no disk or RTDS layer (whose values come from outside the file) follows that layer. Without
+    ``layered_runtime`` Envoy uses an empty static layer and an admin layer; an admin layer starts empty (values are
+    only set later through the admin interface), so it does not change a value read at startup. A deprecated
+    ``runtime``, an unreadable layer, a key spelled two ways in one layer with different values, or a value of
+    another type (a boolean, a fractional percent, a string other than a plain decimal number) is not established
+    (False, as when it is off). A string of decimal digits, with an optional fraction and exponent, is read as the
+    number it spells, as Envoy parses a string runtime value as a number."""
+    if root.get("runtime") is not None:
+        return False
+    layered = root.get("layered_runtime")
+    if layered is None:
+        return False
+    if not isinstance(layered, dict) or not isinstance(layered.get("layers", []), list):
+        return False
+    value: Any = None
+    for layer in layered.get("layers", []):
+        if not isinstance(layer, dict):
+            return False
+        if "static_layer" in layer:
+            values = _flattened_runtime(layer["static_layer"])
+            if values is None:
+                return False
+            if key in values:
+                value = values[key]
+        elif "admin_layer" in layer:
+            continue
+        else:
+            value = _UNKNOWN_RUNTIME  # a disk or RTDS layer (or an unknown kind) may set it
+    # (Envoy 1.39.1 normalizes with 100, 100.5, "100" and "1e2", and not with 0, "0", "abc" or without the key.)
+    if isinstance(value, str) and _DECIMAL_RUNTIME_VALUE.fullmatch(value):
+        value = float(value)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 100 <= value < 2 ** 63
+
+
+#: A runtime string value read as a number here: decimal digits with an optional fraction and exponent (Envoy reads
+#: more forms; Envoy 1.39.1 normalizes with "100", "100.5" and "1e2", and not with "0" or "abc").
+_DECIMAL_RUNTIME_VALUE = re.compile(r"[0-9]{1,20}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,3})?")
+
+
+_UNKNOWN_RUNTIME = object()
+
+
+def _flattened_runtime(layer: Any, prefix: str = "") -> dict[str, Any] | None:
+    """A static runtime layer's values by dotted key, as Envoy flattens nested mappings (a mapping with a
+    ``numerator`` or ``denominator``, or an empty one, is a value itself); a key reached two ways with different
+    values maps to ``_UNKNOWN_RUNTIME``. ``None`` when the layer is not a mapping."""
+    if not isinstance(layer, dict):
+        return None
+    values: dict[str, Any] = {}
+    for name, item in layer.items():
+        key = f"{prefix}{name}"
+        if isinstance(item, dict) and item and "numerator" not in item and "denominator" not in item:
+            nested = _flattened_runtime(item, key + ".") or {}
+            items = nested.items()
+        else:
+            items = ((key, item),)
+        for flat, flat_value in items:
+            if flat in values and values[flat] != flat_value:
+                values[flat] = _UNKNOWN_RUNTIME
+            else:
+                values.setdefault(flat, flat_value)
+    return values
 
 
 def _parse_envoy_fault(typed: dict, *, has_runtime: bool = False) -> tuple[str, Any]:

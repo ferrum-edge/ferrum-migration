@@ -17,7 +17,7 @@ constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 | Auth mode `single` (default) runs auth plugins in priority order and rejects on the first failure; `multi` stops at the first success. Principal state (claim headers, identity metadata) belongs to the first accepted attempt; later accepted instances cannot replace it. The tool never combines several auth methods on one proxy (Kong `kong-auth-composition`). | `docs/functional_testing_auth_acl.md`, `src/plugins/utils/auth_attempt.rs` |
 | Scoped (proxy/proxy_group) plugins replace global plugins of the same name. | `FEATURES.md` (plugin scopes) |
 | Literal listen paths are looked up as exact strings (hash-indexed by `listen_path`), so path matching is treated as case-sensitive. If Ferrum ever folded case, the tool's handling of case-insensitive source matches would only be stricter. | `router_cache.rs` (`IndexedPrefixRoutes`, `IndexedExactPathRoutes`) |
-| Literal listen paths must be canonical: no `%`, `\`, dot segments, empty segments, or `;` without `allow_path_parameters`. | `docs/request_path_canonicalization.md` |
+| Literal listen paths must be canonical: no `%`, `\`, dot segments, empty segments, or `;` without `allow_path_parameters`. A source prefix is checked as written: one that keeps an empty segment once its trailing `/` is set aside (NGINX `location /api//`) is refused rather than migrated as `/api/`. | `docs/request_path_canonicalization.md` |
 | `strip_listen_path` defaults to true; backends default to `https` when `backend_scheme` is omitted. The tool always sets both. | `types.rs` |
 | `request_termination` runs at priority 125 in `on_request_received`, before auth, and supports `trigger.path_prefix`. | `src/plugins/request_termination.rs` |
 | `key_auth` keys need at least 16 non-whitespace characters; `jwt_auth` secrets need at least 32; shared JWT secrets are quarantined; `jwt_auth` resolves the consumer from one claim by username, id or custom_id; the algorithm is pinned per plugin (HS256/384/512). | `types.rs`, `jwt_auth.rs`, `consumer_index.rs` |
@@ -55,7 +55,7 @@ constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 | `request-size-limiting` | `request_size_limiting.max_bytes` | |
 | `request-transformer` remove/rename/add (headers, querystring) | `request_transformer` rules | replace/append/body/uri/http_method and Kong templates refused |
 | `response-transformer` remove/rename/add headers | `response_transformer` | other parts omitted (warning) |
-| `request-termination` (no trigger/echo), `redirect` (static) | `request_termination` | Ferrum answers before auth |
+| `request-termination` (no trigger/echo), `redirect` (static) | `request_termination` | Ferrum answers before auth; a `content_type` of NGINX's default charset types (`text/plain`, `text/html`, `text/xml`, `text/vnd.wap.wml`, `application/javascript`, `application/rss+xml`, any letter case) without parameters gets the `; charset=UTF-8` Kong's NGINX adds (Kong 3.10); a body without `content_type`, which Kong sends without a Content-Type, is sent as `application/json` (reported where a bare-path guard copies it) |
 | `correlation-id` | `correlation_id` (`inbound_policy: preserve`) | Ferrum always generates UUID v4 (`uuid#counter`/`tracker` noted via warning `kong-correlation-id`); omitted if `header_name` is reserved/invalid or if explicit restricted `protocols` narrow the plugin below Kong's HTTP/gRPC set (`http`, `https`, `grpc`, `grpcs`), because Ferrum `correlation_id` rejects `trigger` predicates |
 | `proxy-cache` | omitted (warning `kong-plugin-omitted`) | Kong restricts caching by `content_type` (default `text/plain`, `application/json`) whereas Ferrum `response_caching` has no MIME allow-list, and an omitted scoped override cannot suppress a global cache |
 | `bot-detection`, `grpc-web` | **refused** (placeholder) | Kong `bot-detection` blocks agents (e.g. `bingbot`) that Ferrum's default list does not; Kong `grpc-web` rejects native `application/grpc` whereas Ferrum `grpc_web` passes native gRPC through |
@@ -148,8 +148,9 @@ proxies:
 | listener port, downstream TLS | main ports, TLS-only, frontend cert paths | inline/SDS material never copied; a plaintext listener on another port is **not migrated** (`extra-listener-refused`). Each route has exactly one source frontend (its listener), so a plan with live plaintext routes gets `FERRUM_PROXY_HTTPS_PORT=0` and no frontend TLS settings, even when the TLS listener itself was skipped (RDS) |
 | `require_client_certificate` or `validation_context` with a file `trusted_ca` | frontend client CA | optional `validation_context` becomes mandatory (`envoy-mtls-optional`, stricter); inline/SDS/combined/missing CA or extra validation constraints (SAN/hash/SPKI pins, CRLs) → listener's routes refused (`envoy-client-ca`) |
 | HCM with inline `route_config` | routes | RDS/scoped routes/xDS not read |
-| virtual host `domains` | `hosts` (+ host-only 404 closure) | prefix wildcards refused |
-| route `prefix` / `path` / `safe_regex` / `path_separated_prefix` | prefix / exact / regex / prefix (segment, no guard) | header/query/grpc/runtime matchers refused + poisoning. `prefix` is a string prefix (`/api` also matched `/apix`): never widened, `prefix-string-siblings` error when such siblings do not reach an equivalent route |
+| virtual host `domains` | `hosts` (+ host-only 404 closure) | prefix wildcards refused; a port in a domain is dropped. Where Envoy selects a virtual host by more than the host (a port, a trailing dot, `vhost_header`) or prefers a more specific one, a bare-path guard can answer Ferrum's generic 404 with error `trailing-slash-bare-path`: see [Virtual host selection and bare-path guards](#virtual-host-selection-and-bare-path-guards) |
+| virtual host `matcher` (match tree) | — | not migrated: error `envoy-vhost-matcher`; for the bare-path guards of the listener's other virtual hosts it is a virtual host that may answer (like a `require_tls` redirect) |
+| route `prefix` / `path` / `safe_regex` / `path_separated_prefix` | prefix / exact / regex / prefix (segment, no guard) | header/query/cookie/grpc/runtime matchers (and `tls_context`, `dynamic_metadata`, `filter_state`, `cel_expr`, or any other `match` field this conversion does not read) refused + poisoning. `prefix` is a string prefix (`/api` also matched `/apix`): never widened, `prefix-string-siblings` error when such siblings do not reach an equivalent route |
 | `case_sensitive: false` (prefix, path, path_separated_prefix) | exact-case path only | Ferrum matches paths case-sensitively; every route that could receive the case variants (`/API` for `/api`) is refused (route-refused). Overlap/coverage is compared case-folded |
 | ordered routes | first-match analysis | a `path_separated_prefix` only shadows later routes under its own segments (`/api`, `/api/...`), never `/apix`; it is also treated as disjoint from an exact `path` outside its segments (`/apix`) when both are case-sensitive. Other overlap checks stay conservative (string-prefix), so such a pair may be refused instead |
 | `cluster`, `weighted_clusters` | upstream / merged weighted upstream | EDS/original_dst refused; priority>0 endpoints dropped; weighted-cluster per-cluster header/host-rewrite/filter overrides and differing `connect_timeout` values are refused |
@@ -165,6 +166,81 @@ proxies:
 | `route`/`virtual_host`/`route_config` `request_mirror_policies` | dropped (warning `envoy-mirror`) | resolved most-specific non-empty across route, virtual host, and route configuration; Envoy mirrors preserve or append `-shadow` to `:authority` whereas Ferrum file-mode `request_mirror` strips `Host` to the mirror endpoint's authority; explicitly 0%-percentage mirrors (`runtime_fraction: {}` or 0%) are treated as inert |
 | HTTP filters other than router/cors/grpc_web/compressor/fault/grpc_stats/health_check (including `buffer` and `jwt_authn`) | every route in that HCM refused | filters with `disabled: true` are skipped (except disabled `fault`/`cors` filters still count toward the single-filter limit). `buffer` is refused fail-closed because Envoy buffers and rejects oversized chunked uploads with HTTP 413 before forwarding or local replies whereas Ferrum `request_size_limiting` streams unknown-length chunked bodies. `jwt_authn` is refused fail-closed because Ferrum `jwks_auth` requires every JWT header to carry a matching `kid` (whereas Envoy verifies kid-less tokens) and omits non-integer float claim headers; configure `jwks_auth` manually after confirming IdP token format |
 | non-CORS, non-fault `typed_per_filter_config` on a route, virtual host or route configuration | route refused | it can re-enable a disabled filter for that route |
+
+### Virtual host selection and bare-path guards
+
+Ferrum matches a route's host whatever the request's port, and compares hosts without a dot ending them.
+Envoy selects a virtual host by more than that, and these selection reasons can change which answer the
+bare path `/api` of a trailing-slash prefix `/api/` gets:
+
+* **Ports.** A domain with a port selects the virtual host only for that port, and a domain without one only
+  for authorities without a port, unless the route configuration sets `ignore_port_in_host_matching: true` or
+  the HTTP connection manager sets `strip_any_host_port: true`. `strip_matching_host_port` strips only the
+  listener's port and does not count.
+* **Trailing dots.** Envoy compares the authority as received: a host ending in a dot (`api.example.test.`)
+  does not match a domain without one, and reaches another virtual host (such as a `*` catch-all), unless the
+  connection manager sets `strip_trailing_host_dot: true`. It compares the domains as configured, so a domain
+  ending in a dot (`api.example.test.`, which the converted host drops) matches only dotted authorities, and
+  none once the dot is stripped (Envoy 1.39.1 then sends both spellings to the `*` virtual host), unless the
+  undotted domain is listed too. A trailing-dot authority selects the guard's virtual host when every domain
+  is also listed with the dot, so this reason then does not apply.
+* **`vhost_header`.** With the route configuration's `vhost_header`, Envoy selects every virtual host, a `*`
+  catch-all included, by that request header instead of the authority, and the converted hosts do not match
+  on it. It is no selection reason when the route configuration has only the `*` virtual host: Envoy returns
+  it before reading the header.
+
+#### Guards of a virtual host with a selection reason
+
+Error `trailing-slash-bare-path`: for a virtual host with a port or trailing-dot selection reason (any but a
+`*` catch-all), and for every virtual host with a `vhost_header`, the 404 a bare-path guard would take from it
+is not proven, and the guard answers Ferrum's generic 404 when any of these holds:
+
+* the guard would copy a 404 response from this virtual host (with exceptions such as a pass-through health
+  check);
+* another virtual host that such requests may reach (see below) requires TLS on a plaintext listener
+  (`require_tls` `ALL` or `EXTERNAL_ONLY`, by name or enum number 2 or 1): Envoy redirects to HTTPS before
+  matching routes, even when it has none;
+* such a virtual host requires TLS on a TLS listener whose connection manager keeps a client's
+  `X-Forwarded-Proto` (no `use_remote_address: true`, or `xff_num_trusted_hops` set): Envoy redirects
+  requests sending `X-Forwarded-Proto: http`, the guard's own virtual host included;
+* such a virtual host requires TLS on any listener whose connection manager's `scheme_header_transformation`
+  sets `scheme_to_overwrite: http`: Envoy sets `X-Forwarded-Proto` to it after its forwarded-header handling,
+  so every request redirects (with `EXTERNAL_ONLY`, every one the connection manager classifies as external).
+  With `https` none does: such a virtual host does not count, and its routes, which then answer plaintext
+  requests, are converted for plaintext;
+* the connection manager can answer or change the request before route lookup: an
+  `original_ip_detection_extensions` entry that can reject (`custom_header` with `reject_with_status`,
+  answering 400 without its header, or one the conversion does not read), or
+  `early_header_mutation_extensions` (these also get warning `envoy-hcm-pre-route`);
+* such a virtual host has a route that may match the bare path, or selects its routes with a match tree
+  (error `envoy-vhost-matcher` for the match tree itself).
+
+The other virtual hosts that such requests may reach are those of the same listener whose hosts can overlap
+the guard's, compared without a dot ending them as Ferrum matches them (one for `api.example.test.` counts for
+a guard on `api.example.test`), counting only the domains a request authority can select:
+
+* a domain with a port is never selected when request ports are stripped (`ignore_port_in_host_matching` or
+  `strip_any_host_port`), nor one with the listener's own port with `strip_matching_host_port`;
+* a domain ending in a dot is never selected with `strip_trailing_host_dot`;
+* with a `vhost_header`, Envoy compares that header's value, which the connection manager does not rewrite,
+  so only the route configuration's `ignore_port_in_host_matching` applies (it removes the value's port, and
+  a domain with a port is then never selected), and any virtual host of the listener counts, its routes being
+  looked up in one listener index;
+* the guard's own virtual host, when no authority selects it, answers nothing from its routes.
+
+Otherwise those requests reach no route and get Envoy's own 404, as the generic guard answers, and no
+diagnostic is reported, unless the connection manager has a fault filter whose filter-level abort can answer
+them (Envoy applies it to a request that matches no route): the guard then answers Ferrum's generic 404 where
+Envoy can abort with another status (error `trailing-slash-bare-path`).
+
+#### More specific virtual hosts
+
+Error `trailing-slash-bare-path` also applies without a selection reason (a `*` catch-all, or a wildcard
+listed with and without the dot under `ignore_port_in_host_matching`): Envoy selects a more specific virtual
+host for the hosts it lists (an exact domain over a wildcard, a longer suffix over a shorter one, anything
+over the catch-all), so the error is reported when such a virtual host, among the domains a request can
+select, requires TLS on a plaintext listener or selects its routes with a match tree. Its other routes are
+converted with their hosts, which Ferrum prefers alike.
 
 ## Istio networking CRDs
 
@@ -234,7 +310,10 @@ its own sticky cookie (`Max-Age=<ttl_seconds>`, or none for `session_cookie`) to
 Ferrum forwards `backend_path` followed by the request path after the listen path, inserting `/`
 only when neither side has one, and `/` when both are empty (`with_backend_path_parts` and
 `backend_path_layout` in Edge `src/proxy/mod.rs`). A source prefix ending in `/` becomes a listen
-path without it (plus an exact 404 for the bare path), so its remainder keeps that slash. Each
+path without it (plus an exact route for the bare path, unless the source has an explicit route for
+it, such as NGINX's `location = /api`, which keeps its own answer (one that matches only some methods is selected by Ferrum for every method, answering 405 for the others, so error `trailing-slash-bare-path` is reported when the source may have answered those methods from another route that matches one of them, a route answering 404 itself included; each host's exact route is checked on its own, including an exact host or narrower wildcard inside the route's wildcard, which Ferrum selects before the wildcard's exact route or guard): a 301 to the slash path for a
+migrated NGINX location that passes requests on, unless the location NGINX selects for the bare
+path is `internal` (404), and a 404 elsewhere; a 503 placeholder replaces the 301 or that 404 where the answer would come from a refused location after server-level processing the conversion does not support, or cannot be confined to the requests its server admitted (including requests of a host scope the conversion could not close, which reach the added route in Ferrum), and replaces the bare-path route of an exact `location = /api/` whose unread `include` may hold its passing directive, while other source answers the conversion cannot reproduce keep the 404 with an error; see the README's trailing-slash notes for how the status is chosen), so its remainder keeps that slash. Each
 source sets the `backend_path` that reproduces its own composition:
 
 | Source | Composition | `backend_path` |

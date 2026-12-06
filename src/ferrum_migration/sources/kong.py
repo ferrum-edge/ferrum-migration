@@ -67,6 +67,33 @@ def _ref_key(value: Any) -> str | None:
     return None
 
 
+def _disabled_http_service(service: dict) -> bool | None:
+    """Whether Kong's router leaves out the routes of ``service``: ``True`` for ``enabled: false`` on a service whose
+    protocol is one of Kong's HTTP subsystem (its ``url`` scheme, lowercase as Kong requires, or its explicit
+    ``protocol``, which must agree when both are set); ``False`` when the service is enabled (``enabled`` absent or
+    true); ``None`` when it is disabled with a protocol this check does not verify, or ``enabled`` is not a
+    boolean."""
+    enabled = service.get("enabled", True)
+    if enabled is True:
+        return False
+    if enabled is not False:
+        return None
+    url, explicit = service.get("url"), service.get("protocol")
+    if (url is not None and not isinstance(url, str)) or (explicit is not None and not isinstance(explicit, str)):
+        return None  # a value Kong's schema rejects: not verified
+    if url is not None:
+        try:
+            util.split_url(url, {protocol: 0 for protocol in HTTP_PROTOCOLS})
+        except util.UrlProblem:
+            return None
+        protocol = url.split(":", 1)[0]
+        if explicit is not None and explicit != protocol:
+            return None
+    else:
+        protocol = explicit if explicit is not None else "http"
+    return True if protocol in HTTP_PROTOCOLS else None
+
+
 def _active_filter_chains(raw_chains: Any) -> tuple[bool, bool]:
     """Return ``(has_active_or_malformed, malformed)`` for a nested ``filter_chains`` field."""
     if raw_chains is None:
@@ -151,6 +178,11 @@ class _Kong:
         self.global_cors: PluginSpec | None = None
         self.global_cors_refusal: str | None = None
         self.has_global_termination: bool = False
+        #: Routes whose effective request-termination plugin has a ``condition`` (it may be skipped).
+        self.conditional_termination_routes: set[int] = set()
+        # How Kong's own response differs from a translated request-termination (its Content-Type), by the
+        # termination's identity: noted on each route that answers with it (``RouteSpec.note_response``).
+        self.termination_notes: dict[int, str] = {}
         self.filter_chain_services: set[str] = set()
         self.service_inline_filter_chains: set[str] = set()
         self.filter_chain_routes: set[int] = set()
@@ -1095,6 +1127,10 @@ class _Kong:
                 plugins.append(spec)
             elif outcome[0] == "termination":
                 termination = outcome[1]
+                if plugin.raw.get("condition") is not None:
+                    # Kong (3.15 and later) skips a plugin whose `condition` expression is false for the request:
+                    # the termination does not answer every request the route matches.
+                    self.conditional_termination_routes.add(route_index)
             elif outcome[0] == "refuse":
                 refusals.append(f"{level} plugin {safe_label(name, 40)}: {outcome[1]}")
         if not cors_suppressed:
@@ -1340,6 +1376,10 @@ class _Kong:
             protocols = []
         elif not protocols:
             protocols = ["http", "https"]
+        # Kong 3.10 defaults a route's protocols to http and https; Kong 3.16 to https alone (a plaintext request
+        # the route matches gets 426): the version is not in the file, so a termination on such a route is not a
+        # certain answer for plaintext requests.
+        protocols_defaulted = raw_protocols is None
         if not protocol_invalid and not all(protocol in HTTP_PROTOCOLS for protocol in protocols):
             skipped = RouteSpec(ref=ref, name=name, skip=True, skip_reason="stream route")
             self.plan.routes.append(skipped)
@@ -1399,10 +1439,14 @@ class _Kong:
         if route.get("path_handling") == "v1":
             self.report.info("kong-path-handling", ref, "path_handling v1 slash-joining is approximated by Ferrum's "
                              "backend_path composition; verify forwarded paths.")
+        # Bare-path analysis only: Kong's router does not select a route whose service has enabled: false (an
+        # HTTP-subsystem service); with a protocol not verified as one, its termination is not a certain answer.
+        disabled = _disabled_http_service(self.service_map[service_key]) if service_key is not None else False
         entries: list[str | None] = list(paths) if paths else [None]
         for number, path in enumerate(entries):
             spec = RouteSpec(ref=ref if len(entries) == 1 else f"{ref} path #{number + 1}",
                              name=name if number == 0 else f"{name}-{number + 1}")
+            spec.source_never_selected = disabled is True
             spec.hosts = list(hosts)
             spec.methods = list(methods) or None
             spec.requires_tls = requires_tls
@@ -1449,6 +1493,23 @@ class _Kong:
                 spec.refuse(auth_composition)
             if termination is not None:
                 spec.termination = termination
+                if "message" in termination:
+                    spec.note_response("Kong sends a request-termination message as a JSON object with only the "
+                                       "message, with Content-Type application/json; charset=utf-8, while the "
+                                       "translated response adds a status_code field and sends Content-Type "
+                                       "application/json")
+                if id(termination) in self.termination_notes:
+                    spec.note_response(self.termination_notes[id(termination)])
+                # Kong runs request-termination (priority 2) after nearly every other plugin, any of which can
+                # answer first (401 from key-auth, 429 from rate limiting...); a TLS-only route answers a plaintext
+                # request it matches with its https_redirect_status_code (426 by default) instead.
+                # A plugin this conversion refuses (bot-detection, for example) can answer first as well. A grpc or
+                # grpcs route answers a request it matches that is not gRPC with 415 before any plugin runs, and a
+                # ws or wss route has its own protocol checks too: only http and https routes reach the termination
+                # for every request they match.
+                spec.termination_preemptible = bool(plugins) or bool(self.plan.global_plugins) or requires_tls \
+                    or bool(plugin_refusals) or any(protocol not in ("http", "https") for protocol in protocols) \
+                    or disabled is None or index in self.conditional_termination_routes or protocols_defaulted
                 if any(p.name == "cors" for p in plugins):
                     spec.refuse("route combines cors with request-termination; Kong runs cors on preflight and "
                                 "terminated responses, which this converter does not combine with a static "
@@ -1845,6 +1906,12 @@ def _kong_response_transformer(self: _Kong, config: dict, ref: str) -> tuple:
     return ("plugin", PluginSpec("response_transformer", {"rules": rules}, ref))
 
 
+#: The response types NGINX's charset module adds the charset to by default (``charset_types``), which Kong's
+#: ``charset UTF-8`` applies to a Content-Type without parameters (compared without regard to case).
+_NGINX_CHARSET_TYPES = frozenset(("text/html", "text/xml", "text/plain", "text/vnd.wap.wml", "application/javascript",
+                                  "application/rss+xml"))
+
+
 def _kong_request_termination(self: _Kong, config: dict, ref: str) -> tuple:
     if config.get("trigger") or config.get("echo"):
         return ("refuse", "trigger/echo modes are not translated")
@@ -1854,11 +1921,27 @@ def _kong_request_termination(self: _Kong, config: dict, ref: str) -> tuple:
         return ("refuse", "status code outside 200-599")
     termination: dict[str, Any] = {"status_code": status}
     if isinstance(config.get("body"), str):
-        ct = str(config.get("content_type") or "application/json")
+        raw_ct = config.get("content_type")
+        ct = str(raw_ct or "application/json")
         if not ct.strip(" \t") or not header_value_ok(ct, nonempty=True):
             return ("refuse", "content_type is not a valid header value")
         termination["content_type"] = ct.strip(" \t")
         termination["body"] = config["body"]
+        if not raw_ct:
+            # Kong 3.10 sends a request-termination body without content_type with no Content-Type header.
+            self.termination_notes[id(termination)] = (
+                "Kong sends this request-termination body without a Content-Type header, while the translated "
+                "response sends Content-Type application/json")
+        elif ct.lower() in _NGINX_CHARSET_TYPES:
+            # Kong's NGINX (`charset UTF-8`) adds the charset to a Content-Type of these types without parameters
+            # (Kong 3.10: text/plain -> 'text/plain; charset=UTF-8', also for 'TEXT/PLAIN'; not for text/css,
+            # application/json or a value with parameters such as 'text/plain; format=flowed'): kept.
+            termination["content_type"] = f"{ct}; charset=UTF-8"
+        elif ct != ct.strip(" \t") and ";" not in ct and ct.strip(" \t").lower() in _NGINX_CHARSET_TYPES:
+            self.termination_notes[id(termination)] = (
+                "Kong sends this request-termination body with its content_type as configured, surrounding "
+                "whitespace included, to which NGINX's charset handling may add '; charset=UTF-8', while the "
+                f"translated response sends Content-Type {ct.strip(' ' + chr(9))}")
     elif status in (204, 205, 304):
         termination["body"] = ""
     else:

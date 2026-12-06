@@ -23,6 +23,9 @@ from .common import (SourceContext, check_route_budget, choose_main_port, compre
                      request_header_rule, response_header_rule)
 
 PLATFORM = "nginx"
+#: Directives that set NGINX's ``auto_redirect`` on the location that contains them.
+AUTO_REDIRECT_DIRECTIVES = frozenset({"proxy_pass", "grpc_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass",
+                                      "memcached_pass"})
 
 
 @dataclass
@@ -197,6 +200,27 @@ PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
 
+def _status_token(token: str) -> int | None:
+    """The numeric value of a decimal status token as NGINX reads it (``0404`` is 404), or ``None`` when it is not
+    decimal or has more than three significant digits (no HTTP status; NGINX rejects it)."""
+    if not (token.isascii() and token.isdigit()):
+        return None
+    significant = token.lstrip("0") or "0"
+    return int(significant) if len(significant) <= 3 else None
+
+
+def _error_page_statuses(entries: list[list[str]]) -> frozenset[int]:
+    """Status codes handled by ``error_page code ... [=[response]] uri`` directives, by numeric value (NGINX parses
+    ``0301`` as 301)."""
+    statuses: set[int] = set()
+    for args in entries:
+        for code in args[:-1]:
+            value = _status_token(code)
+            if value is not None:
+                statuses.add(value)
+    return frozenset(statuses)
+
+
 @dataclass
 class _Scope:
     arrays: dict[str, list[list[str]]] = field(default_factory=dict)
@@ -213,7 +237,16 @@ class _Scope:
     gzip_proxied: list[str] | None = None
     gzip_disable: list[str] = field(default_factory=list)
     gzip_http_version: str | None = None
+    default_type: str | None = None
+    charset: str | None = None
     problems: list[str] = field(default_factory=list)
+    #: Status codes the effective error_page directives handle, normalized once per configuration level (shared by
+    #: every level that inherits them).
+    error_pages: frozenset[int] = frozenset()
+    #: limit_req_status in effect (None: the default 503; 0: unreadable).
+    limit_req_status: int | None = None
+    #: add_header_inherit (not migrated) is set at this level or an enclosing one.
+    add_header_inherit: bool = False
 
 
 class _Nginx:
@@ -256,13 +289,27 @@ class _Nginx:
                        gzip_proxied=list(parent.gzip_proxied) if parent.gzip_proxied is not None else None,
                        gzip_disable=list(parent.gzip_disable),
                        gzip_http_version=parent.gzip_http_version,
-                       problems=list(parent.problems))
+                       default_type=parent.default_type, charset=parent.charset,
+                       problems=list(parent.problems), error_pages=parent.error_pages,
+                       limit_req_status=parent.limit_req_status, add_header_inherit=parent.add_header_inherit)
         level: dict[str, list[list[str]]] = {}
         for directive in directives:
             name, args = directive.name, directive.args
             if name in ("allow", "deny"):
                 # ngx_http_access_module keeps allow and deny in ONE ordered array.
                 level.setdefault("access", []).append([name] + list(args))
+            elif name == "error_page":
+                # Kept (inherited like add_header) only to judge synthesized bare-path responses.
+                if any(code.isascii() and code.isdigit() and _status_token(code) is None for code in args[:-1]):
+                    raise InputError(f"error_page status code at line {directive.line} is not an HTTP status code")
+                level.setdefault("error_page", []).append(list(args))
+                self.report.warning("nginx-directive-omitted", ref,
+                                    "error_page is not migrated: Ferrum sends its own error responses, so NGINX's "
+                                    "error pages, and any status or redirect they set, are not reproduced.")
+            elif name == "limit_req_status":
+                # Kept only to judge synthesized bare-path responses (an error_page for it answers instead).
+                value = args[0] if len(args) == 1 else ""
+                child.limit_req_status = _status_token(value) or 0
             elif name in INHERITED_ARRAYS:
                 level.setdefault(name, []).append(args)
             elif name == "include":
@@ -290,6 +337,10 @@ class _Nginx:
                 else:
                     self.report.warning("nginx-timeout", ref,
                                         f"{safe_label(name, 40)} has an invalid or oversized duration and was ignored.")
+            elif name == "default_type" and args:
+                child.default_type = args[0]
+            elif name == "charset" and args:
+                child.charset = args[0]
             elif name == "auth_basic" and args:
                 child.auth_basic = args[0]
             elif name == "auth_basic_user_file" and args:
@@ -335,6 +386,10 @@ class _Nginx:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
             child.arrays[name] = entries
+        if "error_page" in level:
+            child.error_pages = _error_page_statuses(level["error_page"])
+        if any(directive.name == "add_header_inherit" for directive in directives):
+            child.add_header_inherit = True
         return child
 
     # ----------------------------------------------------------------- run
@@ -1433,7 +1488,7 @@ class _Nginx:
                 self.redirect_servers.append((ref, info, base, [route]))
                 return
             route = self._new_route(base, ret_path, ret_kind, ref + " return")
-            self._apply_return(route, server_return.args)
+            self._apply_return(route, server_return.args, scope)
             for problem in scope.problems:
                 route.refuse(problem)
             self.plan.routes.append(route)
@@ -1450,7 +1505,7 @@ class _Nginx:
                 sec_base = dict(base, **sec_overrides)
                 sec_kind, sec_path = ("hostonly", None) if sec_base["hosts"] else ("prefix", "/")
                 sec_route = self._new_route(sec_base, sec_path, sec_kind, ref + " return")
-                self._apply_return(sec_route, server_return.args)
+                self._apply_return(sec_route, server_return.args, scope)
                 for problem in (https_fb_problems if sec_tls else http_fb_problems):
                     sec_route.refuse(problem)
                 self.plan.routes.append(sec_route)
@@ -1833,7 +1888,7 @@ class _Nginx:
         unrefused = [r for r in https_routes if not r.refusals]
         for route in https_routes:
             route.refuse("a server on the main TLS listener enables ssl_reject_handshake (SNI admission control), "
-                         "which Ferrum's HTTPS listener cannot reproduce")
+                         "which Ferrum's HTTPS listener cannot reproduce", admission=True)
         if unrefused:
             refs = ", ".join(info["ref"] for info in rejecting[:3])
             self.report.error("nginx-ssl-reject-handshake", refs,
@@ -1886,7 +1941,7 @@ class _Nginx:
         for routes in self.catch_all_routes.values():
             for route in routes:
                 route.refuse("another server is the default server on the other main listener; Ferrum's port-agnostic "
-                             "catch-all tier cannot keep the two default servers apart")
+                             "catch-all tier cannot keep the two default servers apart", admission=True)
         self.report.error("nginx-default-server-conflict", "nginx default servers",
                           f"{len(self.catch_all_routes)} different servers are default servers on the main plaintext "
                           "and TLS listeners. Ferrum serves catch-all routes on both listeners, so unknown host names "
@@ -1953,6 +2008,8 @@ class _Nginx:
     def _new_route(self, base: dict, path: str, kind: str, ref: str) -> RouteSpec:
         route = RouteSpec(ref=ref, name=f"{base['server_label']}-{path}")
         route.source_server_index = base.get("server_index")
+        if base.get("server_index") is not None:
+            route.source_vhost = f"nginx-server-{base['server_index']}"
         route.opened_protocol_refusal = base.get("opened_protocol_refusal")
         route.hosts = None if base["hosts"] is None else list(base["hosts"])
         route.kind, route.path = kind, path
@@ -1961,10 +2018,11 @@ class _Nginx:
         route.protocols = self._base_protocols(base)
         if base["extra"]:
             route.extra_conditions = True
-            route.refuse("server_name is not representable")
+            route.refuse("server_name is not representable", admission=True)
         route.client_cas = list(base["client_cas"])
         if base["client_ca_problem"]:
-            route.refuse(base["client_ca_problem"])
+            route.refuse(base["client_ca_problem"], admission=True)
+            route.client_admission_unenforceable = True
         return route
 
     def _tls_setting(self, server: Directive, name: str) -> str | None:
@@ -2059,6 +2117,38 @@ class _Nginx:
             route.refuse(problem)
         returns = [d for d in block if d.name == "return"]
         proxy = next((d for d in block if d.name in ("proxy_pass", "grpc_pass")), None)
+        # ngx_http_core_find_location answers a location's name without its trailing '/' with 301 when the location
+        # passes requests on; the find-config phase runs before `return` (rewrite) and `deny` (access).
+        route.source_auto_redirect = any(d.name in AUTO_REDIRECT_DIRECTIVES for d in block)
+        route.source_internal = any(d.name == "internal" for d in block)
+        # NGINX switches to the limit_except block's configuration for the methods it excludes when it selects the
+        # location (ngx_http_update_location_config), so those requests can get another answer (403 for `deny all`).
+        route.source_limit_except = any(d.name == "limit_except" for d in block)
+        # An include the conversion did not read can hold anything the find-config phase acts on (internal, a
+        # passing directive that makes the node redirect, client_max_body_size): the bare-path answer is unknown.
+        route.source_location_unread = any(problem.startswith("an include directive was not followed")
+                                           for problem in scope.problems)
+        route.source_error_pages = scope.error_pages
+        route.source_server_error_pages = server_scope.error_pages
+        # The scope's own lists (shared with every location that inherits them; read-only from here on).
+        route.source_add_headers = scope.arrays.get("add_header")
+        route.source_server_add_headers = server_scope.arrays.get("add_header")
+        route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
+        route.source_server_unsupported = bool(server_scope.problems)
+        # Rewrite-module directives run in order until a 'return': an 'if' block, a 'rewrite' or a 'break' before the
+        # first 'return' can answer the request otherwise (another status, a redirect, another location, or, after
+        # 'break', the location's content handler).
+        first_return = next((i for i, d in enumerate(block) if d.name == "return"), len(block))
+        route.source_rewrite_preempts = any(d.name in ("if", "rewrite", "break") for d in block[:first_return])
+        route.source_server_rate_limit_status = 503 if server_scope.limit_req_status is None \
+            else server_scope.limit_req_status
+        route.source_add_headers_unknown = scope.add_header_inherit
+        route.source_server_add_headers_unknown = server_scope.add_header_inherit
+        default_body = 1024 * 1024
+        route.source_body_limit = scope.body_size if scope.body_size is not None else default_body
+        route.source_server_body_limit = server_scope.body_size if server_scope.body_size is not None else default_body
+        route.source_server_access_control = _access_can_deny(server_scope.arrays.get("access", [])) \
+            or (server_scope.auth_basic is not None and server_scope.auth_basic != "off")
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:
             self.report.warning("nginx-access-rules", ref, note)
@@ -2068,7 +2158,8 @@ class _Nginx:
             if allow_https_redirect and _is_https_redirect(returns[0].args, base["literal_redirect_host"]):
                 route.https_redirect = True  # type: ignore[attr-defined]
                 return route
-            self._apply_return(route, returns[0].args)
+            route.source_default_type = scope.default_type
+            self._apply_return(route, returns[0].args, scope)
             return route
         if deny_all:
             route.termination = {"status_code": 403, "content_type": "application/json", "message": "Forbidden"}
@@ -2081,7 +2172,7 @@ class _Nginx:
             route.plugins.insert(0, PluginSpec("ip_restriction", access_config, ref))
         return route
 
-    def _apply_return(self, route: RouteSpec, args: list[str]) -> None:
+    def _apply_return(self, route: RouteSpec, args: list[str], scope: _Scope | None = None) -> None:
         if not args:
             route.refuse("empty return")
             return
@@ -2108,6 +2199,30 @@ class _Nginx:
             route.termination = {"status_code": code, "body": value or ""}
         else:
             route.termination = {"status_code": code, "content_type": "text/plain", "body": value or ""}
+            if code >= 400 and not value:
+                # ngx_http_script_return_code: an error status without text is answered by NGINX's special
+                # response handler (its built-in HTML error page, or the error_page for it).
+                route.source_special_response = True
+                route.note_response(f"NGINX answers 'return {code}' without text with its built-in HTML error page, "
+                                    "while the translated response has an empty text/plain body")
+            else:
+                route.source_type_from_uri = True
+            if value and route.source_default_type not in (None, "text/plain"):
+                # A return with text is sent with the location's default_type as its Content-Type.
+                route.note_response(f"NGINX sends it with Content-Type {safe_label(route.source_default_type, 60)} "
+                                    "(default_type), while the translated response is text/plain")
+            if scope is not None and scope.charset is not None and scope.charset.lower() != "off":
+                # The charset filter adds the parameter for MIME types in charset_types (text/plain and text/html by
+                # default).
+                route.note_response(f"NGINX can add '; charset={safe_label(scope.charset, 40)}' to its Content-Type "
+                                    "(charset, for types in charset_types such as text/plain), while the translated "
+                                    "response has none")
+            if scope is not None and scope.gzip == "on":
+                # The gzip filter runs on every response body, a returned one included (gzip_types, gzip_min_length
+                # and the client's Accept-Encoding decide); the translated termination is never compressed.
+                route.note_response("NGINX compresses it with gzip for clients that accept gzip when its "
+                                    "Content-Type is in gzip_types and its length reaches gzip_min_length (gzip on), "
+                                    "while the translated response is sent uncompressed")
 
     def _apply_proxy(self, route: RouteSpec, directive: Directive, scope: _Scope, ref: str) -> None:
         if len(directive.args) != 1 or "$" in directive.args[0]:
@@ -2636,6 +2751,19 @@ def _cidr_overlaps(a: str, b: str) -> bool:
     except ValueError:
         return True
     return net_a.version == net_b.version and net_a.overlaps(net_b)
+
+
+def _access_can_deny(entries: list[list[str]]) -> bool:
+    """Whether effective allow/deny rules can deny a request: a ``deny`` rule is reached before any ``allow all``
+    (NGINX applies the first rule that matches; with only allow rules, or none, every request passes)."""
+    for entry in entries:
+        if len(entry) < 2:
+            return True  # unreadable: assume it can deny
+        if entry[0] == "deny":
+            return True
+        if entry[0] == "allow" and entry[1] == "all":
+            return False
+    return False
 
 
 def _access_policy(entries: list[list[str]]) -> tuple[dict | None, bool, list[str], str | None]:
