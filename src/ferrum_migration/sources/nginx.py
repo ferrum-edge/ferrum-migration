@@ -326,8 +326,9 @@ class _Nginx:
                 base = target.rsplit("/", 1)[-1]
                 if base in ("mime.types", "proxy_params") and ref == "nginx http":
                     # Taken as what the file usually holds without being read (NGINX's default configuration includes
-                    # mime.types in the http block). An error_page in it, inherited where no server or location declares
-                    # its own, could change NGINX's answer for a bare path: those answers are unknown (source_http_unread_includes).
+                    # mime.types in the http block). An error_page in it, inherited where no server or location
+                    # declares its own, could change NGINX's answer for a bare path: those answers are unknown
+                    # (source_http_unread_includes).
                     unread_includes.append((safe_label(target, 120) or base, base))
                 if base == "mime.types":
                     continue
