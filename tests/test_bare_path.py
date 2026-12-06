@@ -818,6 +818,10 @@ class BarePathTest(unittest.TestCase):
         note = next(c for c in report.caveats if c.code == "trailing-slash-prefix").message
         self.assertIn("from Envoy as from Ferrum", note)
         self.assertNotIn("instead of the 404", note)
+        # Envoy 1.39 sends that bodyless 404 without a Content-Type; the guard (Edge v1.0.1) sends text/plain, which
+        # the report says.
+        warning = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("without a Content-Type", warning.message)
         # Without the proven 404, the later regex answers it.
         later = copy.deepcopy(doc)
         hcm = later["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
@@ -974,6 +978,40 @@ class BarePathTest(unittest.TestCase):
         guards = [p for p in result.config["proxies"] if str(p.get("listen_path", "")).startswith("=/api-")]
         self.assertEqual(len(guards), 400)
 
+    def test_kong_disabled_routes_are_not_bare_path_candidates(self):
+        # Routes of a disabled Kong service are never selected, so they are not indexed for bare-path lookups: with
+        # many slash prefixes and many host-scoped `/` routes on a disabled service, no guard visits them (before,
+        # every guard enumerated every one of them).
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+
+        n = 100
+        api_routes = "".join(f"      - {{name: api-{i}, paths: [/api-{i:03d}/], strip_path: false}}\n" for i in range(n))
+        legacy_routes = "".join(f"      - {{name: legacy-{i}, hosts: [h{i}.example.test], paths: [/]}}\n"
+                                for i in range(n))
+        text = ('_format_version: "3.0"\nservices:\n  - name: api\n    url: http://echo-a:8080\n    routes:\n'
+                + api_routes + "  - name: legacy\n    url: http://legacy.internal:8080\n    enabled: false\n"
+                "    routes:\n" + legacy_routes)
+        visits = [0, 0]
+        lookup_class = ferrum_module._BarePathLookup
+        originals = {name: getattr(lookup_class, name) for name in ("iter_candidates", "answering_candidates")}
+
+        def counting(name):
+            def wrapper(self, *args):
+                for other in originals[name](self, *args):
+                    visits[0] += 1
+                    visits[1] += other.source_never_selected
+                    yield other
+            return wrapper
+
+        with mock.patch.object(lookup_class, "iter_candidates", counting("iter_candidates")), \
+                mock.patch.object(lookup_class, "answering_candidates", counting("answering_candidates")):
+            result, report, _ = kong(text)
+        self.assertEqual(visits[1], 0)
+        self.assertLess(visits[0], 10 * n)
+        guards = [p for p in result.config["proxies"] if str(p.get("listen_path", "")).startswith("=/api-")]
+        self.assertEqual(len(guards), n)
+
     def test_nginx_regex_with_a_hex_escape_stays_a_bare_path_candidate(self):
         # NGINX 1.31 answers GET /api from the first matching regex location, `ap\x69$` (418): the suffix index must
         # not file it under `69`, or the guard would copy the later `^/api$` location's 404 without reporting it.
@@ -1044,6 +1082,17 @@ class BarePathTest(unittest.TestCase):
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertEqual(caveat.severity, "error")
         self.assertIn("kong route 'web'", caveat.message)
+        # A termination with a `condition` (Kong 3.15 and later skip the plugin when it is false, and the request is
+        # forwarded): not a certain 404, so the guard reports the route and does not copy its body.
+        result, report, _ = run("[{name: request-termination, condition: 'http.headers.x_block == \"true\"', "
+                                "config: {status_code: 404, content_type: text/plain, body: Retired endpoint}}]")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertEqual(caveat.severity, "error")
+        self.assertIn("kong route 'web'", caveat.message)
+        guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
+        termination = next(pl["config"] for pl in plugins_of(result.config, guard)
+                           if pl["plugin_name"] == "request_termination")
+        self.assertNotEqual(termination.get("body"), "Retired endpoint")
         # Control: an unconditional 404 termination is the source's 404.
         _, report, _ = run("[{name: request-termination, config: {status_code: 404}}]")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
@@ -1459,9 +1508,14 @@ class BarePathTest(unittest.TestCase):
 
         # Envoy 1.39 sends x-route-version with the direct 404 for GET /api.
         report = run({"response_headers_to_add": [{"header": {"key": "x-route-version", "value": "7"}}]})
-        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
-        self.assertIn("response_headers_to_add", caveat.message)
-        self.assertNotIn("trailing-slash-bare-path-response", codes(run({})))
+        messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"]
+        self.assertTrue(any("response_headers_to_add" in m for m in messages), messages)
+        # A bodyless direct 404 is sent by Envoy 1.39 without a Content-Type, and by the guard (Edge v1.0.1) with
+        # text/plain: reported too. With a body, both send text/plain and nothing is reported.
+        caveat = next(c for c in run({}).caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("without a Content-Type", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run(
+            {"direct_response": {"status": 404, "body": {"inline_string": "Gone"}}})))
 
     def test_envoy_direct_response_body_format_is_reported_when_copied(self):
         def run(direct):

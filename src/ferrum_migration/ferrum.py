@@ -2706,7 +2706,9 @@ class _BarePathLookup:
     the names whose shared location node redirects (``auto_redirect``)."""
 
     def __init__(self, plan: Plan) -> None:
-        live = [(order, other) for order, other in enumerate(plan.routes) if not other.skip and not other.synthetic_marker]
+        # (A route the source never selects, such as a Kong route of a disabled service, is not indexed.)
+        live = [(order, other) for order, other in enumerate(plan.routes)
+                if not other.skip and not other.synthetic_marker and not other.source_never_selected]
         grouped: dict[str, list[tuple[int, RouteSpec]]] = {}
         for order, other in live:
             if other.source_vhost is not None:
@@ -3699,6 +3701,15 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                    "does not read; the exact route added for it sends the translated Content-Type.",
                                    f"If clients depend on the Content-Type for {route.path}, add an explicit route for "
                                    "it in the source and convert again.")
+                if plan.platform in ("envoy", "istio") and not (winner.termination or {}).get("body") \
+                        and winner.termination.get("status_code") not in (204, 205, 304):
+                    report.warning("trailing-slash-bare-path-response", route.ref,
+                                   f"The source answered the bare path {route.path} with the 404 response of "
+                                   f"{winner.ref}, which Envoy sends without a body and without a Content-Type "
+                                   f"header; the exact route added for {route.path} sends the same status and an "
+                                   "empty body with Content-Type: text/plain.",
+                                   f"If clients depend on the absent Content-Type for {route.path}, add an explicit "
+                                   "route for it in the source and convert again.")
                 if winner.source_response_note:
                     report.warning("trailing-slash-bare-path-response", route.ref,
                                    f"The source answered the bare path {route.path} with the 404 response of "

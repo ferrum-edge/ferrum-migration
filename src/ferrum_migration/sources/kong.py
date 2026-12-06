@@ -178,6 +178,8 @@ class _Kong:
         self.global_cors: PluginSpec | None = None
         self.global_cors_refusal: str | None = None
         self.has_global_termination: bool = False
+        #: Routes whose effective request-termination plugin has a ``condition`` (it may be skipped).
+        self.conditional_termination_routes: set[int] = set()
         self.filter_chain_services: set[str] = set()
         self.service_inline_filter_chains: set[str] = set()
         self.filter_chain_routes: set[int] = set()
@@ -1122,6 +1124,10 @@ class _Kong:
                 plugins.append(spec)
             elif outcome[0] == "termination":
                 termination = outcome[1]
+                if plugin.raw.get("condition") is not None:
+                    # Kong (3.15 and later) skips a plugin whose `condition` expression is false for the request:
+                    # the termination does not answer every request the route matches.
+                    self.conditional_termination_routes.add(route_index)
             elif outcome[0] == "refuse":
                 refusals.append(f"{level} plugin {safe_label(name, 40)}: {outcome[1]}")
         if not cors_suppressed:
@@ -1489,7 +1495,7 @@ class _Kong:
                 # for every request they match.
                 spec.termination_preemptible = bool(plugins) or bool(self.plan.global_plugins) or requires_tls \
                     or bool(plugin_refusals) or any(protocol not in ("http", "https") for protocol in protocols) \
-                    or disabled is None
+                    or disabled is None or index in self.conditional_termination_routes
                 if any(p.name == "cors" for p in plugins):
                     spec.refuse("route combines cors with request-termination; Kong runs cors on preflight and "
                                 "terminated responses, which this converter does not combine with a static "

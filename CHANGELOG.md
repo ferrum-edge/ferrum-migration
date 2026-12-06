@@ -45,7 +45,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `return`), unless an NGINX `error_page` for 404 applies to it (a `return 404` without text, or an
   `internal` location;
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
-  plugins run before (translated or refused ones), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either (a Kong route whose service has `enabled: false` and a verified HTTP-subsystem protocol is not a candidate; with another or an unreadable protocol it stays one), nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
+  plugins run before (translated or refused ones), one with a `condition` (Kong skips it when false), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either (a Kong route whose service has `enabled: false` and a verified HTTP-subsystem protocol is not a candidate; with another or an unreadable protocol it stays one), nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
   location matches, an Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
@@ -68,7 +68,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   not copied, and where its translated response differs from the source's, such as NGINX's HTML
   page for `return 404` without text, a non-`text/plain` `default_type`, a Content-Type taken from
   the bare path's extension, NGINX `gzip on` or `charset`, or Envoy
-  `response_headers_to_add` or `body_format` on a direct response, or Istio `headers.response` on a
+  `response_headers_to_add` or `body_format` on a direct response, a direct response without a body (Envoy sends it without a Content-Type), or Istio `headers.response` on a
   `directResponse`, the same warning says so), and a native gRPC
   request gets HTTP 200 with `grpc-status: 12` from Ferrum, as from Envoy and Istio's proxies but
   unlike a source that sends the HTTP 404 (noted in the report, with
