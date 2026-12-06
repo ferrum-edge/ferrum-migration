@@ -77,10 +77,11 @@ From a checkout of this repository:
 python -m pip install .            # or: python -m pip install -e .
 ```
 
-From PyPI (releases from `v1.0.1` onward are published to
-[pypi.org/project/ferrum-migration](https://pypi.org/project/ferrum-migration/) via GitHub Actions
+From PyPI (publishing is configured for releases from `v1.0.1` onward via GitHub Actions
 Trusted Publishing; `v1.0.0` is GitHub-only—see
-[docs/releasing.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/releasing.md)):
+[docs/releasing.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/releasing.md)).
+Once a release is listed on
+[pypi.org/project/ferrum-migration](https://pypi.org/project/ferrum-migration/), install it with:
 
 ```bash
 python -m pip install ferrum-migration        # or: python -m pip install ferrum-migration==X.Y.Z

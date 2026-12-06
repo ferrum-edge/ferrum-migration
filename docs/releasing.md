@@ -3,7 +3,7 @@
 Ferrum Migration is a stable `1.x` release (see the README's Status section). A release is a
 `vX.Y.Z` tag on `main` (strict `X.Y.Z`: no `-rc`, `-beta` or other suffix), a GitHub release
 with the sdist, the wheel, `SHA256SUMS` and build provenance attestations, and, when enabled
-(`PYPI_PUBLISH=true`), the same files on PyPI. Everything after the tag push is done by
+(`PYPI_PUBLISH=true`), the same sdist and wheel on PyPI. Everything after the tag push is done by
 [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 
 ## Release steps
@@ -77,17 +77,18 @@ then, releases go to GitHub only.
 
 Why the order matters: a workflow triggered by a tag push is loaded from the tagged revision,
 so anyone who can push a `v*` tag decides which `release.yml` runs, including its `validate`
-checks. Those checks cannot authorize a release. PyPI's trusted publisher trusts this
-repository and the `release.yml` workflow name, and—when bound—the `pypi` environment,
-nothing more. The controls that decide who can publish are therefore outside the workflow: the
-tag rulesets (who can create a `v*` tag, and that no tag can be moved), the `pypi` environment's
-`v*` deployment tag restriction (enforced by PyPI when the trusted publisher is bound to
-`pypi`), and optionally required reviewers on the `pypi` environment (not enabled on this
-repository).
+checks. Those checks cannot authorize a release. PyPI's trusted publisher verifies the OIDC
+token's repository and `release.yml` workflow claims, plus the `environment` claim when an
+environment is configured on PyPI—nothing more. The controls that decide who can publish are
+therefore outside the workflow: the tag rulesets (who can create a `v*` tag, and that no tag
+can be moved), the `pypi` GitHub environment's `v*` deployment tag restriction (enforced by
+GitHub for jobs targeting `pypi`, and relied on by PyPI only when the PyPI trusted publisher
+is bound to `pypi`), and optionally required reviewers on the `pypi` environment (not enabled
+on this repository).
 
 1. **Tag ruleset "release tags: creation"** (required before the first release): target tags matching
-   `v*`, enforcement *Active*, rule *Restrict creations*, with only the release maintainers
-   (a team or named users) in the bypass list.
+   `v*`, enforcement *Active*, rule *Restrict creations*, with only release maintainers
+   (for example the *Repository admin* role, a team, or named users) in the bypass list.
 2. **Tag ruleset "release tags: immutable"** (required before the first release): target tags
    matching `v*`, enforcement *Active*, rules *Restrict updates* and *Restrict deletions*, and
    **no bypass list**. Keep it separate from step 1: a bypass granted for creation would
@@ -116,10 +117,12 @@ repository).
    reviewers).
 5. **PyPI project and trusted publisher.** On PyPI, add a *pending* trusted publisher (Account
    settings, Publishing) for the project `ferrum-migration`: owner `ferrum-edge`, repository
-   `ferrum-migration`, workflow `release.yml`, and environment `pypi` (optional; binding `pypi`
-   makes PyPI enforce the environment's `v*` tag restriction on the OIDC token, whereas leaving
-   the environment field unset matches any environment while `release.yml` still runs its job
-   inside the `v*`-restricted `pypi` environment). The first successful upload
+   `ferrum-migration`, workflow `release.yml`, and optionally environment `pypi`. GitHub enforces
+   the `v*` deployment tag restriction on jobs targeting the `pypi` environment; setting
+   environment `pypi` on PyPI additionally requires the OIDC token's `environment` claim to be
+   `pypi`, whereas leaving the environment field unset (`(Any)`) does not require an
+   `environment` claim (though `release.yml` still runs its publish job in the `pypi`
+   environment). The first successful upload
    creates the project. Before this, confirm that publishing a PolyForm Noncommercial package
    on PyPI is acceptable to you under PyPI's terms of use; the package metadata declares
    `License-Expression: PolyForm-Noncommercial-1.0.0`.

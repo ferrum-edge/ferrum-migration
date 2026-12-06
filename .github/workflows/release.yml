@@ -261,7 +261,7 @@ jobs:
 
   pypi:
     # Off until the owner has completed the one-time setup in docs/releasing.md (tag
-    # rulesets, the `pypi` environment with required reviewers, the PyPI trusted publisher)
+    # rulesets, the `pypi` environment restricted to `v*` tags, the PyPI trusted publisher)
     # and set the repository variable PYPI_PUBLISH to `true`. No token secret is used.
     # Safe to re-run: only files PyPI does not have yet are uploaded, and a published file
     # whose SHA-256 differs from this run's build fails the job.
