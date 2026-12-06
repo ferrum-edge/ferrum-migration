@@ -301,7 +301,10 @@ raises.
   `trailing-slash-bare-path-spelling`. This holds whether it is copied or the generic 404 because the copy is
   refused or past the budget. Ferrum decodes percent-escapes in the request path before routing, so the guard
   answers other spellings of the bare path, such as `/ap%69`, or `/%2D` for `/-`. Envoy matches those as received
-  and can route them elsewhere.
+  and can route them elsewhere. The warning is given only where such a spelling can reach Envoy's route matching
+  as written: not for a bare path of unreserved characters under the connection manager's `normalize_path`, which
+  decodes those escapes before routing (`/ap%69` is then routed as `/api`); a bare path with another character,
+  such as `/a:b`, keeps it, since an escaped reserved character such as `/a%3Ab` stays encoded.
 
 #### Kong
 

@@ -253,6 +253,9 @@ class _Scope:
     unread_includes: tuple[tuple[str, str], ...] = ()
     #: This level itself has an ``include`` (not inherited): even one recognized by name is not read.
     own_include: bool = False
+    #: Whether this level's effective allow/deny rules can deny a request (:func:`_access_can_deny`), computed once
+    #: for a server level and shared by its locations; None until then (never inherited).
+    access_can_deny: bool | None = None
 
 
 class _Nginx:
@@ -2171,7 +2174,10 @@ class _Nginx:
         default_body = 1024 * 1024
         route.source_body_limit = scope.body_size if scope.body_size is not None else default_body
         route.source_server_body_limit = server_scope.body_size if server_scope.body_size is not None else default_body
-        route.source_server_access_control = _access_can_deny(server_scope.arrays.get("access", [])) \
+        if server_scope.access_can_deny is None:
+            # Once per server: its locations share the server level's rules (first match wins).
+            server_scope.access_can_deny = _access_can_deny(server_scope.arrays.get("access", []))
+        route.source_server_access_control = server_scope.access_can_deny \
             or (server_scope.auth_basic is not None and server_scope.auth_basic != "off")
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:

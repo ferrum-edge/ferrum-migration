@@ -5096,8 +5096,8 @@ def _nginx_unread_scope(route: RouteSpec) -> str:
     """Why NGINX's answer for an NGINX route's bare path is unknown before its location is selected, as a phrase
     (empty when nothing makes it so): server-level directives the conversion does not support or read (a
     ``rewrite``, or an ``include``, even one recognized by name), which run before location selection, or the http
-    block's unread ``include`` of a mime.types or proxy_params file, which can hold an ``error_page`` every location
-    inherits."""
+    block's unread ``include`` of a mime.types or proxy_params file, which can hold an ``error_page`` that a server
+    or location declaring none inherits."""
     if route.source_server_unsupported:
         return ("its server has directives the conversion does not support or read (a rewrite or an include, for "
                 "example), which run before location selection and can answer it otherwise")
@@ -5105,17 +5105,19 @@ def _nginx_unread_scope(route: RouteSpec) -> str:
     return _unread_includes_phrase(includes) if includes else ""
 
 
-#: The phrase for each http-level include list (:func:`_unread_includes_phrase`), by the identity of the tuple every
-#: route of a configuration shares (kept alive with it), so a list is formatted once whatever the number of guards.
-_UNREAD_INCLUDE_PHRASES: dict[int, tuple[tuple, str]] = {}
 #: Include targets an unread-include phrase names; the others are counted.
 _UNREAD_INCLUDES_NAMED = 2
 
 
 def _unread_includes_phrase(includes: tuple) -> str:
     """Why an http block's unread mime.types or proxy_params includes leave a bare-path answer unknown, naming at most
-    ``_UNREAD_INCLUDES_NAMED`` of them (each guard's error repeats it: bounded whatever the number of includes)."""
-    hit = _UNREAD_INCLUDE_PHRASES.get(id(includes))
+    ``_UNREAD_INCLUDES_NAMED`` of them (each guard's error repeats it: bounded whatever the number of includes).
+    Within a conversion (:func:`emit`) the phrase is kept in the conversion's own caches, by the identity of the tuple
+    every route of a configuration shares (held with it), so a list is formatted once whatever the number of guards;
+    nothing outlives the conversion."""
+    caches = _CONVERSION_CACHES.get()
+    table = caches.setdefault("_unread_includes_phrase", {}) if caches is not None else None
+    hit = table.get(id(includes)) if table is not None else None
     if hit is not None and hit[0] is includes:
         return hit[1]
     assumed = {"mime.types": "the MIME types map", "proxy_params": "the Debian/Ubuntu proxy_set_header defaults"}
@@ -5131,9 +5133,8 @@ def _unread_includes_phrase(includes: tuple) -> str:
               "declares no error_page of its own inherits, could replace NGINX's 301 or 404 (if the file holds only "
               f"that, {_join_words([remedy[kind] for kind in kinds])} in the configuration you convert establishes "
               "the answer)")
-    if len(_UNREAD_INCLUDE_PHRASES) >= 64:
-        _UNREAD_INCLUDE_PHRASES.clear()
-    _UNREAD_INCLUDE_PHRASES[id(includes)] = (includes, phrase)
+    if table is not None:
+        table[id(includes)] = (includes, phrase)
     return phrase
 
 

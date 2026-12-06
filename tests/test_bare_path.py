@@ -2589,6 +2589,41 @@ class BarePathTest(unittest.TestCase):
                                                                  "ignore_port_in_host_matching": True})
         self.assertFalse(any("rest" in c.message for c in report.caveats if c.code == "trailing-slash-bare-path"))
 
+    def test_envoy_reachable_domains_keep_first_seen_order_in_linear_time(self):
+        # A virtual host's reachable hosts are deduplicated in first-seen order with a set (on 5566cbf each host scanned
+        # the hosts kept so far: 20,000 distinct domains took 0.76 seconds). Aliases that reduce to one host after
+        # port handling (a port Ferrum's host matching drops, a letter case) are kept once; a port the request
+        # authority never carries leaves the domain out.
+        import time
+        api = [{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
+        _, _, plan = self.envoy_with(api, domains=["b.example.test:8080", "a.example.test", "B.example.test",
+                                                   "a.example.test:9090", "c.example.test"])
+        route = next(r for r in plan.routes if r.path == "/api")
+        self.assertEqual(route.source_vhost_reachable_hosts, ["b.example.test", "a.example.test", "c.example.test"])
+        _, _, plan = self.envoy_with(api, domains=["b.example.test:8080", "a.example.test", "a.example.test:9090"],
+                                     route_config_fields={"ignore_port_in_host_matching": True})
+        route = next(r for r in plan.routes if r.path == "/api")
+        self.assertEqual(route.source_vhost_reachable_hosts, ["a.example.test"])
+        from unittest import mock
+        from ferrum_migration.sources import envoy as envoy_source
+        spent = []
+        inner = envoy_source._Envoy.run
+
+        def timed(self):
+            started = time.monotonic()
+            try:
+                return inner(self)
+            finally:
+                spent.append(time.monotonic() - started)
+
+        domains = [f"h{k}.example.test" for k in range(40000)] + [f"H{k}.example.test:8080" for k in range(0, 40000, 7)]
+        with mock.patch.object(envoy_source._Envoy, "run", timed):
+            _, _, plan = self.envoy_with(api, domains=domains)
+        route = next(r for r in plan.routes if r.path == "/api")
+        self.assertEqual(len(route.source_vhost_reachable_hosts), 40000)
+        self.assertEqual(route.source_vhost_reachable_hosts[:2], ["h0.example.test", "h1.example.test"])
+        self.assertLess(spent[0], 1.0)  # the translation alone (4.5 seconds on 5566cbf)
+
     def test_envoy_cookie_condition_is_not_an_unconditional_answer(self):
         # Envoy 1.39.1 matches a route's `cookies` against the request: next to a `/api/` 410 route, a `^/api$`
         # direct 404 ("Cookie retirement") with `cookies: [{name: retired, string_match: {exact: "yes"}}]` and a later
@@ -3466,6 +3501,73 @@ class BarePathTest(unittest.TestCase):
         """)
         self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_nginx_unread_include_phrase_is_formatted_once_and_kept_per_conversion(self):
+        # The include phrase is formatted once per conversion, whatever the number of guards, and kept only in the
+        # conversion's own caches: repeated conversions retain nothing (on 5566cbf a process-wide cache kept every
+        # conversion's include tuple, 1.05 MiB after one conversion of 10,000 includes and 13.12 MiB after 12).
+        import gc
+        import tracemalloc
+        from unittest import mock
+        from ferrum_migration import ferrum
+        text = "http { " + " ".join(f"include /etc/nginx/m{k}/mime.types;" for k in range(2000)) + \
+            " server { listen 8080; " + " ".join(f"location /api{k}/ {{ proxy_pass http://echo-a:8080; }}"
+                                                for k in range(50)) + " } }"
+        formatted = []
+        inner = ferrum._join_words
+
+        def counting(words):
+            if "the MIME types map" in words:
+                formatted.append(1)
+            return inner(words)
+
+        with mock.patch.object(ferrum, "_join_words", counting):
+            _, report, _ = nginx(text)
+        self.assertEqual(len([c for c in report.caveats if c.code == "trailing-slash-bare-path"]), 50)
+        self.assertEqual(len(formatted), 1)
+        tracemalloc.start()
+        try:
+            nginx(text)
+            gc.collect()
+            after_one = tracemalloc.get_traced_memory()[0]
+            for _ in range(6):
+                nginx(text)
+            gc.collect()
+            after_seven = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(after_seven - after_one, 64 * 1024)
+
+    def test_nginx_server_access_rules_are_read_once_per_server(self):
+        # Whether a server's allow/deny rules can deny is computed once for the server, not per location (on 5566cbf
+        # 8,000 server-level rules and 8,000 locations read 64 million entries); the first matching rule still decides.
+        from unittest import mock
+        from ferrum_migration.sources import nginx as nginx_source
+        read = []
+        inner = nginx_source._access_can_deny
+
+        def counting(entries):
+            read.append(len(entries))
+            return inner(entries)
+
+        rules = " ".join(f"allow 10.0.{k // 250}.{k % 250};" for k in range(200))
+        text = ("http { server { listen 8080; " + rules + " "
+                + " ".join(f"location = /x{k} {{ allow all; return 204; }}" for k in range(100))
+                + " location /api/ { proxy_pass http://echo-a:8080; } } "
+                "server { listen 8081; allow all; deny 10.0.0.1; location /api/ { proxy_pass http://echo-a:8080; } "
+                "location /b/ { proxy_pass http://echo-a:8080; } } }")
+        with mock.patch.object(nginx_source, "_access_can_deny", counting):
+            result, report, plan = nginx(text)
+        self.assertEqual(len(read), 2)  # one per server
+        self.assertLessEqual(sum(read), 202)
+        # Only allow rules (no deny): nothing denied; `allow all` before `deny`: the first match allows everything.
+        self.assertEqual({route.source_server_access_control for route in plan.routes}, {False})
+        self.assertEqual(len(plan.routes), 103)
+        # A deny first: every location of the server sees it.
+        _, _, plan = nginx("http { server { listen 8080; deny 10.0.0.1; allow all; "
+                           "location /api/ { proxy_pass http://echo-a:8080; } "
+                           "location = /x { allow all; return 204; } } }")
+        self.assertEqual({route.source_server_access_control for route in plan.routes}, {True})
 
     def test_nginx_unread_include_diagnostics_stay_bounded(self):
         # Every guard's error names the http-level includes, but at most two of them (the others are counted), from

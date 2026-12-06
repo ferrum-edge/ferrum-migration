@@ -738,6 +738,7 @@ class _Envoy:
         by_header = bool(shared.get("vhost_header"))
         if hosts:
             reachable: list[str] = []
+            seen: set[str] = set()  # first-seen order in the list, membership in the set (linear in the domains)
             for domain in raw_domains or ():
                 host, colon, port_text = domain.lower().rpartition(":")
                 if not (colon and port_text.isdigit()):
@@ -749,7 +750,8 @@ class _Envoy:
                         (port_text and shared.get("listener_port_stripped") and int(port_text) == shared.get("listener_port")) or \
                         (host.endswith(".") and shared.get("host_dot_stripped")):
                     continue  # the request authority never carries that port (a trailing dot) here
-                if host not in reachable:
+                if host not in seen:
+                    seen.add(host)
                     reachable.append(host)
             reachable_hosts, unreachable = reachable, not reachable
         vhost_key = f"{listener_ref}|{index}|{id(vhost)}"
