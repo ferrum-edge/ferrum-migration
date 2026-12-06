@@ -155,9 +155,10 @@ class RouteSpec:
     #: Identity of the ordered route list (Envoy virtual host, Istio VirtualService binding) whose first matching
     #: route answers a request; routes of other lists for the same hosts are evaluated in an unknown order.
     source_order_scope: str | None = None
-    #: Envoy only: the virtual host's ``domains`` name a port, which the converted hosts drop: Envoy selects it only
-    #: for requests whose Host carries that port, so it does not answer every request for the converted hosts.
-    source_vhost_port_scoped: bool = False
+    #: Envoy only: why Envoy may send requests for the converted hosts to another virtual host (one phrase per reason,
+    #: completing "Envoy selects its virtual host ..."): the authority's port, a trailing dot, or a ``vhost_header``.
+    #: Empty: every request for the converted hosts reaches this virtual host.
+    source_vhost_selection: tuple[str, ...] = ()
     #: NGINX only: the location passes requests on (``proxy_pass``, ``grpc_pass``, ``fastcgi_pass``...), so NGINX
     #: answers its name without the trailing '/' with a 301 redirect (``auto_redirect``), whatever else it does.
     source_auto_redirect: bool = False

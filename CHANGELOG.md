@@ -62,7 +62,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   domain with a port matches only that port, and a domain without one only authorities without a port unless
   the route configuration sets `ignore_port_in_host_matching: true` or the connection manager
   `strip_any_host_port: true`; Ferrum matches the host whatever the port, so requests for those hosts with
-  another port reach another virtual host in Envoy), an Envoy `local_reply_config`, an HCM fault filter abort when no route
+  another port reach another virtual host in Envoy), or by the authority as received (a host ending in a dot,
+  such as `api.example.test.`, matches none of its domains unless the connection manager sets
+  `strip_trailing_host_dot: true`), any Envoy virtual host when the route configuration sets `vhost_header`
+  (Envoy selects it by that request header instead of the authority), an Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
@@ -89,9 +92,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `directResponse`, or a Kong `request-termination` `message` (Kong sends only the message, with
   `application/json; charset=utf-8`), the same warning says so; these response notes are reported only for
   a guard that keeps the copied response within the copy budget; for Envoy and Istio, a copied response is also
-  warning `trailing-slash-bare-path-spelling`: Ferrum canonicalizes the request path before routing, so the
-  guard sends it to other spellings of the bare path, such as `/ap%69`, which Envoy matches as received and can
-  route elsewhere). Envoy's `grpc_web` filter in the HTTP
+  warning `trailing-slash-bare-path-spelling`: Ferrum decodes percent-escapes in the request path before
+  routing, so the guard sends it to other spellings of the bare path, such as `/ap%69` (or `/%2D` for `/-`),
+  which Envoy matches as received and can route elsewhere). Envoy's `grpc_web` filter in the HTTP
   connection manager, for any of its routes, is reported for every 404 bare-path guard, whether or not a
   response was copied (warning `trailing-slash-bare-path-response`: where Envoy sends that 404, a gRPC-Web
   request gets HTTP 404 with `grpc-status` headers from Envoy and HTTP 200 with a trailer frame from Ferrum;
@@ -124,9 +127,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   prepared sends none of them (all listed), a shared source 404 is validated once, and NGINX regex locations are neither fetched from the index nor evaluated for a
   bare path that an exact or `^~` location certainly wins, so for these shapes the bare-path pass grows
   linearly with the number of guards (its work per guard still grows with the routes that may match
-  that one bare path); in an Envoy or Istio ordered route list, the routes after the first one that
-  certainly matches the bare path (a regex route included) are neither fetched from the index nor evaluated for
-  it (the index is read in source order, lazily). An `error_page` code with more
+  that one bare path); in an Envoy virtual host, the routes after the first one that certainly matches the
+  bare path (a regex route included) are neither fetched from the index nor evaluated for it (the index is read
+  in source order, lazily), and in an Istio ordered route list, whose candidates are fetched and sorted first,
+  they are not evaluated for it. An `error_page` code with more
   than three significant digits, which NGINX rejects, is an input error; such a `limit_req_status`
   is unreadable (its status is not known). A bare-path answer taken from an NGINX location's server (its
   301, or the 404 for a refused exact location) is replaced by a 503 placeholder with error

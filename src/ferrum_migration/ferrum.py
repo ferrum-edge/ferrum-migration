@@ -3024,16 +3024,12 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
                             "requests on", True, None, ())
 
-    if plan.platform == "envoy" and route.source_vhost_port_scoped:
-        # Envoy selects the virtual host by the authority's port too: requests for these hosts with another port (or
-        # without one, for a domain naming a port) reach another virtual host (or none), whose answer this
-        # conversion does not prove.
-        return ("route", "Envoy selects its virtual host by the request authority's port as well as the host (a "
-                         "domain with a port matches only that port, and unless the route configuration sets "
-                         "ignore_port_in_host_matching or the connection manager sets strip_any_host_port, a domain "
-                         "without a port matches only authorities without one), while Ferrum matches the host "
-                         "whatever the port; requests for these hosts with another port, or without the domain's "
-                         "port, reach another virtual host (or none), which can answer otherwise", False, None, ())
+    if plan.platform == "envoy" and route.source_vhost_selection:
+        # Envoy may send some requests for these hosts (another port, a trailing dot, another vhost_header value) to
+        # another virtual host (or none), whose answer this conversion does not prove.
+        return ("route", "Envoy selects its virtual host " + "; and ".join(route.source_vhost_selection)
+                + "; such requests for these hosts reach another virtual host (or none), which can answer otherwise",
+                False, None, ())
 
     def relevant(other: RouteSpec) -> bool:
         if other is route or any(other is skipped for skipped in exclude) or other.source_never_selected \
@@ -3506,11 +3502,15 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
 
 
 def _percent_encoded_spelling(path: str) -> str:
-    """An equivalent spelling of ``path`` with its last letter or digit percent-encoded (``/api`` -> ``/ap%69``)."""
-    for index in range(len(path) - 1, -1, -1):
-        if path[index].isascii() and path[index].isalnum():
-            return f"{path[:index]}%{ord(path[index]):02X}{path[index + 1:]}"
-    return path + "/."
+    """An equivalent spelling of ``path`` with one character percent-encoded, which Ferrum decodes back before routing:
+    the last letter or digit (``/api`` -> ``/ap%69``), else the last other character but '/' (``/-`` -> ``/%2D``).
+    ``path`` is a canonical listen path (no '%'), so the spelling decodes to it alone."""
+    for wanted in (lambda char: char.isascii() and char.isalnum(), lambda char: char != "/"):
+        for index in range(len(path) - 1, -1, -1):
+            if wanted(path[index]):
+                escaped = "".join(f"%{byte:02X}" for byte in path[index].encode("utf-8"))
+                return f"{path[:index]}{escaped}{path[index + 1:]}"
+    return path
 
 
 _GRPC_404_NOTE = ("Where the source sends this 404, a native gRPC request (content-type application/grpc) gets HTTP 200 "
@@ -4089,8 +4089,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 spelling = _percent_encoded_spelling(route.path)
                 report.warning("trailing-slash-bare-path-spelling", route.ref,
                                f"The exact route added for {route.path} sends {winner.ref}'s 404 response to every "
-                               "request whose path Ferrum canonicalizes to it (Ferrum decodes percent-escapes and "
-                               f"resolves dot segments before routing, so {spelling} matches too), while Envoy "
+                               "request whose path Ferrum decodes to it (Ferrum decodes percent-escapes in the path "
+                               f"before routing, so {spelling} matches too), while Envoy "
                                "matches its routes against the request path as received, or as its own path "
                                "normalization settings leave it; a request spelled that way can reach another Envoy "
                                "route (or none) and get another answer there.",

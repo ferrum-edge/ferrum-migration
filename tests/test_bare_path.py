@@ -808,9 +808,10 @@ class BarePathTest(unittest.TestCase):
         from helpers import read_fixture
         doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
         hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
-        # The virtual host's domain names no port; with ports ignored in host matching, every request for its host
-        # reaches it (see test_envoy_port_qualified_virtual_host_404_is_not_copied).
+        # The virtual host's domain names no port; with ports ignored in host matching and trailing dots removed,
+        # every request for its host reaches it (see test_envoy_port_qualified_virtual_host_404_is_not_copied).
         hcm["route_config"]["ignore_port_in_host_matching"] = True
+        hcm["strip_trailing_host_dot"] = True
         vhost = hcm["route_config"]["virtual_hosts"][0]
         vhost["routes"] = [
             {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 201}},
@@ -843,6 +844,7 @@ class BarePathTest(unittest.TestCase):
         doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
         hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
         hcm["route_config"]["ignore_port_in_host_matching"] = True  # every request for the host reaches it
+        hcm["strip_trailing_host_dot"] = True
         vhost = hcm["route_config"]["virtual_hosts"][0]
 
         def run(second_status):
@@ -1331,6 +1333,7 @@ class BarePathTest(unittest.TestCase):
             hcm["route_config"]["virtual_hosts"][0]["routes"] = [
                 {"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
             hcm["strip_any_host_port"] = True  # every request for the virtual host's domain reaches it
+            hcm["strip_trailing_host_dot"] = True
             if local_reply:
                 hcm["local_reply_config"] = {"mappers": [{
                     "filter": {"status_code_filter": {"comparison": {
@@ -1544,7 +1547,11 @@ class BarePathTest(unittest.TestCase):
         # virtual host's 418), while Ferrum's guard matches the host whatever the port. The 404 body is not copied:
         # the guard answers Ferrum's generic 404 and the difference is an error. With
         # `ignore_port_in_host_matching: true` (or `strip_any_host_port: true`), Envoy selects the virtual host for
-        # its domain without a port whatever the authority's port, and the proven 404 is copied.
+        # its domain without a port whatever the authority's port.
+        # Envoy also compares the authority as received: `api.example.test.` (trailing dot) reaches the `*` virtual
+        # host unless the connection manager sets `strip_trailing_host_dot: true`. And with the route configuration's
+        # `vhost_header`, Envoy selects every virtual host by that header, whatever the authority. Only with ports
+        # ignored, trailing dots removed and no vhost_header is the proven 404 copied.
         routes = [{"name": "api", "match": {"prefix": "/api/"},
                    "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}},
                   {"name": "bare", "match": {"safe_regex": {"regex": "^/api$"}},
@@ -1552,29 +1559,48 @@ class BarePathTest(unittest.TestCase):
         teapot = {"name": "rest", "domains": ["*"], "routes": [
             {"name": "rest", "match": {"prefix": "/"},
              "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}}]}
+        dot = {"strip_trailing_host_dot": True}
         ignored = {"ignore_port_in_host_matching": True}
-        for domains, hcm_fields, route_config_fields in (
-                (["api.example.test:8080"], None, None),
-                (["api.example.test", "api.example.test:8080"], None, None),
-                (["api.example.test"], None, None),
-                (["api.example.test"], None, {"ignore_port_in_host_matching": False}),
-                (["api.example.test"], {"strip_matching_host_port": True}, None),
-                (["api.example.test:8080"], None, ignored),
-                (["api.example.test", "api.example.test:8080"], {"strip_any_host_port": True}, None)):
+        port, trailing, header = "request authority's port", "strip_trailing_host_dot", "x-tenant-host"
+        for domains, hcm_fields, route_config_fields, reasons in (
+                (["api.example.test:8080"], dot, None, {port}),
+                (["api.example.test", "api.example.test:8080"], dot, None, {port}),
+                (["api.example.test"], dot, None, {port}),
+                (["api.example.test"], dot, {"ignore_port_in_host_matching": False}, {port}),
+                (["api.example.test"], dict(dot, strip_matching_host_port=True), None, {port}),
+                (["api.example.test:8080"], dot, ignored, {port}),
+                (["api.example.test", "api.example.test:8080"], dict(dot, strip_any_host_port=True), None, {port}),
+                # The authority's trailing dot.
+                (["api.example.test"], None, None, {port, trailing}),
+                (["api.example.test"], None, ignored, {trailing}),
+                (["api.example.test"], {"strip_any_host_port": True, "strip_trailing_host_dot": False}, None,
+                 {trailing}),
+                # Another header selects the virtual host, the catch-all one included.
+                (["api.example.test"], dot, dict(ignored, vhost_header="x-tenant-host"), {header}),
+                (["*"], None, {"vhost_header": "x-tenant-host"}, {header})):
             with self.subTest(domains=domains, hcm=hcm_fields, route_config=route_config_fields):
-                result, report, _ = self.envoy_with(routes, domains=domains, extra_vhosts=[teapot],
+                # Envoy allows one '*' domain per route configuration: no catch-all next to a '*' virtual host.
+                result, report, _ = self.envoy_with(routes, domains=domains,
+                                                    extra_vhosts=[] if "*" in domains else [teapot],
                                                     hcm_fields=hcm_fields, route_config_fields=route_config_fields)
                 termination = self.guard_termination(result.config)
                 self.assertEqual(termination["status_code"], 404)
                 self.assertNotIn("Retired API", json.dumps(termination))
                 messages = [c.message for c in report.caveats
                             if c.code == "trailing-slash-bare-path" and c.severity == "error"]
-                self.assertTrue(any("request authority's port" in m for m in messages), messages)
-        # Controls: ports ignored in host matching, and domains without a port: the proven 404 is copied, without an
-        # error.
-        for hcm_fields, route_config_fields in ((None, ignored), ({"strip_any_host_port": True}, None)):
-            with self.subTest(hcm=hcm_fields, route_config=route_config_fields):
-                result, report, _ = self.envoy_with(routes, domains=["api.example.test"], extra_vhosts=[teapot],
+                self.assertEqual(len(messages), 1, messages)
+                self.assertEqual({r for r in (port, trailing, header) if r in messages[0]}, reasons, messages)
+        # Controls: ports ignored in host matching and trailing dots removed (or a catch-all virtual host without a
+        # vhost_header; an empty vhost_header is unset): the proven 404 is copied, without an error.
+        for domains, hcm_fields, route_config_fields in (
+                (["api.example.test"], dot, ignored),
+                (["api.example.test"], dict(dot, strip_any_host_port=True), None),
+                (["*"], None, None),
+                (["*"], None, {"vhost_header": ""})):
+            with self.subTest(domains=domains, hcm=hcm_fields, route_config=route_config_fields):
+                # Envoy allows one '*' domain per route configuration: no catch-all next to a '*' virtual host.
+                result, report, _ = self.envoy_with(routes, domains=domains,
+                                                    extra_vhosts=[] if "*" in domains else [teapot],
                                                     hcm_fields=hcm_fields, route_config_fields=route_config_fields)
                 self.assertIn("Retired API on port 8080", json.dumps(self.guard_termination(result.config)))
                 self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
@@ -1595,9 +1621,33 @@ class BarePathTest(unittest.TestCase):
         self.assertEqual(caveat.severity, "warning")
         self.assertIn("/ap%69 matches too", caveat.message)
         self.assertIn("bare", caveat.message)
+        self.assertIn("decodes percent-escapes", caveat.message)
+        self.assertNotIn("dot segment", caveat.message)
+        # A bare path without a letter or digit: the example encodes its last other character (Edge v1.0.1 answers
+        # /%2D from the guard, and rejects /-/. with 400, so a dot segment is no example).
+        punctuation = [{"name": "dash", "match": {"prefix": "/-/"},
+                        "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}},
+                       {"name": "bare", "match": {"safe_regex": {"regex": "^/-$"}},
+                        "direct_response": {"status": 404, "body": {"inline_string": "Retired dash"}}},
+                       routes[2]]
+        result, report, _ = self.envoy_with(punctuation)
+        self.assertIn("Retired dash", json.dumps(self.guard_termination(result.config, "=/-")))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-spelling")
+        self.assertIn("so /%2D matches too", caveat.message)
+        self.assertNotIn("/-/.", caveat.message)
         # Control: the generic 404 (no copied response) carries no such warning.
         result, report, _ = self.envoy_with([routes[0], routes[2]])
         self.assertNotIn("trailing-slash-bare-path-spelling", codes(report))
+
+    def test_percent_encoded_spelling_examples_decode_to_the_path(self):
+        from urllib.parse import unquote
+
+        from ferrum_migration.ferrum import _percent_encoded_spelling
+        for path, spelling in (("/api", "/ap%69"), ("/-", "/%2D"), ("/a-", "/%61-"), ("/-_", "/-%5F"),
+                               ("/v1.", "/v%31."), ("/\u00e9", "/%C3%A9")):
+            with self.subTest(path=path):
+                self.assertEqual(_percent_encoded_spelling(path), spelling)
+                self.assertEqual(unquote(spelling), path)
 
     def test_refused_404_response_is_not_copied_to_the_guard(self):
         big = "x" * (1024 * 1024)

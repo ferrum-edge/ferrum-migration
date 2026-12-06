@@ -528,7 +528,13 @@ class _Envoy:
                   # Envoy matches the request authority's port against the domains unless the route configuration
                   # or the connection manager drops it first.
                   "host_ports_ignored": route_config.get("ignore_port_in_host_matching") is True
-                                        or config.get("strip_any_host_port") is True}
+                                        or config.get("strip_any_host_port") is True,
+                  # Envoy compares the authority as received, a trailing dot included, unless the connection manager
+                  # removes the dot first.
+                  "host_dot_stripped": config.get("strip_trailing_host_dot") is True,
+                  # Envoy selects the virtual host by this request header instead of the authority.
+                  "vhost_header": route_config.get("vhost_header")
+                                  if isinstance(route_config.get("vhost_header"), str) else None}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
@@ -561,11 +567,27 @@ class _Envoy:
         if host_problem:
             self.report.error("envoy-domains", ref, f"Domains not representable ({host_problem}).")
             hosts = None
-        # Envoy matches the port of the request's authority against the domains unless ports are ignored: a domain
-        # with a port is selected only for that port, and a domain without one only for authorities without a port,
-        # while the converted host matches whatever the port. A catch-all ('*') virtual host takes any authority.
-        port_scoped = bool(hosts) and (not shared.get("host_ports_ignored")
-                                       or any(":" in domain for domain in raw_domains or ()))
+        # Requests for the converted hosts that Envoy may send to another virtual host. With a vhost_header, Envoy
+        # selects every virtual host by that header, which the converted hosts do not match on. Otherwise a catch-all
+        # ('*') virtual host takes any authority; one with domains is selected by the authority's port unless ports
+        # are ignored (a domain with a port only for that port, one without only for authorities without a port,
+        # while the converted host matches whatever the port), and by the authority as received, so a host ending in
+        # a dot matches none of its domains unless the connection manager removes the dot.
+        selection: list[str] = []
+        if shared.get("vhost_header"):
+            selection.append(f"by the request header {safe_label(shared['vhost_header'])} instead of the authority "
+                             "(the route configuration sets vhost_header), while Ferrum matches the request's host")
+        elif hosts:
+            if not shared.get("host_ports_ignored") or any(":" in domain for domain in raw_domains or ()):
+                selection.append(
+                    "by the request authority's port as well as the host (a domain with a port matches only that "
+                    "port, and unless the route configuration sets ignore_port_in_host_matching or the connection "
+                    "manager sets strip_any_host_port, a domain without a port matches only authorities without "
+                    "one), while Ferrum matches the host whatever the port")
+            if not shared.get("host_dot_stripped"):
+                selection.append(
+                    "by the authority as received, so a host ending in a dot (such as example.com.) matches none of "
+                    "its domains unless the connection manager sets strip_trailing_host_dot")
         requires_tls = tls or str(vhost.get("require_tls", "NONE")).upper() == "ALL"
         if not tls and str(vhost.get("require_tls", "NONE")).upper() == "EXTERNAL_ONLY":
             requires_tls = True
@@ -578,7 +600,7 @@ class _Envoy:
                                vhost, shared)
             # Envoy picks one virtual host per request (by domain) and evaluates only its routes, in order.
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
-            spec.source_vhost_port_scoped = port_scoped
+            spec.source_vhost_selection = tuple(selection)
             spec.source_local_reply = bool(shared.get("has_local_reply"))
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
             spec.source_grpc_web = shared.get("grpc_web_index") is not None
