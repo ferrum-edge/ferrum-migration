@@ -56,7 +56,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it
-  certainly matches, and a 404 route that only may answer is warning `trailing-slash-bare-path-404`
+  certainly matches on every host of the guard, and a 404 route that only may answer is warning `trailing-slash-bare-path-404`
   because its response can differ from the 404 for no route), with the NGINX `add_header ...
   always` headers in effect for the answering configuration (others listed in warning
   `nginx-bare-path-404-headers`, credential-like values included, at most ten names per caveat, a

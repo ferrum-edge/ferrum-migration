@@ -876,6 +876,28 @@ class BarePathTest(unittest.TestCase):
             # A host-scoped fallback's own 404 can answer it on that host: the response difference is reported.
             responses = [c for c in report.caveats if c.code == "trailing-slash-bare-path-404"]
             self.assertEqual(len(responses), 4000 if termination else 0)
+        # The 404 responders are read lazily: each catch-all guard stops after two relevant fallbacks instead of
+        # collecting all 4000 (16 million candidate entries in total).
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+        real_iter = ferrum_module._BarePathIndex.iter_candidates
+        real_list = ferrum_module._BarePathIndex.candidates
+        produced = [0]
+
+        def counting(index, bare):
+            for other in real_iter(index, bare):
+                produced[0] += 1
+                yield other
+
+        def listing(index, bare):
+            found = real_list(index, bare)
+            produced[0] += len(found)
+            return found
+
+        with mock.patch.object(ferrum_module._BarePathIndex, "iter_candidates", counting), \
+                mock.patch.object(ferrum_module._BarePathIndex, "candidates", listing):
+            emit_plan("kong", routes)
+        self.assertLess(produced[0], 4000 * 10)
 
     def test_kong_termination_after_other_plugins_is_not_a_certain_404(self):
         def run(plugins):
@@ -942,6 +964,16 @@ class BarePathTest(unittest.TestCase):
         result, report, _ = run('paths: ["/"]\n                        methods: [GET]')
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
         self.assertEqual(caveat.severity, "warning")
+        self.assertIn("kong route 'web'", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
+        termination = next(pl["config"] for pl in plugins_of(result.config, guard)
+                           if pl["plugin_name"] == "request_termination")
+        self.assertNotEqual(termination.get("body"), "Retired endpoint")
+        # A fallback on one host of a catch-all guard: Kong 3.10 sends its body on a.example.test and its route-miss
+        # 404 on other hosts, so the guard keeps Ferrum's generic 404 and the difference is reported.
+        result, report, _ = run('paths: ["/"]\n                        hosts: [a.example.test]')
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
         self.assertIn("kong route 'web'", caveat.message)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")

@@ -2674,6 +2674,14 @@ class _BarePathLookup:
                 last = order
         return unique
 
+    def iter_candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str]) -> Iterator[RouteSpec]:
+        """The routes of ``candidates`` lazily, in no particular order and possibly repeated (for an early exit)."""
+        if route.source_vhost is not None:
+            yield from self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX).iter_candidates(bare)
+            return
+        for index in self.by_host.indexes(guard_hosts):
+            yield from index.iter_candidates(bare)
+
     def answering_candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str]) -> Iterator[RouteSpec]:
         """Routes that do not answer 404 and may match ``bare`` for a guard on ``guard_hosts``, lazily and in no
         particular order (a superset)."""
@@ -2843,17 +2851,20 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             if relevant(other):
                 return ("route", f"another source route, {other.ref}, can match it and may have answered it", False,
                         None, ())
-        responders = []  # the routes answering 404 that may match it
-        for other in lookup.candidates(route, bare, guard_hosts):
-            if relevant(other):
-                if route_404_answers:
-                    return ("route", f"another source route, {other.ref}, can match it and may have answered it "
-                                     "with its own 404 response", False, None, ())
-                responders.append(other)
-                if len(responders) > 1:
-                    break
-        if len(responders) == 1 and _source_surely_matches_bare(responders[0], bare):
-            # The only route that may match certainly does: its 404 response is the answer, which the guard copies.
+        responders: list[RouteSpec] = []  # distinct routes answering 404 that may match it (two are enough)
+        for other in lookup.iter_candidates(route, bare, guard_hosts):
+            if any(other is seen for seen in responders) or not relevant(other):
+                continue
+            if route_404_answers:
+                return ("route", f"another source route, {other.ref}, can match it and may have answered it "
+                                 "with its own 404 response", False, None, ())
+            responders.append(other)
+            if len(responders) > 1:
+                break
+        if len(responders) == 1 and _source_surely_matches_bare(responders[0], bare) \
+                and matching.hosts_cover(responders[0].hosts, guard_hosts):
+            # The only route that may match certainly does, on every host of the guard: its 404 response is the
+            # answer, which the guard copies.
             return ("404", "", True, responders[0], ())
         if responders:
             # Its own 404 response or the source's 404 for no route: which one is not proven, and the responses can

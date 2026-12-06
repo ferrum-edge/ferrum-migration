@@ -197,7 +197,7 @@ rather than opening routes or downgrading security:
   TLS-only route (Kong answers a plaintext request with 426). The 404
   termination of the route the source's precedence proves to answer it (an NGINX `return 404 "text"`,
   for example, or for a source without a precedence rule, such as Kong, the only route that may match
-  when it certainly matches; a 404 route that only may answer is warning `trailing-slash-bare-path-404`,
+  when it certainly matches on every host of the guard; a 404 route that only may answer is warning `trailing-slash-bare-path-404`,
   as its response can differ from the 404 for no route) is copied to the guard when that route is migrated (otherwise the guard answers
   Ferrum's generic 404 and warning `trailing-slash-bare-path-response` says the body differs); for
   NGINX the guard also sends the static `add_header ... always` headers in effect for the answering
