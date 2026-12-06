@@ -68,7 +68,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   once the dot is stripped), and any Envoy virtual host when the route configuration sets `vhost_header` (Envoy
   selects it by that request header instead of the authority): such a virtual host's own 404 response is not
   copied (also one with exceptions, such as a pass-through health check), and another virtual host of the
-  listener that such requests may reach (one whose hosts can overlap, or any with `vhost_header`) makes the
+  listener that such requests may reach (one whose hosts can overlap, compared without a dot ending them, as
+  Ferrum matches them, so a `require_tls` virtual host for `api.example.test.` counts; or any with `vhost_header`;
+  found through the listener's virtual hosts indexed by host, wildcard guards included) makes the
   answer uncertain when it requires TLS on a plaintext listener (`require_tls`: Envoy redirects before
   matching routes, even with none) or has a route that may match the bare path; when there is none, those
   requests get Envoy's own 404 for no route and the generic 404 guard stays proven, an

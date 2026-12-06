@@ -1605,6 +1605,55 @@ class BarePathTest(unittest.TestCase):
             {"name": "other", "match": {"prefix": "/"}, "direct_response": {"status": 418}}]}
         self.assertEqual(alternate(400, [other]), 0)
 
+        # N virtual hosts for distinct exact hosts, each with a `/api/` route, beside N virtual hosts that require
+        # TLS for other names: the require_tls entries are read once, to index them by host, and each guard reads
+        # only its own virtual host from the listener's host indexes (the entries were read per guard before:
+        # 640,000 at N = 800).
+        def disjoint(n):
+            vhosts = [{"name": f"api-{i:04d}", "domains": [f"api-{i:04d}.example.test"], "routes": [
+                {"name": f"api-{i:04d}", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]}
+                for i in range(1, n)]
+            vhosts += [{"name": f"secure-{i:04d}", "domains": [f"secure-{i:04d}.example.test"], "require_tls": "ALL",
+                        "routes": []} for i in range(n)]
+            real_keys = ferrum_module._VhostHostIndex.keys
+            real_init = ferrum_module._BarePathLookup.__init__
+            keys_read, tls_read = [0], [0]
+
+            class CountingList(list):
+                def __iter__(self):
+                    for item in list.__iter__(self):
+                        tls_read[0] += 1
+                        yield item
+
+            def init(lookup, plan):
+                # The route configuration's require_tls list (one object shared by its routes), counted as iterated.
+                wrapped = {}
+                for spec in plan.routes:
+                    entries = spec.source_listener_tls_vhosts
+                    if entries:
+                        if id(entries) not in wrapped:
+                            wrapped[id(entries)] = CountingList(entries)
+                        spec.source_listener_tls_vhosts = wrapped[id(entries)]
+                real_init(lookup, plan)
+
+            def keys(index, guard_hosts, every=False):
+                found = real_keys(index, guard_hosts, every)
+                keys_read[0] += len(found)
+                return found
+
+            api = [{"name": "api-0000", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
+            with mock.patch.object(ferrum_module._BarePathLookup, "__init__", init), \
+                    mock.patch.object(ferrum_module._VhostHostIndex, "keys", keys):
+                result, report, _ = self.envoy_with(api, domains=["api-0000.example.test"], extra_vhosts=vhosts)
+            self.assertEqual([c for c in report.caveats if c.code == "trailing-slash-bare-path"], [])
+            self.assertEqual(sum(c.code == "trailing-slash-prefix" for c in report.caveats), n)
+            return tls_read[0], keys_read[0]
+
+        for n in (100, 400, 800):
+            tls_read, keys_read = disjoint(n)
+            self.assertLessEqual(tls_read, n)
+            self.assertLessEqual(keys_read, n)
+
     def test_envoy_port_qualified_virtual_host_404_is_not_copied(self):
         # Envoy matches the request authority's port against the domains: a virtual host for `api.example.test:8080`
         # answers only requests carrying that port, and one for `api.example.test` only requests without a port
@@ -1719,8 +1768,11 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("reach no virtual host", caveat.message)
         # Another virtual host that requires TLS redirects a plaintext request to HTTPS before matching routes, even
         # without any (Envoy 1.39.1: 301 for `api.example.test.` and `api.example.test:8080`, which select the `*`
-        # one): an error. One for another host is never selected for the guard's host: no error.
-        for domains, error in ((["*"], True), (["other.example.test"], False)):
+        # one, and 301 for `api.example.test.` with a virtual host for `api.example.test.`, which Ferrum's guard
+        # matches as `api.example.test`): an error. One for another host is never selected for the guard's host: no
+        # error.
+        for domains, error in ((["*"], True), (["api.example.test."], True), (["other.example.test"], False),
+                               (["other.example.test."], False)):
             with self.subTest(tls_domains=domains):
                 tls_only = {"name": "secure", "domains": domains, "require_tls": "ALL", "routes": []}
                 result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[tls_only])
@@ -1730,6 +1782,48 @@ class BarePathTest(unittest.TestCase):
                     self.assertTrue(any("require_tls" in m and "secure" in m for m in messages), messages)
                 else:
                     self.assertEqual(messages, [])
+        # The same for another virtual host with a route that may match the bare path: one for `api.example.test.`
+        # takes the authority `api.example.test.` (a 418 there), which Ferrum's guard answers: an error.
+        for domains, error in ((["api.example.test."], True), (["other.example.test."], False)):
+            with self.subTest(other_domains=domains):
+                dotted = dict(catch_all, domains=domains)
+                result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[dotted])
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                if error:
+                    self.assertTrue(any("another virtual host" in m and "rest" in m for m in messages), messages)
+                else:
+                    self.assertEqual(messages, [])
+
+    def test_envoy_wildcard_guard_reads_only_overlapping_virtual_hosts(self):
+        # A guard on a wildcard host is checked against the other virtual hosts whose hosts can overlap it, not every
+        # virtual host of the listener: Envoy 1.39.1 and Edge v1.0.1 both answer 404 for `GET /api` with
+        # `a.example.test`, `a.example.test.` and `a.example.test:8080`, and 418 on `a.separate.test`, for a `/api/`
+        # route on `*.example.test` and a `/` direct 418 on `*.separate.test`. No error then; a virtual host for a
+        # host under the wildcard, or for a wildcard covering it, can take those requests (a narrower wildcard
+        # under it refuses the route: nested-wildcard-scope).
+        api = [{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
+        for domains, error in ((["*.separate.test"], False), (["example.test"], False), (["a.separate.test"], False),
+                               (["a.example.test"], True), (["a.example.test."], True),
+                               (["*.test"], True), (["*.example.test."], True)):
+            with self.subTest(other=domains):
+                other = {"name": "rest", "domains": domains, "routes": [
+                    {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 418}}]}
+                result, report, _ = self.envoy_with(api, domains=["*.example.test"], extra_vhosts=[other])
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                if error:
+                    self.assertTrue(any("another virtual host" in m and "rest" in m for m in messages), messages)
+                else:
+                    self.assertEqual(messages, [])
+                    self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+                    self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # With a vhost_header, Envoy selects every virtual host by that header: the disjoint one counts.
+        other = {"name": "rest", "domains": ["*.separate.test"], "routes": [
+            {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 418}}]}
+        result, report, _ = self.envoy_with(api, domains=["*.example.test"], extra_vhosts=[other],
+                                            route_config_fields={"vhost_header": "x-tenant-host"})
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
 
     def test_envoy_copied_404_reports_other_spellings_of_the_bare_path(self):
         # Ferrum canonicalizes the request path before routing, so the guard's exact route for /api also answers

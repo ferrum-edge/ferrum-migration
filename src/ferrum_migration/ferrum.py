@@ -2734,38 +2734,66 @@ class _HostScopedBarePathIndex:
         return found
 
 
+def _undotted_host(host: str) -> str:
+    """A host as Ferrum matches it: without a dot ending it (Ferrum matches ``api.example.test.`` as
+    ``api.example.test``)."""
+    return host[:-1] if host.endswith(".") else host
+
+
 class _VhostHostIndex:
-    """The virtual hosts of one Envoy listener by exact host, by wildcard suffix and for any host (a catch-all or
-    unknown hosts)."""
+    """The virtual hosts of one Envoy listener by exact host, by wildcard suffix, by the domain suffixes their exact
+    hosts and wildcards fall under, and for any host (a catch-all or unknown hosts). Hosts are indexed as Ferrum
+    matches them (a dot ending one removed), since every authority spelling of a guard's host reaches the guard."""
 
     def __init__(self) -> None:
         self.every: list[str] = []
         self.any_host: list[str] = []
         self.by_exact: dict[str, list[str]] = {}
         self.by_suffix: dict[str, list[str]] = {}
+        #: Domain suffix ('.example.test') -> virtual hosts with an exact host under it ('a.example.test').
+        self.exact_under: dict[str, list[str]] = {}
+        #: Domain suffix -> virtual hosts with a wildcard whose suffix ends with it ('*.a.example.test', and
+        #: '*.example.test' itself, for '.example.test').
+        self.wildcard_under: dict[str, list[str]] = {}
 
     def add(self, key: str, hosts: list[str] | None) -> None:
         self.every.append(key)
         if not hosts:
             self.any_host.append(key)
             return
-        for host in dict.fromkeys(hosts):
+        for host in dict.fromkeys(_undotted_host(host) for host in hosts):
             if host.startswith("*."):
-                self.by_suffix.setdefault(host[1:], []).append(key)
+                suffix, under = host[1:], self.wildcard_under
+                self.by_suffix.setdefault(suffix, []).append(key)
             else:
+                suffix, under = host, self.exact_under
                 self.by_exact.setdefault(host, []).append(key)
+            dot = suffix.find(".")
+            while dot != -1:
+                under.setdefault(suffix[dot:], []).append(key)
+                dot = suffix.find(".", dot + 1)
 
     def keys(self, guard_hosts: list[str], every: bool = False) -> list[str]:
-        """The virtual hosts whose hosts can overlap ``guard_hosts`` (each once), or all of them with ``every``."""
-        if every or not guard_hosts or any(host.startswith("*.") for host in guard_hosts) or len(self.every) == 1:
+        """The virtual hosts whose hosts can overlap ``guard_hosts`` (each once), or all of them with ``every`` or
+        for a guard on any host. Only the overlapping ones are visited: an exact guard host overlaps virtual hosts
+        for any host, for that host and for wildcards covering it; a wildcard guard overlaps those for any host,
+        for exact hosts and wildcards under its suffix, and for wildcards covering its suffix."""
+        if every or not guard_hosts:
             return self.every
         found = list(self.any_host)
-        for host in dict.fromkeys(guard_hosts):
-            found.extend(self.by_exact.get(host, ()))
-            dot = host.find(".")
+        for host in dict.fromkeys(_undotted_host(host) for host in guard_hosts):
+            if host.startswith("*."):
+                suffix = host[1:]
+                found.extend(self.exact_under.get(suffix, ()))
+                found.extend(self.wildcard_under.get(suffix, ()))
+                dot = suffix.find(".", 1)
+            else:
+                suffix = host
+                found.extend(self.by_exact.get(host, ()))
+                dot = host.find(".")
             while dot != -1:
-                found.extend(self.by_suffix.get(host[dot:], ()))
-                dot = host.find(".", dot + 1)
+                found.extend(self.by_suffix.get(suffix[dot:], ()))
+                dot = suffix.find(".", dot + 1)
         return list(dict.fromkeys(found))
 
 
@@ -2793,9 +2821,24 @@ class _BarePathLookup:
         #: Envoy only: the virtual hosts of each listener (keyed by the listener part of ``source_vhost``), indexed by
         #: their hosts, to find the other virtual hosts a request for a guard's hosts may reach.
         self.vhosts_by_listener: dict[str, _VhostHostIndex] = {}
+        #: Envoy only: the virtual hosts of each listener that redirect plaintext requests to HTTPS before matching
+        #: routes (``require_tls``, with or without routes), indexed the same way, with their report references.
+        self.tls_vhosts_by_listener: dict[str, _VhostHostIndex] = {}
+        self.tls_vhost_refs: dict[str, str] = {}
         if plan.platform == "envoy":
             for key, routes in grouped.items():
                 self.vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(key, routes[0][1].hosts)
+            # One list per route configuration, shared by its routes: each is read once.
+            read_lists: set[int] = set()
+            for _, other in live:
+                tls_vhosts = other.source_listener_tls_vhosts
+                if not tls_vhosts or id(tls_vhosts) in read_lists:
+                    continue
+                read_lists.add(id(tls_vhosts))
+                for key, hosts, ref in tls_vhosts:
+                    if key not in self.tls_vhost_refs:
+                        self.tls_vhost_refs[key] = ref
+                        self.tls_vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(key, hosts)
         #: Routes that do not answer 404: where no precedence proves the answer, only these can change it.
         self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])])
         #: NGINX locations by (server, name): the exact and the prefix location of one location tree node.
@@ -2903,14 +2946,18 @@ class _BarePathLookup:
         (its hosts can overlap the guard's, or, with a vhost_header, any) answers for ``bare`` otherwise than with
         Envoy's own 404, described for the report: its plaintext-to-HTTPS redirect (``require_tls``, before route
         matching), or a route that may match ``bare``. Only the other virtual hosts selected through the listener's
-        host index are traversed, so a listener with one virtual host costs nothing."""
+        host indexes are traversed (hosts compared as Ferrum matches them, a dot ending one removed), so a listener
+        with one virtual host, or with others for disjoint hosts, costs nothing per guard."""
         if route.source_vhost is None:
             return None
         listener = route.source_vhost.rsplit("|", 2)[0]
         by_header = route.source_vhost_by_header
-        for key, hosts, ref in route.source_listener_tls_vhosts:
-            if key != route.source_vhost and (by_header or not hosts or matching.hosts_overlap(guard_hosts, hosts)):
-                return f"{ref} redirects plaintext requests to HTTPS (require_tls) before matching routes"
+        tls = self.tls_vhosts_by_listener.get(listener)
+        if tls is not None:
+            for key in tls.keys(guard_hosts, by_header):
+                if key != route.source_vhost:
+                    return (f"{self.tls_vhost_refs[key]} redirects plaintext requests to HTTPS (require_tls) before "
+                            "matching routes")
         index = self.vhosts_by_listener.get(listener)
         if index is None:
             return None
