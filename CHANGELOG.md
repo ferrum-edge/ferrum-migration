@@ -123,7 +123,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `normalize_path` (or with a null one, an unset wrapper) normalizes when the bootstrap's runtime sets
   `http_connection_manager.normalize_path` to 100 or more (a number, or a decimal string such as `"100"`, which
   Envoy reads as a number) in a static layer that no disk or RTDS layer follows, as Envoy reads it when it loads
-  the connection manager, and is read as not normalizing otherwise), an
+  the connection manager, and is read as not normalizing otherwise, nor with a
+  `typed_header_validation_config`, whose path options replace `normalize_path` under the universal header
+  validator; an empty legacy `exact_match` is a presence match, so it matches the bare path), an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
   next), or a

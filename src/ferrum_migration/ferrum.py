@@ -4851,6 +4851,10 @@ def _envoy_matchers_exclude(matchers: list, bare: str, normalized: bool = False)
             exact, prefix = string_match.get("exact"), string_match.get("prefix")
         else:
             exact, prefix = matcher.get("exact_match"), matcher.get("prefix_match")
+            if exact == "":
+                # Envoy reads an empty legacy exact_match as a presence match (header_utility.h): every request
+                # has a :path, so it excludes nothing.
+                exact = None
         if isinstance(exact, str) and not _guard_spelling_matches(exact, bare, prefix=False, normalized=normalized):
             return True
         if isinstance(prefix, str) and not _guard_spelling_matches(prefix, bare, prefix=True, normalized=normalized):

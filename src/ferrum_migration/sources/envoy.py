@@ -635,9 +635,13 @@ class _Envoy:
                   # RFC 3986 normalization before routing, which decodes percent-encoded unreserved characters.
                   # Unset (absent, or null: an unset BoolValue wrapper), Envoy reads the runtime key
                   # http_connection_manager.normalize_path once, when it loads the connection manager (default 0):
-                  # on only where the bootstrap's runtime establishes 100.
-                  "path_normalized": config.get("normalize_path") is True
-                                     or (config.get("normalize_path") is None and self.runtime_normalize_path),
+                  # on only where the bootstrap's runtime establishes 100. A typed_header_validation_config can
+                  # replace it where Envoy runs the universal header validator (its default validator's
+                  # uri_path_normalization_options, such as skip_path_normalization), so with one the normalization
+                  # is not established.
+                  "path_normalized": config.get("typed_header_validation_config") is None
+                                     and (config.get("normalize_path") is True
+                                          or (config.get("normalize_path") is None and self.runtime_normalize_path)),
                   "health_checks": health_checks,
                   # Envoy matches the request authority's port against the domains unless the route configuration
                   # or the connection manager drops it first.

@@ -232,7 +232,8 @@ raises.
   this server is selected before the redirect, so nothing is lost there. Otherwise the report names the answer
   that was lost, and only claims a status the source is proven to send:
   * an exact `location = /api/` that redirects keeps its location, with error `nginx-bare-path-redirect-lost`;
-  * a prefix location is refused, with error `trailing-slash-guard-conflict`;
+  * a prefix location is refused, with error `trailing-slash-guard-conflict`; one already refused for another
+    reason (an unsupported directive, for example) keeps that refusal, with error `nginx-bare-path-redirect-lost`;
   * the message names the lost 301 only when NGINX is proven to send it, and the lost 404 only when the selected
     `internal` location has no `error_page` for 404;
   * the answer is called unknown when the location selected for the bare path, or a location of the node whose
@@ -310,7 +311,10 @@ raises.
   and can route them elsewhere. The warning is given only where such a spelling can reach Envoy's route matching
   as written: not for a bare path of unreserved characters under the connection manager's `normalize_path`, which
   decodes those escapes before routing (`/ap%69` is then routed as `/api`); a bare path with another character,
-  such as `/a:b`, keeps it, since an escaped reserved character such as `/a%3Ab` stays encoded.
+  such as `/a:b`, keeps it, since an escaped reserved character such as `/a%3Ab` stays encoded. A connection
+  manager with a `typed_header_validation_config` is not taken as normalizing: where Envoy runs the universal
+  header validator, that validator's own path options (such as `skip_path_normalization`) replace
+  `normalize_path`.
 
 #### Kong
 

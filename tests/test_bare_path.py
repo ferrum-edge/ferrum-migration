@@ -2907,6 +2907,21 @@ class BarePathTest(unittest.TestCase):
                                  hcm_fields=normalized)[1]
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-spelling")
         self.assertIn("so /a%3Ab matches too", caveat.message)
+        # A typed_header_validation_config can replace normalize_path where Envoy runs the universal header
+        # validator (its default validator's skip_path_normalization leaves /ap%69 as written), so with one the
+        # normalization is not established: a regex that only an encoded spelling reaches is reported. Control:
+        # normalize_path alone proves /ap%69 is decoded to /api.
+        api = route("api", {"prefix": "/api/"}, 410)
+        encoded = route("teapot", {"safe_regex": {"regex": "^/ap[^i]69$"}}, 418)
+        validator = {"name": "envoy.http.header_validators.envoy_default", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.http.header_validators.envoy_default.v3."
+                     "HeaderValidatorConfig",
+            "uri_path_normalization_options": {"skip_path_normalization": True}}}
+        report = self.envoy_with([api, encoded], hcm_fields=dict(normalized,
+                                                                 typed_header_validation_config=validator))[1]
+        self.assertIn("trailing-slash-bare-path-404", codes(report))
+        report = self.envoy_with([api, encoded], hcm_fields=normalized)[1]
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
 
     def test_envoy_spelling_scan_cap_honors_a_later_route_that_matches_every_spelling(self):
         # `/api/` (410), bodyless 404s `^/ap(i|x)$` and `^/.*$`, then N 418 routes `^/ap[0...0i]$`. Envoy 1.39.1
@@ -4369,7 +4384,10 @@ class BarePathTest(unittest.TestCase):
                         [{"name": ":path", "string_match": {"exact": "/%61%70%69"}}],
                         [{"name": ":path", "string_match": {"prefix": "/%61"}}],
                         [{"name": ":path", "string_match": {"prefix": "/ap%6"}}],
-                        [{"name": ":path", "prefix_match": "/api?"}]):
+                        [{"name": ":path", "prefix_match": "/api?"}],
+                        # An empty legacy exact_match is a presence match in Envoy (1.39.1 answers /api and /ap%69
+                        # with 200 from it).
+                        [{"name": ":path", "exact_match": ""}]):
             with self.subTest(headers=headers):
                 report = self.envoy_with(routes, health(headers))[1]
                 caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
@@ -4377,6 +4395,7 @@ class BarePathTest(unittest.TestCase):
         # Controls: a matcher that excludes /api (also when encoded: /ap%6A is /apj, and paths are case-sensitive),
         # and a disabled filter.
         controls = [health([{"name": ":path", "string_match": {"exact": "/healthz"}}]),
+                    health([{"name": ":path", "exact_match": "/healthz"}]),
                     health([{"name": ":path", "string_match": {"exact": "/ap%6A"}}]),
                     health([{"name": ":path", "string_match": {"exact": "/AP%49"}}]),
                     health([{"name": ":path", "string_match": {"prefix": "/api/"}}]),
