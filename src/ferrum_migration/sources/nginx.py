@@ -247,6 +247,9 @@ class _Scope:
     limit_req_status: int | None = None
     #: add_header_inherit (not migrated) is set at this level or an enclosing one.
     add_header_inherit: bool = False
+    #: The http-level ``include`` of a file named mime.types, taken as the types map without being read (its
+    #: target, as a report label), inherited by every server and location; empty when there is none.
+    types_include: str = ""
     #: This level itself has an ``include`` (not inherited): even one recognized by name is not read.
     own_include: bool = False
 
@@ -293,7 +296,8 @@ class _Nginx:
                        gzip_http_version=parent.gzip_http_version,
                        default_type=parent.default_type, charset=parent.charset,
                        problems=list(parent.problems), error_pages=parent.error_pages,
-                       limit_req_status=parent.limit_req_status, add_header_inherit=parent.add_header_inherit)
+                       limit_req_status=parent.limit_req_status, add_header_inherit=parent.add_header_inherit,
+                       types_include=parent.types_include)
         level: dict[str, list[list[str]]] = {}
         for directive in directives:
             name, args = directive.name, directive.args
@@ -319,18 +323,12 @@ class _Nginx:
                 target = args[0] if args else ""
                 base = target.rsplit("/", 1)[-1]
                 if base == "mime.types":
-                    if ref == "nginx http":
-                        # NGINX's default configuration includes it in the http block: taken as the types map (not
-                        # read), which every location inherits from, so the assumption is reported once.
-                        self.report.warning(
-                            "nginx-mime-types-assumed", ref,
-                            f"include {safe_label(target, 120)} in the http block was assumed to hold only the MIME "
-                            "types map and was not read. Any other directive in it is not migrated, including ones "
-                            "every location inherits that change NGINX's answers (an error_page for 301 or 404, "
-                            "client_max_body_size, add_header): the redirects and 404 responses added for bare "
-                            "paths, like every route, follow the configuration as read.",
-                            "If the file holds anything but the types map, inline those directives and convert "
-                            "again.")
+                    if ref == "nginx http" and not child.types_include:
+                        # NGINX's default configuration includes it in the http block: taken as the types map, which
+                        # Ferrum does not use, without being read. An error_page in it, which every location
+                        # inherits, would change NGINX's answer for a bare path: those answers are unknown
+                        # (source_http_types_include).
+                        child.types_include = safe_label(target, 120) or "mime.types"
                     continue
                 if base == "proxy_params":
                     level.setdefault("proxy_set_header", []).extend([[k, v] for k, v in PROXY_PARAMS])
@@ -2156,6 +2154,7 @@ class _Nginx:
         # included `return 418`). (An http-level mime.types is taken as the types map, with warning
         # nginx-mime-types-assumed.)
         route.source_server_unsupported = bool(server_scope.problems) or server_scope.own_include
+        route.source_http_types_include = server_scope.types_include
         # Rewrite-module directives run in order until a 'return': an 'if' block, a 'rewrite' or a 'break' before the
         # first 'return' can answer the request otherwise (another status, a redirect, another location, or, after
         # 'break', the location's content handler).

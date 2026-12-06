@@ -3380,8 +3380,7 @@ class BarePathTest(unittest.TestCase):
     def test_nginx_server_level_include_leaves_the_bare_path_answer_unknown(self):
         # A server-level include is not read, even one recognized by name: it can hold a `return` that runs in the
         # server rewrite phase, before location selection (NGINX 1.31.10 answers /api with 418 for an included
-        # `return 418 ...;`). The bare path gets the 404 guard with an error, not the redirect. An http-level
-        # `include mime.types`, as NGINX's default configuration has, is still taken as the types map.
+        # `return 418 ...;`). The bare path gets the 404 guard with an error, not the redirect.
         for include in ("/case/mime.types", "mime.types", "proxy_params", "/case/local.conf"):
             with self.subTest(include=include):
                 result, report, _ = nginx(f"""
@@ -3399,41 +3398,47 @@ class BarePathTest(unittest.TestCase):
                 self.assertIn("trailing-slash-bare-path", codes(report, "error"))
                 for proxy in proxies(result.config, "=/api"):
                     self.assertNotEqual(status(proxy), "exact-redirect")
-        result, report, _ = nginx("""
-            http {
-              include mime.types;
-              server { listen 8080; location /api/ { proxy_pass http://echo-a:8080; } location / { return 204; } }
-            }
-        """)
-        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
-        self.assertIn("nginx-mime-types-assumed", codes(report, "warning"))
 
-    def test_nginx_http_level_mime_types_assumption_is_reported(self):
-        # An http-level `include mime.types` (NGINX's default nginx.conf) is taken as the types map, not read: the
-        # report says so once, with what an unread directive there could change, and the conversion still succeeds
-        # with the bare-path redirect. Another http-level include is reported as not followed, as before.
+    def test_nginx_http_level_mime_types_leaves_the_bare_path_answer_unknown(self):
+        # An http-level `include mime.types` (NGINX's default nginx.conf) is taken as the types map, which Ferrum does
+        # not use, without being read; an error_page in it, which every location inherits, replaces NGINX's answer
+        # for a bare path (NGINX 1.31.10 answers /api with 418 for `error_page 301 = /replacement;` there). So a bare
+        # path NGINX would redirect gets the 404 guard with error trailing-slash-bare-path, naming the include and
+        # how to establish the answer, and no redirect.
         for target in ("mime.types", "/etc/nginx/mime.types"):
             with self.subTest(include=target):
                 result, report, _ = nginx(f"""
                     http {{
                       include {target};
-                      server {{ listen 8080; location /api/ {{ proxy_pass http://echo-a:8080; }} }}
+                      server {{
+                        listen 8080;
+                        location /api/ {{ proxy_pass http://echo-a:8080; }}
+                        location = /replacement {{ return 418 "Inherited response"; }}
+                      }}
                     }}
                 """)
                 assert_structurally_valid(self, result.config)
-                warnings = [item for item in report.ordered() if item.code == "nginx-mime-types-assumed"]
-                self.assertEqual(len(warnings), 1)
-                self.assertEqual(warnings[0].severity, "warning")
-                self.assertIn("not read", warnings[0].message)
-                self.assertIn("inline", warnings[0].action)
-                self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+                self.assertNotIn("nginx-bare-path-redirect", codes(report))
+                errors = [item for item in report.ordered()
+                          if item.code == "trailing-slash-bare-path" and item.severity == "error"]
+                self.assertEqual(len(errors), 1)
+                self.assertIn(f"includes {target}", errors[0].message)
+                self.assertIn("removing the include", errors[0].message)
+                self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-guard")
+        # Scoped to the bare-path answers it can change: without a trailing-slash prefix there is no diagnostic
+        # (strict mode stays clean), and without the include the redirect is kept.
         result, report, _ = nginx("""
             http {
-              include conf.d/*.conf;
-              server { listen 8080; location /api/ { proxy_pass http://echo-a:8080; } }
+              include /etc/nginx/mime.types;
+              server { listen 8080; location = /healthz { return 200 "ok"; } }
             }
         """)
-        self.assertNotIn("nginx-mime-types-assumed", codes(report))
+        self.assertEqual([item.code for item in report.ordered() if item.severity in ("error", "warning")], [])
+        result, report, _ = nginx("""
+            http { server { listen 8080; location /api/ { proxy_pass http://echo-a:8080; } } }
+        """)
+        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
 
     def test_own_candidate_scan_stops_at_the_route_check_bound(self):
         # The bound is checked before each of the guard's own candidates is read: past it no candidate route is
@@ -3525,6 +3530,47 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertLess(checks[0], 10 * n)
         self.assertLess(entries[0], 10 * n)
+
+    def test_host_scoped_index_builds_suffix_tables_only_for_wildcard_guards(self):
+        # The routes under a domain suffix are indexed only when a wildcard guard asks, and only for the suffixes of
+        # the index's own wildcard hosts (and any other suffix asked): exact hosts with many labels cost nothing per
+        # label otherwise (on 8b44ca2 every ancestor suffix of every host was kept, 285 MiB for 1,250 routes with
+        # four 90-label aliases each).
+        import json as json_module
+        from unittest import mock
+        from ferrum_migration import ferrum
+        built = []
+        inner = ferrum._HostScopedBarePathIndex.__init__
+
+        def recording(self, *args):
+            inner(self, *args)
+            built.append(self)
+
+        def convert(guard_host, n=200):
+            labels = ".".join(["x"] * 90)
+            services = [{"name": "api", "url": "http://api.internal:8080",
+                         "routes": [{"name": "a", "hosts": [guard_host], "paths": ["/api/"], "strip_path": False}]}]
+            services += [{"name": f"s{k}", "url": "http://other.internal:8080",
+                          "routes": [{"name": f"r{k}", "hosts": [f"{labels}.h{k}-{j}.test" for j in range(4)],
+                                      "paths": ["/"], "strip_path": False}]} for k in range(n)]
+            built.clear()
+            with mock.patch.object(ferrum._HostScopedBarePathIndex, "__init__", recording):
+                result, report, _ = migrate("kong", json_module.dumps({"_format_version": "3.0", "services": services}))
+            assert_structurally_valid(self, result.config)
+            return result, report
+
+        convert("guard.test")
+        self.assertTrue(built)
+        for index in built:
+            self.assertIsNone(index._exact_under)  # no wildcard lookup: nothing built per label
+            self.assertEqual(index._wildcard_under, {})
+        convert("*.guard.test")
+        for index in built:
+            if index._exact_under is not None:
+                # Only the guard's suffix (no host is under it): one key per table, no entries.
+                self.assertEqual(set(index._exact_under), {".guard.test"})
+                self.assertEqual(sum(map(len, index._exact_under.values())), 0)
+                self.assertEqual(set(index._wildcard_under), {".guard.test"})
 
     def test_compiled_regex_programs_stay_compact_across_virtual_hosts(self):
         # Eight virtual hosts, each with a proxying /api/ prefix and sixteen distinct direct-response regexes whose

@@ -3518,45 +3518,75 @@ class _HostScopedBarePathIndex:
     """Route indexes by exact host, by wildcard suffix and for any-host routes, plus one for all routes: a guard
     enumerates only routes whose hosts can overlap its own (:func:`matching.host_overlap`). For a wildcard guard host
     ``*.example.test`` those are any-host routes, exact hosts under ``.example.test``, wildcards under it (its own
-    suffix included) and wildcards above it (``*.test``); the indexes by domain suffix are built on first use."""
+    suffix included) and wildcards above it (``*.test``). The routes under a domain suffix are found only when a
+    wildcard guard first asks (:meth:`_under`), and only for the suffixes wildcard guards can ask: a conversion
+    without one builds nothing per host label."""
 
-    def __init__(self, routes: list[tuple[int, RouteSpec]]) -> None:
+    def __init__(self, routes: list[tuple[int, RouteSpec]], wanted: set[str] | None = None) -> None:
         self.all = _BarePathIndex(routes)
+        #: Suffixes to index on the first wildcard lookup besides this index's own wildcards' (a guard's hosts can
+        #: be those of a route left out of this index).
+        self._wanted = wanted or set()
         any_host: list[tuple[int, RouteSpec]] = []
         by_exact: dict[str, list[tuple[int, RouteSpec]]] = {}
         by_suffix: dict[str, list[tuple[int, RouteSpec]]] = {}
-        #: Domain suffix ('.example.test') -> routes with an exact host under it, or a wildcard whose suffix ends
-        #: with it ('*.a.example.test', and '*.example.test' itself).
-        self._exact_under: dict[str, list[tuple[int, RouteSpec]]] = {}
-        self._wildcard_under: dict[str, list[tuple[int, RouteSpec]]] = {}
         for order, other in routes:
             if not other.hosts:
                 any_host.append((order, other))  # every host ([]) or unknown hosts (None)
                 continue
             for host in dict.fromkeys(other.hosts):
                 if host.startswith("*."):
-                    suffix = host[1:]
-                    by_suffix.setdefault(suffix, []).append((order, other))
-                    dot = 0
-                    while dot != -1:
-                        self._wildcard_under.setdefault(suffix[dot:], []).append((order, other))
-                        dot = suffix.find(".", dot + 1)
+                    by_suffix.setdefault(host[1:], []).append((order, other))
                 else:
                     by_exact.setdefault(host, []).append((order, other))
-                    dot = host.find(".")
-                    while dot != -1:
-                        self._exact_under.setdefault(host[dot:], []).append((order, other))
-                        dot = host.find(".", dot + 1)
         self.any_host = _BarePathIndex(any_host)
         self.by_exact_host = {key: _BarePathIndex(items) for key, items in by_exact.items()}
         self.by_wildcard_suffix = {key: _BarePathIndex(items) for key, items in by_suffix.items()}
+        self._by_exact = by_exact
+        self._by_suffix = by_suffix
+        #: Domain suffix ('.example.test') -> routes with an exact host under it, or a wildcard whose suffix ends
+        #: with it ('*.a.example.test', and '*.example.test' itself), for the suffixes of this index's own wildcard
+        #: hosts (built on the first wildcard lookup, :meth:`_under`), and for any other suffix asked, when asked.
+        self._exact_under: dict[str, list[tuple[int, RouteSpec]]] | None = None
+        self._wildcard_under: dict[str, list[tuple[int, RouteSpec]]] = {}
         self._under_indexes: dict[tuple[bool, str], _BarePathIndex] = {}
+
+    def _build_under(self, wanted: set[str]) -> None:
+        """Adds the routes under each suffix of ``wanted`` (not yet built) to the suffix tables: each host's own
+        suffixes are sliced once and kept only where wanted."""
+        assert self._exact_under is not None
+        for table, source, offset in ((self._exact_under, self._by_exact, 0),
+                                      (self._wildcard_under, self._by_suffix, 1)):
+            for key, items in source.items():
+                # An exact host's suffixes start at each of its dots; a wildcard's ('.a.example.test') at its own
+                # first dot too.
+                dot = 0 if offset else key.find(".")
+                while dot != -1:
+                    suffix = key[dot:]
+                    if suffix in wanted:
+                        table.setdefault(suffix, []).extend(items)
+                    dot = key.find(".", dot + 1)
+        for table in (self._exact_under, self._wildcard_under):
+            for suffix in wanted:
+                table.setdefault(suffix, [])
+
+    def wildcard_suffixes(self) -> set[str]:
+        """The suffixes (``.example.test``) of this index's wildcard hosts."""
+        return set(self._by_suffix)
 
     def _under(self, wildcard: bool, suffix: str) -> _BarePathIndex:
         key = (wildcard, suffix)
         index = self._under_indexes.get(key)
         if index is None:
-            items = (self._wildcard_under if wildcard else self._exact_under).get(suffix)
+            if self._exact_under is None:
+                # First wildcard lookup: the suffixes of every wildcard host of this index (a guard's own hosts are
+                # usually among them), at once.
+                self._exact_under = {}
+                self._build_under(self.wildcard_suffixes() | self._wanted | {suffix})
+            elif suffix not in self._exact_under:
+                self._build_under({suffix})
+            items = sorted((self._wildcard_under if wildcard else self._exact_under)[suffix],
+                           key=operator.itemgetter(0))
             index = self._under_indexes[key] = _BarePathIndex(items) if items else _EMPTY_BARE_PATH_INDEX
         return index
 
@@ -3767,7 +3797,8 @@ class _BarePathLookup:
                         self.preempting_vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(
                             key, hosts, reachable)
         #: Routes that do not answer 404: where no precedence proves the answer, only these can change it.
-        self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])])
+        self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])],
+                                                          self.by_host.wildcard_suffixes())
         #: NGINX locations by (server, name): the exact and the prefix location of one location tree node.
         self.nginx_locations: dict[tuple[str | None, str], dict[str, RouteSpec]] = {}
         # NGINX keeps one location tree node per name: `location = /api/` and `location /api/` share it, and the node
@@ -4232,13 +4263,14 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
     route the source selects, or one that may match) is reported as that route's answer rather than as the source's
     404 for no route. See ``_BareOutcome``.
     """
-    if plan.platform == "nginx" and route.source_server_unsupported:
+    unread = _nginx_unread_scope(route) if plan.platform == "nginx" else ""
+    if unread:
         # Server-level directives the conversion does not support or read (a rewrite, or an include, even one it
         # recognizes by name) run in the server rewrite phase, before location selection and its redirect: NGINX
-        # 1.31.10 answers /api with 418 for an included `return 418` in the server.
-        return ("route", "its server has directives the conversion does not support or read (a rewrite or an "
-                         "include, for example), which run before location selection and can answer it otherwise",
-                False, None, ())
+        # 1.31.10 answers /api with 418 for an included `return 418` in the server. An unread http-level include
+        # can hold an error_page every location inherits (NGINX 1.31.10 answers /api with 418 for an
+        # `error_page 301 = /replacement;` in an included mime.types).
+        return "route", unread, False, None, ()
     if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_unread_names \
             and (route.source_vhost, bare) not in lookup.nginx_location_names \
             and not _nginx_redirect_read(lookup, route.source_vhost, bare + "/"):
@@ -5007,7 +5039,7 @@ def _nginx_node_answer(lookup: _BarePathLookup, route: RouteSpec, bare: str) -> 
     vhost = route.source_vhost
     if (vhost, bare) in lookup.nginx_location_names:
         return None
-    if route.source_server_unsupported:
+    if _nginx_unread_scope(route):
         return "server", None
     if (vhost, bare + "/") in lookup.nginx_unread_names and not _nginx_redirect_read(lookup, vhost, bare + "/"):
         return "unknown", None
@@ -5019,6 +5051,22 @@ def _nginx_node_answer(lookup: _BarePathLookup, route: RouteSpec, bare: str) -> 
     if selected is not None and _redirect_error_pages(selected):
         return "error_page", selected
     return "301", selected
+
+
+def _nginx_unread_scope(route: RouteSpec) -> str:
+    """Why NGINX's answer for an NGINX route's bare path is unknown before its location is selected, as a phrase
+    (empty when nothing makes it so): server-level directives the conversion does not support or read (a
+    ``rewrite``, or an ``include``, even one recognized by name), which run before location selection, or the http
+    block's unread ``include`` of a mime.types file, which can hold an ``error_page`` every location inherits."""
+    if route.source_server_unsupported:
+        return ("its server has directives the conversion does not support or read (a rewrite or an include, for "
+                "example), which run before location selection and can answer it otherwise")
+    if route.source_http_types_include:
+        return (f"the http block includes {route.source_http_types_include}, which the conversion takes as the MIME "
+                "types map without reading it, and an error_page there, which every location inherits, would replace "
+                "NGINX's 301 or 404 (if that file holds only the types map, which Ferrum does not use, removing the "
+                "include from the configuration you convert establishes the answer)")
+    return ""
 
 
 def _redirect_error_pages(selected: RouteSpec) -> str:
@@ -5045,9 +5093,7 @@ def _conflict_answer(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare
     if answer is None or answer[0] == "404":
         return "404 guard"
     if answer[0] == "server":
-        return (f"guard for NGINX's answer to {bare}, which is unknown (this server has directives the conversion does "
-                "not support or read, such as a rewrite or an include, which run before location selection and can "
-                "answer it otherwise)")
+        return f"guard for NGINX's answer to {bare}, which is unknown ({_nginx_unread_scope(route)})"
     if answer[0] == "unknown":
         return (f"guard for NGINX's answer to {bare}, which is unknown (a location named {bare}/ includes a file the "
                 "conversion did not read, which can make NGINX redirect it, answer 404 or answer otherwise)")
@@ -5071,8 +5117,7 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
     conflict = (f"an exact route for {bare} in another server prevents adding a guard for this server's hosts in "
                 f"Ferrum, so {bare} is answered by Ferrum's other routes instead.")
     if kind in ("server", "unknown"):
-        cause = ("this server has directives the conversion does not support or read (a rewrite or an include, for "
-                 "example), which run before location selection and can answer it otherwise" if kind == "server" else
+        cause = (_nginx_unread_scope(route) if kind == "server" else
                  f"a location named {bare}/ includes a file the conversion did not read, which can make NGINX "
                  "redirect it, answer 404 or answer otherwise")
         report.error("trailing-slash-guard-conflict", route.ref, f"NGINX's answer to {bare} is unknown ({cause}), and "
@@ -5519,19 +5564,20 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-bare", hosts=list(guard_hosts), kind="exact",
                               path=bare)
         outcome = _bare_path_source_outcome(plan, lookup, route, bare, guard_hosts, port)
-        if redirect_only and cand.placeholder and route.source_server_unsupported:
+        if redirect_only and cand.placeholder and _nginx_unread_scope(route):
             # Server-level processing the conversion does not support (a rewrite, for example) runs before location
-            # selection and can answer the bare path itself: neither the redirect nor NGINX's 404 is certain.
+            # selection and can answer the bare path itself, and an unread http-level include can hold an
+            # error_page that replaces the answer: neither the redirect nor NGINX's 404 is certain.
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
                           kind_label="refused")
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             report.error("trailing-slash-bare-path", route.ref,
-                         f"NGINX selects this location for the bare path {bare} too, but this server has directives "
-                         "the conversion does not support (a rewrite, for example), which run before location "
-                         f"selection and can answer {bare} otherwise; an exact route answering 503 was added for "
-                         f"{bare} (fail closed).",
-                         "Resolve the server's refusal and convert again.")
+                         f"NGINX selects this location for the bare path {bare} too, but its answer is unknown: "
+                         f"{_nginx_unread_scope(route)}; an exact route answering 503 was added for {bare} "
+                         "(fail closed).",
+                         "Resolve the server's refusal (for an http-level mime.types holding only the types map, "
+                         "remove that include from the configuration you convert) and convert again.")
             continue
         # The node's exact location has an unread include (whichever of its locations is converted first): NGINX
         # selects that location's configuration for the bare path, so its answer is unknown.

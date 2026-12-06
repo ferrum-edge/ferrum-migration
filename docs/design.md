@@ -108,7 +108,10 @@ raises.
 * **Lookup cost.** Routes are indexed once per source virtual host (or, without one, by exact host, wildcard
   suffix and any-host) by literal prefix, rather than scanned per guard. Without a virtual host, a wildcard guard
   host `*.example.test` reads only the routes that may share a host with it: any-host routes, exact hosts and
-  wildcards under `.example.test`, and wildcards above it (`*.test`), never routes on disjoint hosts.
+  wildcards under `.example.test`, and wildcards above it (`*.test`), never routes on disjoint hosts. The routes
+  under a domain suffix are indexed only on the first wildcard lookup and only for the suffixes of the index's own
+  wildcard hosts (and any other suffix a guard asks for), so exact hosts with many labels cost nothing per label
+  in a conversion without wildcard guards.
   * A translated regex route without a literal prefix is indexed by the literal suffix every match ends with,
     read atom by atom. A regex with neither stays a candidate for every guard.
   * Where no precedence rule applies, a first pass enumerates only routes that do not answer 404, and the first
@@ -164,10 +167,13 @@ raises.
   the conversion recognizes the file by name (`mime.types`, `proxy_params`), since the file can hold any directive
   of that level (`internal` in a location; a `return` or `rewrite` in a server, which runs before location
   selection). A server-level one makes every bare-path answer of the server unknown (404 guard with error
-  `trailing-slash-bare-path`). An http-level `include mime.types`, as in NGINX's default configuration, is still
-  taken as the types map without being read, with warning `nginx-mime-types-assumed`: any other directive in that
-  file (an inherited `error_page` or `add_header`, for example) is not migrated, for the bare paths as for every
-  route. An unread include in the other location of the node does not matter when a read
+  `trailing-slash-bare-path`). An http-level `include mime.types`, as in NGINX's default configuration, is taken
+  as the types map, which Ferrum does not use, without being read; since an `error_page` there, which every location
+  inherits, would replace NGINX's 301 or 404 for a bare path (NGINX 1.31.10 answers `/api` with 418 for an included
+  `error_page 301 = /replacement;`), every bare path the conversion would answer from NGINX's own redirect or 404
+  gets the 404 guard with error `trailing-slash-bare-path` naming the include. A configuration without
+  trailing-slash prefixes gets no diagnostic for it. Removing the include from the configuration converted, when
+  the file holds only the types map, establishes the answers. An unread include in the other location of the node does not matter when a read
   location of the node passes requests on (so the node redirects) and the location selected for `/api` (the exact
   one when both exist) is read: `location = /api/ { proxy_pass ...; }` beside `location /api/ { include ...; }`
   keeps the 301, in a slot conflict too (reported as the lost 301). When the node's exact location has an unread
