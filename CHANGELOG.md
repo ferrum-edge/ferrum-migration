@@ -59,8 +59,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   no location matches, the server's effective `limit_req` and the implicit static handler (a file
   under the document root, a 301 for a directory of that name, 405 for other methods), which warning `nginx-bare-path-404` reports, and a regex route in a small ASCII subset, evaluated with
   a bounded matcher, that cannot match the bare path does not count. Candidate routes are looked
-  up by source virtual host or by host, and copied responses share a 1 MiB budget per conversion
-  (past it a guard answers Ferrum's generic 404, warning `trailing-slash-bare-path-response`) (#15).
+  up by source virtual host or by host, and everything copied from the source into bare-path
+  routes (404 responses and their `always` headers, and the redirects' `add_header` headers) shares
+  a 1 MiB budget per conversion: past it a 404 guard answers Ferrum's generic 404 (warning
+  `trailing-slash-bare-path-response`) and a redirect keeps its 301 and `Location` without the
+  headers (warning `nginx-bare-path-redirect-headers`) (#15).
 
 ## [1.0.0] - 2026-12-04
 

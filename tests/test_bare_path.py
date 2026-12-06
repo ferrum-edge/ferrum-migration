@@ -1289,6 +1289,49 @@ class BarePathTest(unittest.TestCase):
         for i in range(12):
             self.assertEqual(self.guard_termination(result.config, f"=/p{i}")["status_code"], 404)
 
+    def test_copied_nginx_headers_share_the_budget(self):
+        # Server-level headers are inherited by every location, so each guard would repeat them: they count toward
+        # the same budget, for the 404 guards and for the 301 redirects (whose status and Location always stay).
+        value = "v" * 4000  # 24 headers of 4000 bytes (each within Ferrum's header value limit)
+        headers = "\n".join(f"add_header X-Big-{n} {value}{n:02d} always;" for n in range(24))
+
+        def run(location_body, root):
+            locations = "\n".join(f"location /p{i}/ {{ {location_body} }}" for i in range(12))
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {headers}
+                    {locations}
+                    {root}
+                  }}
+                }}
+            """)
+
+        result, report, _ = run('return 410 "Retired";', 'location / { return 404 "Gone"; }')
+        assert_structurally_valid(self, result.config)
+        guards = [self.guard_termination(result.config, f"=/p{i}") for i in range(12)]
+        self.assertTrue(all(g["status_code"] == 404 for g in guards))
+        with_header = sum(1 for g in guards if "x-big-0" in g.get("headers", {}))
+        self.assertGreater(with_header, 0)
+        self.assertLess(with_header, 12)
+        self.assertLessEqual(with_header * 24 * len(value), 1024 * 1024)
+        messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"]
+        self.assertTrue(any("budget" in m for m in messages), messages)
+        # The redirect variant keeps every 301 and Location and lists the headers it could not copy.
+        result, report, _ = run("proxy_pass http://127.0.0.1:9000;", "")
+        assert_structurally_valid(self, result.config)
+        redirects = [self.guard_termination(result.config, f"=/p{i}") for i in range(12)]
+        self.assertTrue(all(r["status_code"] == 301 and r["headers"]["location"] == f"/p{i}/"
+                            for i, r in enumerate(redirects)))
+        with_header = sum(1 for r in redirects if "x-big-0" in r["headers"])
+        self.assertGreater(with_header, 0)
+        self.assertLess(with_header, 12)
+        self.assertLessEqual(with_header * 24 * len(value), 1024 * 1024)
+        messages = [c.message for c in report.caveats if c.code == "nginx-bare-path-redirect-headers"]
+        self.assertTrue(any("budget" in m for m in messages), messages)
+
     def test_nginx_error_page_for_413_is_an_error(self):
         def run(api, root=""):
             return nginx(f"""

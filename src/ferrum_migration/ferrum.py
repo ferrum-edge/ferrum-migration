@@ -18,8 +18,11 @@ Fail-closed rules applied here (see ``docs/design.md``):
    ``/apix`` cannot reach it. A refused string-prefix route's placeholder counts
    too, so its siblings never fall through to a broader live route (guarded even
    when the broader route serves more hosts; error ``prefix-divergence-refused``).
-   A trailing-slash prefix gets an exact 404 route
-   for its bare path. Routes are never widened to cover ``/apix``. For routes
+   A trailing-slash prefix gets an exact route for its bare path: a 301 to the
+   slash path for a migrated NGINX location that passes requests on (unless an
+   ``internal`` location is selected), else a 404 (copying the source's proven
+   404 response within a per-conversion budget), with error
+   ``trailing-slash-bare-path`` when the source may have answered it otherwise. Routes are never widened to cover ``/apix``. For routes
    whose source matched literal string prefixes (NGINX prefix locations, Kong
    ``paths``, Traefik ``PathPrefix``, Envoy ``prefix``, Istio ``uri.prefix``),
    sibling paths that no equivalent route catches are reported as a
@@ -3110,6 +3113,17 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             location = bare + "/"
             source = lookup.nginx_redirect_location(route.source_vhost, location) or route
             headers, dropped = _nginx_redirect_headers(source, location)
+            copied_headers = {name: value for name, value in headers.items() if name != "location"}
+            if copied_headers:
+                # The copied headers count toward the bare-path copy budget; the 301 and its Location always stay.
+                charge = len(json.dumps(copied_headers, sort_keys=True))
+                if charge > copy_budget:
+                    dropped.extend(f"{safe_label(name, 40)} (this conversion's "
+                                   f"{_format_bytes(_BARE_PATH_COPY_BUDGET)} copy budget for bare-path responses is "
+                                   "used up)" for name in sorted(copied_headers))
+                    headers = {"location": location}
+                else:
+                    copy_budget -= charge
             limit = source.source_body_limit if source.source_body_limit is not None else 1024 * 1024
             body_note = (f"NGINX also checks client_max_body_size ({_format_bytes(limit)}) before redirecting, so a "
                          "request whose Content-Length exceeds it gets 413 there but 301 here. ") if limit else ""
@@ -3158,17 +3172,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         response: dict = NOT_FOUND_TERMINATION
         copied = False
         if outcome[0] in ("404", "404-exceptions") and winner is not None and winner.termination is not None:
-            size = len(json.dumps(winner.termination, sort_keys=True)) if not winner.refusals else 0
-            if not winner.refusals and not validate_termination_config(winner.termination) and size > copy_budget:
-                report.warning("trailing-slash-bare-path-response", route.ref,
-                               f"The source answered the bare path {route.path} with the 404 response of "
-                               f"{winner.ref}, but the responses already copied to other bare-path routes reach this "
-                               f"conversion's copy budget ({_format_bytes(_BARE_PATH_COPY_BUDGET)} in total), so the "
-                               f"exact route added for {route.path} answers Ferrum's generic 404 instead: same status, "
-                               "but the body and headers differ.",
-                               f"If clients depend on that response body for {route.path}, add an explicit route for "
-                               "it in the source (or shorten the response) and convert again.")
-            elif winner.refusals or validate_termination_config(winner.termination):
+            if winner.refusals or validate_termination_config(winner.termination):
                 report.warning("trailing-slash-bare-path-response", route.ref,
                                f"The source answered the bare path {route.path} with the 404 response of "
                                f"{winner.ref}, which this conversion refuses, so the exact route added for "
@@ -3179,7 +3183,6 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             else:
                 response = copy.deepcopy(winner.termination)
                 copied = True
-                copy_budget -= size
                 if plan.platform == "nginx" and winner.source_type_from_uri and "." in bare.rsplit("/", 1)[-1]:
                     report.warning("trailing-slash-bare-path-response", route.ref,
                                    f"NGINX sends {winner.ref}'s 404 for {route.path} with the Content-Type its types "
@@ -3196,6 +3199,26 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                    "it in the source and convert again.")
         if outcome[4]:
             response, dropped_headers = _nginx_404_guard_headers(response, outcome[4])
+        else:
+            dropped_headers = []
+        if copied or response.get("headers"):
+            # Everything copied from the source (the response and the 'always' headers) counts toward the budget.
+            charge = len(json.dumps(response, sort_keys=True))
+            if charge > copy_budget:
+                report.warning("trailing-slash-bare-path-response", route.ref,
+                               f"The source answered the bare path {route.path} with a 404 whose response (body and "
+                               "headers) the exact route added for it would copy, but the responses already copied "
+                               "to other bare-path routes reach this conversion's copy budget "
+                               f"({_format_bytes(_BARE_PATH_COPY_BUDGET)} in total), so it answers Ferrum's generic "
+                               "404 instead: same status, but the body and headers differ.",
+                               f"If clients depend on that response for {route.path}, add an explicit route for it in "
+                               "the source (or shorten the response or its headers) and convert again.")
+                response = NOT_FOUND_TERMINATION
+                copied = False
+                dropped_headers = []
+            else:
+                copy_budget -= charge
+        if outcome[4]:
             if dropped_headers:
                 report.warning("nginx-bare-path-404-headers", route.ref,
                                f"NGINX sends 'add_header ... always' headers with its 404 for {route.path}; the exact "

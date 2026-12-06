@@ -194,8 +194,10 @@ rather than opening routes or downgrading security:
   the rate) and the implicit static handler (a file under the document root, a 301 for a directory of that name, 405 for methods other
   than GET, HEAD and POST). NGINX's precedence counts its exact location, a `^~` longest prefix, then
   the first regex location in source order when it provably matches the bare path, then the longest
-  prefix. Copied responses share a 1 MiB budget per conversion; past it a guard answers Ferrum's
-  generic 404 (warning `trailing-slash-bare-path-response`). Routes are never widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
+  prefix. Everything copied from the source into bare-path routes (404 responses with their `always`
+  headers, and redirect headers) shares a 1 MiB budget per conversion; past it a 404 guard answers
+  Ferrum's generic 404 (warning `trailing-slash-bare-path-response`) and a redirect keeps its 301 and
+  `Location` without the headers (warning `nginx-bare-path-redirect-headers`). Routes are never widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
   prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`
   (except in VirtualServices Istio generates from Ingress or Gateway API resources, marked
