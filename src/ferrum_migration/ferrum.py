@@ -839,6 +839,17 @@ def _hosts_merge_in_slot(a: list[str], b: list[str], *, host_only: bool) -> bool
     return False
 
 
+def _refuse_admission(route: RouteSpec, reason: str) -> None:
+    """Refuse ``route`` for a reason about which requests reach its server. A route already refused for its own
+    reasons keeps them (its placeholder and report are unchanged), but the admission decision is still recorded,
+    since a bare-path answer taken from its server must follow it."""
+    if route.refusals:
+        if reason not in route.admission_refusals:
+            route.admission_refusals.append(reason)
+    else:
+        route.refuse(reason, admission=True)
+
+
 def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode: str = "both") -> None:
     """Apply protocol-scoped listener/host ownership refusals only for listeners the emitted profile opens."""
     opened = FRONTEND_MODES[mode]
@@ -870,20 +881,19 @@ def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode
         if owned_index and owned_index.refs:
             owned_label = owned_index.label()
             for route in routes:
-                if route.skip or route.synthetic_marker or route.listen_port is not None or not route.hosts or route.refusals:
+                if route.skip or route.synthetic_marker or route.listen_port is not None or not route.hosts:
                     continue
                 rprotos = _effective_protocols(route)
                 if rprotos is not None and protocol not in rprotos:
                     continue
                 if owned_index.overlaps(route.hosts):
-                    route.refuse(
-                        f"its hosts overlap {owned_label}, whose virtual-server ownership cannot be preserved",
-                        admission=True
+                    _refuse_admission(
+                        route, f"its hosts overlap {owned_label}, whose virtual-server ownership cannot be preserved"
                     )
         dup_hosts = plan.duplicate_hosts_by_proto.get(protocol)
         if dup_hosts:
             for route in routes:
-                if route.skip or route.synthetic_marker or route.listen_port is not None or not route.hosts or route.refusals:
+                if route.skip or route.synthetic_marker or route.listen_port is not None or not route.hosts:
                     continue
                 rprotos = _effective_protocols(route)
                 if rprotos is not None and protocol not in rprotos:
@@ -893,9 +903,8 @@ def _apply_protocol_ownership_refusals(plan: Plan, routes: list[RouteSpec], mode
                     if owner is not None:
                         owner_idx, owner_ref = owner
                         if route.source_server_index is None or route.source_server_index > owner_idx:
-                            route.refuse(
-                                f"duplicate virtual host '{host}' was already claimed on {protocol} by {owner_ref}",
-                                admission=True
+                            _refuse_admission(
+                                route, f"duplicate virtual host '{host}' was already claimed on {protocol} by {owner_ref}"
                             )
                             break
 
@@ -2887,8 +2896,9 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         # so no error_page for 404 is known to keep the 404.
         for other in [winner] if winner is not None else matches:
             if other.source_rewrite_preempts and not other.source_internal:  # internal: 404 before the rewrites
-                return ("route", f"{other.ref} runs an 'if' block or a rewrite before its return, which can answer it "
-                                 "with another status (the conversion does not support them)", False, None, ())
+                return ("route", f"{other.ref} runs an 'if' block, a rewrite or a 'break' before its return, which can "
+                                 "answer it with another status or hand it to the content handler (the conversion does "
+                                 "not support them)", False, None, ())
             # error_page applies to a 404 from NGINX's special-response handler; a 'return 404 "text"' is sent as
             # it is (ngx_http_script_return_code).
             if 404 in (other.source_error_pages or ()) and (other.source_special_response or other.source_internal):

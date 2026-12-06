@@ -1593,9 +1593,12 @@ class BarePathTest(unittest.TestCase):
             """)
 
         for fallback in ('if ($request_method = POST) { return 418 "Conditional"; } return 404 "Fallback";',
-                         'rewrite ^/api$ /other last; return 404 "Fallback";'):
+                         'rewrite ^/api$ /other last; return 404 "Fallback";',
+                         # 'break' ends rewrite processing: the content handler answers (200 image/gif here).
+                         'break; return 404 "Retired"; empty_gif;'):
             with self.subTest(fallback=fallback):
                 result, report, _ = run(fallback)
+                self.assertNotIn("trailing-slash-prefix", codes(report, "info"))
                 caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/api/" in c.ref)
                 self.assertIn("rewrite", caveat.message)
                 self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
@@ -1719,6 +1722,24 @@ class BarePathTest(unittest.TestCase):
                 self.assertEqual(termination["status_code"], 503)
                 self.assertNotIn("x-docs", json.dumps(termination).lower())
                 self.assertNotIn("nginx-bare-path-redirect", codes(report))
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                self.assertIn("admits requests", caveat.message)
+        # A host-ownership refusal is recorded for a location already refused for its own reasons: another server
+        # owns the host names it overlaps ($hostname can be docs.example.test), so NGINX may answer /docs there.
+        owner = f"""
+                server {{ listen 80; listen 443 ssl; server_name $hostname; {tls} location / {{ return 418; }} }}"""
+        for location in ("location = /docs/ { proxy_pass http://127.0.0.1:9000; limit_except GET { deny all; } }",
+                         "location = /docs/ { internal; proxy_pass http://127.0.0.1:9000; "
+                         "limit_except GET { deny all; } }"):
+            with self.subTest(owned=location):
+                result, report, _ = nginx("http {" + owner + f"""
+                server {{ listen 80; listen 443 ssl; server_name *.example.test; {tls}
+                         add_header X-Docs yes always; {location} }}
+                }}""")
+                assert_structurally_valid(self, result.config)
+                termination = self.guard_termination(result.config, "=/docs")
+                self.assertEqual(termination["status_code"], 503)
+                self.assertNotIn("x-docs", json.dumps(termination).lower())
                 caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
                 self.assertIn("admits requests", caveat.message)
         # Control: a location-local refusal on an admitted frontend keeps NGINX's 301 for the bare path.

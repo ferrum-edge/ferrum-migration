@@ -184,7 +184,7 @@ rather than opening routes or downgrading security:
   `return 404 "text"`, which NGINX sends as it is; an `internal` location NGINX selects for the bare
   path answers it with NGINX's 404 whatever its own `return`, so its `error_page` for 404 counts
   too, and so does an `error_page` for 413 where NGINX's `client_max_body_size` check answers first), a location
-  NGINX may select for it with an `if` block or a `rewrite` before its `return` (they can answer otherwise), NGINX server-level
+  NGINX may select for it with an `if` block, a `rewrite` or a `break` before its `return` (they can answer otherwise; after `break` the content handler answers), NGINX server-level
   access rules that can deny (allow-only rules cannot) when no location matches it, an Envoy `local_reply_config`, an HCM fault filter
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header

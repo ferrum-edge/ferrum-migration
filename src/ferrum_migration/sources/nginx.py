@@ -2128,10 +2128,11 @@ class _Nginx:
         route.source_server_add_headers = server_scope.arrays.get("add_header")
         route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
         route.source_server_unsupported = bool(server_scope.problems)
-        # Rewrite-module directives run in order until a 'return': an 'if' block or a 'rewrite' before the first
-        # 'return' can answer the request otherwise (another status, a redirect, another location).
+        # Rewrite-module directives run in order until a 'return': an 'if' block, a 'rewrite' or a 'break' before the
+        # first 'return' can answer the request otherwise (another status, a redirect, another location, or, after
+        # 'break', the location's content handler).
         first_return = next((i for i, d in enumerate(block) if d.name == "return"), len(block))
-        route.source_rewrite_preempts = any(d.name in ("if", "rewrite") for d in block[:first_return])
+        route.source_rewrite_preempts = any(d.name in ("if", "rewrite", "break") for d in block[:first_return])
         route.source_server_rate_limit_status = 503 if server_scope.limit_req_status is None \
             else server_scope.limit_req_status
         route.source_add_headers_unknown = scope.add_header_inherit

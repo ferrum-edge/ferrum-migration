@@ -70,7 +70,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   NGINX, the 404 holds except for a `Content-Length` over the answering `client_max_body_size`
   (413; an `error_page` for 413 there is error `trailing-slash-bare-path`, as is a server
   `error_page` for `limit_req`'s status, 503 or `limit_req_status`, or for the static handler's 301
-  or 405 when no location matches, or an `if` block or a `rewrite` before the answering location's
+  or 405 when no location matches, or an `if` block, a `rewrite` or a `break` before the answering location's
   `return`, which can answer otherwise) and, when
   no location matches, the server's effective `limit_req` and the implicit static handler (a file
   under the document root, a 301 for a directory of that name, 405 for other methods), which warning `nginx-bare-path-404` reports, and a regex route in a small ASCII subset, evaluated with
