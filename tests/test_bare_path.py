@@ -169,6 +169,10 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("413", caveat.message)
         self.assertIn("absolute_redirect off", caveat.message)
         self.assertIn("grpc-status 13", caveat.message)
+        # NGINX 1.31.10 answers a gRPC-Web POST /api with 301; Edge v1.0.1 with HTTP 200 and grpc-status 13 in a
+        # gRPC-Web trailer frame (Location kept).
+        self.assertIn("gRPC-Web request", caveat.message)
+        self.assertIn("grpc-status 13 in a gRPC-Web trailer frame", caveat.message)
 
     def test_nginx_shared_location_node_redirects_from_the_exact_sibling(self):
         # `location = /api/` and `location /api/` share one location tree node; it redirects /api when either passes
@@ -1395,8 +1399,9 @@ class BarePathTest(unittest.TestCase):
         hcm["route_config"]["virtual_hosts"][0]["routes"] = routes
         hcm["route_config"]["virtual_hosts"] = hcm["route_config"]["virtual_hosts"][:1]
         hcm["route_config"]["virtual_hosts"][0]["domains"] = ["*"]
-        if http_filter is not None:
-            hcm["http_filters"].insert(0, http_filter)
+        for entry in reversed(http_filter if isinstance(http_filter, list) else [http_filter]):
+            if entry is not None:
+                hcm["http_filters"].insert(0, entry)
         return migrate("envoy", yaml.safe_dump(doc))
 
     def test_envoy_grpc_web_bare_path_difference_is_reported(self):
@@ -1431,6 +1436,27 @@ class BarePathTest(unittest.TestCase):
                        if c.code == "trailing-slash-bare-path-response" and "grpc_web" in c.message)
         self.assertNotIn("as HTTP 404", message)
         self.assertIn("reported separately", message)
+
+    def test_envoy_grpc_web_note_is_qualified_when_a_filter_can_answer_otherwise(self):
+        # grpc_web followed by a pass-through health_check filter matching /bare: Envoy 1.39.1 answers a gRPC-Web
+        # request with HTTP 404 and grpc-status 12 (the direct 404) while healthy and HTTP 503 after the health check
+        # fails. The warning and the note describe the 404 only where Envoy sends it; the 503 is reported apart.
+        grpc_web = {"name": "envoy.filters.http.grpc_web", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb"}}
+        health = {"name": "envoy.filters.http.health_check", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck",
+            "pass_through_mode": True, "headers": [{"name": ":path", "string_match": {"exact": "/bare"}}]}}
+        rest = {"name": "rest", "match": {"safe_regex": {"regex": "^/bare$"}},
+                "direct_response": {"status": 404, "body": {"inline_string": "Retired endpoint"}}}
+        slash = {"name": "api", "match": {"prefix": "/bare/"}, "route": {"cluster": "users_service"}}
+        report = self.envoy_with([slash, rest], [grpc_web, health])[1]
+        exception = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("503", exception.message)
+        self.assertIn("Where Envoy sends this 404", exception.message)
+        warning = next(c.message for c in report.caveats
+                       if c.code == "trailing-slash-bare-path-response" and "grpc_web filter applies" in c.message)
+        self.assertIn("where Envoy sends that 404 for it", warning)
+        self.assertIn("reported separately", warning)
 
     def test_refused_404_response_is_not_copied_to_the_guard(self):
         big = "x" * (1024 * 1024)
@@ -2432,6 +2458,51 @@ class BarePathTest(unittest.TestCase):
         small, large = peak(50), peak(400)
         self.assertLess(large, 14 * small)  # about 8.7x measured (f2c2e76, keyed per response: about 30x)
 
+    def test_bare_path_header_work_stays_linear_with_one_shared_header_list(self):
+        # N guards, N distinct 404 responders (or N redirecting locations) and one inherited list of N
+        # 'add_header ... always' entries: the list is normalized and its labels built once per preparation, not once
+        # per guard, so four times N visits about four times the entries, not sixteen.
+        from unittest import mock
+        import ferrum_migration.ferrum as emitter
+
+        def visits(n, redirect):
+            headers = "".join(f"add_header X-H{i:04d} $host always;\n" for i in range(n))
+            if redirect:
+                locations = "".join(f"location /p{i:04d}/ {{ proxy_pass http://127.0.0.1:9000; }}\n" for i in range(n))
+            else:
+                locations = "".join(f'location /item-{i:04d}-v1/ {{ return 410; }}\n'
+                                    f'location /item-{i:04d} {{ return 404 "Retired {i:04d}"; }}\n' for i in range(n))
+            seen = [0]
+            always, guard, redirect_headers = (emitter._always_headers, emitter._nginx_404_guard_headers,
+                                               emitter._nginx_redirect_headers)
+
+            def counted_always(entries):
+                seen[0] += len(entries or ())
+                return always(entries)
+
+            def counted_guard(response, header_sets):
+                seen[0] += sum(len(entries) for entries in header_sets)
+                return guard(response, header_sets)
+
+            def counted_redirect(source, location):
+                seen[0] += len(source.source_add_headers or ())
+                return redirect_headers(source, location)
+
+            with mock.patch.object(emitter, "_always_headers", side_effect=counted_always), \
+                    mock.patch.object(emitter, "_nginx_404_guard_headers", side_effect=counted_guard), \
+                    mock.patch.object(emitter, "_nginx_redirect_headers", side_effect=counted_redirect):
+                _, report, _ = nginx("http {\n server {\n listen 8080;\n client_max_body_size 0;\n" + headers
+                                     + locations + " }\n}\n")
+            code = "nginx-bare-path-redirect-headers" if redirect else "nginx-bare-path-404-headers"
+            self.assertEqual(sum(1 for c in report.caveats if c.code == code), n)
+            return seen[0]
+
+        for redirect in (False, True):
+            with self.subTest(redirect=redirect):
+                small, large = visits(100, redirect), visits(400, redirect)
+                self.assertGreater(small, 0)
+                self.assertLessEqual(large, 5 * small)  # quadratic work would visit sixteen times as many
+
     def test_shared_bare_path_headers_are_prepared_once(self):
         # Guards inheriting one server's 'add_header' set share one prepared response and its size: the work does not
         # grow with the number of guards, before or after the copy budget runs out.
@@ -2563,6 +2634,37 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("nginx-bare-path-redirect", codes(report))
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("did not read", caveat.message)
+
+    def test_nginx_unread_include_can_hold_the_only_passing_directive_of_an_exact_slash_location(self):
+        # NGINX 1.31.10 redirects GET /inc to /inc/ (301) when the unread include of `location = /inc/` holds
+        # proxy_pass; without an added route Ferrum answers /inc from `location /` (204). The bare path stays
+        # refused (503) with a path-specific error; an explicit location for /inc is kept as the answer.
+        def run(extra=""):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location = /inc/ {{ include /etc/nginx/review-pass.conf; }}
+                    {extra}
+                    location / {{ return 204; }}
+                  }}
+                }}
+            """)
+        result, report, _ = run()
+        bare = [proxy for proxy in proxies(result.config) if proxy.get("listen_path") == "=/inc"]
+        self.assertEqual(len(bare), 1, bare)
+        self.assertEqual(self.guard_termination(result.config, "=/inc")["status_code"], 503)
+        caveats = [c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/inc " in c.message]
+        self.assertEqual(len(caveats), 1, [c.message for c in report.caveats])
+        self.assertEqual(caveats[0].severity, "error")
+        self.assertIn("did not read", caveats[0].message)
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        # Control: a location named like the bare path is selected for it; no guard is added.
+        result, report, _ = run('location = /inc { return 200 "bare"; }')
+        bare = [proxy for proxy in proxies(result.config) if proxy.get("listen_path") == "=/inc"]
+        self.assertEqual(len(bare), 1, bare)
+        self.assertFalse(any(c.code == "trailing-slash-bare-path" and "/inc " in c.message for c in report.caveats))
 
     def test_nginx_unread_include_in_the_selected_bare_path_location_is_reported(self):
         # NGINX selects `^~ /ap` for /api (the slash location does not match it); its unread include can answer

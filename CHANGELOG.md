@@ -23,7 +23,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   the body is empty where NGINX sends its built-in HTML page,
   NGINX's 413 for a `Content-Length` over `client_max_body_size` is not kept (an `error_page` for
   413 there is error `nginx-bare-path-error-page`), and Ferrum answers a native gRPC request with
-  HTTP 200 and `grpc-status: 13`), unless a location named `/api` in that server is selected
+  HTTP 200 and `grpc-status: 13`, and a gRPC-Web request with HTTP 200 and `grpc-status: 13` in a
+  gRPC-Web trailer frame, `Location` kept), unless a location named `/api` in that server is selected
   instead; when another server's exact `/api` route prevents the redirect, error
   `nginx-bare-path-redirect-lost` is reported for an exact `location = /api/` (error
   `trailing-slash-guard-conflict`, naming the lost 404, when it is `internal`), and a prefix
@@ -33,7 +34,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   location's own handlers run, or answers 404 when it is `internal`; the slash path keeps its refusal), unless
   a location of that node has an `include` the conversion did not read (the bare path then stays refused, or
   error `trailing-slash-bare-path`; so does an unread `include` in a location NGINX selects, or may select,
-  for the bare path otherwise, which keeps the 404 guard),
+  for the bare path otherwise, which keeps the 404 guard; an exact `location = /api/` whose only passing
+  directive may be in its unread `include` gets a 503 route for `/api` with that error, unless a location
+  named `/api` is selected instead),
   404 when it is `internal` (with error `trailing-slash-bare-path` when its `error_page` for 404
   can change that answer, whichever location of the node is declared first; a 503 with that error when the server has
   directives the conversion does not support, such as a `rewrite`, which run before location selection). The redirect carries the static `add_header`
@@ -76,11 +79,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `response_headers_to_add` or `body_format` on a direct response, a direct response without a body, body format
   or response header operations (Envoy sends it without a Content-Type), Istio `headers.response` on a
   `directResponse`, or a Kong `request-termination` `message` (Kong sends only the message, with
-  `application/json; charset=utf-8`), or Envoy's `grpc_web` filter in the HTTP connection manager, for
-  any of its routes (a gRPC-Web request gets HTTP 404 with `grpc-status` headers from Envoy, HTTP 200
-  with a trailer frame from Ferrum; where the source's answer is not a proven 404, the warning states only
-  the guard's framing), the same warning says so; these response notes are reported only for a guard
-  that keeps the copied response within the copy budget), and a native gRPC
+  `application/json; charset=utf-8`), the same warning says so; these response notes are reported only for
+  a guard that keeps the copied response within the copy budget). Envoy's `grpc_web` filter in the HTTP
+  connection manager, for any of its routes, is reported for every 404 bare-path guard, whether or not a
+  response was copied (warning `trailing-slash-bare-path-response`: where Envoy sends that 404, a gRPC-Web
+  request gets HTTP 404 with `grpc-status` headers from Envoy and HTTP 200 with a trailer frame from Ferrum;
+  other answers, such as a pass-through `health_check` filter's 503, are reported separately, and where the
+  source's answer is not a proven 404 the warning states only the guard's framing). Where the source sends
+  its 404, a native gRPC
   request gets HTTP 200 with `grpc-status: 12` from Ferrum, as from Envoy and Istio's proxies but
   unlike a source that sends the HTTP 404, while a gRPC-Web request gets HTTP 200 with the status in a
   trailer frame from Ferrum, where the source sends HTTP 404 (both noted in the report, with
@@ -99,10 +105,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   routes (404 responses and their `always` headers, and the redirects' `add_header` headers) shares
   a 1 MiB budget per conversion: past it a 404 guard answers Ferrum's generic 404 (warning
   `trailing-slash-bare-path-response`) and a redirect keeps its 301 and `Location` without the
-  headers (warning `nginx-bare-path-redirect-headers`); guards that share inherited headers share one
-  prepared header list whatever 404 response each copies, a shared source 404 is validated once, a 404
-  response whose size with those headers is known to exceed the remaining budget is neither prepared nor
-  serialized again, and NGINX regex locations are neither fetched from the index nor evaluated for a
+  headers (warning `nginx-bare-path-redirect-headers`); each inherited `add_header` list is read once,
+  guards that share it share one prepared header list and one list of the headers not sent (listed once,
+  then referred to) whatever 404 response each copies, a 404 response that cannot take those headers as
+  prepared sends none of them (all listed), a shared source 404 is validated once, and NGINX regex locations are neither fetched from the index nor evaluated for a
   bare path that an exact or `^~` location certainly wins, so for these shapes the bare-path pass grows
   linearly with the number of guards (its work per guard still grows with the routes that may match
   that one bare path). An `error_page` code with more

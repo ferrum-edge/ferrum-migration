@@ -2748,6 +2748,25 @@ class _BarePathLookup:
                         self.nginx_redirect_names.add(name)
                     if other.source_location_unread:
                         self.nginx_unread_names.add(name)
+        # 'add_header ... always' sets by configuration level: locations of one level share its list object, so each
+        # list is normalized once (owner kept alive so its id stays unique), and equal sets are one interned object
+        # (compared and deduplicated by identity, without rehashing their entries per guard).
+        self._header_sets: dict[int, tuple[list, tuple]] = {}
+        self._interned_header_sets: dict[tuple, tuple] = {}
+
+    def header_set(self, entries: list[list[str]] | None, unknown: bool) -> tuple:
+        """The ``add_header ... always`` (name, value) pairs of a configuration level, or ``_UNKNOWN_HEADER_SET``;
+        one object per distinct set."""
+        if unknown:
+            return _UNKNOWN_HEADER_SET
+        if not entries:
+            return ()
+        hit = self._header_sets.get(id(entries))
+        if hit is None:
+            normalized = _always_headers(entries)
+            normalized = self._interned_header_sets.setdefault(normalized, normalized)
+            hit = self._header_sets[id(entries)] = (entries, normalized)
+        return hit[1]
 
     def candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str], regex: bool = True) -> list[RouteSpec]:
         """Routes that may match ``bare`` for a guard on ``guard_hosts``, in source order (a superset); with
@@ -2949,8 +2968,8 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                 return ("route", f"NGINX answers it with 404 because it selects the internal location {selected.ref}, "
                                  "and that location's error_page for 404 can change the response status", False, None,
                         ())
-            header_sets = tuple({_header_set(selected.source_add_headers, selected.source_add_headers_unknown): None})
-            return ("404", "", True, None, () if header_sets == ((),) else header_sets)
+            header_set = lookup.header_set(selected.source_add_headers, selected.source_add_headers_unknown)
+            return ("404", "", True, None, (header_set,) if header_set else ())
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
                             "requests on", True, None, ())
 
@@ -3045,8 +3064,8 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         if 404 in (winner.source_error_pages or ()):
             return ("route", f"NGINX answers it with 404 because it selects the internal location {winner.ref}, and "
                              "that location's error_page for 404 can change the response status", False, None, ())
-        header_sets = tuple({_header_set(winner.source_add_headers, winner.source_add_headers_unknown): None})
-        return ("404", "", True, None, () if header_sets == ((),) else header_sets)
+        header_set = lookup.header_set(winner.source_add_headers, winner.source_add_headers_unknown)
+        return ("404", "", True, None, (header_set,) if header_set else ())
     if winner is not None:
         if not _answers_404(winner):
             if winner.termination is not None and winner.termination.get("status_code") == 404:
@@ -3130,11 +3149,13 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                              "auth_basic) to it, which can answer 403 or 401", False, None, ())
         exceptions = _nginx_404_exceptions(route, winner, matches, no_location)
         # NGINX sends 'add_header ... always' entries with its 404 (other entries only with 2xx/3xx responses).
-        responders = [_header_set(other.source_add_headers, other.source_add_headers_unknown)
+        responders = [lookup.header_set(other.source_add_headers, other.source_add_headers_unknown)
                       for other in ([winner] if winner is not None else matches)]
         if no_location:
-            responders.append(_header_set(route.source_server_add_headers, route.source_server_add_headers_unknown))
-        header_sets = tuple({entries: None for entries in responders})
+            responders.append(lookup.header_set(route.source_server_add_headers,
+                                                route.source_server_add_headers_unknown))
+        # (Interned sets: equal sets are one object, deduplicated by identity.)
+        header_sets = tuple({id(entries): entries for entries in responders}.values())
         if header_sets == ((),):
             header_sets = ()
         return ("404-exceptions" if exceptions else "404", exceptions, True, winner, header_sets)
@@ -3219,7 +3240,7 @@ _MAX_LISTED_HEADERS = 10
 _MAX_LISTED_ENTRY = 100
 
 
-def _listed(labels: list[str]) -> str:
+def _listed(labels: list[str] | tuple[str, ...]) -> str:
     """A bounded, comma-separated rendering of header labels for a caveat: at most ``_MAX_LISTED_HEADERS`` entries
     of at most ``_MAX_LISTED_ENTRY`` characters each (a reason can repeat an input name), the rest counted."""
     shown = [label if len(label) <= _MAX_LISTED_ENTRY else label[:_MAX_LISTED_ENTRY - 3] + "..."
@@ -3257,8 +3278,12 @@ class _HeaderAdder:
         self.size += _termination_size({name: value}) - 1
 
 
-def _header_set(entries: list[list[str]] | None, unknown: bool) -> tuple:
-    return _UNKNOWN_HEADER_SET if unknown else _always_headers(entries)
+def _report_unread_bare_conflict(route: RouteSpec, bare: str, report: Report) -> None:
+    report.error("trailing-slash-bare-path", route.ref,
+                 f"This location includes a file the conversion did not read, which can make NGINX redirect the bare "
+                 f"path {bare} or answer it otherwise; another exact route for {bare} in the output answers it "
+                 "instead, so its answer may differ.",
+                 f"Inline the include (or add an explicit location for {bare}) and convert again.")
 
 
 def _always_headers(entries: list[list[str]] | None) -> tuple:
@@ -3371,16 +3396,16 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
                  f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
 
 
-_GRPC_404_NOTE = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12 from Ferrum "
-                  "instead of the 404, and a gRPC-Web request (application/grpc-web or application/grpc-web-text) "
-                  "HTTP 200 with the status in a gRPC-Web trailer frame.")
+_GRPC_404_NOTE = ("Where the source sends this 404, a native gRPC request (content-type application/grpc) gets HTTP 200 "
+                  "with grpc-status 12 from Ferrum instead, and a gRPC-Web request (application/grpc-web or "
+                  "application/grpc-web-text) HTTP 200 with the status in a gRPC-Web trailer frame.")
 #: Envoy (Istio's proxies included) already converts its local replies, a route miss or a direct response, for a native
 #: gRPC request: the wire status does not change.
-_ENVOY_GRPC_404_NOTE = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12, from "
-                        "Envoy as from Ferrum (Envoy converts its local 404 for gRPC requests the same way). A gRPC-Web "
-                        "request (application/grpc-web or application/grpc-web-text) gets HTTP 200 with the status in "
-                        "a gRPC-Web trailer frame from Ferrum, while Envoy answers it with HTTP 404 (the plain 404 "
-                        "response without its grpc_web filter).")
+_ENVOY_GRPC_404_NOTE = ("Where Envoy sends this 404, a native gRPC request (content-type application/grpc) gets HTTP 200 "
+                        "with grpc-status 12, from Envoy as from Ferrum (Envoy converts its local 404 for gRPC requests "
+                        "the same way), and a gRPC-Web request (application/grpc-web or application/grpc-web-text) "
+                        "gets HTTP 200 with the status in a gRPC-Web trailer frame from Ferrum, while Envoy answers it "
+                        "with HTTP 404 (the plain 404 response without its grpc_web filter).")
 _NGINX_HTML_404_NOTE = "NGINX sends its built-in HTML 404 page (text/html); Ferrum's 404 body is JSON."
 
 #: Total serialized bytes of source 404 responses copied to bare-path guards in one conversion. Each guard carries its
@@ -3455,17 +3480,18 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                      mode: str = "both") -> None:
     lookup = _BarePathLookup(plan)
     copy_budget = _BARE_PATH_COPY_BUDGET
-    # Guards inheriting the same 'add_header ... always' set share one prepared header list (whatever 404 response
-    # each copies): (headers, dropped labels). Response sizes are kept per response object (owner kept alive so its
-    # id stays unique). A redirect's headers are shared per add_header list and Location length.
-    prepared_404_headers: dict[tuple, tuple[dict[str, str], tuple[str, ...], int]] = {}
+    # Guards inheriting the same 'add_header ... always' sets share one preparation, keyed by the identity of the
+    # interned sets (kept alive by the lookup): the headers that can be sent, the labels of those that cannot, a
+    # number identifying the preparation, and (built once, when first needed) the labels when none of them is sent.
+    # Response sizes are kept per response object (owner kept alive so its id stays unique). A redirect's headers are
+    # shared per add_header list object and Location length. Label lists are shared, never copied per guard.
+    prepared_404_headers: dict[tuple[int, ...], list] = {}
     response_sizes: dict[int, tuple[dict, int]] = {}
-    #: Per (response, inherited header sets): whether the response takes the shared headers as they are, and the
-    #: size of the combined response (owner kept alive). Only a flag and a number are kept, so no header list is
-    #: retained per response, and a guard whose combined response is known not to fit the remaining budget does no
-    #: preparation or serialization at all.
+    #: Per (response, preparation): whether the response takes the shared headers as they are, and the size of the
+    #: combined response (owner kept alive). Only a flag and a number are kept, so no header list is retained per
+    #: response.
     combined_404: dict[tuple[int, int], tuple[dict, bool, int]] = {}
-    prepared_301: dict[tuple, tuple] = {}
+    prepared_301: dict[tuple, list] = {}
     #: Whether a source 404 response is representable, by response object (validated once however many guards share it).
     winner_problems: dict[int, tuple[dict, str | None]] = {}
 
@@ -3481,64 +3507,77 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             hit = response_sizes[id(response)] = (response, len(json.dumps(response, sort_keys=True)))
         return hit[1]
 
-    def guard_404(response: dict, header_sets: tuple, budget: int) -> tuple[dict, list[str], int]:
-        """The guard's response with the 'always' headers, the labels of those it cannot send, and its size. When the
-        size is already known to exceed ``budget`` (the guard cannot keep the response), the response is returned
-        without the per-response preparation: only its size counts then."""
+    def guard_404(response: dict, header_sets: tuple, budget: int) -> tuple[dict, tuple[str, ...], int]:
+        """The guard's response with the 'always' headers, the labels of those it cannot send, and its size. The
+        headers are prepared once per header set; a response that cannot take all of them as prepared (its body
+        leaves no room, or it sets one of them itself) sends none of them, and all are listed."""
         if not header_sets:
-            return response, [], response_size(response)
-        hit = prepared_404_headers.get(header_sets)
+            return response, (), response_size(response)
+        sets_key = tuple(id(entries) for entries in header_sets)
+        hit = prepared_404_headers.get(sets_key)
         if hit is None:
-            base: dict = {"status_code": 404}
-            prepared, dropped = _nginx_404_guard_headers(base, header_sets)
-            # (The number identifies the header set in the size cache below: each outcome builds its own equal
-            # tuples, which must not be retained per response.)
-            hit = prepared_404_headers[header_sets] = (dict(prepared.get("headers") or {}), tuple(dropped),
-                                                       len(prepared_404_headers))
-        headers, dropped_labels, header_set_number = hit
-        if not headers and not response.get("headers"):
-            return response, list(dropped_labels), response_size(response)
-        key = (id(response), header_set_number)
+            prepared, dropped = _nginx_404_guard_headers({"status_code": 404}, header_sets)
+            hit = prepared_404_headers[sets_key] = [dict(prepared.get("headers") or {}), tuple(dropped),
+                                                    len(prepared_404_headers), header_sets, None]
+        headers, dropped_labels, number = hit[0], hit[1], hit[2]
+        if not headers:
+            return response, dropped_labels, response_size(response)
+        own = response.get("headers") or {}
+        key = (id(response), number)
         known = combined_404.get(key)
-        if known is not None and known[2] > budget:
-            # Over the remaining budget (which only decreases): the caller answers Ferrum's generic 404. The shared
-            # headers are attached by reference so the caller can still name them.
-            return ({**response, "headers": headers} if headers else response), list(dropped_labels), known[2]
-        if known is None or known[1]:
-            if not response.get("headers"):
-                result = {**response, "headers": headers}  # shared headers: deep-copied once the guard keeps it
-                if known is None:
-                    shared = not validate_termination_config(result)
-                    size = len(json.dumps(result, sort_keys=True)) if shared else 0
-                    known = combined_404[key] = (response, shared, size)
-                if known[1]:
-                    return result, list(dropped_labels), known[2]
-        # A response with headers of its own (checked against the 'always' headers), or one whose body leaves no room
-        # for the shared headers: prepared for this guard alone, its size remembered for the next guards.
-        prepared, dropped = _nginx_404_guard_headers(response, header_sets)
-        size = len(json.dumps(prepared, sort_keys=True))
-        combined_404[key] = (response, False, size)
-        return prepared, dropped, size
+        if known is None:
+            result = {**response, "headers": {**own, **headers}}
+            shared = (not any(name in own for name in headers)  # (a response's own headers are few)
+                      and not validate_termination_config(result))
+            size = len(json.dumps(result, sort_keys=True)) if shared else response_size(response)
+            known = combined_404[key] = (response, shared, size)
+        if known[1]:
+            # The shared headers by reference: the caller deep-copies the response once the guard keeps it.
+            return {**response, "headers": {**own, **headers} if own else headers}, dropped_labels, known[2]
+        if hit[4] is None:
+            hit[4] = dropped_labels + tuple(f"{safe_label(name, 40)} (not representable together with the 404 "
+                                            "response this route sends)" for name in headers)
+        return response, hit[4], known[2]
 
-    def redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str], int]:
+    def redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], tuple[str, ...], int]:
         # The copied headers depend on the location's add_header entries and on the size of its Location value only
-        # (the Location value itself is set per guard).
-        entries = tuple(tuple(entry) for entry in source.source_add_headers or ())
-        key = (entries, bool(source.source_add_headers_unknown), _termination_size({"location": location}))
+        # (the Location value itself is set per guard). Locations of one level share its add_header list object.
+        entries = source.source_add_headers
+        key = (id(entries), bool(source.source_add_headers_unknown), _termination_size({"location": location}))
         hit = prepared_301.get(key)
         if hit is None:
             headers, dropped = _nginx_redirect_headers(source, location)
             copied = {name: value for name, value in headers.items() if name != "location"}
-            hit = prepared_301[key] = (headers, dropped, len(json.dumps(copied, sort_keys=True)) if copied else 0)
+            hit = prepared_301[key] = [headers, tuple(dropped), len(json.dumps(copied, sort_keys=True)) if copied else 0,
+                                       entries, None]
         headers = dict(hit[0])
         headers["location"] = location
-        return headers, list(hit[1]), hit[2]
-    # Guards that share an inherited header set would repeat the same list in every caveat: it is listed once, then
-    # referred to by the route whose caveat lists it.
-    listed_for: dict[tuple[str, ...], str] = {}
+        return headers, hit[1], hit[2]
 
-    def listed(labels: list[str], ref: str) -> str:
-        key = tuple(labels)
+    def redirect_over_budget(source: RouteSpec, location: str, dropped: tuple[str, ...],
+                             copied_headers: dict[str, str]) -> tuple[str, ...]:
+        """The labels of a redirect's headers once the copy budget is used up (built once per preparation)."""
+        hit = prepared_301[(id(source.source_add_headers), bool(source.source_add_headers_unknown),
+                            _termination_size({"location": location}))]
+        if hit[4] is None:
+            hit[4] = dropped + tuple(f"{safe_label(name, 40)} (this conversion's "
+                                     f"{_format_bytes(_BARE_PATH_COPY_BUDGET)} copy budget for bare-path responses "
+                                     "is used up)" for name in sorted(copied_headers))
+        return hit[4]
+    # Guards that share an inherited header set would repeat the same list in every caveat: it is listed once, then
+    # referred to by the route whose caveat lists it. A shared label tuple is compared by content once (interned by
+    # its identity, owner kept alive), then by the identity of its interned copy.
+    listed_for: dict[int, str] = {}
+    interned_labels: dict[tuple[str, ...], tuple[str, ...]] = {}
+    label_identities: dict[int, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+
+    def listed(labels, ref: str) -> str:
+        hit = label_identities.get(id(labels)) if isinstance(labels, tuple) else None
+        if hit is None:
+            labels = tuple(labels)
+            hit = (labels, interned_labels.setdefault(labels, labels))
+            label_identities[id(labels)] = hit
+        key = id(hit[1])
         if key in listed_for:
             return f"the same {len(labels)} header(s) as listed for {listed_for[key]}"
         listed_for[key] = ref
@@ -3565,11 +3604,18 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                 and bool(route.path) and route.path != "/" and route.source_auto_redirect
                                 and (route.source_vhost, route.path) not in lookup.nginx_location_names)
         redirect_only = exact_redirect_only or prefix_redirect_only
-        if (cand.placeholder and not redirect_only) \
-                or not (exact_redirect_only or (route.kind == "prefix" and route.trailing_slash
-                                                and route.prefix_semantics == "string")):
+        # An NGINX `location = /api/` whose include the conversion did not read: the include can hold the passing
+        # directive that makes its node redirect /api (or `internal`), so the bare path's answer is unknown.
+        exact_unread = (plan.platform == "nginx" and route.kind == "exact" and bool(route.path)
+                        and route.path != "/" and route.path.endswith("/") and not exact_redirect_only
+                        and (route.source_vhost, route.path) in lookup.nginx_unread_names)
+        if (cand.placeholder and not (redirect_only or exact_unread)) \
+                or not (exact_redirect_only or exact_unread or (route.kind == "prefix" and route.trailing_slash
+                                                                and route.prefix_semantics == "string")):
             continue
-        bare = route.path[:-1] if exact_redirect_only else (route.path or "/")
+        bare = route.path[:-1] if (exact_redirect_only or exact_unread) else (route.path or "/")
+        if exact_unread and (route.source_vhost, bare) in lookup.nginx_location_names:
+            continue  # a location named like the bare path is selected for it instead
         if cand.placeholder and exact_redirect_only and (cand.listen_path != "=" + route.path
                                  or (route.source_vhost, bare) in lookup.nginx_location_names):
             # A refused `location = /api/` is still selected for /api (unless a location named /api exists in the
@@ -3588,6 +3634,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 _check_method_limited_cover(plan, lookup, route, bare, [], port, idx.catchall[port], report)
                 continue
             if idx is not None and idx.all_by_port.get(port):
+                if exact_unread:
+                    _report_unread_bare_conflict(route, bare, report)
+                    continue
                 if redirect_only:
                     _report_lost_nginx_redirect(plan, lookup, route, bare, report)
                     continue
@@ -3601,6 +3650,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             guard_hosts = []
         else:
             if idx is not None and idx.catchall.get(port):
+                if exact_unread:
+                    _report_unread_bare_conflict(route, bare, report)
+                    continue
                 if redirect_only:
                     _report_lost_nginx_redirect(plan, lookup, route, bare, report)
                     continue
@@ -3653,6 +3705,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                     for host in cand.hosts:
                         if host.startswith("*."):
                             _check_inner_host_covers(plan, lookup, route, bare, port, idx, host[1:], own, report)
+            if blocked and exact_unread:
+                _report_unread_bare_conflict(route, bare, report)
+                continue
             if blocked and redirect_only:
                 _report_lost_nginx_redirect(plan, lookup, route, bare, report)
                 continue
@@ -3684,6 +3739,18 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                          f"{bare} (fail closed).",
                          "Resolve the server's refusal and convert again.")
             continue
+        if exact_unread:
+            guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
+                          kind_label="refused")
+            candidates.append(guard)
+            exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            report.error("trailing-slash-bare-path", route.ref,
+                         f"This location includes a file the conversion did not read, which can make NGINX redirect "
+                         f"the bare path {bare} to {route.path} (a passing directive such as proxy_pass), answer it "
+                         f"with 404 ('internal') or leave it to another location; an exact route answering 503 was "
+                         f"added for {bare} (fail closed).",
+                         f"Inline the include (or add an explicit location for {bare}) and convert again.")
+            continue
         admission = _bare_path_admission_problem(plan, route, mode)
         if admission and (outcome[0] == "redirect" or (redirect_only and cand.placeholder)):
             # The answer comes from this location's server (its 301, or the 404 for its internal location, with that
@@ -3706,9 +3773,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             if copied_headers:
                 # The copied headers count toward the bare-path copy budget; the 301 and its Location always stay.
                 if charge > copy_budget:
-                    dropped.extend(f"{safe_label(name, 40)} (this conversion's "
-                                   f"{_format_bytes(_BARE_PATH_COPY_BUDGET)} copy budget for bare-path responses is "
-                                   "used up)" for name in sorted(copied_headers))
+                    dropped = redirect_over_budget(source, location, dropped, copied_headers)
                     headers = {"location": location}
                 else:
                     copy_budget -= charge
@@ -3729,9 +3794,11 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                            "Ferrum's has an empty body. "
                            f"{body_note}A "
                            "native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 13 "
-                           "from Ferrum instead of the 301 (the Location header is still sent).",
-                           f"If clients call {bare} with a query string, a request body or gRPC, add an explicit "
-                           "route for it in the source and convert again.")
+                           "from Ferrum instead of the 301, and a gRPC-Web request (application/grpc-web or "
+                           "application/grpc-web-text) HTTP 200 with grpc-status 13 in a gRPC-Web trailer frame "
+                           "(the Location header is still sent to both).",
+                           f"If clients call {bare} with a query string, a request body, gRPC or gRPC-Web, add an "
+                           "explicit route for it in the source and convert again.")
             if dropped:
                 report.warning("nginx-bare-path-redirect-headers", route.ref,
                                f"NGINX sends the add_header headers of {source.ref} with its 301 redirect for {bare}; "
@@ -3873,9 +3940,12 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         if plan.platform == "envoy" and route.source_grpc_web:
             # (From the HTTP connection manager's filters: the filter applies to direct-response routes as well.)
             if outcome[0] in ("404", "404-exceptions"):
-                source_answer = ("gets the 404 from Envoy as HTTP 404 with grpc-status in the response headers, while "
-                                 "the exact route added for it answers HTTP 200 with the status in a gRPC-Web trailer "
-                                 "frame")
+                # (Only where Envoy sends that 404: a filter, such as a pass-through health_check answering 503,
+                # can answer otherwise, reported separately.)
+                source_answer = ("gets Envoy's 404 as HTTP 404 with grpc-status in the response headers, where Envoy "
+                                 "sends that 404 for it (other answers of the source are reported separately for this "
+                                 "path), while the exact route added for it answers HTTP 200 with the status in a "
+                                 "gRPC-Web trailer frame")
             else:
                 # The source's answer is not a proven 404 (reported separately): only the guard's framing is stated.
                 source_answer = ("gets HTTP 200 with the 404 status in a gRPC-Web trailer frame from the exact route "

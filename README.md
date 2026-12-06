@@ -166,7 +166,8 @@ rather than opening routes or downgrading security:
   warning `nginx-bare-path-redirect`, which also notes that Ferrum's `Location` is relative and drops the
   query string (`/api?a=1` is redirected to `/api/`, where NGINX keeps it), that NGINX's 301 has its built-in
   HTML body while Ferrum's is empty, and that Ferrum answers a native gRPC request
-  with HTTP 200 and `grpc-status: 13` instead of the 301; when another server's exact `/api`
+  with HTTP 200 and `grpc-status: 13` instead of the 301, and a gRPC-Web request with HTTP 200 and
+  `grpc-status: 13` in a gRPC-Web trailer frame (the `Location` header is still sent); when another server's exact `/api`
   prevents it, error `nginx-bare-path-redirect-lost` for an exact `location = /api/` (error
   `trailing-slash-guard-conflict` when that location is `internal`, which NGINX answers with 404), or the
   prefix location is refused with error `trailing-slash-guard-conflict`; the location's static `add_header` headers are
@@ -176,7 +177,9 @@ rather than opening routes or downgrading security:
   `/api`, also gets its bare-path route: the 301 when it redirects, 404 when it is `internal`, and so does a
   refused prefix `location /api/` that passes requests on, whose slash path still answers 503; a location with
   an `include` the conversion did not read leaves the bare path refused or reported, as does one in a
-  location NGINX selects or may select for the bare path (the 404 guard stays); else
+  location NGINX selects or may select for the bare path (the 404 guard stays), and an exact
+  `location = /api/` whose unread `include` may hold its only passing directive gets a 503 route for `/api`
+  with error `trailing-slash-bare-path`, unless a location named `/api` is selected instead; else
   404 with error `trailing-slash-bare-path` when that `internal` location has an `error_page` for
   404, which can change the answer, whichever location of the node is declared first; a 503 with that error when the server has
   directives the conversion does not support, such as a `rewrite`, which run before location selection). When another source route in the same source virtual host could
@@ -218,10 +221,12 @@ rather than opening routes or downgrading security:
   Envoy `response_headers_to_add` or `body_format` on a direct response, Istio `headers.response` on a
   `directResponse`) warning `trailing-slash-bare-path-response`
   says so. Where NGINX's own 404 page answers (nothing copied), the report notes that it is HTML while
-  Ferrum's 404 body is JSON. Ferrum answers a native
+  Ferrum's 404 body is JSON. Where the source sends that 404, Ferrum answers a native
   gRPC request with HTTP 200 and `grpc-status: 12`: Envoy (and Istio's proxies) answer it the same
   way, while a source that sends the HTTP 404 to gRPC clients (NGINX, for example) differs, which the
-  report notes. An Envoy health_check filter in
+  report notes; with Envoy's `grpc_web` filter, a gRPC-Web request gets HTTP 404 with `grpc-status` headers
+  from Envoy and HTTP 200 with a trailer frame from Ferrum (warning `trailing-slash-bare-path-response`,
+  whether or not a response was copied). An Envoy health_check filter in
   pass-through mode that may match the bare path is reported in warning
   `trailing-slash-bare-path-404` (503 while Envoy's health check is failed). For NGINX, warning `nginx-bare-path-404`
   lists the requests NGINX answers otherwise: a `Content-Length` over the answering `client_max_body_size` (413; a chunked body is not checked there),
