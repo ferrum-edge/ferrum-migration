@@ -157,7 +157,7 @@ rather than opening routes or downgrading security:
   a 503 with error `trailing-slash-bare-path` instead when that location is not served on every listener
   Ferrum opens, its server's client-certificate verification is not configured in Ferrum, or the
   conversion refuses how that server admits requests (`ssl_reject_handshake`, an address-specific
-  listener sharing the port, host ownership and the like),
+  listener sharing the port, host ownership, nested wildcard scopes and the like),
   unless the location NGINX selects for `/api`, the exact one when both exist, is `internal`: NGINX
   then answers 404;
   warning `nginx-bare-path-redirect`, which also notes that Ferrum's `Location` is relative and drops the

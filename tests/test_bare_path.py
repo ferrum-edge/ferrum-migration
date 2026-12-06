@@ -514,6 +514,48 @@ class BarePathTest(unittest.TestCase):
         messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path"]
         self.assertTrue(any("bare path /section/api " in m for m in messages), messages)
 
+    def test_istio_method_limited_exact_route_keeps_the_fallback_for_other_methods(self):
+        # The exact /api rule matches GET only: Envoy sends POST /api on to the next rule that matches (the
+        # unconditional fallback, 418), while Ferrum selects the exact route for every method and answers 405.
+        def istio(exact_match, fallback=True):
+            rules = textwrap.indent(textwrap.dedent(f"""
+                - match: [{{uri: {{prefix: /api/}}}}]
+                  directResponse: {{status: 410, body: {{string: gone}}}}
+                - match: [{exact_match}]
+                  directResponse: {{status: 404, body: {{string: none}}}}
+            """) + ("- directResponse: {status: 418, body: {string: teapot}}\n" if fallback else ""), "    ")
+            return migrate("istio", textwrap.dedent("""
+                apiVersion: networking.istio.io/v1
+                kind: Gateway
+                metadata: {name: gw, namespace: default}
+                spec:
+                  servers:
+                    - port: {number: 80, name: http, protocol: HTTP}
+                      hosts: [a.example.test]
+                ---
+                apiVersion: networking.istio.io/v1
+                kind: VirtualService
+                metadata: {name: app, namespace: default}
+                spec:
+                  hosts: [a.example.test]
+                  gateways: [gw]
+                  http:
+            """) + rules)
+
+        result, report, _ = istio("{uri: {exact: /api}, method: {exact: GET}}")
+        assert_structurally_valid(self, result.config)
+        errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+        self.assertTrue(any("405" in c.message and "GET" in c.message for c in errors), errors)
+        # Controls: an unconditional exact route answers every method in both; without a fallback the other methods
+        # get 404 in the source (405 in Ferrum: only the status differs).
+        for exact_match, fallback in (("{uri: {exact: /api}}", True), ("{uri: {exact: /api}, method: {exact: GET}}",
+                                                                       False)):
+            with self.subTest(exact_match=exact_match, fallback=fallback):
+                result, report, _ = istio(exact_match, fallback)
+                assert_structurally_valid(self, result.config)
+                self.assertFalse([c for c in report.caveats if c.code == "trailing-slash-bare-path"
+                                  and c.severity == "error"])
+
     def test_many_disjoint_trailing_slash_routes_are_indexed(self):
         import time
         routes = [spec(f"r{i}", f"/svc{i}", trailing_slash=True) for i in range(8000)]
@@ -1740,6 +1782,27 @@ class BarePathTest(unittest.TestCase):
                 termination = self.guard_termination(result.config, "=/docs")
                 self.assertEqual(termination["status_code"], 503)
                 self.assertNotIn("x-docs", json.dumps(termination).lower())
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                self.assertIn("admits requests", caveat.message)
+        # So is a nested wildcard scope's refusal of the broader server: NGINX sends app.deep.example.test to the
+        # narrower server (410 for /docs), never to the broader one, whether its exact location was live or already
+        # refused for its own reasons (internal).
+        for location in ("location = /docs/ { proxy_pass http://127.0.0.1:8081; }",
+                         "location = /docs/ { internal; proxy_pass http://127.0.0.1:8081; }"):
+            with self.subTest(nested_wildcard=location):
+                result, report, _ = nginx(f"""
+                http {{
+                  server {{ listen 80 default_server; location = /healthz {{ return 204; }} }}
+                  server {{ listen 80; server_name *.example.test; add_header X-Route-Label broader always;
+                           {location} }}
+                  server {{ listen 80; server_name *.deep.example.test; location / {{ return 410 "Narrow scope"; }} }}
+                }}""")
+                assert_structurally_valid(self, result.config)
+                self.assertIn("nested-wildcard-scope", codes(report))
+                termination = self.guard_termination(result.config, "=/docs")
+                self.assertEqual(termination["status_code"], 503)
+                self.assertNotIn("x-route-label", json.dumps(termination).lower())
+                self.assertNotIn("nginx-bare-path-redirect", codes(report))
                 caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
                 self.assertIn("admits requests", caveat.message)
         # Control: a location-local refusal on an admitted frontend keeps NGINX's 301 for the bare path.

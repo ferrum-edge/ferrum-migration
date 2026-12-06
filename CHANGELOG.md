@@ -88,8 +88,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `trailing-slash-bare-path` when that location is not served on every listener Ferrum opens or its
   server's client-certificate verification (CA, or revocation checking) is not reproduced in Ferrum, or when the
   conversion refuses how that server admits requests (`ssl_reject_handshake` on the TLS listener, an
-  address-specific listener sharing the port, host ownership, default-server conflicts or a `server_name` it cannot
-  represent) (Ferrum would send it to requests that server never admitted); an Envoy `typed_per_filter_config` the conversion does not read
+  address-specific listener sharing the port, host ownership, nested wildcard scopes, default-server conflicts or a
+  `server_name` it cannot represent) (Ferrum would send it to requests that server never admitted); an explicit exact
+  route for the bare path that matches only some methods, which Ferrum selects for every method (405 for the
+  others), is error `trailing-slash-bare-path` when the source may have answered the other methods from another
+  route (an Istio fallback, for example); an Envoy `typed_per_filter_config` the conversion does not read
   on the answering route (a `BufferPerRoute`, for example) makes its direct 404 uncertain; an Envoy
   match with an empty message field such as `grpc: {}` is a condition (refused), not an unconditional
   match; and a source route whose hosts the conversion cannot represent
