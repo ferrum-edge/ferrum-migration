@@ -69,7 +69,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   NGINX, the 404 holds except for a `Content-Length` over the answering `client_max_body_size`
   (413; an `error_page` for 413 there is error `trailing-slash-bare-path`, as is a server
   `error_page` for `limit_req`'s status, 503 or `limit_req_status`, or for the static handler's 301
-  or 405 when no location matches) and, when
+  or 405 when no location matches, or an `if` block or a `rewrite` before the answering location's
+  `return`, which can answer otherwise) and, when
   no location matches, the server's effective `limit_req` and the implicit static handler (a file
   under the document root, a 301 for a directory of that name, 405 for other methods), which warning `nginx-bare-path-404` reports, and a regex route in a small ASCII subset, evaluated with
   a bounded matcher, that cannot match the bare path does not count. Candidate routes are looked
@@ -77,7 +78,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   routes (404 responses and their `always` headers, and the redirects' `add_header` headers) shares
   a 1 MiB budget per conversion: past it a 404 guard answers Ferrum's generic 404 (warning
   `trailing-slash-bare-path-response`) and a redirect keeps its 301 and `Location` without the
-  headers (warning `nginx-bare-path-redirect-headers`) (#15).
+  headers (warning `nginx-bare-path-redirect-headers`); guards that share inherited headers (and,
+  for a 404, a source response) share one prepared copy and its size, so conversion time stays
+  linear past the budget. An `error_page` or `limit_req_status` code with more than three
+  significant digits, which NGINX rejects, is an input error (#15).
 
 ## [1.0.0] - 2026-12-04
 

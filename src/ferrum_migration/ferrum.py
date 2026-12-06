@@ -2876,6 +2876,9 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         # with '=' or a redirect target answers with another status, and a local handler can raise another error,
         # so no error_page for 404 is known to keep the 404.
         for other in [winner] if winner is not None else matches:
+            if other.source_rewrite_preempts and not other.source_internal:  # internal: 404 before the rewrites
+                return ("route", f"{other.ref} runs an 'if' block or a rewrite before its return, which can answer it "
+                                 "with another status (the conversion does not support them)", False, None, ())
             # error_page applies to a 404 from NGINX's special-response handler; a 'return 404 "text"' is sent as
             # it is (ngx_http_script_return_code).
             if 404 in (other.source_error_pages or ()) and (other.source_special_response or other.source_internal):
@@ -3005,6 +3008,34 @@ def _listed(labels: list[str]) -> str:
     return ", ".join(shown) + f" and {len(labels) - _MAX_LISTED_HEADERS} more"
 
 
+def _termination_size(termination: dict) -> int:
+    return len(json.dumps(termination, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+class _HeaderAdder:
+    """Adds static headers to a termination response one at a time, validating each header alone and tracking the
+    serialized size incrementally (instead of revalidating the whole response per header)."""
+
+    def __init__(self, termination: dict, headers: dict[str, str]) -> None:
+        self.headers = headers
+        self.size = _termination_size({**termination, "headers": headers})
+
+    def problem(self, name: str, value: str) -> str | None:
+        if len(self.headers) >= 32:
+            return "not representable on a Ferrum termination response"
+        if validate_termination_config({"status_code": 200, "headers": {name: value}}):
+            return "not representable on a Ferrum termination response"
+        # Upper bound of the entry's serialized size (the separating comma counted even for the first entry).
+        delta = _termination_size({name: value}) - 1
+        if self.size + delta > MAX_PLUGIN_CONFIG_BYTES:
+            return "not representable on a Ferrum termination response"
+        return None
+
+    def add(self, name: str, value: str) -> None:
+        self.headers[name] = value
+        self.size += _termination_size({name: value}) - 1
+
+
 def _header_set(entries: list[list[str]] | None, unknown: bool) -> tuple:
     return _UNKNOWN_HEADER_SET if unknown else _always_headers(entries)
 
@@ -3030,6 +3061,7 @@ def _nginx_404_guard_headers(response: dict, header_sets: tuple) -> tuple[dict, 
         return response, []
     result = copy.deepcopy(response)
     headers: dict[str, str] = dict(result.get("headers") or {})
+    adder = _HeaderAdder(result, headers)
     dropped: list[str] = []
     for name, value in header_sets[0]:
         label = safe_label(name, 40)
@@ -3046,12 +3078,16 @@ def _nginx_404_guard_headers(response: dict, header_sets: tuple) -> tuple[dict, 
         if lower in headers:
             dropped.append(f"{label} (sent more than once)")
             continue
-        if validate_termination_config({**result, "headers": {**headers, lower: value}}):
-            dropped.append(f"{label} (not representable on a Ferrum termination response)")
+        problem = adder.problem(lower, value)
+        if problem:
+            dropped.append(f"{label} ({problem})")
             continue
-        headers[lower] = value
+        adder.add(lower, value)
     if headers:
         result["headers"] = headers
+    if validate_termination_config(result):  # safety net; the per-header checks keep it valid
+        return response, [f"{safe_label(name, 40)} (not representable on a Ferrum termination response)"
+                          for name, _value in header_sets[0]]
     return result, dropped
 
 
@@ -3063,6 +3099,7 @@ def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str,
     dropped: list[str] = []
     if source.source_add_headers_unknown:
         return headers, [_UNKNOWN_HEADERS_NOTE]
+    adder = _HeaderAdder({"status_code": 301, "body": ""}, headers)
     for entry in source.source_add_headers or ():
         label = safe_label(entry[0] if entry else "", 40)
         if len(entry) < 2 or "$" in entry[1]:
@@ -3079,10 +3116,14 @@ def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str,
         if lower in headers:
             dropped.append(f"{label} (sent more than once, or replacing the redirect's Location)")
             continue
-        if validate_termination_config({"status_code": 301, "headers": {**headers, lower: value}, "body": ""}):
-            dropped.append(f"{label} (not representable on a Ferrum termination response)")
+        problem = adder.problem(lower, value)
+        if problem:
+            dropped.append(f"{label} ({problem})")
             continue
-        headers[lower] = value
+        adder.add(lower, value)
+    if validate_termination_config({"status_code": 301, "headers": headers, "body": ""}):  # safety net
+        return {"location": location}, [f"{safe_label(entry[0] if entry else '', 40)} (not representable on a "
+                                        "Ferrum termination response)" for entry in source.source_add_headers or ()]
     return headers, dropped
 
 
@@ -3122,6 +3163,32 @@ _BARE_PATH_COPY_BUDGET = 1024 * 1024
 def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report) -> None:
     lookup = _BarePathLookup(plan)
     copy_budget = _BARE_PATH_COPY_BUDGET
+    # Guards inheriting the same headers (and, for a 404, the same source response) share one prepared response and
+    # its serialized size: (404: owner kept alive so its id stays unique; prepared, dropped labels, charge).
+    prepared_404: dict[tuple, tuple] = {}
+    prepared_301: dict[tuple, tuple] = {}
+
+    def guard_404(response: dict, header_sets: tuple) -> tuple[dict, list[str], int]:
+        key = (id(response), header_sets)
+        hit = prepared_404.get(key)
+        if hit is None:
+            prepared, dropped = _nginx_404_guard_headers(response, header_sets) if header_sets else (response, [])
+            hit = prepared_404[key] = (response, prepared, dropped, len(json.dumps(prepared, sort_keys=True)))
+        return hit[1], list(hit[2]), hit[3]
+
+    def redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str], int]:
+        # The copied headers depend on the location's add_header entries and on the size of its Location value only
+        # (the Location value itself is set per guard).
+        entries = tuple(tuple(entry) for entry in source.source_add_headers or ())
+        key = (entries, bool(source.source_add_headers_unknown), _termination_size({"location": location}))
+        hit = prepared_301.get(key)
+        if hit is None:
+            headers, dropped = _nginx_redirect_headers(source, location)
+            copied = {name: value for name, value in headers.items() if name != "location"}
+            hit = prepared_301[key] = (headers, dropped, len(json.dumps(copied, sort_keys=True)) if copied else 0)
+        headers = dict(hit[0])
+        headers["location"] = location
+        return headers, list(hit[1]), hit[2]
     # Guards that share an inherited header set would repeat the same list in every caveat: it is listed once, then
     # referred to by the route whose caveat lists it.
     listed_for: dict[tuple[str, ...], str] = {}
@@ -3249,11 +3316,10 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         if outcome[0] == "redirect":
             location = bare + "/"
             source = lookup.nginx_redirect_location(route.source_vhost, location) or route
-            headers, dropped = _nginx_redirect_headers(source, location)
+            headers, dropped, charge = redirect_headers(source, location)
             copied_headers = {name: value for name, value in headers.items() if name != "location"}
             if copied_headers:
                 # The copied headers count toward the bare-path copy budget; the 301 and its Location always stay.
-                charge = len(json.dumps(copied_headers, sort_keys=True))
                 if charge > copy_budget:
                     dropped.extend(f"{safe_label(name, 40)} (this conversion's "
                                    f"{_format_bytes(_BARE_PATH_COPY_BUDGET)} copy budget for bare-path responses is "
@@ -3308,10 +3374,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             # request for an internal one with 404 before the location's handlers run; otherwise the location itself
             # would answer, so the bare path is refused too.
             if outcome[0] == "404":
-                response, dropped_headers = _nginx_404_guard_headers(NOT_FOUND_TERMINATION, outcome[4]) \
-                    if outcome[4] else (NOT_FOUND_TERMINATION, [])
+                response, dropped_headers, charge = guard_404(NOT_FOUND_TERMINATION, outcome[4] or ())
                 if response.get("headers"):
-                    charge = len(json.dumps(response, sort_keys=True))
                     if charge > copy_budget:
                         dropped_headers = [f"{safe_label(name, 40)} (this conversion's "
                                            f"{_format_bytes(_BARE_PATH_COPY_BUDGET)} copy budget for bare-path "
@@ -3319,6 +3383,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                         response = NOT_FOUND_TERMINATION
                     else:
                         copy_budget -= charge
+                        response = copy.deepcopy(response)
                 if dropped_headers:
                     report.warning("nginx-bare-path-404-headers", route.ref,
                                    f"NGINX sends 'add_header ... always' headers with its 404 for {bare}; the exact "
@@ -3361,7 +3426,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                f"Resolve the refusal of {winner.ref} and convert again, or confirm clients do not "
                                "depend on that response body.")
             else:
-                response = copy.deepcopy(winner.termination)
+                response = winner.termination  # copied below, once accepted within the budget
                 copied = True
                 if plan.platform == "nginx" and winner.source_type_from_uri and "." in bare.rsplit("/", 1)[-1]:
                     report.warning("trailing-slash-bare-path-response", route.ref,
@@ -3377,13 +3442,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                    f"translated response, which differs: {winner.source_response_note}.",
                                    f"If clients depend on that response for {route.path}, add an explicit route for "
                                    "it in the source and convert again.")
-        if outcome[4]:
-            response, dropped_headers = _nginx_404_guard_headers(response, outcome[4])
-        else:
-            dropped_headers = []
+        response, dropped_headers, charge = guard_404(response, outcome[4] or ())
         if copied or response.get("headers"):
             # Everything copied from the source (the response and the 'always' headers) counts toward the budget.
-            charge = len(json.dumps(response, sort_keys=True))
             if charge > copy_budget:
                 report.warning("trailing-slash-bare-path-response", route.ref,
                                f"The source answered the bare path {route.path} with a 404 whose response (body and "
@@ -3398,6 +3459,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 dropped_headers = []
             else:
                 copy_budget -= charge
+                response = copy.deepcopy(response)
         if outcome[4]:
             if dropped_headers:
                 report.warning("nginx-bare-path-404-headers", route.ref,

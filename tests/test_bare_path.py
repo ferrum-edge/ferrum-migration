@@ -5,6 +5,7 @@ import unittest
 
 from helpers import assert_structurally_valid, codes, migrate, one_proxy, proxies
 
+from ferrum_migration.errors import InputError
 from ferrum_migration.ferrum import EmitOptions, emit
 from ferrum_migration.model import BackendRef, Plan, RouteSpec
 from ferrum_migration.report import Report
@@ -1483,6 +1484,104 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         message = next(c.message for c in report.caveats if c.code == "nginx-bare-path-404")
         self.assertIn("429", message)
+
+    def test_nginx_leading_zero_and_overlong_status_codes(self):
+        # NGINX reads 0429 as 429; a numeric code with more than three significant digits is no HTTP status (NGINX
+        # rejects it): an input error for error_page, an unreadable limit_req_status, never an internal error.
+        def run(server):
+            return nginx(f"""
+                http {{
+                  limit_req_zone $binary_remote_addr zone=z:1m rate=1r/m;
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {server}
+                    location /api/ {{ return 410 "Retired"; }}
+                  }}
+                }}
+            """)
+
+        caveat = next(c for c in run("limit_req zone=z; limit_req_status 0429; error_page 0429 = /busy;")[1].caveats
+                      if c.code == "trailing-slash-bare-path")
+        self.assertIn("error_page", caveat.message)
+        overlong = "4" * 4400
+        with self.assertRaises(InputError):
+            run(f"error_page {overlong} = /busy;")
+        with self.assertRaises(InputError):
+            run("error_page 1404 = /busy;")
+        result, report, _ = run(f"limit_req zone=z; limit_req_status {overlong};")
+        assert_structurally_valid(self, result.config)
+
+    def test_nginx_rewrite_directives_before_the_fallback_return_keep_the_404_uncertain(self):
+        # NGINX 1.31 answers POST /api from the 'if' (418) and GET /api with the fallback's 404: the 404 is not
+        # certain, so it is reported as an error, not as a body/header difference.
+        def run(fallback):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location /api/ {{ return 204; }}
+                    location / {{ {fallback} }}
+                  }}
+                }}
+            """)
+
+        for fallback in ('if ($request_method = POST) { return 418 "Conditional"; } return 404 "Fallback";',
+                         'rewrite ^/api$ /other last; return 404 "Fallback";'):
+            with self.subTest(fallback=fallback):
+                result, report, _ = run(fallback)
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/api/" in c.ref)
+                self.assertIn("rewrite", caveat.message)
+                self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        # Controls: an unconditional 404, and an 'if' after the return (never reached).
+        for fallback in ('return 404 "Fallback";', 'return 404 "Fallback"; if ($request_method = POST) { return 418; }'):
+            with self.subTest(control=fallback):
+                result, report, _ = run(fallback)
+                self.assertFalse([c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/api/" in c.ref])
+                self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+
+    def test_shared_bare_path_headers_are_prepared_once(self):
+        # Guards inheriting one server's 'add_header' set share one prepared response and its size: the work does not
+        # grow with the number of guards, before or after the copy budget runs out.
+        from unittest import mock
+        import ferrum_migration.ferrum as emitter
+        value = "a" * 3000
+        headers = "\n".join(f"add_header X-H{n} {value} always;" for n in range(24))
+
+        def run(location_body, root):
+            locations = "\n".join(f"location /p{i}/ {{ {location_body} }}" for i in range(60))
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {headers}
+                    {locations}
+                    {root}
+                  }}
+                }}
+            """)
+
+        for location_body, root, helper, status in (
+                ("return 204;", "", "_nginx_404_guard_headers", 404),
+                ("return 204;", 'location / { return 404 "Gone"; }', "_nginx_404_guard_headers", 404),
+                ("proxy_pass http://127.0.0.1:9000;", "", "_nginx_redirect_headers", 301)):
+            with self.subTest(root=root, status=status):
+                original = getattr(emitter, helper)
+                with mock.patch.object(emitter, helper, side_effect=original) as prepared, \
+                        mock.patch.object(emitter._HeaderAdder, "problem", autospec=True,
+                                          side_effect=emitter._HeaderAdder.problem) as checks:
+                    result, report, _ = run(location_body, root)
+                # One preparation per response (a redirect's per Location length: /p0/ and /p10/ here), not per guard.
+                self.assertLessEqual(prepared.call_count, 2)
+                self.assertLessEqual(checks.call_count, 2 * 24)
+                assert_structurally_valid(self, result.config)
+                guards = [self.guard_termination(result.config, f"=/p{i}") for i in range(60)]
+                self.assertTrue(all(g["status_code"] == status for g in guards))
+                with_header = sum(1 for g in guards if "x-h0" in g.get("headers", {}))
+                self.assertGreater(with_header, 0)
+                self.assertLess(with_header, 60)
 
     def test_bare_path_header_diagnostics_stay_bounded(self):
         def run(headers, location):

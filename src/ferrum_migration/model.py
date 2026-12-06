@@ -178,6 +178,9 @@ class RouteSpec:
     #: NGINX only: the server level has directives this conversion does not support (a ``rewrite``, for example),
     #: which can act before location selection.
     source_server_unsupported: bool = False
+    #: NGINX only: the location has an ``if`` block or a ``rewrite`` before its first ``return``, which can answer a
+    #: request before that return does.
+    source_rewrite_preempts: bool = False
     source_server_add_headers_unknown: bool = False
     #: NGINX only: the server level's effective ``add_header`` entries (name, value[, always]).
     source_server_add_headers: list[list[str]] | None = None

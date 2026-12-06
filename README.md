@@ -156,8 +156,9 @@ rather than opening routes or downgrading security:
   location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`, `grpc_pass`...,
   unless the location NGINX selects for `/api`, the exact one when both exist, is `internal`: NGINX
   then answers 404;
-  warning `nginx-bare-path-redirect`, which also notes that NGINX's 301 has its built-in HTML body
-  while Ferrum's is empty, and that Ferrum answers a native gRPC request
+  warning `nginx-bare-path-redirect`, which also notes that Ferrum's `Location` is relative and drops the
+  query string (`/api?a=1` is redirected to `/api/`, where NGINX keeps it), that NGINX's 301 has its built-in
+  HTML body while Ferrum's is empty, and that Ferrum answers a native gRPC request
   with HTTP 200 and `grpc-status: 13` instead of the 301; when another server's exact `/api`
   prevents it, error `nginx-bare-path-redirect-lost` for an exact `location = /api/` (error
   `trailing-slash-guard-conflict` when that location is `internal`, which NGINX answers with 404), or the
@@ -178,7 +179,8 @@ rather than opening routes or downgrading security:
   are not migrated, and NGINX searches the selected location's nested locations next) (it can answer with another status; it does not apply to a
   `return 404 "text"`, which NGINX sends as it is; an `internal` location NGINX selects for the bare
   path answers it with NGINX's 404 whatever its own `return`, so its `error_page` for 404 counts
-  too, and so does an `error_page` for 413 where NGINX's `client_max_body_size` check answers first), NGINX server-level
+  too, and so does an `error_page` for 413 where NGINX's `client_max_body_size` check answers first), a location
+  NGINX may select for it with an `if` block or a `rewrite` before its `return` (they can answer otherwise), NGINX server-level
   access rules that can deny (allow-only rules cannot) when no location matches it, an Envoy `local_reply_config`, an HCM fault filter
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header

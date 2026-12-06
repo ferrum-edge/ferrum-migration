@@ -200,14 +200,24 @@ PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
 
+def _status_token(token: str) -> int | None:
+    """The numeric value of a decimal status token as NGINX reads it (``0404`` is 404), or ``None`` when it is not
+    decimal or has more than three significant digits (no HTTP status; NGINX rejects it)."""
+    if not (token.isascii() and token.isdigit()):
+        return None
+    significant = token.lstrip("0") or "0"
+    return int(significant) if len(significant) <= 3 else None
+
+
 def _error_page_statuses(entries: list[list[str]]) -> frozenset[int]:
     """Status codes handled by ``error_page code ... [=[response]] uri`` directives, by numeric value (NGINX parses
     ``0301`` as 301)."""
     statuses: set[int] = set()
     for args in entries:
         for code in args[:-1]:
-            if code.isascii() and code.isdigit():
-                statuses.add(int(code))
+            value = _status_token(code)
+            if value is not None:
+                statuses.add(value)
     return frozenset(statuses)
 
 
@@ -290,6 +300,8 @@ class _Nginx:
                 level.setdefault("access", []).append([name] + list(args))
             elif name == "error_page":
                 # Kept (inherited like add_header) only to judge synthesized bare-path responses.
+                if any(code.isascii() and code.isdigit() and _status_token(code) is None for code in args[:-1]):
+                    raise InputError(f"error_page status code at line {directive.line} is not an HTTP status code")
                 level.setdefault("error_page", []).append(list(args))
                 self.report.warning("nginx-directive-omitted", ref,
                                     "error_page is not migrated: Ferrum sends its own error responses, so NGINX's "
@@ -297,7 +309,7 @@ class _Nginx:
             elif name == "limit_req_status":
                 # Kept only to judge synthesized bare-path responses (an error_page for it answers instead).
                 value = args[0] if len(args) == 1 else ""
-                child.limit_req_status = int(value) if value.isascii() and value.isdigit() else 0
+                child.limit_req_status = _status_token(value) or 0
             elif name in INHERITED_ARRAYS:
                 level.setdefault(name, []).append(args)
             elif name == "include":
@@ -2115,6 +2127,10 @@ class _Nginx:
         route.source_server_add_headers = server_scope.arrays.get("add_header")
         route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
         route.source_server_unsupported = bool(server_scope.problems)
+        # Rewrite-module directives run in order until a 'return': an 'if' block or a 'rewrite' before the first
+        # 'return' can answer the request otherwise (another status, a redirect, another location).
+        first_return = next((i for i, d in enumerate(block) if d.name == "return"), len(block))
+        route.source_rewrite_preempts = any(d.name in ("if", "rewrite") for d in block[:first_return])
         route.source_server_rate_limit_status = 503 if server_scope.limit_req_status is None \
             else server_scope.limit_req_status
         route.source_add_headers_unknown = scope.add_header_inherit
