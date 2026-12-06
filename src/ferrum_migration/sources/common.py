@@ -81,13 +81,71 @@ PROTOCOL_MANAGED_RESPONSE_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer",
     "transfer-encoding", "upgrade", "content-length",
 })
-_SENSITIVE_WORDS = ("authorization", "cookie", "token", "secret", "password", "passwd", "apikey",
-                    "api-key", "session", "credential")
-#: Name parts (split on ``-``, ``_`` and ``.``) that mark a credential on their own, such as ``X-Auth-Key``,
-#: ``X-Hub-Signature-256``, ``?key=`` or ``?sig=``. A migration heuristic that errs toward refusing a static value.
-_SENSITIVE_TOKENS = frozenset({"auth", "key", "sig", "signature", "pwd", "pass", "passphrase", "jwt", "bearer",
-                               "hmac"})
-_NAME_SPLIT = re.compile(r"[-_.]+")
+_SENSITIVE_WORDS = (
+    "authorization",
+    "cookie",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "api-key",
+    "session",
+    "credential",
+    "signature",
+    "passphrase",
+    "passcode",
+    "hmac",
+    "bearer",
+    "csrf",
+    "xsrf",
+)
+#: Additional stems Ferrum Edge v1.0.1 rejects in ``$(header.<name>)`` templates
+#: (``request_transformer::template_source_name_is_sensitive`` / ``metadata_redaction::is_sensitive_header_name``).
+_EDGE_TEMPLATE_EXTRA_STEMS = (
+    "passw",
+    "passkey",
+    "sessid",
+    "assertion",
+    "last-event-id",
+    "totp",
+    "hotp",
+    "jwt",
+    "jws",
+    "jwe",
+    "pwd",
+)
+#: Whole tokens (after splitting on non-alphanumeric separators and camelCase boundaries, and stripping trailing digits)
+#: that Ferrum Edge rejects in ``$(header.<name>)`` templates.
+_EDGE_TEMPLATE_SENSITIVE_TOKENS = frozenset({"sig", "cred", "creds", "sid", "sess", "pin", "otp"})
+#: Key-material qualifiers matching Ferrum Edge's ``CREDENTIAL_KEY_QUALIFIERS`` (plus ``auth``/``authn``/``authz``).
+#: A ``key`` / ``keys`` token alongside one of these is rejected in ``$(header.<name>)`` templates, while ordinary
+#: non-credential key names such as ``idempotency-key`` or ``cache-key`` stay allowed.
+_EDGE_KEY_QUALIFIERS = frozenset({
+    "api", "auth", "authn", "authz", "mfa", "integrity", "aes", "rsa", "crypto", "crypt",
+    "ecdsa", "ed25519", "x25519", "chacha", "private", "access", "secret", "signing",
+    "session", "client", "master", "encryption", "decryption", "ssh", "pgp", "gpg",
+    "hmac", "jwt",
+})
+#: Whole tokens that mark a static header or query parameter name as credential-like (such as ``X-Auth-Key``,
+#: ``X-Hub-Sig``, ``X-ClientAuth``, ``X-Key2``, ``?key=``, ``?sig=`` or ``user[key]``). Broad ``auth*`` prefix
+#: matching is avoided so ``WWW-Authenticate``, ``X-Author``, ``X-Authority`` and ``?author=`` are not flagged.
+_SENSITIVE_TOKENS = _EDGE_TEMPLATE_SENSITIVE_TOKENS | frozenset({
+    "auth", "authn", "authz", "authentication", "authorize", "authenticate",
+    "key", "keys", "pwd", "pass", "passkey",
+    "jwt", "jws", "jwe", "totp", "hotp",
+})
+#: Standard non-secret HTTP authentication challenge headers exempted from the ``authenticate`` token rule.
+_NON_SECRET_CHALLENGE_HEADERS = frozenset({"www-authenticate", "proxy-authenticate"})
+_BENIGN_KEY_WORDS = frozenset({
+    "monkey", "donkey", "turkey", "hockey", "jockey", "whiskey",
+    "monkeys", "donkeys", "turkeys",
+})
+_BENIGN_PASS_ENDINGS = frozenset({
+    "bypass", "compass", "surpass", "overpass", "underpass", "trespass", "encompass",
+})
+_NON_ALNUM_SPLIT = re.compile(r"[^A-Za-z0-9]+")
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _TOKEN_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 
@@ -236,27 +294,96 @@ def is_gateway_owned_request_header(name: str) -> bool:
     return folded in GATEWAY_OWNED_REQUEST_HEADERS or folded.startswith(GATEWAY_OWNED_PREFIXES)
 
 
-def names_credential_word(name: str) -> bool:
-    """Whether a header name contains one of the ``_SENSITIVE_WORDS`` (``Authorization``, ``Cookie``, ``X-Api-Key``...).
+def _split_name_tokens(name: str, *, camel: bool = True) -> list[str]:
+    """Split a header or query name across non-alphanumeric separators and (optionally) camelCase boundaries.
 
-    The narrower test, for places that copy no value: NGINX's ``$http_<name>`` source guard keeps using it, so a
-    runtime reference such as ``$http_idempotency_key`` still becomes ``$(header.idempotency-key)``.
+    Trailing ASCII digits are stripped from each token (``key2`` -> ``key``, ``signature256`` -> ``signature``,
+    ``sig1`` -> ``sig``).
+    """
+    tokens: list[str] = []
+    for chunk in _NON_ALNUM_SPLIT.split(name.strip()):
+        if not chunk:
+            continue
+        parts = _CAMEL_BOUNDARY.split(chunk) if camel else (chunk,)
+        for part in parts:
+            stripped = part.lower().rstrip("0123456789")
+            if stripped:
+                tokens.append(stripped)
+    return tokens
+
+
+def _has_edge_key_material(tokens: list[str]) -> bool:
+    """Whether ``tokens`` name cryptographic/API/auth key material as Ferrum Edge classifies it."""
+    has_qualifier = False
+    has_key = False
+    for tok in tokens:
+        if tok in _EDGE_KEY_QUALIFIERS:
+            has_qualifier = True
+        if tok in ("key", "keys"):
+            has_key = True
+        if "key" in tok and tok not in _BENIGN_KEY_WORDS:
+            for qualifier in _EDGE_KEY_QUALIFIERS:
+                idx = tok.find(qualifier)
+                if idx != -1:
+                    after = tok[idx + len(qualifier):]
+                    before = tok[:idx]
+                    if "key" in after or before.endswith(("key", "keys")):
+                        return True
+    return has_qualifier and has_key
+
+
+def is_edge_sensitive_template_header(name: str) -> bool:
+    """Whether Ferrum Edge v1.0.1 rejects ``$(header.<name>)`` for this header name.
+
+    Mirrors ``request_transformer::template_source_name_is_sensitive`` (built-in credential headers plus
+    ``metadata_redaction::is_sensitive_header_name``): blocks credential stems, credential-class tokens,
+    ``pass``/``mfa`` compounds and qualified key-material names (``api-key``, ``access-key``, ``signing-key``,
+    ``private-key``...) while keeping non-credential key names such as ``idempotency-key`` allowed for runtime
+    references (NGINX ``$http_<name>`` and Envoy ``%REQ(...)%``).
     """
     folded = fold(name)
-    return any(word in folded for word in _SENSITIVE_WORDS)
+    if folded in _NON_SECRET_CHALLENGE_HEADERS:
+        return False
+    if any(word in folded for word in _SENSITIVE_WORDS) or any(stem in folded for stem in _EDGE_TEMPLATE_EXTRA_STEMS):
+        return True
+    for camel in (True, False):
+        tokens = _split_name_tokens(name, camel=camel)
+        if any(tok in _EDGE_TEMPLATE_SENSITIVE_TOKENS for tok in tokens):
+            return True
+        if _has_edge_key_material(tokens):
+            return True
+        if any(prev.endswith("pass") and prev not in _BENIGN_PASS_ENDINGS
+               and tok.startswith(("phrase", "code", "word", "wd", "key"))
+               for prev, tok in zip(tokens, tokens[1:])):
+            return True
+        if any("mfa" in tok for tok in tokens) and any(
+                any(word in tok for word in ("code", "seed", "secret", "key", "token", "pin"))
+                for tok in tokens):
+            return True
+    return False
 
 
 def is_sensitive_header(name: str) -> bool:
     """Whether a header or query parameter name looks like it carries a credential (fail closed when unsure).
 
-    Used before a static value would be copied into the output. Matches the substrings in ``_SENSITIVE_WORDS``
-    anywhere, any name part in ``_SENSITIVE_TOKENS``, and name parts that start with ``auth`` (``authn``,
-    ``authentication``) or end with ``key`` (``accesskey``, ``subscriptionkey``).
+    Used before a static value would be copied into the output. Matches the unambiguous credential stems in
+    ``_SENSITIVE_WORDS`` anywhere, and matches tokenized name parts (split on non-alphanumeric separators and
+    camelCase boundaries, with trailing digits stripped) against ``_SENSITIVE_TOKENS``, a ``*key`` suffix
+    (``accesskey``, ``subscriptionkey``) or inline key-material compounds. Standard authentication challenge
+    headers (``WWW-Authenticate``, ``Proxy-Authenticate``) are exempted, and ordinary words such as ``author``,
+    ``authority``, ``design``, ``keyboard`` and ``keyword`` do not match.
     """
-    if names_credential_word(name):
+    folded = fold(name)
+    if folded in _NON_SECRET_CHALLENGE_HEADERS:
+        return False
+    if any(word in folded for word in _SENSITIVE_WORDS):
         return True
-    for part in _NAME_SPLIT.split(fold(name)):
-        if part in _SENSITIVE_TOKENS or part.startswith("auth") or part.endswith("key"):
+    for camel in (True, False):
+        tokens = _split_name_tokens(name, camel=camel)
+        for part in tokens:
+            if part in _SENSITIVE_TOKENS or (part.endswith("key") and part not in _BENIGN_KEY_WORDS):
+                return True
+        if _has_edge_key_material(tokens):
             return True
     return False
 
@@ -282,7 +409,7 @@ def static_credential_problem(kind: str, name: str, value: Any) -> str | None:
         return None
     if isinstance(value, str) and _TEMPLATE_ONLY.fullmatch(value):
         return None
-    return (f"{kind} {name} sets a static credential-like value, which is never copied into the output "
+    return (f"{kind} {name.lower()} sets a static credential-like value, which is never copied into the output "
             "(fail closed; configure it in Ferrum from a secret source)")
 
 
@@ -297,7 +424,7 @@ def request_header_rule(op: str, key: Any, value: Any = None, new_key: Any = Non
             return None, f"header {name} is owned by Ferrum and cannot be set"
         if not header_value_ok(value):
             return None, f"header {name} has a value Ferrum cannot represent"
-        problem = static_credential_problem("request header", name, value)
+        problem = static_credential_problem("request header", key, value)
         if problem:
             return None, problem
         return {"operation": op, "target": "header", "key": name, "value": value}, None
@@ -321,7 +448,7 @@ def query_rule(op: str, key: Any, value: Any = None, new_key: Any = None) -> tup
     if op in ("add", "update"):
         if not isinstance(value, str) or "\r" in value or "\n" in value:
             return None, "query value not representable"
-        problem = static_credential_problem("query parameter", key.lower(), value)
+        problem = static_credential_problem("query parameter", key, value)
         if problem:
             return None, problem
         return {"operation": op, "target": "query", "key": key, "value": value}, None
@@ -344,7 +471,7 @@ def response_header_rule(op: str, key: Any, value: Any = None, new_key: Any = No
             return None, f"response header {name} is managed by Ferrum"
         if not header_value_ok(value):
             return None, f"response header {name} has a value Ferrum cannot represent"
-        problem = static_credential_problem("response header", name, value)
+        problem = static_credential_problem("response header", key, value)
         if problem:
             return None, problem
         return {"operation": op, "target": "header", "key": name, "value": value}, None
@@ -1280,7 +1407,7 @@ def fault_injection_config(
             if lower in _GATEWAY_ASSERTION_HEADERS or folded in _GATEWAY_ASSERTION_HEADERS \
                     or folded.startswith(("x-consumer-", "x-ferrum-", "x-path-param-")):
                 return None, f"match.headers cannot name gateway-asserted header {lower}"
-            if is_sensitive_header(lower):
+            if is_sensitive_header(raw_name):
                 return None, f"match.headers cannot copy credential-like header {lower} into output"
             if lower in clean_headers:
                 return None, f"match.headers repeats header {lower}"
