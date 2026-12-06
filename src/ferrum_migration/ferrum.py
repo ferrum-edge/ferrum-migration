@@ -2847,6 +2847,8 @@ class _BarePathLookup:
             if other.source_vhost is not None:
                 grouped.setdefault(other.source_vhost, []).append((order, other))
         self.by_vhost = {key: _BarePathIndex(routes) for key, routes in grouped.items()}
+        #: Each indexed route's source order (its position in the plan), by identity.
+        self.source_order = {id(other): order for order, other in live}
         #: The order scope (one ordered route list) shared by every route of a source virtual host, when they share one.
         self.vhost_order_scope: dict[str, str] = {}
         for key, routes in grouped.items():
@@ -2981,6 +2983,28 @@ class _BarePathLookup:
                 if _source_surely_matches_bare(other, bare):
                     break
         return matches
+
+    def regex_candidates_until_certain(self, route: RouteSpec, bare: str, guard_hosts: list[str],
+                                       relevant: Any) -> list[RouteSpec]:
+        """NGINX: the relevant regex candidates for ``bare`` in source order, up to and including the first one that
+        certainly matches it. NGINX tries regex locations in source order and selects the first that matches, so later
+        ones are neither fetched nor evaluated (the index buckets are merged in source order lazily)."""
+        if route.source_vhost is not None:
+            indexes = [self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX)]
+        else:
+            indexes = list(self.by_host.indexes(guard_hosts))
+        buckets = [bucket for index in indexes if index.regex is not None for bucket in index.regex.buckets(bare)]
+        found: list[RouteSpec] = []
+        last = -1
+        for order, other in heapq.merge(*buckets, key=operator.itemgetter(0)):
+            if order == last:
+                continue  # the same route from another bucket
+            last = order
+            if relevant(other):
+                found.append(other)
+                if _source_surely_matches_bare(other, bare):
+                    break
+        return found
 
     def candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str], regex: bool = True) -> list[RouteSpec]:
         """Routes that may match ``bare`` for a guard on ``guard_hosts``, in source order (a superset); with
@@ -3325,6 +3349,18 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
                 and matching.hosts_cover(responders[0].hosts, guard_hosts):
             # The only route that may match certainly does, on every host of the guard: its 404 response is the
             # answer, which the guard copies.
+            if plan.platform == "kong" and responders[0].hosts:
+                # Kong matches a host only as written: a Host with a trailing dot ("api.example.test.") or in other
+                # letter case ("API.EXAMPLE.TEST") selects no route, and Kong answers with its own 404 (Kong 3.10:
+                # '{"message":"no Route matched with those values"}'), while Ferrum (Edge v1.0.1) matches it to the
+                # host, so the guard sends the copy there.
+                dotted = _trailing_dot_example(responders[0].hosts)
+                return ("404-exceptions", "a request whose Host header writes one of the hosts of "
+                                          f"{responders[0].ref} with a trailing dot or in other letter case (such as "
+                                          f"'{dotted}' or '{dotted[:-1].upper()}') matches no Kong route, so Kong "
+                                          "answers it with its own 404 response (a JSON body naming no matched "
+                                          "route), while Ferrum matches it to that host and sends the copied "
+                                          "response", True, responders[0], ())
             return ("404", "", True, responders[0], ())
         if responders:
             # Its own 404 response or the source's 404 for no route: which one is not proven, and the responses can
@@ -3341,9 +3377,11 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
         if _nginx_static_winner_certain(static, bare):
             matches = static
         else:
-            static_ids = {id(other) for other in static}
-            matches = [other for other in lookup.candidates(route, bare, guard_hosts)
-                       if (id(other) in static_ids if other.kind != "regex" else relevant(other))]
+            # Otherwise the regex locations are tried in source order, and the first that matches is selected:
+            # those after the first one that certainly matches are never selected, so they are neither fetched nor
+            # evaluated (earlier ones that may match are kept).
+            regexes = lookup.regex_candidates_until_certain(route, bare, guard_hosts, relevant)
+            matches = sorted(static + regexes, key=lambda other: lookup.source_order[id(other)])
     else:
         ordered = lookup.ordered_candidates(route, bare, guard_hosts, relevant) \
             if plan.platform in _FIRST_MATCH_PLATFORMS else None
@@ -3518,9 +3556,47 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
     return ("404", "", True, winner, ())
 
 
+def _trailing_dot_example(hosts: list[str]) -> str:
+    """A host of ``hosts`` written with a trailing dot, for the report (a wildcard label spelled ``a``)."""
+    host = hosts[0] if hosts else "example.test"
+    if host.startswith("*"):
+        host = "a" + host[1:]
+    elif host.endswith("*"):
+        host = host[:-1] + "a"
+    return host + "."
+
+
+def _guard_spelling_matches(value: str, bare: str, prefix: bool) -> bool:
+    """Whether some request path (query included) that the exact route added for ``bare`` receives equals ``value``
+    (or, with ``prefix``, starts with it). Ferrum decodes percent-escapes before routing, so that route receives
+    ``bare`` with any of its characters percent-encoded (either hex case: Ferrum Edge v1.0.1 sends ``/ap%69`` and
+    ``/%61pi`` to the exact route for ``/api``), optionally followed by '?' and a query; it answers a dot or empty
+    segment, an encoded '/' and a double encoding with 400 itself. A ``bare`` this check does not spell (non-ASCII,
+    or with '%' or '?') may match anything."""
+    if not bare.isascii() or "%" in bare or "?" in bare:
+        return True
+    index = 0
+    for char in bare:
+        if index == len(value):
+            return prefix  # a prefix that ends inside the path
+        if value[index] == char:
+            index += 1
+            continue
+        escape = f"%{ord(char):02x}"
+        part = value[index:index + 3]
+        if part.lower() != escape[:len(part)]:
+            return False
+        if len(part) < 3:
+            return prefix  # a prefix that ends inside the escape
+        index += 3
+    rest = value[index:]
+    return rest == "" or rest.startswith("?")
+
+
 def _envoy_matchers_exclude(matchers: list, bare: str) -> bool:
     """Whether Envoy header matchers (all must match) certainly exclude every request for ``bare``: one of them is a
-    non-inverted ``:path`` exact or prefix match that no ``bare`` or ``bare?query`` path satisfies."""
+    non-inverted ``:path`` exact or prefix match that no request path the exact route added for ``bare`` receives
+    satisfies (:func:`_guard_spelling_matches`: ``bare`` with characters percent-encoded, and with a query)."""
     for matcher in matchers:
         if not isinstance(matcher, dict) or matcher.get("name") != ":path" or matcher.get("invert_match"):
             continue
@@ -3531,9 +3607,9 @@ def _envoy_matchers_exclude(matchers: list, bare: str) -> bool:
             exact, prefix = string_match.get("exact"), string_match.get("prefix")
         else:
             exact, prefix = matcher.get("exact_match"), matcher.get("prefix_match")
-        if isinstance(exact, str) and exact != bare and not exact.startswith(bare + "?"):
+        if isinstance(exact, str) and not _guard_spelling_matches(exact, bare, prefix=False):
             return True
-        if isinstance(prefix, str) and not bare.startswith(prefix) and not prefix.startswith(bare + "?"):
+        if isinstance(prefix, str) and not _guard_spelling_matches(prefix, bare, prefix=True):
             return True
     return False
 

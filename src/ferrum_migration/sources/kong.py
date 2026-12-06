@@ -180,6 +180,9 @@ class _Kong:
         self.has_global_termination: bool = False
         #: Routes whose effective request-termination plugin has a ``condition`` (it may be skipped).
         self.conditional_termination_routes: set[int] = set()
+        # How Kong's own response differs from a translated request-termination (its Content-Type), by the
+        # termination's identity: noted on each route that answers with it (``RouteSpec.note_response``).
+        self.termination_notes: dict[int, str] = {}
         self.filter_chain_services: set[str] = set()
         self.service_inline_filter_chains: set[str] = set()
         self.filter_chain_routes: set[int] = set()
@@ -1495,6 +1498,8 @@ class _Kong:
                                        "message, with Content-Type application/json; charset=utf-8, while the "
                                        "translated response adds a status_code field and sends Content-Type "
                                        "application/json")
+                if id(termination) in self.termination_notes:
+                    spec.note_response(self.termination_notes[id(termination)])
                 # Kong runs request-termination (priority 2) after nearly every other plugin, any of which can
                 # answer first (401 from key-auth, 429 from rate limiting...); a TLS-only route answers a plaintext
                 # request it matches with its https_redirect_status_code (426 by default) instead.
@@ -1901,6 +1906,12 @@ def _kong_response_transformer(self: _Kong, config: dict, ref: str) -> tuple:
     return ("plugin", PluginSpec("response_transformer", {"rules": rules}, ref))
 
 
+#: The response types NGINX's charset module adds the charset to by default (``charset_types``), which Kong's
+#: ``charset UTF-8`` applies to a Content-Type without parameters (compared without regard to case).
+_NGINX_CHARSET_TYPES = frozenset(("text/html", "text/xml", "text/plain", "text/vnd.wap.wml", "application/javascript",
+                                  "application/rss+xml"))
+
+
 def _kong_request_termination(self: _Kong, config: dict, ref: str) -> tuple:
     if config.get("trigger") or config.get("echo"):
         return ("refuse", "trigger/echo modes are not translated")
@@ -1910,11 +1921,27 @@ def _kong_request_termination(self: _Kong, config: dict, ref: str) -> tuple:
         return ("refuse", "status code outside 200-599")
     termination: dict[str, Any] = {"status_code": status}
     if isinstance(config.get("body"), str):
-        ct = str(config.get("content_type") or "application/json")
+        raw_ct = config.get("content_type")
+        ct = str(raw_ct or "application/json")
         if not ct.strip(" \t") or not header_value_ok(ct, nonempty=True):
             return ("refuse", "content_type is not a valid header value")
         termination["content_type"] = ct.strip(" \t")
         termination["body"] = config["body"]
+        if not raw_ct:
+            # Kong 3.10 sends a request-termination body without content_type with no Content-Type header.
+            self.termination_notes[id(termination)] = (
+                "Kong sends this request-termination body without a Content-Type header, while the translated "
+                "response sends Content-Type application/json")
+        elif ct.lower() in _NGINX_CHARSET_TYPES:
+            # Kong's NGINX (`charset UTF-8`) adds the charset to a Content-Type of these types without parameters
+            # (Kong 3.10: text/plain -> 'text/plain; charset=UTF-8', also for 'TEXT/PLAIN'; not for text/css,
+            # application/json or a value with parameters such as 'text/plain; format=flowed'): kept.
+            termination["content_type"] = f"{ct}; charset=UTF-8"
+        elif ct != ct.strip(" \t") and ";" not in ct and ct.strip(" \t").lower() in _NGINX_CHARSET_TYPES:
+            self.termination_notes[id(termination)] = (
+                "Kong sends this request-termination body with its content_type as configured, surrounding "
+                "whitespace included, to which NGINX's charset handling may add '; charset=UTF-8', while the "
+                f"translated response sends Content-Type {ct.strip(' ' + chr(9))}")
     elif status in (204, 205, 304):
         termination["body"] = ""
     else:

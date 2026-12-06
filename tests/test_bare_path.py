@@ -1034,6 +1034,58 @@ class BarePathTest(unittest.TestCase):
         calls, _, _ = run(20, "    location ^~ /other/ { return 410; }\n")
         self.assertGreaterEqual(calls, 20)
 
+    def test_nginx_regex_locations_after_a_certain_regex_match_are_not_evaluated(self):
+        # NGINX tries regex locations in source order and selects the first that matches: with `~ "^/api-[0-9]+$"`
+        # (a 404) before N `^~ /api-NNNN/` and N unanchored `~ test-NNNN` locations, the first regex certainly
+        # matches every /api-NNNN, so the later regexes are neither evaluated nor read from the index (N x N
+        # evaluations before: 10,000 at N = 100). Earlier regexes that may match are still evaluated (the control).
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+
+        class CountingList(list):
+            def __iter__(self):
+                for entry in list.__iter__(self):
+                    read[0] += 1
+                    yield entry
+
+        read = [0]
+
+        def run(n, before=""):
+            locations = "".join(f"    location ^~ /api-{i:04d}/ {{ return 410; }}\n"
+                                f"    location ~ test-{i:04d} {{ return 418 Test; }}\n" for i in range(n))
+            config = ("http {\n  server {\n    listen 8080;\n    client_max_body_size 0;\n" + before
+                      + '    location ~ "^/api-[0-9]+$" { return 404 "Retired"; }\n' + locations + "  }\n}\n")
+            real = ferrum_module._regex_verdict
+            real_buckets = ferrum_module._BarePathIndex.buckets
+            calls = [0]
+            read[0] = 0
+
+            def counting(pattern, path):
+                calls[0] += 1
+                return real(pattern, path)
+
+            def buckets(index, bare):
+                return [CountingList(bucket) for bucket in real_buckets(index, bare)]
+
+            with mock.patch.object(ferrum_module, "_regex_verdict", side_effect=counting), \
+                    mock.patch.object(ferrum_module._BarePathIndex, "buckets", autospec=True, side_effect=buckets):
+                result, report, _ = nginx(config)
+            return calls[0], read[0], result, report
+
+        for n in (100, 400):
+            with self.subTest(n=n):
+                calls, reads, result, report = run(n)
+                self.assertLess(calls, 10 * n)
+                self.assertLess(reads, 10 * n)
+                self.assertNotIn("trailing-slash-bare-path", codes(report))
+                guard = self.guard_termination(result.config, "=/api-0007")
+                self.assertEqual((guard["status_code"], guard.get("body")), (404, "Retired"))
+        # Control: an earlier unanchored regex that may match /api-NNNN (`~ api-` matches it) is evaluated and keeps
+        # the answer unproven.
+        calls, _, _, report = run(20, "    location ~ api- { return 418 Earlier; }\n")
+        self.assertGreaterEqual(calls, 20)
+        self.assertIn("trailing-slash-bare-path", codes(report))
+
     def test_kong_disabled_routes_are_not_bare_path_candidates(self):
         # Routes of a disabled Kong service are never selected, so they are not indexed for bare-path lookups: with
         # many slash prefixes and many host-scoped `/` routes on a disabled service, no guard visits them (before,
@@ -1213,6 +1265,83 @@ class BarePathTest(unittest.TestCase):
         result, report, _ = run("/retired/next/", "/retired/")
         self.assertIn("Literal retirement", json.dumps(result.config))
         self.assertNotIn("trailing-slash-bare-path-spelling", codes(report))
+
+    def test_kong_host_scoped_copy_reports_the_hosts_kong_does_not_match(self):
+        # Kong 3.10 matches a route's hosts only as written: with /api/ and the 404 fallback on the same hosts, it
+        # sends the fallback's body for Host api.example.test (with or without a port) and its own no-route JSON for
+        # 'api.example.test.' and 'API.EXAMPLE.TEST', also for a wildcard host ('x.wild.test.'). Ferrum Edge v1.0.1
+        # sends the copied body for all of them: the copy is kept and the exception reported. An unrestricted
+        # fallback answers every spelling in Kong (the control).
+        def run(hosts):
+            field = f"hosts: [{hosts}], " if hosts else ""
+            return kong(f"""
+                _format_version: "3.0"
+                services:
+                  - name: api
+                    url: http://echo-a:8080
+                    routes: [{{name: api, {field}paths: ["/api/"], strip_path: false, protocols: [http, https]}}]
+                  - name: web
+                    url: http://echo-c:8080
+                    routes:
+                      - {{name: web, {field}paths: ["/"], protocols: [http, https],
+                         plugins: [{{name: request-termination, config: {{status_code: 404, content_type: text/plain,
+                                     body: Fallback}}}}]}}
+            """)
+
+        for hosts, example in (("api.example.test", "'api.example.test.' or 'API.EXAMPLE.TEST'"),
+                               ("'*.wild.test'", "'a.wild.test.' or 'A.WILD.TEST'")):
+            with self.subTest(hosts=hosts):
+                result, report, _ = run(hosts)
+                self.assertFalse(report.has_errors, report.caveats)
+                guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
+                self.assertIn("Fallback", json.dumps(plugins_of(result.config, guard)))
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+                self.assertIn("trailing dot or in other letter case", caveat.message)
+                self.assertIn(example, caveat.message)
+                self.assertIn("kong route 'web''s 404 response", caveat.message)
+                self.assertNotIn("trailing-slash-prefix", codes(report))
+        result, report, _ = run("")
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertIn("kong route 'web''s 404 response", next(c.message for c in report.caveats
+                                                             if c.code == "trailing-slash-prefix"))
+
+    def test_kong_termination_content_type_follows_kongs_charset(self):
+        # Kong's NGINX (`charset UTF-8`) adds '; charset=UTF-8' to a request-termination Content-Type without
+        # parameters of NGINX's default charset types, whatever its letter case (Kong 3.10: text/plain, TEXT/PLAIN,
+        # text/html, text/xml, text/vnd.wap.wml, application/javascript, application/rss+xml), and not to text/css,
+        # application/json or a value with parameters; a body without content_type has no Content-Type at all. The
+        # translated (and copied) response keeps Kong's header, and the missing one is reported.
+        def run(content_type):
+            field = f"content_type: '{content_type}', " if content_type else ""
+            return kong(f"""
+                _format_version: "3.0"
+                services:
+                  - name: api
+                    url: http://echo-a:8080
+                    routes: [{{name: api, paths: ["/api/"], strip_path: false}}]
+                  - name: web
+                    url: http://echo-c:8080
+                    routes:
+                      - {{name: web, paths: ["/"], protocols: [http, https],
+                         plugins: [{{name: request-termination, config: {{status_code: 404, {field}body: Retired}}}}]}}
+            """)
+
+        for configured, sent in (("text/plain", "text/plain; charset=UTF-8"), ("TEXT/PLAIN", "TEXT/PLAIN; charset=UTF-8"),
+                                 ("application/rss+xml", "application/rss+xml; charset=UTF-8"),
+                                 ("text/plain; charset=iso-8859-1", "text/plain; charset=iso-8859-1"),
+                                 ("text/plain; format=flowed", "text/plain; format=flowed"), ("text/css", "text/css"),
+                                 ("application/json", "application/json")):
+            with self.subTest(content_type=configured):
+                result, report, _ = run(configured)
+                self.assertFalse(report.has_errors, report.caveats)
+                self.assertNotIn("trailing-slash-bare-path-response", codes(report))
+                guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
+                termination = next(pl["config"] for pl in plugins_of(result.config, guard)
+                                   if pl["plugin_name"] == "request_termination")
+                self.assertEqual((termination["content_type"], termination["body"]), (sent, "Retired"))
+        result, report, _ = run("")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("without a Content-Type header", caveat.message)
 
     def test_kong_fallback_404_response_is_kept(self):
         # The only route that can match /api is an unconditional fallback answering its own 404: Kong 3.10 sends its
@@ -2556,15 +2685,29 @@ class BarePathTest(unittest.TestCase):
 
         routes = [{"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
         # Envoy 1.39 answers GET /api with 200 from a health check filter matching it.
+        # The exact route added for /api also receives its percent-encoded spellings (Ferrum Edge v1.0.1 decodes
+        # /ap%69 and /%61pi to /api), with or without a query: with normalize_path false Envoy 1.39.1 answers
+        # GET /ap%69 with 200 from a health check matching it exactly, and GET /%61pi from one with the prefix /%61.
         for headers in ([{"name": ":path", "string_match": {"exact": "/api"}}],
                         [{"name": ":path", "exact_match": "/api"}],
-                        [{"name": "x-envoy-livenessprobe", "present_match": True}]):
+                        [{"name": "x-envoy-livenessprobe", "present_match": True}],
+                        [{"name": ":path", "string_match": {"exact": "/ap%69"}}],
+                        [{"name": ":path", "string_match": {"exact": "/ap%69?probe=1"}}],
+                        [{"name": ":path", "string_match": {"exact": "/%61%70%69"}}],
+                        [{"name": ":path", "string_match": {"prefix": "/%61"}}],
+                        [{"name": ":path", "string_match": {"prefix": "/ap%6"}}],
+                        [{"name": ":path", "prefix_match": "/api?"}]):
             with self.subTest(headers=headers):
                 report = self.envoy_with(routes, health(headers))[1]
                 caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
                 self.assertIn("health_check", caveat.message)
-        # Controls: a matcher that excludes /api, and a disabled filter.
+        # Controls: a matcher that excludes /api (also when encoded: /ap%6A is /apj, and paths are case-sensitive),
+        # and a disabled filter.
         controls = [health([{"name": ":path", "string_match": {"exact": "/healthz"}}]),
+                    health([{"name": ":path", "string_match": {"exact": "/ap%6A"}}]),
+                    health([{"name": ":path", "string_match": {"exact": "/AP%49"}}]),
+                    health([{"name": ":path", "string_match": {"prefix": "/api/"}}]),
+                    health([{"name": ":path", "string_match": {"exact": "/api%3Fx"}}]),
                     dict(health([{"name": ":path", "string_match": {"exact": "/api"}}]), disabled=True),
                     health([{"name": ":path", "string_match": {"exact": "/healthz"}}], pass_through_mode=True)]
         for entry in controls:

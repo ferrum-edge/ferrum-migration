@@ -99,7 +99,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   under an active HCM compressor is reported as sent uncompressed (Envoy compresses it and adds
   `Vary: Accept-Encoding`); an
   Envoy `local_reply_config`, an HCM fault filter abort when no route
-  certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
+  certainly matches, an HCM health_check filter not in pass-through mode that may match it (a `:path`
+  matcher is read against every request the guard receives: the bare path with any characters percent-encoded,
+  such as `/ap%69`, which Ferrum decodes before routing, and with a query), an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
   next), or a
@@ -109,7 +111,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it
-  certainly matches on every host of the guard, and a 404 route that only may answer is warning `trailing-slash-bare-path-404`
+  certainly matches on every host of the guard; a Kong route with hosts is copied with warning
+  `trailing-slash-bare-path-404`, as Kong matches a host only as written, so a Host with a trailing dot or in
+  other letter case selects no route there and gets Kong's own 404, while Ferrum sends the copy; a 404 route that only may answer is warning `trailing-slash-bare-path-404`
   because its response can differ from the 404 for no route; so is, in an ordered Envoy or Istio list where the
   answering route is not proven, a route that may answer with its own 404 body or headers, including headers
   only the source sends, such as Envoy's `response_headers_to_add`), with the NGINX `add_header ...
@@ -122,8 +126,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   the bare path's extension, NGINX `gzip on` or `charset`, or Envoy
   `response_headers_to_add` or `body_format` on a direct response, a direct response without a body, body format
   or response header operations (Envoy sends it without a Content-Type), Istio `headers.response` on a
-  `directResponse`, or a Kong `request-termination` `message` (Kong sends only the message, with
-  `application/json; charset=utf-8`), the same warning says so; these response notes are reported only for
+  `directResponse`, a Kong `request-termination` `message` (Kong sends only the message, with
+  `application/json; charset=utf-8`) or a Kong `request-termination` body without `content_type` (Kong sends it
+  without a Content-Type), the same warning says so (a Kong `content_type` of NGINX's default charset types without
+  parameters, such as `text/plain`, is translated with the `; charset=UTF-8` Kong's NGINX adds); these response notes are reported only for
   a guard that keeps the copied response within the copy budget; for Envoy and Istio, a copied response is also
   warning `trailing-slash-bare-path-spelling`: Ferrum decodes percent-escapes in the request path before
   routing, so the guard sends it to other spellings of the bare path, such as `/ap%69` (or `/%2D` for `/-`),
@@ -161,7 +167,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   headers fit is decided once for the shortest and the longest Location, which bound every redirect's size, so
   Locations of many lengths share it), a 404 response that cannot take those headers as
   prepared sends none of them (all listed), a shared source 404 is validated once, and NGINX regex locations are neither fetched from the index nor evaluated for a
-  bare path that an exact or `^~` location certainly wins, so for these shapes the bare-path pass grows
+  bare path that an exact or `^~` location certainly wins, nor after the first regex location that certainly
+  matches it (the regex candidates are read in source order, lazily), so for these shapes the bare-path pass grows
   linearly with the number of guards (its work per guard still grows with the routes that may match
   that one bare path); in an Envoy virtual host, the routes after the first one that certainly matches the
   bare path (a regex route included) are neither fetched from the index nor evaluated for it (the index is read

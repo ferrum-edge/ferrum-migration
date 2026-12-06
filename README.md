@@ -218,7 +218,8 @@ rather than opening routes or downgrading security:
   Envoy `local_reply_config`, an HCM fault filter
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header
-  matchers do not exclude it, an Envoy fault abort that applies to a direct 404 route, or a Kong 404
+  matchers do not exclude it (a `:path` matcher is read against the bare path with any characters
+  percent-encoded, such as `/ap%69`, which Ferrum decodes to it, and with a query), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
   termination that other plugins on the route (authentication, for example, or a plugin the
   conversion refuses, such as `bot-detection`) run before or on a
   TLS-only route (Kong answers a plaintext request with 426) or a route whose protocols are not only `http` and
@@ -249,7 +250,9 @@ rather than opening routes or downgrading security:
   from Envoy and HTTP 200 with a trailer frame from Ferrum (warning `trailing-slash-bare-path-response`,
   whether or not a response was copied). An Envoy health_check filter in
   pass-through mode that may match the bare path is reported in warning
-  `trailing-slash-bare-path-404` (503 while Envoy's health check is failed). For NGINX, warning `nginx-bare-path-404`
+  `trailing-slash-bare-path-404` (503 while Envoy's health check is failed). A copied Kong 404 of a route with
+  hosts is warning `trailing-slash-bare-path-404` too: a Host with a trailing dot or in other letter case selects
+  no Kong route (Kong's own 404), while Ferrum sends the copy. For NGINX, warning `nginx-bare-path-404`
   lists the requests NGINX answers otherwise: a `Content-Length` over the answering `client_max_body_size` (413; a chunked body is not checked there),
   and, when no location matches, the server's effective `limit_req` (503 or `limit_req_status` over
   the rate) and the implicit static handler (a file under the document root, a 301 for a directory of that name, 405 for methods other
