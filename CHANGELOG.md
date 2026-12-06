@@ -99,7 +99,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   under an active HCM compressor is reported as sent uncompressed (Envoy compresses it and adds
   `Vary: Accept-Encoding`); an
   Envoy `local_reply_config`, an HCM fault filter abort when no route
-  certainly matches, an HCM health_check filter not in pass-through mode that may match it (a `:path`
+  certainly matches (or when the route that certainly matches the bare path may not match every percent-encoded
+  spelling of it the guard receives: Envoy 1.39.1 aborts `/ap%69` and `/%61pi` with the filter's 503 when only
+  `^/api$` matches `/api`; an unconditional `/` route matches every spelling), an HCM health_check filter not in pass-through mode that may match it (a `:path`
   matcher is read against every request the guard receives: the bare path with any characters but `/`
   percent-encoded, such as `/ap%69`, which Ferrum decodes before routing, and with a query; an encoded `/`, which
   Ferrum answers with 400, never reaches the guard), an
@@ -111,7 +113,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   failed, and so is, where no route's 404 is copied, an Envoy or Istio route that may match a percent-encoded
   spelling of the bare path but not the bare path itself (Envoy matches the path as received: `^/ap[^i]69$`
   answers `/ap%69`), or a route that matches the bare path without matching every spelling of it, with a later
-  route that may match one). The proven
+  route that may match a spelling it does not match; the example spelling in the report satisfies both, and
+  does not depend on the hash seed). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it

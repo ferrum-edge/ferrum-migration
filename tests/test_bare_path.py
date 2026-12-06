@@ -2537,6 +2537,139 @@ class BarePathTest(unittest.TestCase):
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
         self.assertIn("can match a percent-encoded spelling of it ('/ap%69')", caveat.message)
 
+    def test_envoy_hcm_fault_abort_applies_to_a_spelling_no_route_matches(self):
+        # One catch-all virtual host (normalize_path false), an HCM fault filter aborting with 503 at 100%, and routes
+        # with empty per-route HTTPFault overrides: `prefix: /api/` (410), `^/ap(i|x)$` (404), `^/api$` (404). Envoy
+        # 1.39.1 answers /api with 404 but /ap%69 and /%61pi with 503: no route matches them, and the filter-level
+        # abort applies. Edge v1.0.1 decodes both to /api, and the guard answers 404. Reported (error).
+        typed = "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault"
+        fault = {"name": "envoy.filters.http.fault", "typed_config": {
+            "@type": typed, "abort": {"http_status": 503, "percentage": {"numerator": 100, "denominator": "HUNDRED"}}}}
+
+        def route(name, match, status):
+            return {"name": name, "match": match, "direct_response": {"status": status},
+                    "typed_per_filter_config": {"envoy.filters.http.fault": {"@type": typed}}}
+
+        api = route("api", {"prefix": "/api/"}, 410)
+        either = route("either", {"safe_regex": {"regex": "^/ap(i|x)$"}}, 404)
+        exact = route("exact", {"safe_regex": {"regex": "^/api$"}}, 404)
+        report = self.envoy_with([api, either, exact], fault)[1]
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
+        self.assertIn("HCM fault filter can abort a request that writes /api with percent-escapes (such as '/%61pi')",
+                      caveat.message)
+        self.assertIn("(which envoy route 'exact' in", caveat.message)
+        self.assertIn("does not match) can match no route", caveat.message)
+        self.assertNotIn("trailing-slash-prefix", codes(report))
+        # Without the filter-level abort, the same routes answer every spelling with Envoy's 404 (no error).
+        report = self.envoy_with([api, either, exact])[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # Controls: an unconditional '/' route with an empty override matches every spelling, so the filter-level
+        # abort never applies (Envoy 1.39.1: 404 for /api, /ap%69 and /%61pi); a bare path of slashes alone has no
+        # other spelling.
+        rest = route("rest", {"prefix": "/"}, 404)
+        report = self.envoy_with([api, rest], fault)[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        report = self.envoy_with([api, either, rest], fault)[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+
+    def test_envoy_later_route_is_reported_only_for_a_spelling_the_covering_route_misses(self):
+        # `prefix: /api/` (410), `^/ap(i|x)$` and `^/api$` (404), then a 418 route. Envoy 1.39.1 answers /api, /ap%69
+        # and /%61pi with 404 when the last route is `^/ap[i]$` (it matches the literal /api alone, which the earlier
+        # routes answer): nothing to report. With `^/ap[^i]69$`, /ap%69 gets 418 (reported, with that spelling as
+        # the example) while /%61pi still gets 404.
+        def route(name, match, status):
+            return {"name": name, "match": match, "direct_response": {"status": status}}
+
+        head = [route("api", {"prefix": "/api/"}, 410), route("either", {"safe_regex": {"regex": "^/ap(i|x)$"}}, 404),
+                route("exact", {"safe_regex": {"regex": "^/api$"}}, 404)]
+        result, report, _ = self.envoy_with(head + [route("teapot", {"safe_regex": {"regex": "^/ap[i]$"}}, 418)])
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        for regex, example in (("^/ap[^i]69$", "/ap%69"), ("^/[^a]61pi$", "/%61pi"), ("^/ap[^j]6[aA]$", None),
+                               ("^/.*[^a-z].*$", "/%61pi"), ("^/a.*$", "/a%70i")):
+            with self.subTest(regex=regex):
+                report = self.envoy_with(head + [route("teapot", {"safe_regex": {"regex": regex}}, 418)])[1]
+                if example is None:
+                    self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+                    continue
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+                self.assertIn(f"(such as {example!r}) is not matched by envoy route 'exact' in", caveat.message)
+                self.assertIn("can match envoy route 'teapot'", caveat.message)
+
+    def test_envoy_spelling_examples_do_not_depend_on_the_hash_seed(self):
+        # `prefix: /apj/` and a later `^/ap[^j]6[aA]$`: both /ap%6A and /ap%6a reach it; the report names the
+        # uppercase one whatever PYTHONHASHSEED is.
+        import os
+        import subprocess
+        import sys
+
+        import ferrum_migration
+        script = textwrap.dedent("""
+            import sys
+            sys.path.insert(0, sys.argv[1])
+            from ferrum_migration.ferrum import _spelling_example
+            from test_bare_path import spec
+            print(_spelling_example(spec("t", "^/ap[^j]6[aA]$", kind="regex"), "/apj"))
+        """)
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        src = os.path.dirname(os.path.dirname(os.path.abspath(ferrum_migration.__file__)))
+        seen = set()
+        for seed in ("1", "2", "3"):
+            env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONPATH=os.pathsep.join([src, tests_dir]))
+            seen.add(subprocess.run([sys.executable, "-c", script, src], env=env, check=True, capture_output=True,
+                                    text=True).stdout.strip())
+        self.assertEqual(seen, {"/ap%6A"})
+        report = self.envoy_with([
+            {"name": "apj", "match": {"prefix": "/apj/"}, "direct_response": {"status": 410}},
+            {"name": "teapot", "match": {"safe_regex": {"regex": "^/ap[^j]6[aA]$"}},
+             "direct_response": {"status": 418}}])[1]
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("(such as '/ap%6A')", caveat.message)
+
+    def test_envoy_disjoint_suffix_regexes_are_not_evaluated_for_every_guard(self):
+        # N prefixes `/api-NNNNi/` (410) and N regex routes `^.*zzz-NNNNi$` (418) in one catch-all virtual host: no
+        # spelling of a bare path ends with a regex route's whole suffix, so no regex route is a candidate for a
+        # guard. Looking them up by the last character alone evaluated all N for every guard (160,000 at N = 400).
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+
+        def run(n):
+            routes = [{"name": f"api-{i:04d}", "match": {"prefix": f"/api-{i:04d}i/"},
+                       "direct_response": {"status": 410}} for i in range(n)]
+            routes += [{"name": f"zzz-{i:04d}", "match": {"safe_regex": {"regex": f"^.*zzz-{i:04d}i$"}},
+                        "direct_response": {"status": 418}} for i in range(n)]
+            real = ferrum_module._regex_may_match_spelling
+            calls = [0]
+
+            def counting(pattern, bare):
+                calls[0] += 1
+                return real(pattern, bare)
+
+            with mock.patch.object(ferrum_module, "_regex_may_match_spelling", side_effect=counting):
+                result, report, _ = self.envoy_with(routes)
+            self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+            self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+            self.assertEqual(self.guard_termination(result.config, f"=/api-{n - 1:04d}i")["status_code"], 404)
+            return calls[0]
+
+        self.assertLess(run(100), 200)
+        self.assertLess(run(400), 800)
+        # The trie lookup still finds a regex route whose suffix a spelling ends with, inside an escape included.
+        from ferrum_migration.ferrum import _BarePathIndex
+        index = _BarePathIndex([(0, spec("hex", "^.*%69$", kind="regex")), (1, spec("nine", "^.*9$", kind="regex")),
+                                (2, spec("upper", "^.*6A$", kind="regex")), (3, spec("folded", "(?i)^.*P%6[9]$",
+                                                                                     kind="regex")),
+                                (4, spec("miss", "^.*zzz-i$", kind="regex")), (5, spec("slash", "^.*%2F$",
+                                                                                       kind="regex"))])
+        found = {route.name for bucket in index.spelling_buckets("/api") for _, route in bucket}
+        self.assertEqual(found - {"hex", "folded", "slash"}, {"nine"})
+        found = {route.name for bucket in index.spelling_buckets("/apj") for _, route in bucket}
+        self.assertIn("upper", found)
+        self.assertNotIn("nine", found)
+        self.assertNotIn("miss", found)
+
     def test_spelled_path_helpers(self):
         from ferrum_migration.ferrum import _guard_spelling_matches, _regex_may_match_spelling
         for pattern, bare in (("^/ap[^i]69$", "/api"), ("^/api$", "/api"), ("^/%61%70%69$", "/api"),
