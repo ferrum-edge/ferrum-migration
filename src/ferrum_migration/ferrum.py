@@ -376,7 +376,10 @@ def _validate_route(route: RouteSpec, plan: Plan, options: EmitOptions, report: 
         if route.kind == "prefix" and path != "/" and path.endswith("/"):
             route.trailing_slash = True
             path = path[:-1]
-        problem = util.canonical_path_problem(path)
+        # The name as written is checked too: a prefix such as '/api//' keeps an empty segment once its trailing
+        # '/' is set aside, which no canonical request path (nor the redirect NGINX sends for '/api/') reaches.
+        problem = util.canonical_path_problem(path) or (util.canonical_path_problem(route.path)
+                                                        if route.trailing_slash and path.endswith("/") else None)
         if not problem and route.kind == "exact" and len(path.encode("utf-8")) + 1 > util.MAX_LISTEN_PATH_LENGTH:
             problem = f"serialized exact listen_path exceeds {util.MAX_LISTEN_PATH_LENGTH} bytes"
         if not problem and route.kind == "prefix" and route.trailing_slash \
@@ -3022,12 +3025,15 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                             "requests on", True, None, ())
 
     if plan.platform == "envoy" and route.source_vhost_port_scoped:
-        # Envoy selects the virtual host by the Host's port too: requests for these hosts without that port, or with
-        # another one, reach another virtual host (or none), whose answer this conversion does not prove.
-        return ("route", "its Envoy virtual host's domains name a port, so Envoy selects that virtual host only for "
-                         "requests whose Host header carries that port, while Ferrum matches the host whatever the "
-                         "port; requests without it, or with another port, reach another virtual host (or none), "
-                         "which can answer otherwise", False, None, ())
+        # Envoy selects the virtual host by the authority's port too: requests for these hosts with another port (or
+        # without one, for a domain naming a port) reach another virtual host (or none), whose answer this
+        # conversion does not prove.
+        return ("route", "Envoy selects its virtual host by the request authority's port as well as the host (a "
+                         "domain with a port matches only that port, and unless the route configuration sets "
+                         "ignore_port_in_host_matching or the connection manager sets strip_any_host_port, a domain "
+                         "without a port matches only authorities without one), while Ferrum matches the host "
+                         "whatever the port; requests for these hosts with another port, or without the domain's "
+                         "port, reach another virtual host (or none), which can answer otherwise", False, None, ())
 
     def relevant(other: RouteSpec) -> bool:
         if other is route or any(other is skipped for skipped in exclude) or other.source_never_selected \
@@ -3408,15 +3414,16 @@ def _nginx_404_guard_headers(response: dict, header_sets: tuple) -> tuple[dict, 
     return result, dropped
 
 
-def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str]]:
-    """Headers for the synthesized NGINX bare-path 301: ``Location`` and the static ``add_header`` entries in effect
-    for the redirecting location (NGINX sends them with a 301 even without ``always``), and the labels of the
-    configured headers that cannot be sent."""
-    headers = {"location": location}
-    dropped: list[str] = []
+def _nginx_redirect_header_plan(source: RouteSpec) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """The static ``add_header`` entries in effect for the redirecting location that the synthesized NGINX bare-path
+    301 can send whatever its ``Location`` (NGINX sends them with a 301 even without ``always``), as (lower-case
+    name, value, label) in order, and the labels of the configured headers that cannot be sent at all. Whether each
+    eligible header fits next to a given ``Location`` is decided by ``_fit_nginx_redirect_headers``."""
     if source.source_add_headers_unknown:
-        return headers, [_UNKNOWN_HEADERS_NOTE]
-    adder = _HeaderAdder({"status_code": 301, "body": ""}, headers)
+        return [], [_UNKNOWN_HEADERS_NOTE]
+    eligible: list[tuple[str, str, str]] = []
+    dropped: list[str] = []
+    names = {"location"}
     for entry in source.source_add_headers or ():
         label = safe_label(entry[0] if entry else "", 40)
         if len(entry) < 2 or "$" in entry[1]:
@@ -3430,18 +3437,49 @@ def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str,
             dropped.append(f"{label} ({problem})")
             continue
         lower = name.lower()
-        if lower in headers:
+        if lower in names:
             dropped.append(f"{label} (sent more than once, or replacing the redirect's Location)")
             continue
-        problem = adder.problem(lower, value)
-        if problem:
-            dropped.append(f"{label} ({problem})")
+        if validate_termination_config({"status_code": 200, "headers": {lower: value}}):
+            dropped.append(f"{label} (not representable on a Ferrum termination response)")
             continue
-        adder.add(lower, value)
+        names.add(lower)
+        eligible.append((lower, value, label))
+    return eligible, dropped
+
+
+def _fit_nginx_redirect_headers(location: str, eligible: list[tuple[str, str, str]]) -> tuple[dict[str, str], list[str]]:
+    """The eligible headers that fit on the 301 next to ``location`` (in order, each added while the response stays
+    within Ferrum's limits), without the ``Location`` itself, and the labels of those that do not fit."""
+    headers = {"location": location}
+    adder = _HeaderAdder({"status_code": 301, "body": ""}, headers)
+    dropped: list[str] = []
+    for lower, value, label in eligible:
+        if adder.problem(lower, value):
+            dropped.append(f"{label} (not representable on a Ferrum termination response)")
+        else:
+            adder.add(lower, value)
     if validate_termination_config({"status_code": 301, "headers": headers, "body": ""}):  # safety net
-        return {"location": location}, [f"{safe_label(entry[0] if entry else '', 40)} (not representable on a "
-                                        "Ferrum termination response)" for entry in source.source_add_headers or ()]
+        return {}, [f"{label} (not representable on a Ferrum termination response)" for _, _, label in eligible]
+    del headers["location"]
     return headers, dropped
+
+
+#: The shortest and the longest Location a bare-path redirect can carry (a canonical listen path of at most
+#: ``MAX_LISTEN_PATH_LENGTH`` bytes and its '/'), and their serialized sizes: the headers that fit next to both fit
+#: next to every Location in between (each header is added in order while the response stays within the limit).
+_SHORTEST_REDIRECT = "//"
+_LONGEST_REDIRECT = "/" * (util.MAX_LISTEN_PATH_LENGTH + 1)
+_REDIRECT_SIZES = (_termination_size({"location": _SHORTEST_REDIRECT}),
+                   _termination_size({"location": _LONGEST_REDIRECT}))
+
+
+def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str]]:
+    """Headers for the synthesized NGINX bare-path 301: ``Location`` and the static ``add_header`` entries in effect
+    for the redirecting location, and the labels of the configured headers that cannot be sent."""
+    eligible, dropped = _nginx_redirect_header_plan(source)
+    headers, unfit = _fit_nginx_redirect_headers(location, eligible)
+    return {"location": location, **headers}, dropped + unfit
 
 
 def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str,
@@ -3465,6 +3503,14 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
                  f"on), but an exact route for {bare} in another server prevents adding that redirect for this "
                  f"server's hosts in Ferrum, so {bare} is answered by Ferrum's other routes instead.",
                  f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
+
+
+def _percent_encoded_spelling(path: str) -> str:
+    """An equivalent spelling of ``path`` with its last letter or digit percent-encoded (``/api`` -> ``/ap%69``)."""
+    for index in range(len(path) - 1, -1, -1):
+        if path[index].isascii() and path[index].isalnum():
+            return f"{path[:index]}%{ord(path[index]):02X}{path[index + 1:]}"
+    return path + "/."
 
 
 _GRPC_404_NOTE = ("Where the source sends this 404, a native gRPC request (content-type application/grpc) gets HTTP 200 "
@@ -3578,7 +3624,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
     #: combined response (owner kept alive). Only a flag and a number are kept, so no header list is retained per
     #: response.
     combined_404: dict[tuple[int, int], tuple[dict, bool, int]] = {}
-    prepared_301: dict[tuple, list] = {}
+    prepared_301: dict[tuple, dict] = {}
     #: Whether a source 404 response is representable, by response object (validated once however many guards share it).
     winner_problems: dict[int, tuple[dict, str | None]] = {}
 
@@ -3627,30 +3673,51 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         return response, hit[4], known[2]
 
     def redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], tuple[str, ...], int]:
-        # The copied headers depend on the location's add_header entries and on the size of its Location value only
-        # (the Location value itself is set per guard). Locations of one level share its add_header list object.
+        """The redirect's headers, the labels of those it cannot send, and the size of the copied ones. A location's
+        add_header list (shared by the locations of one level) is normalized and diagnosed once, by list identity;
+        which eligible headers fit depends on the Location's size only, and is decided once for the shortest and
+        the longest Location a guard can have: when both keep the same headers, every redirect shares that result
+        (one fit per list); otherwise, near Ferrum's 1 MiB limit, once per Location size."""
         entries = source.source_add_headers
-        key = (id(entries), bool(source.source_add_headers_unknown), _termination_size({"location": location}))
-        hit = prepared_301.get(key)
-        if hit is None:
-            headers, dropped = _nginx_redirect_headers(source, location)
-            copied = {name: value for name, value in headers.items() if name != "location"}
-            hit = prepared_301[key] = [headers, tuple(dropped), len(json.dumps(copied, sort_keys=True)) if copied else 0,
-                                       entries, None]
-        headers = dict(hit[0])
-        headers["location"] = location
-        return headers, hit[1], hit[2]
+        key = (id(entries), bool(source.source_add_headers_unknown))
+        plan = prepared_301.get(key)
+        if plan is None:
+            eligible, dropped = _nginx_redirect_header_plan(source)
+            plan = prepared_301[key] = {"eligible": eligible, "dropped": tuple(dropped), "entries": entries,
+                                        "fits": {}, "shared": None}
+            if eligible:
+                shortest, longest = fit_redirect(plan, _SHORTEST_REDIRECT), fit_redirect(plan, _LONGEST_REDIRECT)
+                if shortest[0] == longest[0]:
+                    plan["shared"] = shortest
+            else:
+                plan["shared"] = [{}, plan["dropped"], 0, None]
+        fit = plan["shared"]
+        if fit is None or not _REDIRECT_SIZES[0] <= _termination_size({"location": location}) <= _REDIRECT_SIZES[1]:
+            fit = fit_redirect(plan, location)
+        return {"location": location, **fit[0]}, fit[1], fit[2]
+
+    def fit_redirect(plan: dict, location: str) -> list:
+        size = _termination_size({"location": location})
+        fit = plan["fits"].get(size)
+        if fit is None:
+            headers, unfit = _fit_nginx_redirect_headers(location, plan["eligible"])
+            fit = plan["fits"][size] = [headers, plan["dropped"] + tuple(unfit),
+                                        len(json.dumps(headers, sort_keys=True)) if headers else 0, None]
+        return fit
 
     def redirect_over_budget(source: RouteSpec, location: str, dropped: tuple[str, ...],
                              copied_headers: dict[str, str]) -> tuple[str, ...]:
-        """The labels of a redirect's headers once the copy budget is used up (built once per preparation)."""
-        hit = prepared_301[(id(source.source_add_headers), bool(source.source_add_headers_unknown),
-                            _termination_size({"location": location}))]
-        if hit[4] is None:
-            hit[4] = dropped + tuple(f"{safe_label(name, 40)} (this conversion's "
+        """The labels of a redirect's headers once the copy budget is used up (built once per fit)."""
+        plan = prepared_301[(id(source.source_add_headers), bool(source.source_add_headers_unknown))]
+        size = _termination_size({"location": location})
+        fit = plan["shared"] if plan["shared"] is not None and _REDIRECT_SIZES[0] <= size <= _REDIRECT_SIZES[1] \
+            else plan["fits"][size]
+        if fit[3] is None:
+            fit[3] = dropped + tuple(f"{safe_label(name, 40)} (this conversion's "
                                      f"{_format_bytes(_BARE_PATH_COPY_BUDGET)} copy budget for bare-path responses "
                                      "is used up)" for name in sorted(copied_headers))
-        return hit[4]
+        return fit[3]
+
     # Guards that share an inherited header set would repeat the same list in every caveat: it is listed once, then
     # referred to by the route whose caveat lists it. A shared label tuple is compared by content once (interned by
     # its identity, owner kept alive), then by the identity of its interned copy.
@@ -4017,6 +4084,18 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                f"translated response, which differs: {winner.source_response_note}.",
                                f"If clients depend on that response for {route.path}, add an explicit route for "
                                "it in the source and convert again.")
+            if plan.platform in ("envoy", "istio"):
+                # The proof covers the path as written; Ferrum's exact route also matches other spellings of it.
+                spelling = _percent_encoded_spelling(route.path)
+                report.warning("trailing-slash-bare-path-spelling", route.ref,
+                               f"The exact route added for {route.path} sends {winner.ref}'s 404 response to every "
+                               "request whose path Ferrum canonicalizes to it (Ferrum decodes percent-escapes and "
+                               f"resolves dot segments before routing, so {spelling} matches too), while Envoy "
+                               "matches its routes against the request path as received, or as its own path "
+                               "normalization settings leave it; a request spelled that way can reach another Envoy "
+                               "route (or none) and get another answer there.",
+                               f"If clients send other spellings of {route.path}, add an explicit route for it in "
+                               "the source and convert again.")
         if outcome[4]:
             if dropped_headers:
                 report.warning("nginx-bare-path-404-headers", route.ref,

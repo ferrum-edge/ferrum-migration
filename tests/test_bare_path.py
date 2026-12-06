@@ -808,6 +808,9 @@ class BarePathTest(unittest.TestCase):
         from helpers import read_fixture
         doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
         hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        # The virtual host's domain names no port; with ports ignored in host matching, every request for its host
+        # reaches it (see test_envoy_port_qualified_virtual_host_404_is_not_copied).
+        hcm["route_config"]["ignore_port_in_host_matching"] = True
         vhost = hcm["route_config"]["virtual_hosts"][0]
         vhost["routes"] = [
             {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 201}},
@@ -839,6 +842,7 @@ class BarePathTest(unittest.TestCase):
         from helpers import read_fixture
         doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
         hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["route_config"]["ignore_port_in_host_matching"] = True  # every request for the host reaches it
         vhost = hcm["route_config"]["virtual_hosts"][0]
 
         def run(second_status):
@@ -1326,6 +1330,7 @@ class BarePathTest(unittest.TestCase):
             hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
             hcm["route_config"]["virtual_hosts"][0]["routes"] = [
                 {"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}]
+            hcm["strip_any_host_port"] = True  # every request for the virtual host's domain reaches it
             if local_reply:
                 hcm["local_reply_config"] = {"mappers": [{
                     "filter": {"status_code_filter": {"comparison": {
@@ -1391,11 +1396,14 @@ class BarePathTest(unittest.TestCase):
         return next(p["config"] for p in config["plugin_configs"]
                     if p["id"] in ids and p["plugin_name"] == "request_termination")
 
-    def envoy_with(self, routes, http_filter=None, domains=("*",), extra_vhosts=()):
+    def envoy_with(self, routes, http_filter=None, domains=("*",), extra_vhosts=(), hcm_fields=None,
+                   route_config_fields=None):
         import yaml
         from helpers import read_fixture
         doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
         hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm.update(hcm_fields or {})
+        hcm["route_config"].update(route_config_fields or {})
         hcm["route_config"]["virtual_hosts"][0]["routes"] = routes
         hcm["route_config"]["virtual_hosts"] = hcm["route_config"]["virtual_hosts"][:1] + list(extra_vhosts)
         hcm["route_config"]["virtual_hosts"][0]["domains"] = list(domains)
@@ -1530,10 +1538,13 @@ class BarePathTest(unittest.TestCase):
         self.assertLess(run(800), 8000)
 
     def test_envoy_port_qualified_virtual_host_404_is_not_copied(self):
-        # Envoy matches the Host's port against the domains: a virtual host for `api.example.test:8080` answers only
-        # requests carrying that port (Envoy 1.39.1: Host `api.example.test` and `api.example.test:8090` reach the
-        # `*` virtual host's 418), while Ferrum's guard matches the host whatever the port. Its 404 body is not copied:
-        # the guard answers Ferrum's generic 404 and the difference is an error.
+        # Envoy matches the request authority's port against the domains: a virtual host for `api.example.test:8080`
+        # answers only requests carrying that port, and one for `api.example.test` only requests without a port
+        # (Envoy 1.39.1: authorities `api.example.test:8090`, and `api.example.test` for the first, reach the `*`
+        # virtual host's 418), while Ferrum's guard matches the host whatever the port. The 404 body is not copied:
+        # the guard answers Ferrum's generic 404 and the difference is an error. With
+        # `ignore_port_in_host_matching: true` (or `strip_any_host_port: true`), Envoy selects the virtual host for
+        # its domain without a port whatever the authority's port, and the proven 404 is copied.
         routes = [{"name": "api", "match": {"prefix": "/api/"},
                    "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}},
                   {"name": "bare", "match": {"safe_regex": {"regex": "^/api$"}},
@@ -1541,19 +1552,52 @@ class BarePathTest(unittest.TestCase):
         teapot = {"name": "rest", "domains": ["*"], "routes": [
             {"name": "rest", "match": {"prefix": "/"},
              "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}}]}
-        for domains in (["api.example.test:8080"], ["api.example.test", "api.example.test:8080"]):
-            with self.subTest(domains=domains):
-                result, report, _ = self.envoy_with(routes, domains=domains, extra_vhosts=[teapot])
+        ignored = {"ignore_port_in_host_matching": True}
+        for domains, hcm_fields, route_config_fields in (
+                (["api.example.test:8080"], None, None),
+                (["api.example.test", "api.example.test:8080"], None, None),
+                (["api.example.test"], None, None),
+                (["api.example.test"], None, {"ignore_port_in_host_matching": False}),
+                (["api.example.test"], {"strip_matching_host_port": True}, None),
+                (["api.example.test:8080"], None, ignored),
+                (["api.example.test", "api.example.test:8080"], {"strip_any_host_port": True}, None)):
+            with self.subTest(domains=domains, hcm=hcm_fields, route_config=route_config_fields):
+                result, report, _ = self.envoy_with(routes, domains=domains, extra_vhosts=[teapot],
+                                                    hcm_fields=hcm_fields, route_config_fields=route_config_fields)
                 termination = self.guard_termination(result.config)
                 self.assertEqual(termination["status_code"], 404)
                 self.assertNotIn("Retired API", json.dumps(termination))
                 messages = [c.message for c in report.caveats
                             if c.code == "trailing-slash-bare-path" and c.severity == "error"]
-                self.assertTrue(any("domains name a port" in m for m in messages), messages)
-        # Control: without a port in the domains the proven 404 is copied, without an error.
-        result, report, _ = self.envoy_with(routes, domains=["api.example.test"], extra_vhosts=[teapot])
-        self.assertIn("Retired API on port 8080", json.dumps(self.guard_termination(result.config)))
-        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+                self.assertTrue(any("request authority's port" in m for m in messages), messages)
+        # Controls: ports ignored in host matching, and domains without a port: the proven 404 is copied, without an
+        # error.
+        for hcm_fields, route_config_fields in ((None, ignored), ({"strip_any_host_port": True}, None)):
+            with self.subTest(hcm=hcm_fields, route_config=route_config_fields):
+                result, report, _ = self.envoy_with(routes, domains=["api.example.test"], extra_vhosts=[teapot],
+                                                    hcm_fields=hcm_fields, route_config_fields=route_config_fields)
+                self.assertIn("Retired API on port 8080", json.dumps(self.guard_termination(result.config)))
+                self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+
+    def test_envoy_copied_404_reports_other_spellings_of_the_bare_path(self):
+        # Ferrum canonicalizes the request path before routing, so the guard's exact route for /api also answers
+        # /ap%69 (Edge v1.0.1), while Envoy 1.39 matches `^/api$` against the path as received (no normalize_path):
+        # /ap%69 reaches the catch-all's 418 there. The copied 404 is reported as reaching those spellings too.
+        routes = [{"name": "api", "match": {"prefix": "/api/"},
+                   "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}},
+                  {"name": "bare", "match": {"safe_regex": {"regex": "^/api$"}},
+                   "direct_response": {"status": 404, "body": {"inline_string": "Retired API"}}},
+                  {"name": "rest", "match": {"safe_regex": {"regex": "/.*"}},
+                   "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}}]
+        result, report, _ = self.envoy_with(routes)
+        self.assertIn("Retired API", json.dumps(self.guard_termination(result.config)))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-spelling")
+        self.assertEqual(caveat.severity, "warning")
+        self.assertIn("/ap%69 matches too", caveat.message)
+        self.assertIn("bare", caveat.message)
+        # Control: the generic 404 (no copied response) carries no such warning.
+        result, report, _ = self.envoy_with([routes[0], routes[2]])
+        self.assertNotIn("trailing-slash-bare-path-spelling", codes(report))
 
     def test_refused_404_response_is_not_copied_to_the_guard(self):
         big = "x" * (1024 * 1024)
@@ -2556,22 +2600,27 @@ class BarePathTest(unittest.TestCase):
         self.assertLess(large, 14 * small)  # about 8.7x measured (f2c2e76, keyed per response: about 30x)
 
     def test_bare_path_header_work_stays_linear_with_one_shared_header_list(self):
-        # N guards, N distinct 404 responders (or N redirecting locations) and one inherited list of N
-        # 'add_header ... always' entries: the list is normalized and its labels built once per preparation, not once
-        # per guard, so four times N visits about four times the entries, not sixteen.
+        # N guards, N distinct 404 responders (or N redirecting locations, with paths of N different lengths) and one
+        # inherited list of N 'add_header' entries (with variables, or static values, which a 301 sends): the list is
+        # normalized and its labels built once per preparation, and which headers fit next to a Location is decided
+        # once for the list (not once per guard or per Location length), so four times N visits about four times
+        # the entries, not sixteen.
         from unittest import mock
         import ferrum_migration.ferrum as emitter
 
-        def visits(n, redirect):
-            headers = "".join(f"add_header X-H{i:04d} $host always;\n" for i in range(n))
-            if redirect:
-                locations = "".join(f"location /p{i:04d}/ {{ proxy_pass http://127.0.0.1:9000; }}\n" for i in range(n))
-            else:
+        def visits(n, kind):
+            value = "$host" if kind != "static" else "v"
+            headers = "".join(f"add_header X-H{i:04d} {value} always;\n" for i in range(n))
+            if kind == "404":
                 locations = "".join(f'location /item-{i:04d}-v1/ {{ return 410; }}\n'
                                     f'location /item-{i:04d} {{ return 404 "Retired {i:04d}"; }}\n' for i in range(n))
+            else:
+                # Paths of n different lengths (/p0000a/, /p0001aa/, ...): Locations of n different sizes.
+                locations = "".join(f"location /p{i:04d}{'a' * (1 + i % 400)}/ {{ proxy_pass http://127.0.0.1:9000; }}\n"
+                                    for i in range(n))
             seen = [0]
-            always, guard, redirect_headers = (emitter._always_headers, emitter._nginx_404_guard_headers,
-                                               emitter._nginx_redirect_headers)
+            always, guard = emitter._always_headers, emitter._nginx_404_guard_headers
+            plan, fit = emitter._nginx_redirect_header_plan, emitter._fit_nginx_redirect_headers
 
             def counted_always(entries):
                 seen[0] += len(entries or ())
@@ -2581,22 +2630,33 @@ class BarePathTest(unittest.TestCase):
                 seen[0] += sum(len(entries) for entries in header_sets)
                 return guard(response, header_sets)
 
-            def counted_redirect(source, location):
+            def counted_plan(source):
                 seen[0] += len(source.source_add_headers or ())
-                return redirect_headers(source, location)
+                return plan(source)
+
+            def counted_fit(location, eligible):
+                seen[0] += len(eligible)
+                return fit(location, eligible)
 
             with mock.patch.object(emitter, "_always_headers", side_effect=counted_always), \
                     mock.patch.object(emitter, "_nginx_404_guard_headers", side_effect=counted_guard), \
-                    mock.patch.object(emitter, "_nginx_redirect_headers", side_effect=counted_redirect):
-                _, report, _ = nginx("http {\n server {\n listen 8080;\n client_max_body_size 0;\n" + headers
-                                     + locations + " }\n}\n")
-            code = "nginx-bare-path-redirect-headers" if redirect else "nginx-bare-path-404-headers"
+                    mock.patch.object(emitter, "_nginx_redirect_header_plan", side_effect=counted_plan), \
+                    mock.patch.object(emitter, "_fit_nginx_redirect_headers", side_effect=counted_fit):
+                result, report, _ = nginx("http {\n server {\n listen 8080;\n client_max_body_size 0;\n" + headers
+                                          + locations + " }\n}\n")
+            code = "nginx-bare-path-404-headers" if kind == "404" else "nginx-bare-path-redirect-headers"
             self.assertEqual(sum(1 for c in report.caveats if c.code == code), n)
+            if kind == "static":
+                # Ferrum sends at most 32 termination headers: the Location and the first 31 static ones.
+                guards = [p for p in proxies(result.config) if p.get("listen_path", "").startswith("=/p")]
+                self.assertEqual(len(guards), n)
+                sent = {len(self.guard_termination(result.config, g["listen_path"])["headers"]) for g in guards}
+                self.assertEqual(sent, {32})
             return seen[0]
 
-        for redirect in (False, True):
-            with self.subTest(redirect=redirect):
-                small, large = visits(100, redirect), visits(400, redirect)
+        for kind in ("404", "variables", "static"):
+            with self.subTest(kind=kind):
+                small, large = visits(100, kind), visits(400, kind)
                 self.assertGreater(small, 0)
                 self.assertLessEqual(large, 5 * small)  # quadratic work would visit sixteen times as many
 
@@ -2625,15 +2685,17 @@ class BarePathTest(unittest.TestCase):
         for location_body, root, helper, status in (
                 ("return 204;", "", "_nginx_404_guard_headers", 404),
                 ("return 204;", 'location / { return 404 "Gone"; }', "_nginx_404_guard_headers", 404),
-                ("proxy_pass http://127.0.0.1:9000;", "", "_nginx_redirect_headers", 301)):
+                ("proxy_pass http://127.0.0.1:9000;", "", "_nginx_redirect_header_plan", 301)):
             with self.subTest(root=root, status=status):
                 original = getattr(emitter, helper)
                 with mock.patch.object(emitter, helper, side_effect=original) as prepared, \
                         mock.patch.object(emitter._HeaderAdder, "problem", autospec=True,
                                           side_effect=emitter._HeaderAdder.problem) as checks:
                     result, report, _ = run(location_body, root)
-                # One preparation per response (a redirect's per Location length: /p0/ and /p10/ here), not per guard.
-                self.assertLessEqual(prepared.call_count, 2)
+                # One preparation per response (a redirect's once for the add_header list, whatever the Location
+                # lengths: /p0/ and /p10/ here; its fit is checked for the shortest and longest Location), not per
+                # guard.
+                self.assertLessEqual(prepared.call_count, 2 if status == 404 else 1)
                 self.assertLessEqual(checks.call_count, 2 * 24)
                 assert_structurally_valid(self, result.config)
                 guards = [self.guard_termination(result.config, f"=/p{i}") for i in range(60)]
@@ -2641,6 +2703,24 @@ class BarePathTest(unittest.TestCase):
                 with_header = sum(1 for g in guards if "x-h0" in g.get("headers", {}))
                 self.assertGreater(with_header, 0)
                 self.assertLess(with_header, 60)
+
+    def test_redirect_header_fit_depends_on_the_location_size_only(self):
+        # Which eligible headers fit next to a Location is decided by the response size: a header that fits next to
+        # a short Location can be left out next to a long one (Ferrum's 1 MiB config limit), and the shortest and
+        # longest Locations bound every other one.
+        import ferrum_migration.ferrum as emitter
+        eligible = [(f"x-b{n:02d}-" + "n" * 34000, "v", f"x-b{n:02d}") for n in range(30)]
+        base = emitter._termination_size({"status_code": 301, "body": "", "headers": {
+            "location": "/p/", **{name: value for name, value, _ in eligible}}})
+        last = emitter.MAX_PLUGIN_CONFIG_BYTES - base - len('"x-last-":"v",')
+        eligible.append(("x-last-" + "m" * last, "v", "x-last"))
+        short, short_dropped = emitter._fit_nginx_redirect_headers("/p/", eligible)
+        long, long_dropped = emitter._fit_nginx_redirect_headers("/" + "p" * 300 + "/", eligible)
+        self.assertEqual((len(short), short_dropped), (31, []))
+        self.assertEqual(len(long), 30)
+        self.assertEqual(long_dropped, ["x-last (not representable on a Ferrum termination response)"])
+        self.assertEqual(emitter._fit_nginx_redirect_headers(emitter._SHORTEST_REDIRECT, eligible)[0], short)
+        self.assertEqual(emitter._fit_nginx_redirect_headers(emitter._LONGEST_REDIRECT, eligible)[0], long)
 
     def test_bare_path_header_diagnostics_stay_bounded(self):
         def run(headers, location):
@@ -2707,6 +2787,36 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("nginx-bare-path-redirect", codes(report))
         bare = [proxy for proxy in proxies(result.config) if proxy.get("listen_path") == "=/api"]
         self.assertEqual(len(bare), 1, bare)
+
+    def test_nginx_location_name_with_an_empty_segment_is_refused_without_a_redirect(self):
+        # `location /api//` keeps an empty segment once its trailing '/' is set aside. NGINX (merge_slashes on) never
+        # selects it for a canonical request path and redirects /api/ to /api//, which Ferrum Edge rejects (400) and
+        # NGINX merges back to /api/; no migrated slash path can follow that redirect. The location is refused as
+        # written (previously it became the prefix /api/, matching /api/x too), no 301 is synthesized for /api/, and
+        # the overlapping catch-all keeps a fail-closed placeholder.
+        for name in ("/api//", "^~ /api//", "/api///", "= /api//"):
+            with self.subTest(name=name):
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{
+                        listen 8080;
+                        location {name} {{ proxy_pass http://127.0.0.1:1; }}
+                        location / {{ proxy_pass http://127.0.0.1:9000; }}
+                      }}
+                    }}
+                """)
+                assert_structurally_valid(self, result.config)
+                self.assertNotIn("nginx-bare-path-redirect", codes(report))
+                self.assertFalse(any(proxy.get("listen_path", "").startswith(("/api", "=/api"))
+                                     for proxy in proxies(result.config)), proxies(result.config))
+                refusals = [c.message for c in report.caveats if c.code == "route-refused"]
+                self.assertTrue(any("contains empty segments" in m for m in refusals), refusals)
+                self.assertEqual(self.guard_termination(result.config, "/")["status_code"], 503)
+        # Control: a single trailing slash keeps the prefix and its redirect.
+        result, report, _ = nginx("""
+            http { server { listen 8080; location /api/ { proxy_pass http://127.0.0.1:1; } } }
+        """)
+        self.assertEqual(self.guard_termination(result.config)["headers"]["location"], "/api/")
 
     def test_nginx_unread_location_include_leaves_the_bare_path_refused(self):
         # An include the conversion does not read can hold `internal` (NGINX 1.31 then answers both /inc and /inc/

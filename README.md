@@ -196,8 +196,10 @@ rather than opening routes or downgrading security:
   path answers it with NGINX's 404 whatever its own `return`, so its `error_page` for 404 counts
   too, and so does an `error_page` for 413 where NGINX's `client_max_body_size` check answers first), a location
   NGINX may select for it with an `if` block, a `rewrite` or a `break` before its `return` (they can answer otherwise; after `break` the content handler answers), NGINX server-level
-  access rules that can deny (allow-only rules cannot) when no location matches it, an Envoy virtual host whose `domains`
-  name a port (Envoy selects it only for requests whose Host carries that port; the converted hosts drop the port), an
+  access rules that can deny (allow-only rules cannot) when no location matches it, an Envoy virtual host selected by
+  the request authority's port as well as its host (a domain with a port matches only that port, and one without a
+  port only authorities without one, unless the route configuration sets `ignore_port_in_host_matching: true` or the
+  connection manager `strip_any_host_port: true`; Ferrum matches the host whatever the port), an
   Envoy `local_reply_config`, an HCM fault filter
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header

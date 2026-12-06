@@ -43,7 +43,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   directives the conversion does not support, such as a `rewrite`, which run before location selection). The redirect carries the static `add_header`
   headers in effect for that location (others are listed in warning
   `nginx-bare-path-redirect-headers`), and an `error_page` for 301 there is error
-  `nginx-bare-path-error-page`. When another source route (such as a `/` fallback,
+  `nginx-bare-path-error-page`. A prefix whose name keeps an empty segment once its trailing `/` is set aside,
+  such as `location /api//`, is refused as written (it was migrated as the prefix `/api/`, matching `/api/x`
+  too), and no redirect is added for it: NGINX's 301 from `/api/` to `/api//` leads to no migrated path (Ferrum
+  Edge rejects `//` with 400). When another source route (such as a `/` fallback,
   with any methods) in the same source virtual host could have served the bare path, the route
   still answers 404 but the report carries error `trailing-slash-bare-path` (exit 4) naming that
   route. A 404 route that the source's precedence proves to answer the bare path (NGINX's exact
@@ -55,9 +58,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `internal` location;
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
   plugins run before (translated or refused ones), one with a `condition` (Kong skips it when false), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either (nor is one on a Kong route without `protocols`: Kong 3.10 defaults them to `http` and `https`, Kong 3.16 to `https` alone, which answers plaintext with 426; a Kong route whose service has `enabled: false` and a verified HTTP-subsystem protocol is not a candidate; with another or an unreadable protocol it stays one), nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
-  location matches, an Envoy virtual host whose `domains` name a port (Envoy selects it only for
-  requests whose Host carries that port, while the converted hosts drop it, so other requests for those
-  hosts reach another virtual host), an Envoy `local_reply_config`, an HCM fault filter abort when no route
+  location matches, an Envoy virtual host selected by the request authority's port as well as its host (a
+  domain with a port matches only that port, and a domain without one only authorities without a port unless
+  the route configuration sets `ignore_port_in_host_matching: true` or the connection manager
+  `strip_any_host_port: true`; Ferrum matches the host whatever the port, so requests for those hosts with
+  another port reach another virtual host in Envoy), an Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
@@ -83,7 +88,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   or response header operations (Envoy sends it without a Content-Type), Istio `headers.response` on a
   `directResponse`, or a Kong `request-termination` `message` (Kong sends only the message, with
   `application/json; charset=utf-8`), the same warning says so; these response notes are reported only for
-  a guard that keeps the copied response within the copy budget). Envoy's `grpc_web` filter in the HTTP
+  a guard that keeps the copied response within the copy budget; for Envoy and Istio, a copied response is also
+  warning `trailing-slash-bare-path-spelling`: Ferrum canonicalizes the request path before routing, so the
+  guard sends it to other spellings of the bare path, such as `/ap%69`, which Envoy matches as received and can
+  route elsewhere). Envoy's `grpc_web` filter in the HTTP
   connection manager, for any of its routes, is reported for every 404 bare-path guard, whether or not a
   response was copied (warning `trailing-slash-bare-path-response`: where Envoy sends that 404, a gRPC-Web
   request gets HTTP 404 with `grpc-status` headers from Envoy and HTTP 200 with a trailer frame from Ferrum;
@@ -110,7 +118,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `trailing-slash-bare-path-response`) and a redirect keeps its 301 and `Location` without the
   headers (warning `nginx-bare-path-redirect-headers`); each inherited `add_header` list is read once,
   guards that share it share one prepared header list and one list of the headers not sent (listed once,
-  then referred to) whatever 404 response each copies, a 404 response that cannot take those headers as
+  then referred to) whatever 404 response each copies (a redirect's list is normalized once, and which of its
+  headers fit is decided once for the shortest and the longest Location, which bound every redirect's size, so
+  Locations of many lengths share it), a 404 response that cannot take those headers as
   prepared sends none of them (all listed), a shared source 404 is validated once, and NGINX regex locations are neither fetched from the index nor evaluated for a
   bare path that an exact or `^~` location certainly wins, so for these shapes the bare-path pass grows
   linearly with the number of guards (its work per guard still grows with the routes that may match

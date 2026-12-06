@@ -524,7 +524,11 @@ class _Envoy:
                   "grpc_web_index": grpc_web_index,
                   "has_local_reply": has_local_reply,
                   "hcm_fault_abort": hcm_fault_abort,
-                  "health_checks": health_checks}
+                  "health_checks": health_checks,
+                  # Envoy matches the request authority's port against the domains unless the route configuration
+                  # or the connection manager drops it first.
+                  "host_ports_ignored": route_config.get("ignore_port_in_host_matching") is True
+                                        or config.get("strip_any_host_port") is True}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
@@ -557,9 +561,11 @@ class _Envoy:
         if host_problem:
             self.report.error("envoy-domains", ref, f"Domains not representable ({host_problem}).")
             hosts = None
-        # Envoy matches the port of the request's Host against the domains (unless the route configuration ignores
-        # ports): a domain with a port is selected only for that port, while the converted host drops it.
-        port_scoped = hosts is not None and any(":" in domain for domain in raw_domains or ())
+        # Envoy matches the port of the request's authority against the domains unless ports are ignored: a domain
+        # with a port is selected only for that port, and a domain without one only for authorities without a port,
+        # while the converted host matches whatever the port. A catch-all ('*') virtual host takes any authority.
+        port_scoped = bool(hosts) and (not shared.get("host_ports_ignored")
+                                       or any(":" in domain for domain in raw_domains or ()))
         requires_tls = tls or str(vhost.get("require_tls", "NONE")).upper() == "ALL"
         if not tls and str(vhost.get("require_tls", "NONE")).upper() == "EXTERNAL_ONLY":
             requires_tls = True
