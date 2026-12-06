@@ -195,6 +195,9 @@ class RouteSpec:
     #: Envoy only: the HTTP connection manager's fault filter has an abort (or a configuration this tool cannot
     #: read), which Envoy also applies to a request that matches no route.
     source_fault_abort: bool = False
+    #: Envoy only: the HTTP connection manager runs the grpc_web filter (for every route of it, forwarding or not), so
+    #: Envoy answers a gRPC-Web request's local 404 with grpc-status in the HTTP 404 response headers.
+    source_grpc_web: bool = False
     #: The termination answers only after other plugins that can reject the request first (Kong runs
     #: authentication and similar plugins before request-termination), or the source answers some requests the route
     #: matches with another status first (Kong's 426 for a plaintext request to a TLS-only route), so its status is

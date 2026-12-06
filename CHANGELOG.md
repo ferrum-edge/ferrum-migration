@@ -32,7 +32,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   as does a refused prefix `location /api/` that passes requests on (NGINX redirects `/api` before the
   location's own handlers run, or answers 404 when it is `internal`; the slash path keeps its refusal), unless
   a location of that node has an `include` the conversion did not read (the bare path then stays refused, or
-  error `trailing-slash-bare-path`),
+  error `trailing-slash-bare-path`; so does an unread `include` in a location NGINX selects, or may select,
+  for the bare path otherwise, which keeps the 404 guard),
   404 when it is `internal` (with error `trailing-slash-bare-path` when its `error_page` for 404
   can change that answer, whichever location of the node is declared first; a 503 with that error when the server has
   directives the conversion does not support, such as a `rewrite`, which run before location selection). The redirect carries the static `add_header`
@@ -75,10 +76,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `response_headers_to_add` or `body_format` on a direct response, a direct response without a body, body format
   or response header operations (Envoy sends it without a Content-Type), Istio `headers.response` on a
   `directResponse`, or a Kong `request-termination` `message` (Kong sends only the message, with
-  `application/json; charset=utf-8`), or Envoy's `grpc_web` filter (a gRPC-Web request gets HTTP 404 with
-  `grpc-status` headers from Envoy, HTTP 200 with a trailer frame from Ferrum), the same warning says so), and a native gRPC
+  `application/json; charset=utf-8`), or Envoy's `grpc_web` filter in the HTTP connection manager, for
+  any of its routes (a gRPC-Web request gets HTTP 404 with `grpc-status` headers from Envoy, HTTP 200
+  with a trailer frame from Ferrum), the same warning says so), and a native gRPC
   request gets HTTP 200 with `grpc-status: 12` from Ferrum, as from Envoy and Istio's proxies but
-  unlike a source that sends the HTTP 404 (noted in the report, with
+  unlike a source that sends the HTTP 404, while a gRPC-Web request gets HTTP 200 with the status in a
+  trailer frame from Ferrum, where the source sends HTTP 404 (both noted in the report, with
   NGINX's built-in HTML 404 page versus Ferrum's JSON body where nothing is copied). For
   NGINX, the 404 holds except for a `Content-Length` over the answering `client_max_body_size`
   (413; an `error_page` for 413 there is error `trailing-slash-bare-path`, as is a server
@@ -95,9 +98,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   a 1 MiB budget per conversion: past it a 404 guard answers Ferrum's generic 404 (warning
   `trailing-slash-bare-path-response`) and a redirect keeps its 301 and `Location` without the
   headers (warning `nginx-bare-path-redirect-headers`); guards that share inherited headers share one
-  prepared header list whatever 404 response each copies, a shared source 404 is validated once, and
-  NGINX regex locations are not evaluated for a bare path that an exact or `^~` location certainly
-  wins, so conversion time and memory stay linear. An `error_page` code with more
+  prepared header list whatever 404 response each copies, a shared source 404 is validated once, a 404
+  response whose size with those headers is known to exceed the remaining budget is neither prepared nor
+  serialized again, and NGINX regex locations are neither fetched from the index nor evaluated for a
+  bare path that an exact or `^~` location certainly wins, so for these shapes the bare-path pass grows
+  linearly with the number of guards (its work per guard still grows with the routes that may match
+  that one bare path). An `error_page` code with more
   than three significant digits, which NGINX rejects, is an input error; such a `limit_req_status`
   is unreadable (its status is not known). A bare-path answer taken from an NGINX location's server (its
   301, or the 404 for a refused exact location) is replaced by a 503 placeholder with error

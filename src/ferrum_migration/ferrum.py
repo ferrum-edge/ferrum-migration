@@ -2600,12 +2600,20 @@ class _BarePathIndex:
     translated regex route without one, by the literal suffix it must end with (an NGINX ``~ name$`` location, for
     example, which would otherwise be a candidate for every path)."""
 
-    def __init__(self, routes: list[tuple[int, RouteSpec]]) -> None:
+    def __init__(self, routes: list[tuple[int, RouteSpec]], split_regex: bool = True) -> None:
         self.always: list[tuple[int, RouteSpec]] = []
         self.by_prefix: dict[str, list[tuple[int, RouteSpec]]] = {}
         self.by_prefix_folded: dict[str, list[tuple[int, RouteSpec]]] = {}
         self.by_suffix: dict[str, list[tuple[int, RouteSpec]]] = {}
         self.by_suffix_folded: dict[str, list[tuple[int, RouteSpec]]] = {}
+        #: Regex routes are kept apart (the ``by_suffix`` indexes hold only regex routes), so that a lookup of the
+        #: other routes alone (``regex=False``) does not traverse them.
+        self.regex: _BarePathIndex | None = None
+        if split_regex:
+            regex_routes = [(order, other) for order, other in routes if other.kind == "regex"]
+            if regex_routes:
+                routes = [(order, other) for order, other in routes if other.kind != "regex"]
+                self.regex = _BarePathIndex(regex_routes, split_regex=False)
         for order, other in routes:
             if not other.path_ok or other.kind == "hostonly" or other.path is None:
                 self.always.append((order, other))
@@ -2632,16 +2640,19 @@ class _BarePathIndex:
             else:
                 self.by_prefix.setdefault(key, []).append((order, other))
 
-    def candidates(self, bare: str) -> list[tuple[int, RouteSpec]]:
-        """``(source order, route)`` for routes that may match ``bare`` (a superset: callers confirm each one)."""
-        return list(self._entries(bare))
+    def candidates(self, bare: str, regex: bool = True) -> list[tuple[int, RouteSpec]]:
+        """``(source order, route)`` for routes that may match ``bare`` (a superset: callers confirm each one); with
+        ``regex=False``, only the routes that are not regex routes."""
+        return list(self._entries(bare, regex))
 
     def iter_candidates(self, bare: str) -> Iterator[RouteSpec]:
         """The routes of ``candidates`` in no particular order, produced lazily (for an early exit)."""
         for _, other in self._entries(bare):
             yield other
 
-    def _entries(self, bare: str) -> Iterator[tuple[int, RouteSpec]]:
+    def _entries(self, bare: str, regex: bool = True) -> Iterator[tuple[int, RouteSpec]]:
+        if regex and self.regex is not None:
+            yield from self.regex._entries(bare)
         yield from self.always
         for index in range(len(bare) + 1):
             yield from self.by_prefix.get(bare[:index], ())
@@ -2738,14 +2749,15 @@ class _BarePathLookup:
                     if other.source_location_unread:
                         self.nginx_unread_names.add(name)
 
-    def candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str]) -> list[RouteSpec]:
-        """Routes that may match ``bare`` for a guard on ``guard_hosts``, in source order (a superset)."""
+    def candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str], regex: bool = True) -> list[RouteSpec]:
+        """Routes that may match ``bare`` for a guard on ``guard_hosts``, in source order (a superset); with
+        ``regex=False``, only those that are not regex routes."""
         if route.source_vhost is not None:
-            found = self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX).candidates(bare)
+            found = self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX).candidates(bare, regex)
         else:
             found = []
             for index in self.by_host.indexes(guard_hosts):
-                found.extend(index.candidates(bare))
+                found.extend(index.candidates(bare, regex))
         found.sort(key=lambda item: item[0])
         unique: list[RouteSpec] = []
         last = -1
@@ -2982,19 +2994,19 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                                       "whose body and headers can differ", True, None, ())
         return _SOURCE_404
     matches: list[RouteSpec] = []
-    found = lookup.candidates(route, bare, guard_hosts)
     if plan.platform == "nginx":
         # NGINX tries regex locations only when no exact location matches and the longest matching prefix location
-        # is not '^~': with such a certain static winner, the regex candidates are not evaluated at all.
-        static = [other for other in found if other.kind != "regex" and relevant(other)]
+        # is not '^~': the static candidates are looked up first, and with such a certain static winner the regex
+        # candidates are neither fetched nor evaluated.
+        static = [other for other in lookup.candidates(route, bare, guard_hosts, regex=False) if relevant(other)]
         if _nginx_static_winner_certain(static, bare):
             matches = static
         else:
             static_ids = {id(other) for other in static}
-            matches = [other for other in found
+            matches = [other for other in lookup.candidates(route, bare, guard_hosts)
                        if (id(other) in static_ids if other.kind != "regex" else relevant(other))]
     else:
-        matches = [other for other in found if relevant(other)]
+        matches = [other for other in lookup.candidates(route, bare, guard_hosts) if relevant(other)]
     if plan.platform == "nginx":
         parent = _nginx_selectable_nested_parent(matches, bare)
         if parent is not None:
@@ -3012,6 +3024,15 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                 covered = True
                 break
     winner = _proven_bare_path_winner(plan, route, matches, bare) if matches else None
+    if plan.platform == "nginx":
+        # A location NGINX selects (or, without a proven selection, may select) for the bare path whose include this
+        # conversion did not read can answer otherwise: a `return`, an `internal` with its error_page, a body-size
+        # check.
+        unread = (winner if winner.source_location_unread else None) if winner is not None \
+            else next((other for other in matches if other.source_location_unread), None)
+        if unread is not None:
+            return ("route", f"NGINX {'selects' if winner is not None else 'may select'} {unread.ref} for it, which "
+                             "includes a file this conversion did not read and can answer otherwise", False, None, ())
     if route_404_answers and winner is not None:
         return ("route", f"it was answered by {winner.ref}, the route the source selects for it", True, None, ())
     if route_404_answers and matches:
@@ -3351,11 +3372,15 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
 
 
 _GRPC_404_NOTE = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12 from Ferrum "
-                  "instead of the 404.")
+                  "instead of the 404, and a gRPC-Web request (application/grpc-web or application/grpc-web-text) "
+                  "HTTP 200 with the status in a gRPC-Web trailer frame.")
 #: Envoy (Istio's proxies included) already converts its local replies, a route miss or a direct response, for a native
 #: gRPC request: the wire status does not change.
 _ENVOY_GRPC_404_NOTE = ("A native gRPC request (content-type application/grpc) gets HTTP 200 with grpc-status 12, from "
-                        "Envoy as from Ferrum (Envoy converts its local 404 for gRPC requests the same way).")
+                        "Envoy as from Ferrum (Envoy converts its local 404 for gRPC requests the same way). A gRPC-Web "
+                        "request (application/grpc-web or application/grpc-web-text) gets HTTP 200 with the status in "
+                        "a gRPC-Web trailer frame from Ferrum, while Envoy answers it with HTTP 404 (the plain 404 "
+                        "response without its grpc_web filter).")
 _NGINX_HTML_404_NOTE = "NGINX sends its built-in HTML 404 page (text/html); Ferrum's 404 body is JSON."
 
 #: Total serialized bytes of source 404 responses copied to bare-path guards in one conversion. Each guard carries its
@@ -3435,6 +3460,11 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
     # id stays unique). A redirect's headers are shared per add_header list and Location length.
     prepared_404_headers: dict[tuple, tuple[dict[str, str], tuple[str, ...]]] = {}
     response_sizes: dict[int, tuple[dict, int]] = {}
+    #: Per (response, inherited header sets): whether the response takes the shared headers as they are, and the
+    #: size of the combined response (owner kept alive). Only a flag and a number are kept, so no header list is
+    #: retained per response, and a guard whose combined response is known not to fit the remaining budget does no
+    #: preparation or serialization at all.
+    combined_404: dict[tuple[int, tuple], tuple[dict, bool, int]] = {}
     prepared_301: dict[tuple, tuple] = {}
     #: Whether a source 404 response is representable, by response object (validated once however many guards share it).
     winner_problems: dict[int, tuple[dict, str | None]] = {}
@@ -3451,28 +3481,41 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             hit = response_sizes[id(response)] = (response, len(json.dumps(response, sort_keys=True)))
         return hit[1]
 
-    def guard_404(response: dict, header_sets: tuple) -> tuple[dict, list[str], int]:
-        """The guard's response with the 'always' headers, the labels of those it cannot send, and its size."""
+    def guard_404(response: dict, header_sets: tuple, budget: int) -> tuple[dict, list[str], int]:
+        """The guard's response with the 'always' headers, the labels of those it cannot send, and its size. When the
+        size is already known to exceed ``budget`` (the guard cannot keep the response), the response is returned
+        without the per-response preparation: only its size counts then."""
         if not header_sets:
             return response, [], response_size(response)
-        if response.get("headers"):
-            # (A response with headers of its own, which the 'always' headers are checked against: not shared.)
-            prepared, dropped = _nginx_404_guard_headers(response, header_sets)
-            return prepared, dropped, len(json.dumps(prepared, sort_keys=True))
         hit = prepared_404_headers.get(header_sets)
         if hit is None:
             base: dict = {"status_code": 404}
             prepared, dropped = _nginx_404_guard_headers(base, header_sets)
             hit = prepared_404_headers[header_sets] = (dict(prepared.get("headers") or {}), tuple(dropped))
         headers, dropped_labels = hit
-        if not headers:
+        if not headers and not response.get("headers"):
             return response, list(dropped_labels), response_size(response)
-        result = {**response, "headers": headers}  # shared headers: deep-copied once the guard keeps the response
-        if validate_termination_config(result):
-            # Together with this response's body the headers exceed what a termination holds: checked one by one.
-            prepared, dropped = _nginx_404_guard_headers(response, header_sets)
-            return prepared, dropped, len(json.dumps(prepared, sort_keys=True))
-        return result, list(dropped_labels), len(json.dumps(result, sort_keys=True))
+        key = (id(response), header_sets)
+        known = combined_404.get(key)
+        if known is not None and known[2] > budget:
+            # Over the remaining budget (which only decreases): the caller answers Ferrum's generic 404. The shared
+            # headers are attached by reference so the caller can still name them.
+            return ({**response, "headers": headers} if headers else response), list(dropped_labels), known[2]
+        if known is None or known[1]:
+            if not response.get("headers"):
+                result = {**response, "headers": headers}  # shared headers: deep-copied once the guard keeps it
+                if known is None:
+                    shared = not validate_termination_config(result)
+                    size = len(json.dumps(result, sort_keys=True)) if shared else 0
+                    known = combined_404[key] = (response, shared, size)
+                if known[1]:
+                    return result, list(dropped_labels), known[2]
+        # A response with headers of its own (checked against the 'always' headers), or one whose body leaves no room
+        # for the shared headers: prepared for this guard alone, its size remembered for the next guards.
+        prepared, dropped = _nginx_404_guard_headers(response, header_sets)
+        size = len(json.dumps(prepared, sort_keys=True))
+        combined_404[key] = (response, False, size)
+        return prepared, dropped, size
 
     def redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str, str], list[str], int]:
         # The copied headers depend on the location's add_header entries and on the size of its Location value only
@@ -3717,7 +3760,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             # request for an internal one with 404 before the location's handlers run; otherwise the location itself
             # would answer, so the bare path is refused too.
             if outcome[0] == "404":
-                response, dropped_headers, charge = guard_404(NOT_FOUND_TERMINATION, outcome[4] or ())
+                response, dropped_headers, charge = guard_404(NOT_FOUND_TERMINATION, outcome[4] or (), copy_budget)
                 if response.get("headers"):
                     if charge > copy_budget:
                         dropped_headers = [f"{safe_label(name, 40)} (this conversion's "
@@ -3793,7 +3836,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                    f"translated response, which differs: {winner.source_response_note}.",
                                    f"If clients depend on that response for {route.path}, add an explicit route for "
                                    "it in the source and convert again.")
-        response, dropped_headers, charge = guard_404(response, outcome[4] or ())
+        response, dropped_headers, charge = guard_404(response, outcome[4] or (), copy_budget)
         if copied or response.get("headers"):
             # Everything copied from the source (the response and the 'always' headers) counts toward the budget.
             if charge > copy_budget:
@@ -3822,7 +3865,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
         grpc_note = _ENVOY_GRPC_404_NOTE if plan.platform in ("envoy", "istio") else _GRPC_404_NOTE
-        if plan.platform == "envoy" and any(plugin.name == "grpc_web" for plugin in route.plugins):
+        if plan.platform == "envoy" and route.source_grpc_web:
+            # (From the HTTP connection manager's filters: the filter applies to direct-response routes as well.)
             report.warning("trailing-slash-bare-path-response", route.ref,
                            f"Envoy's grpc_web filter applies to {route.path}: a gRPC-Web request (content-type "
                            "application/grpc-web or application/grpc-web-text) gets the 404 from Envoy as HTTP 404 "

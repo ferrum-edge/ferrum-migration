@@ -571,6 +571,7 @@ class _Envoy:
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
             spec.source_local_reply = bool(shared.get("has_local_reply"))
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
+            spec.source_grpc_web = shared.get("grpc_web_index") is not None
             spec.source_health_checks = shared.get("health_checks") or None
             if filter_refusal:
                 spec.refuse(filter_refusal)

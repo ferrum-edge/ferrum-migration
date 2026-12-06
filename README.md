@@ -175,7 +175,8 @@ rather than opening routes or downgrading security:
   location keeps its refusal (a refused exact `location = /api/`, which NGINX still selects for
   `/api`, also gets its bare-path route: the 301 when it redirects, 404 when it is `internal`, and so does a
   refused prefix `location /api/` that passes requests on, whose slash path still answers 503; a location with
-  an `include` the conversion did not read leaves the bare path refused or reported; else
+  an `include` the conversion did not read leaves the bare path refused or reported, as does one in a
+  location NGINX selects or may select for the bare path (the 404 guard stays); else
   404 with error `trailing-slash-bare-path` when that `internal` location has an `error_page` for
   404, which can change the answer, whichever location of the node is declared first; a 503 with that error when the server has
   directives the conversion does not support, such as a `rewrite`, which run before location selection). When another source route in the same source virtual host could

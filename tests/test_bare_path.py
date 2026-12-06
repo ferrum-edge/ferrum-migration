@@ -980,8 +980,8 @@ class BarePathTest(unittest.TestCase):
 
     def test_nginx_regex_locations_are_not_evaluated_after_a_certain_caret_winner(self):
         # A matching `^~ /asset-` location is selected for every /asset-NNNN, so NGINX never tries the regex
-        # locations: unanchored ones (`~ feature-NNNN`, not narrowed by any suffix) are not evaluated either (N x N
-        # evaluations before).
+        # locations: unanchored ones (`~ feature-NNNN`, not narrowed by any suffix) are neither evaluated nor fetched
+        # from the index (N x N evaluations, then N x N traversed candidates, before).
         from unittest import mock
         import ferrum_migration.ferrum as ferrum_module
 
@@ -991,18 +991,31 @@ class BarePathTest(unittest.TestCase):
             config = ("http {\n  server {\n    listen 8080;\n    client_max_body_size 0;\n"
                       '    location ^~ /asset- { return 404 "Retired"; }\n' + extra + locations + "  }\n}\n")
             real = ferrum_module._regex_verdict
+            real_candidates = ferrum_module._BarePathIndex.candidates
             calls = [0]
+            traversed = [0]
 
             def counting(pattern, path):
                 calls[0] += 1
                 return real(pattern, path)
 
-            with mock.patch.object(ferrum_module, "_regex_verdict", side_effect=counting):
+            def listing(index, bare, *args, **kwargs):
+                found = real_candidates(index, bare, *args, **kwargs)
+                traversed[0] += sum(1 for _, other in found if other.kind == "regex")
+                return found
+
+            with mock.patch.object(ferrum_module, "_regex_verdict", side_effect=counting), \
+                    mock.patch.object(ferrum_module._BarePathIndex, "candidates", autospec=True, side_effect=listing):
                 result, report, _ = nginx(config)
+            self.traversed = traversed[0]
             return calls[0], result, report
 
         calls, result, report = run(100)
         self.assertLess(calls, 1000)
+        self.assertLess(self.traversed, 1000)
+        calls_large, _, _ = run(400)
+        self.assertLess(calls_large, 4000)
+        self.assertLess(self.traversed, 4000)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         guard = self.guard_termination(result.config, "=/asset-0007")
         self.assertEqual(guard["status_code"], 404)
@@ -1387,19 +1400,27 @@ class BarePathTest(unittest.TestCase):
         return migrate("envoy", yaml.safe_dump(doc))
 
     def test_envoy_grpc_web_bare_path_difference_is_reported(self):
-        # With grpc_web, Envoy 1.39 answers a gRPC-Web POST to /bare from the proven direct 404 with HTTP 404 and
-        # grpc-status in the headers; the guard (Edge v1.0.1) answers HTTP 200 with a trailer frame: reported.
+        # With grpc_web in the HTTP connection manager, Envoy 1.39 answers a gRPC-Web POST to /bare from the proven
+        # direct 404 with HTTP 404 and grpc-status in the headers; without it, with the plain 404 response. The guard
+        # (Edge v1.0.1) answers HTTP 200 with a trailer frame either way. The filter is read from the connection
+        # manager, so a slash route with a direct response (not forwarding) reports it too.
         grpc_web = {"name": "envoy.filters.http.grpc_web", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb"}}
-        routes = [{"name": "api", "match": {"prefix": "/bare/"}, "route": {"cluster": "users_service"}},
-                  {"name": "rest", "match": {"safe_regex": {"regex": "^/bare$"}},
-                   "direct_response": {"status": 404, "body": {"inline_string": "Retired endpoint"}}}]
-        report = self.envoy_with(routes, grpc_web)[1]
-        messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"]
-        self.assertTrue(any("gRPC-Web" in m for m in messages), messages)
-        # Control: without the filter, nothing about gRPC-Web.
-        report = self.envoy_with(routes)[1]
-        self.assertFalse(any("gRPC-Web" in c.message for c in report.caveats))
+        rest = {"name": "rest", "match": {"safe_regex": {"regex": "^/bare$"}},
+                "direct_response": {"status": 404, "body": {"inline_string": "Retired endpoint"}}}
+        for slash in ({"name": "api", "match": {"prefix": "/bare/"}, "route": {"cluster": "users_service"}},
+                      {"name": "api", "match": {"prefix": "/bare/"},
+                       "direct_response": {"status": 410, "body": {"inline_string": "Slash"}}}):
+            with self.subTest(slash=slash):
+                report = self.envoy_with([slash, rest], grpc_web)[1]
+                messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"]
+                self.assertTrue(any("grpc_web filter applies" in m for m in messages), messages)
+                # Without the filter: no warning, and the note states the difference (Envoy's plain 404).
+                report = self.envoy_with([slash, rest])[1]
+                self.assertFalse(any("grpc_web filter applies" in c.message for c in report.caveats))
+                note = next(c for c in report.caveats if c.code == "trailing-slash-prefix")
+                self.assertIn("gRPC-Web trailer frame", note.message)
+                self.assertIn("plain 404 response without its grpc_web filter", note.message)
 
     def test_refused_404_response_is_not_copied_to_the_guard(self):
         big = "x" * (1024 * 1024)
@@ -2327,6 +2348,48 @@ class BarePathTest(unittest.TestCase):
         self.assertEqual(guard["headers"].get("x-h0000"), "v")
         self.assertIn("nginx-bare-path-404-headers", codes(large[3], "warning"))
 
+    def test_shared_404_with_inherited_headers_is_serialized_once_past_the_budget(self):
+        # One large `location / { return 404 ...; }` inheriting an 'add_header ... always' header answers the bare
+        # paths of N `location /item-NNNN/` blocks. Only the first guard fits it in the copy budget; the combined
+        # response (body and headers) is validated and serialized a fixed number of times, not once per guard.
+        from unittest import mock
+        import ferrum_migration.ferrum as emitter
+        body = "r" * (700 * 1024)
+
+        def run(n):
+            locations = "".join(f"location /item-{i:04d}/ {{ return 410; }}\n" for i in range(n))
+            config = ("http {\n server {\n listen 8080;\n client_max_body_size 0;\n"
+                      "add_header X-Route-Version 7 always;\n" + f'location / {{ return 404 "{body}"; }}\n'
+                      + locations + " }\n}\n")
+            seen = {"dumps": 0, "validate": 0}
+            dumps, validate = emitter.json.dumps, emitter.validate_termination_config
+
+            def counting_dumps(value, *args, **kwargs):
+                if isinstance(value, dict) and value.get("body") == body:
+                    seen["dumps"] += 1
+                return dumps(value, *args, **kwargs)
+
+            def counting_validate(termination):
+                if isinstance(termination, dict) and termination.get("body") == body:
+                    seen["validate"] += 1
+                return validate(termination)
+
+            with mock.patch.object(emitter.json, "dumps", side_effect=counting_dumps), \
+                    mock.patch.object(emitter, "validate_termination_config", side_effect=counting_validate):
+                result, report, _ = nginx(config)
+            return seen, result, report
+
+        small, _, _ = run(20)
+        large, result, report = run(120)
+        self.assertEqual(small, large)
+        assert_structurally_valid(self, result.config)
+        kept = [i for i in range(120)
+                if body in json.dumps(self.guard_termination(result.config, f"=/item-{i:04d}"))]
+        self.assertEqual(len(kept), 1)
+        guard = self.guard_termination(result.config, f"=/item-{kept[0]:04d}")
+        self.assertEqual(guard["headers"].get("x-route-version"), "7")
+        self.assertTrue(any("copy budget" in c.message for c in report.caveats))
+
     def test_shared_bare_path_headers_are_prepared_once(self):
         # Guards inheriting one server's 'add_header' set share one prepared response and its size: the work does not
         # grow with the number of guards, before or after the copy budget runs out.
@@ -2458,6 +2521,35 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("nginx-bare-path-redirect", codes(report))
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("did not read", caveat.message)
+
+    def test_nginx_unread_include_in_the_selected_bare_path_location_is_reported(self):
+        # NGINX selects `^~ /ap` for /api (the slash location does not match it); its unread include can answer
+        # otherwise (NGINX 1.31 returned the include's 418). The bare path keeps the 404 guard, and the report says
+        # the answer may differ instead of claiming an unchanged 404. Internal: the include can define an error_page.
+        def run(location):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    location ^~ /api/ {{ return 410 "Slash"; }}
+                    {location}
+                  }}
+                }}
+            """)
+        for location in ('location ^~ /ap { include /etc/nginx/review-local.inc; return 404 "Retired"; }',
+                         "location ^~ /ap { internal; include /etc/nginx/review-local.inc; }",
+                         'location /ap { include /etc/nginx/review-local.inc; return 404 "Retired"; }'):
+            with self.subTest(location=location):
+                result, report, _ = run(location)
+                self.assertEqual(self.guard_termination(result.config, "=/api")["status_code"], 404)
+                self.assertNotIn("trailing-slash-prefix", codes(report, "info"))
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                self.assertEqual(caveat.severity, "error")
+                self.assertIn("did not read", caveat.message)
+        # Control: the same location without the include answers the bare path with its own 404.
+        result, report, _ = run('location ^~ /ap { return 404 "Retired"; }')
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertIn("Retired", json.dumps(self.guard_termination(result.config, "=/api")))
 
     def test_nginx_refused_internal_prefix_location_answers_its_bare_path_with_404(self):
         # NGINX 1.31 answers GET /api (and /api/) with 404 for an internal location: the bare path gets the 404 (with
