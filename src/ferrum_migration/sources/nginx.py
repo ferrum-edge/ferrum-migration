@@ -1457,7 +1457,7 @@ class _Nginx:
                 self.redirect_servers.append((ref, info, base, [route]))
                 return
             route = self._new_route(base, ret_path, ret_kind, ref + " return")
-            self._apply_return(route, server_return.args)
+            self._apply_return(route, server_return.args, scope)
             for problem in scope.problems:
                 route.refuse(problem)
             self.plan.routes.append(route)
@@ -1474,7 +1474,7 @@ class _Nginx:
                 sec_base = dict(base, **sec_overrides)
                 sec_kind, sec_path = ("hostonly", None) if sec_base["hosts"] else ("prefix", "/")
                 sec_route = self._new_route(sec_base, sec_path, sec_kind, ref + " return")
-                self._apply_return(sec_route, server_return.args)
+                self._apply_return(sec_route, server_return.args, scope)
                 for problem in (https_fb_problems if sec_tls else http_fb_problems):
                     sec_route.refuse(problem)
                 self.plan.routes.append(sec_route)
@@ -2109,7 +2109,7 @@ class _Nginx:
                 route.https_redirect = True  # type: ignore[attr-defined]
                 return route
             route.source_default_type = scope.default_type
-            self._apply_return(route, returns[0].args)
+            self._apply_return(route, returns[0].args, scope)
             return route
         if deny_all:
             route.termination = {"status_code": 403, "content_type": "application/json", "message": "Forbidden"}
@@ -2122,7 +2122,7 @@ class _Nginx:
             route.plugins.insert(0, PluginSpec("ip_restriction", access_config, ref))
         return route
 
-    def _apply_return(self, route: RouteSpec, args: list[str]) -> None:
+    def _apply_return(self, route: RouteSpec, args: list[str], scope: _Scope | None = None) -> None:
         if not args:
             route.refuse("empty return")
             return
@@ -2153,16 +2153,20 @@ class _Nginx:
                 # ngx_http_script_return_code: an error status without text is answered by NGINX's special
                 # response handler (its built-in HTML error page, or the error_page for it).
                 route.source_special_response = True
-                route.source_response_note = (f"NGINX answers 'return {code}' without text with its built-in HTML "
-                                              "error page, while the translated response has an empty text/plain "
-                                              "body")
+                route.note_response(f"NGINX answers 'return {code}' without text with its built-in HTML error page, "
+                                    "while the translated response has an empty text/plain body")
             else:
                 route.source_type_from_uri = True
             if value and route.source_default_type not in (None, "text/plain"):
                 # A return with text is sent with the location's default_type as its Content-Type.
-                route.source_response_note = (f"NGINX sends it with Content-Type "
-                                              f"{safe_label(route.source_default_type, 60)} (default_type), while the "
-                                              "translated response is text/plain")
+                route.note_response(f"NGINX sends it with Content-Type {safe_label(route.source_default_type, 60)} "
+                                    "(default_type), while the translated response is text/plain")
+            if scope is not None and scope.gzip == "on":
+                # The gzip filter runs on every response body, a returned one included (gzip_types, gzip_min_length
+                # and the client's Accept-Encoding decide); the translated termination is never compressed.
+                route.note_response("NGINX compresses it with gzip for clients that accept gzip when its "
+                                    "Content-Type is in gzip_types and its length reaches gzip_min_length (gzip on), "
+                                    "while the translated response is sent uncompressed")
 
     def _apply_proxy(self, route: RouteSpec, directive: Directive, scope: _Scope, ref: str) -> None:
         if len(directive.args) != 1 or "$" in directive.args[0]:

@@ -166,10 +166,12 @@ rather than opening routes or downgrading security:
   have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
   `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is any NGINX `error_page`
   for 404 that applies to the bare path (it can answer with another status; it does not apply to a
-  `return 404 "text"`, which NGINX sends as it is), NGINX server-level
+  `return 404 "text"`, which NGINX sends as it is; an `internal` location NGINX selects for the bare
+  path answers it with NGINX's 404 whatever its own `return`, so its `error_page` for 404 counts
+  too), NGINX server-level
   access rules when no location matches it, an Envoy `local_reply_config`, an HCM fault filter
-  abort when no route is proven to match (otherwise the selected route's effective fault
-  configuration decides), an HCM health_check filter not in pass-through mode whose header
+  abort when no route certainly matches (otherwise the matching route's effective fault
+  configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header
   matchers do not exclude it, an Envoy fault abort that applies to a direct 404 route, or a Kong 404
   termination that other plugins on the route (authentication, for example) run before or on a
   TLS-only route (Kong answers a plaintext request with 426). The 404
@@ -181,15 +183,15 @@ rather than opening routes or downgrading security:
   `nginx-bare-path-404-headers` (credential-like values are never copied). Other plugins of that
   route are not copied, and where the translated response itself differs from the source's (NGINX's
   built-in HTML page for `return 404` without text, a `default_type` other than `text/plain`, a
-  Content-Type NGINX picks from the bare path's extension,
-  Envoy `response_headers_to_add` on a direct response) warning `trailing-slash-bare-path-response`
+  Content-Type NGINX picks from the bare path's extension, NGINX `gzip on`,
+  Envoy `response_headers_to_add` or `body_format` on a direct response) warning `trailing-slash-bare-path-response`
   says so. Ferrum answers a native
   gRPC request with HTTP 200 and `grpc-status: 12` instead. An Envoy health_check filter in
   pass-through mode that may match the bare path is reported in warning
   `trailing-slash-bare-path-404` (503 while Envoy's health check is failed). For NGINX, warning `nginx-bare-path-404`
   lists the requests NGINX answers otherwise: a body over the answering `client_max_body_size` (413),
   and, when no location matches, the server's effective `limit_req` (503 or `limit_req_status` over
-  the rate) and the implicit static handler (a file under the document root, 405 for methods other
+  the rate) and the implicit static handler (a file under the document root, a 301 for a directory of that name, 405 for methods other
   than GET, HEAD and POST). Routes are never widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
   prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`

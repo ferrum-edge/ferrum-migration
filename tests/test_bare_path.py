@@ -761,10 +761,13 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("client_max_body_size (2k)", next(c for c in report.caveats if c.code == "nginx-bare-path-404").message)
         _, report, _ = run("", "location / { return 404; }")
         self.assertIn("client_max_body_size (1m)", next(c for c in report.caveats if c.code == "nginx-bare-path-404").message)
-        # No location matches: the implicit static handler answers (PUT gets 405 in NGINX 1.31).
+        # No location matches: the implicit static handler answers (PUT gets 405 in NGINX 1.31, and a directory of
+        # that name under the document root gets a 301 to the path with '/').
         _, report, _ = run("client_max_body_size 0;", "")
         caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-404")
         self.assertIn("405", caveat.message)
+        self.assertIn("directory", caveat.message)
+        self.assertIn("directory", caveat.action)
         self.assertNotIn("client_max_body_size", caveat.message)
         # Unlimited bodies and a location that answers: the 404 is the source's answer.
         _, report, _ = run("client_max_body_size 0;", "location / { return 404; }")
@@ -1064,6 +1067,20 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("response_headers_to_add", caveat.message)
         self.assertNotIn("trailing-slash-bare-path-response", codes(run({})))
 
+    def test_envoy_direct_response_body_format_is_reported_when_copied(self):
+        def run(direct):
+            return self.envoy_with([
+                {"name": "api", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}},
+                {"name": "rest", "match": {"prefix": "/"}, "direct_response": direct}])[1]
+
+        # Envoy 1.39 answers GET /api with JSON built from the format (the requested path included).
+        report = run({"status": 404, "body": {"inline_string": "Original body"},
+                      "body_format": {"json_format": {"message": "%LOCAL_REPLY_BODY%", "path": "%REQ(:PATH)%"}}})
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("body_format", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response",
+                         codes(run({"status": 404, "body": {"inline_string": "Original body"}})))
+
 
     def test_envoy_health_check_filter_can_answer_the_bare_path(self):
         def health(headers, **extra):
@@ -1139,6 +1156,31 @@ class BarePathTest(unittest.TestCase):
         # Without the override the HCM abort applies to the selected fallback too.
         self.assertIn("trailing-slash-bare-path", codes(run(False)[1], "error"))
 
+    def test_envoy_route_coverage_without_a_proven_winner_disables_the_hcm_abort(self):
+        hcm_abort = {"name": "envoy.filters.http.fault", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault",
+            "abort": {"http_status": 503, "percentage": {"numerator": 100, "denominator": "HUNDRED"}}}}
+        empty = {"envoy.filters.http.fault": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault"}}
+
+        def run(override_all=True):
+            routes = [
+                {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}},
+                {"name": "grouped", "match": {"safe_regex": {"regex": "/ap(i|x)"}}, "direct_response": {"status": 404}},
+                {"name": "rest", "match": {"safe_regex": {"regex": "/.*"}}, "direct_response": {"status": 404}},
+            ]
+            for route in routes if override_all else routes[:2]:
+                route["typed_per_filter_config"] = empty
+            return self.envoy_with(routes, hcm_abort)
+
+        # Envoy 1.39 answers GET /api with 404: one of the two regex routes must match, and both disable the abort,
+        # although which one matches is not proven here.
+        result, report, _ = run()
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        # Control: when the last candidate keeps the HCM abort, its 404 is not certain.
+        self.assertIn("trailing-slash-bare-path", codes(run(override_all=False)[1], "error"))
+
     def test_nginx_default_type_of_a_copied_404_is_reported(self):
         def run(http_level):
             return nginx(f"""
@@ -1158,6 +1200,27 @@ class BarePathTest(unittest.TestCase):
                       if c.code == "trailing-slash-bare-path-response")
         self.assertIn("application/json", caveat.message)
         self.assertNotIn("trailing-slash-bare-path-response", codes(run("default_type text/plain;")))
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run("")))
+
+    def test_nginx_inherited_gzip_of_a_copied_404_is_reported(self):
+        def run(server_level):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    {server_level}
+                    location /api/ {{ return 410 "Retired"; }}
+                    location / {{ return 404 "Retired endpoint"; }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 sends Content-Encoding: gzip for GET /api with Accept-Encoding: gzip.
+        report = run("gzip on; gzip_types text/plain; gzip_min_length 1;")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("gzip", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run("gzip off;")))
         self.assertNotIn("trailing-slash-bare-path-response", codes(run("")))
 
     def test_nginx_uri_extension_content_type_is_reported(self):
@@ -1206,6 +1269,40 @@ class BarePathTest(unittest.TestCase):
         # Control: without internal, the node redirects.
         _, report, _ = run("proxy_pass http://127.0.0.1:8080;")
         self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
+
+    def test_nginx_internal_location_selected_for_the_bare_path_answers_404(self):
+        def run(root):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location /api/ {{ return 410 "Retired"; }}
+                    location / {{ {root} }}
+                    location = /replacement {{ return 418 "Replacement"; }}
+                  }}
+                }}
+            """)
+
+        # NGINX 1.31 answers an external GET /api with 418: selecting the internal '/' gives a special-response 404,
+        # whose error_page runs before the location's own return.
+        _, report, _ = run('internal; error_page 404 = /replacement; return 404 "Configured body";')
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path"
+                      and "/api/" in c.ref and "internal" in c.message)
+        self.assertIn("error_page", caveat.message)
+        # Without an error_page it is NGINX's own 404, not the location's configured answer.
+        for root in ('internal; return 404 "Configured body";', 'internal; return 410 "Gone";',
+                     "internal; proxy_pass http://127.0.0.1:9000;"):
+            with self.subTest(root=root):
+                result, report, _ = run(root)
+                guard = [c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/api/" in c.ref]
+                self.assertEqual(guard, [])
+                termination = self.guard_termination(result.config)
+                self.assertEqual(termination["status_code"], 404)
+                self.assertNotIn("Configured body", json.dumps(termination))
+        # Control: without internal, the location's own 404 text is the answer and is copied.
+        result, report, _ = run('return 404 "Configured body";')
+        self.assertIn("Configured body", json.dumps(self.guard_termination(result.config)))
 
 if __name__ == "__main__":
     unittest.main()

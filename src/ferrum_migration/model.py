@@ -213,6 +213,11 @@ class RouteSpec:
         if reason not in self.refusals:
             self.refusals.append(reason)
 
+    def note_response(self, note: str) -> None:
+        """Add a way the source's own response differs from the translated termination (``source_response_note``)."""
+        self.source_response_note = note if not self.source_response_note else \
+            f"{self.source_response_note}; {note}"
+
 
 @dataclass
 class ConsumerSpec:

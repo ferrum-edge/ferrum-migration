@@ -798,9 +798,13 @@ class _Envoy:
                 spec.termination_preemptible = True
             if seq(raw.get("response_headers_to_add")) or seq(mapping(vhost).get("response_headers_to_add")) \
                     or shared.get("response_add"):
-                spec.source_response_note = ("Envoy also sends the response_headers_to_add headers of the route, "
-                                             "virtual host or route configuration with this direct response, which "
-                                             "the translated response does not send")
+                spec.note_response("Envoy also sends the response_headers_to_add headers of the route, virtual host "
+                                   "or route configuration with this direct response, which the translated response "
+                                   "does not send")
+            if mapping(raw.get("direct_response")).get("body_format") is not None:
+                spec.note_response("Envoy formats this direct response's body with its body_format (which can "
+                                   "include request values) and derives the Content-Type from that format, while "
+                                   "the translated response sends the inline text as text/plain")
             if shared.get("has_local_reply"):
                 spec.refuse("direct_response under HCM local_reply_config cannot be proven equivalent "
                             "(local_reply_config can rewrite status, body, or content type)")
