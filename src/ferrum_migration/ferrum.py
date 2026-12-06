@@ -2998,6 +2998,14 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         if header_sets == ((),):
             header_sets = ()
         return ("404-exceptions" if exceptions else "404", exceptions, True, winner, header_sets)
+    if winner is None:
+        # Every route that may match answers 404, but which one (or the source's 404 for no route) is not proven:
+        # one with its own body or headers can send a response the guard cannot copy (the status is the same).
+        for other in matches:
+            termination = other.termination or {}
+            if termination.get("body") or termination.get("headers") or termination.get("message"):
+                return ("404-exceptions", f"{other.ref}, which can match it, answers with its own 404 response, whose "
+                                          "body and headers can differ", True, None, ())
     return ("404", "", True, winner, ())
 
 

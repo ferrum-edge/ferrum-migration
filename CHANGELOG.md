@@ -44,7 +44,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `return`), unless an NGINX `error_page` for 404 applies to it (a `return 404` without text, or an
   `internal` location;
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
-  plugins run before (translated or refused ones), or on a TLS-only route (426 for plaintext), is not a certain 404 either, nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
+  plugins run before (translated or refused ones), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either, nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
   location matches, an Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
@@ -57,7 +57,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it
   certainly matches on every host of the guard, and a 404 route that only may answer is warning `trailing-slash-bare-path-404`
-  because its response can differ from the 404 for no route), with the NGINX `add_header ...
+  because its response can differ from the 404 for no route; so is, in an ordered Envoy or Istio list where the
+  answering route is not proven, a route that may answer with its own 404 body or headers), with the NGINX `add_header ...
   always` headers in effect for the answering configuration (others listed in warning
   `nginx-bare-path-404-headers`, credential-like values included, at most ten names per caveat, a
   list shared by several routes spelled out once;

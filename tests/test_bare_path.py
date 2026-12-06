@@ -834,6 +834,21 @@ class BarePathTest(unittest.TestCase):
         report = run(200)
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
         self.assertIn("may not have answered", caveat.message)
+        # 404 routes with their own bodies, none proven to answer: Envoy 1.39 answers /api with the grouped regex's
+        # body, which the guard cannot select, so the generic 404 is reported (not silently emitted).
+        vhost["routes"] = [
+            {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 201}},
+            {"name": "grouped", "match": {"safe_regex": {"regex": "^/ap(i|x)$"}},
+             "direct_response": {"status": 404, "body": {"inline_string": "Grouped retirement"}}},
+            {"name": "exact-api", "match": {"safe_regex": {"regex": "^/api$"}},
+             "direct_response": {"status": 404, "body": {"inline_string": "Exact retirement"}}},
+        ]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertEqual(caveat.severity, "warning")
+        self.assertIn("grouped", caveat.message)
+        self.assertIn("own 404 response", caveat.message)
 
     def test_regex_verdict_is_three_way(self):
         from ferrum_migration.ferrum import _regex_certainly_matches, _regex_certainly_misses
@@ -1271,10 +1286,14 @@ class BarePathTest(unittest.TestCase):
                         plugins: [{{name: request-termination, config: {{status_code: 404, message: gone}}}}]
             """)
 
-        # Kong 3.10 answers plaintext GET /api with 426 from the HTTPS-only fallback (404 over HTTPS).
-        _, report, _ = run("protocols: [https]")
-        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
-        self.assertIn("kong route 'web'", caveat.message)
+        # Kong 3.10 answers plaintext GET /api with 426 from the HTTPS-only fallback (404 over HTTPS), and with 415
+        # from a gRPC fallback to a request that is not gRPC (before request-termination runs).
+        for protocols in ("protocols: [https]", "protocols: [grpc]", "protocols: [grpc, grpcs]"):
+            with self.subTest(protocols=protocols):
+                _, report, _ = run(protocols)
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                self.assertEqual(caveat.severity, "error")
+                self.assertIn("kong route 'web'", caveat.message)
         # Control: the same fallback on both protocols is Kong's 404.
         _, report, _ = run("")
         self.assertNotIn("trailing-slash-bare-path", codes(report))

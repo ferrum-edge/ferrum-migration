@@ -194,11 +194,13 @@ rather than opening routes or downgrading security:
   matchers do not exclude it, an Envoy fault abort that applies to a direct 404 route, or a Kong 404
   termination that other plugins on the route (authentication, for example, or a plugin the
   conversion refuses, such as `bot-detection`) run before or on a
-  TLS-only route (Kong answers a plaintext request with 426). The 404
+  TLS-only route (Kong answers a plaintext request with 426) or a route whose protocols are not only `http` and
+  `https` (Kong answers a request that is not gRPC on a gRPC route with 415). The 404
   termination of the route the source's precedence proves to answer it (an NGINX `return 404 "text"`,
   for example, or for a source without a precedence rule, such as Kong, the only route that may match
   when it certainly matches on every host of the guard; a 404 route that only may answer is warning `trailing-slash-bare-path-404`,
-  as its response can differ from the 404 for no route) is copied to the guard when that route is migrated (otherwise the guard answers
+  as its response can differ from the 404 for no route, and so is, in an ordered Envoy or Istio list where the
+  answering route is not proven, a route that may answer with its own 404 body or headers) is copied to the guard when that route is migrated (otherwise the guard answers
   Ferrum's generic 404 and warning `trailing-slash-bare-path-response` says the body differs); for
   NGINX the guard also sends the static `add_header ... always` headers in effect for the answering
   configuration (headers without `always` are not sent with a 404), and lists the rest in warning
