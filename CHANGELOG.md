@@ -28,7 +28,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   instead; when another server's exact `/api` route prevents the redirect, error
   `nginx-bare-path-redirect-lost` is reported for an exact `location = /api/` (error
   `trailing-slash-guard-conflict`, naming the lost 404, when it is `internal`), and a prefix
-  location is refused with error `trailing-slash-guard-conflict`, naming the lost 301. A refused exact `location = /api/`,
+  location is refused with error `trailing-slash-guard-conflict`, naming the lost 301 (an unread include in
+  the node makes the lost answer unknown, and an `error_page` for 301 on the redirecting location names that
+  error page's response instead, for an exact location too). A refused exact `location = /api/`,
   which NGINX still selects for `/api`, gets that bare-path route too: the 301 when it redirects,
   as does a refused prefix `location /api/` that passes requests on (NGINX redirects `/api` before the
   location's own handlers run, or answers 404 when it is `internal`; the slash path keeps its refusal), unless
@@ -140,7 +142,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   the bare path itself share another, past which the answer is unknown (a later route is assumed to answer a
   spelling, a route to match the bare path) and the report says so; each check charges only its own budget, so
   conversions running at the same time do not spend each other's, and proven verdicts are reused within their
-  guard only, so identical conversions give identical results). The proven
+  guard only, so identical conversions give identical results; each regex's parse and literal requirements are
+  built once per conversion, however many regexes it has, and checked before any spelling automaton is built). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it

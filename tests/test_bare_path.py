@@ -495,6 +495,40 @@ class BarePathTest(unittest.TestCase):
         """)
         message = next(c.message for c in report.caveats if c.code == "trailing-slash-guard-conflict")
         self.assertIn("catch-all 404 guard", message)
+        # NGINX 1.31.10: an unread include in the node's `location = /docs/` (holding `internal`) makes NGINX answer
+        # /docs with 404, and an error_page for 301 on the prefix location (`=418 /replacement`) replaces the 301 with
+        # 418. Neither conflict claims a lost 301: the unread include makes the answer unknown, and the error_page
+        # one names the error_page's response.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080 default_server;
+                location /docs/ { proxy_pass http://echo-a:8080; }
+                location = /docs/ { include /etc/nginx/review-local.inc; proxy_pass http://echo-a:8080; }
+              }
+              server { listen 8080; server_name named.example.test; location = /docs { return 204; } }
+            }
+        """)
+        conflicts = [c.message for c in report.caveats
+                     if c.code in ("trailing-slash-guard-conflict", "nginx-bare-path-redirect-lost")]
+        self.assertTrue(conflicts)
+        self.assertNotIn("nginx-bare-path-redirect-lost", codes(report))
+        for message in conflicts:
+            self.assertIn("unknown", message)
+            self.assertNotIn("301 redirect of", message)
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080 default_server;
+                location /docs/ { error_page 301 =418 /replacement; proxy_pass http://echo-a:8080; }
+              }
+              server { listen 8080; server_name named.example.test; location = /docs { return 204; } }
+            }
+        """)
+        message = next(c.message for c in report.caveats if c.code == "trailing-slash-guard-conflict")
+        self.assertIn("error_page for 301", message)
+        self.assertNotIn("301 redirect of", message)
+        self.assertEqual([status(p) for p in proxies(result.config, "/docs")], ["refused"])
 
     def test_nginx_longest_prefix_404_is_the_sources_answer(self):
         result, report, _ = nginx("""
@@ -2986,6 +3020,47 @@ class BarePathTest(unittest.TestCase):
                 candidate = "".join(rng.choice("ab/.YZ") for _ in range(rng.randint(0, 8)))
                 if re.fullmatch(regex, candidate):
                     self.assertTrue(needs.admits(candidate), (regex, candidate))
+
+    def test_regex_metadata_is_built_once_per_conversion(self):
+        # More distinct regexes than a bounded cache holds (1,050 here, each a candidate for every guard by its
+        # literal prefix /svc-, each ruled out by its mandatory 'Z'): their parse and literal requirements are built
+        # once per conversion, not once per guard, and no regex program is built for the spelling checks, since the
+        # literal requirements are checked first (on c8434b8: 8,400 program builds and 16,800 parses for 8 guards).
+        from unittest import mock
+        from ferrum_migration import ferrum
+        builds = {"_regex_program": 0, "_regex_elements": 0, "_regex_needs": 0}
+        patches = []
+        for name in builds:
+            inner = getattr(ferrum, name).__wrapped__
+
+            def counting(pattern, inner=inner, name=name):
+                builds[name] += 1
+                return inner(pattern)
+            patches.append(mock.patch.object(getattr(ferrum, name), "__wrapped__", counting))
+        routes = [{"name": f"p{g}", "match": {"prefix": f"/svc-{g:04d}/"}, "direct_response": {"status": 410}}
+                  for g in range(8)]
+        routes += [{"name": f"r{k}", "match": {"safe_regex": {"regex": f"^/svc-[^/]{{0,999}}Z{k:04d}$"}},
+                    "direct_response": {"status": 418}} for k in range(1050)]
+        for patch in patches:
+            patch.start()
+        try:
+            result, report, _ = self.envoy_with(routes)
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertEqual(builds["_regex_program"], 0)
+        self.assertLessEqual(builds["_regex_elements"], 1050)
+        self.assertLessEqual(builds["_regex_needs"], 1050)
+        # Each conversion reads its own patterns: a second one builds them again (nothing is kept across them).
+        for patch in patches:
+            patch.start()
+        try:
+            self.envoy_with(routes[:8] + routes[8:18])
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertEqual(builds["_regex_elements"], 1060)
 
     def test_concurrent_conversions_do_not_charge_each_other(self):
         # Each regex step charges the meter its caller passes, so work another conversion does in between (here,

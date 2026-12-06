@@ -151,6 +151,14 @@ class _Cand:
 
 
 def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
+    token = _CONVERSION_CACHES.set({})  # per-pattern regex caches for this conversion (:func:`_conversion_cached`)
+    try:
+        return _emit(plan, options, report)
+    finally:
+        _CONVERSION_CACHES.reset(token)
+
+
+def _emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     routes = plan.routes
     _refuse_extra_listeners(plan, routes, report)
     valid_globals: list[PluginSpec] = []
@@ -2563,6 +2571,33 @@ def _regex_verdict(pattern: str, path: str) -> bool | None:
 _MAX_VERDICT_WORK = 100_000
 
 
+#: Per-pattern caches of the conversion running in this context (:func:`_conversion_cached`), by function name.
+_CONVERSION_CACHES: contextvars.ContextVar[dict[str, dict[str, Any]] | None] = contextvars.ContextVar(
+    "_CONVERSION_CACHES", default=None)
+
+
+def _conversion_cached(function):
+    """Cache a pure function of a regex pattern for the whole conversion running in this context (:func:`emit` opens
+    one): every pattern of the conversion is read once, however many there are, so a guard scan over more patterns
+    than a bounded cache holds does not rebuild them per guard. Outside a conversion, a bounded process-wide cache.
+    The function is looked up as ``__wrapped__`` when a result is built (tests count builds through it)."""
+    bounded = functools.lru_cache(maxsize=1024)(lambda pattern: cached.__wrapped__(pattern))
+
+    @functools.wraps(function)
+    def cached(pattern: str):
+        caches = _CONVERSION_CACHES.get()
+        if caches is None:
+            return bounded(pattern)
+        table = caches.setdefault(function.__name__, {})
+        if pattern in table:
+            return table[pattern]
+        value = table[pattern] = cached.__wrapped__(pattern)
+        return value
+
+    cached.cache_clear = bounded.cache_clear  # type: ignore[attr-defined]
+    return cached
+
+
 @dataclass
 class _GuardWork:
     """The work the regex checks of one bare-path guard may still do (:func:`_bare_path_source_outcome`), and whether
@@ -2643,7 +2678,7 @@ class _RegexNeeds:
         return not self.tail or any(self.tail[0](char) for char in spelled(bare[-1], True))
 
 
-@functools.lru_cache(maxsize=1024)
+@_conversion_cached
 def _regex_needs(pattern: str) -> _RegexNeeds | None:
     """(Cached per pattern.) The literal requirements of an anchored regex route in the subset :func:`_regex_verdict`
     evaluates (``None`` outside it): each element that must occur once and is a literal character (unescaped, or an
@@ -2737,7 +2772,7 @@ def _regex_may_match_spelling(pattern: str, bare: str, budget: list[int] | None 
     return False
 
 
-@functools.lru_cache(maxsize=1024)
+@_conversion_cached
 def _regex_elements(pattern: str) -> tuple[tuple[tuple[str, str], ...], bool] | None:
     """(Cached per pattern.) An anchored regex route in the subset :func:`_regex_verdict` evaluates, as its elements
     ``(atom, kind)`` (kind ``one``, ``opt`` or ``star``: each bounded repetition expanded) and whether it folds case;
@@ -2783,7 +2818,7 @@ def _regex_elements(pattern: str) -> tuple[tuple[tuple[str, str], ...], bool] | 
     return tuple(elements), fold
 
 
-@functools.lru_cache(maxsize=1024)
+@_conversion_cached
 def _regex_program(pattern: str):
     """(Cached per pattern: the result is never mutated.) The NFA of an anchored regex route in the subset
     :func:`_regex_verdict` evaluates: ``(step, start, accepting)``, where ``step(states, char, meter=None)`` gives the
@@ -4352,13 +4387,13 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
     def adds_coverage(other: RouteSpec) -> bool:
         # A route that certainly matches the spellings it matches covers some only when it may match one: one that
         # needs a character no spelling has (such as `^/.*[A0][X].*$`) is not collected, so the joint checks do not
-        # carry it.
-        if not _covers_spellings_certainly(other, guard_hosts):
-            return False
+        # carry it. Its mandatory literals are checked first (no automaton is built for a regex they rule out).
         if other.kind == "regex" and other.path is not None:
             needs = _regex_needs(other.path)
             if needs is not None and not needs.admits_spellings(bare):
                 return False  # its mandatory literals rule out every spelling (no evaluation)
+        if not _covers_spellings_certainly(other, guard_hosts):
+            return False
         acceptor = _spelling_acceptor(other)
         return acceptor is None or _acceptor_may_accept_over(acceptor, alphabet, budget)
 
@@ -4711,34 +4746,76 @@ def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str,
     return {"location": location, **headers}, dropped + unfit
 
 
+def _nginx_node_answer(lookup: _BarePathLookup, route: RouteSpec, bare: str) -> tuple[str, RouteSpec | None] | None:
+    """What NGINX answers for ``bare`` from the location tree node named ``bare/`` in the route's server (as
+    :func:`_bare_path_source_outcome` reads it), when that node answers it: ``("unknown", None)`` when a location of
+    the node includes a file the conversion did not read (it can redirect, answer 404 or answer otherwise),
+    ``("404", location)`` when the location NGINX selects is ``internal``, ``("error_page", location)`` when that
+    location has an ``error_page`` for 301, which replaces the redirect, and ``("301", location)`` for the redirect.
+    ``None`` when the node does not answer it (a location named like the bare path is selected instead, or no
+    location of the node passes requests on)."""
+    vhost = route.source_vhost
+    if (vhost, bare) in lookup.nginx_location_names:
+        return None
+    if (vhost, bare + "/") in lookup.nginx_unread_names:
+        return "unknown", None
+    if (vhost, bare + "/") not in lookup.nginx_redirect_names:
+        return None
+    selected = lookup.nginx_redirect_location(vhost, bare + "/")
+    if selected is not None and selected.source_internal:
+        return "404", selected
+    if selected is not None and 301 in (selected.source_error_pages or ()):
+        return "error_page", selected
+    return "301", selected
+
+
 def _conflict_answer(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str) -> str:
-    """The guard a prefix route's bare path would have had where it cannot be added, by the source's answer (as
-    :func:`_bare_path_source_outcome` reads it): NGINX's 301 redirect to the slash path where a location node named
-    like the prefix passes requests on (and is not internal) and no location is named like the bare path in its
-    server, else a 404."""
-    if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_redirect_names \
-            and (route.source_vhost, bare) not in lookup.nginx_location_names:
-        selected = lookup.nginx_redirect_location(route.source_vhost, bare + "/")
-        if selected is None or not selected.source_internal:
-            return (f"guard for NGINX's 301 redirect of {bare} to {bare}/ (a location named {bare}/ passes requests "
-                    "on)")
-    return "404 guard"
+    """The guard a prefix route's bare path would have had where it cannot be added, by the source's answer
+    (:func:`_nginx_node_answer` for NGINX): its 301 redirect to the slash path, an answer that is unknown or that
+    an ``error_page`` replaces, else a 404."""
+    answer = _nginx_node_answer(lookup, route, bare) if plan.platform == "nginx" else None
+    if answer is None or answer[0] == "404":
+        return "404 guard"
+    if answer[0] == "unknown":
+        return (f"guard for NGINX's answer to {bare}, which is unknown (a location named {bare}/ includes a file the "
+                "conversion did not read, which can make NGINX redirect it, answer 404 or answer otherwise)")
+    if answer[0] == "error_page":
+        return (f"guard for NGINX's answer to {bare}: the response of the error_page for 301 of {answer[1].ref}, "
+                f"which replaces its 301 redirect to {bare}/ (its status, headers or body can differ)")
+    return f"guard for NGINX's 301 redirect of {bare} to {bare}/ (a location named {bare}/ passes requests on)"
 
 
 def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str,
                                 report: Report) -> None:
-    """An NGINX exact location ``= /api/`` whose bare-path redirect cannot be added next to another server's exact
-    route for the bare path: keep the location and report the lost redirect."""
-    if (route.source_vhost, bare) in lookup.nginx_location_names:
-        return  # NGINX selects the location named like the bare path in this server; no redirect was lost
-    selected = lookup.nginx_redirect_location(route.source_vhost, bare + "/")
-    if selected is not None and selected.source_internal:
+    """An NGINX exact location ``= /api/`` whose bare-path answer cannot be added next to another server's exact
+    route for the bare path: keep the location and report the lost answer (:func:`_nginx_node_answer`)."""
+    answer = _nginx_node_answer(lookup, route, bare)
+    if answer is None:
+        return  # NGINX selects the location named like the bare path in this server; no answer was lost
+    kind, selected = answer
+    if kind == "unknown":
+        report.error("trailing-slash-guard-conflict", route.ref,
+                     f"NGINX's answer to {bare} is unknown (a location named {bare}/ includes a file the conversion "
+                     "did not read, which can make NGINX redirect it, answer 404 or answer otherwise), and an exact "
+                     f"route for {bare} in another server prevents adding a guard for this server's hosts in Ferrum, "
+                     f"so {bare} is answered by Ferrum's other routes instead.",
+                     f"Inline the include, or add an explicit 'location = {bare}' in this server, and convert again.")
+        return
+    if kind == "404":
         # The find-config phase answers 404 for the internal location before any redirect.
         report.error("trailing-slash-guard-conflict", route.ref,
                      f"NGINX answers an external request for {bare} with 404 (it selects the internal location "
                      f"{selected.ref}, and the find-config phase answers 404 before any redirect), but an exact route "
                      f"for {bare} in another server prevents adding that 404 for this server's hosts in Ferrum, so "
                      f"{bare} is answered by Ferrum's other routes instead.",
+                     f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
+        return
+    if kind == "error_page":
+        report.error("nginx-bare-path-redirect-lost", route.ref,
+                     f"NGINX answers a request for {bare} with the response of the error_page for 301 of "
+                     f"{selected.ref}, which replaces its 301 redirect to {bare}/ (its status, headers or body can "
+                     f"differ), but an exact route for {bare} in another server prevents adding a guard for this "
+                     f"server's hosts in Ferrum, so {bare} is answered by Ferrum's other routes instead.",
                      f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
         return
     report.error("nginx-bare-path-redirect-lost", route.ref,
