@@ -3235,6 +3235,131 @@ class BarePathTest(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("/p0003-", errors[0].message)
 
+    def test_listener_precheck_skips_the_guards_own_routes(self):
+        # The listener-wide precheck for other virtual hosts skips the guard's own routes by their source-order range
+        # (two bisections per bucket) instead of reading them: on cc1b998 a virtual host with n slash prefixes, a
+        # regex 404 for their bare paths and n later regexes sharing their literal prefix read every regex per guard
+        # (10,100 entries at n=100, 160,400 at 400). The reads are counted in the index buckets themselves.
+        from unittest import mock
+        from helpers import read_fixture
+        from ferrum_migration import ferrum
+        reads = [0]
+
+        class Counted(list):
+            def __iter__(self):
+                for item in list.__iter__(self):
+                    reads[0] += 1
+                    yield item
+
+            def __getitem__(self, position):
+                reads[0] += 1
+                return list.__getitem__(self, position)
+        inner = ferrum._BarePathIndex.spelling_buckets
+
+        def counting(index, bare):
+            return [Counted(bucket) for bucket in inner(index, bare)]
+        n = 60
+        doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        template = hcm["route_config"]["virtual_hosts"][0]
+        api = dict(template, name="api", domains=["api.example.test"], routes=(
+            [{"name": f"p{k}", "match": {"prefix": f"/api/item-{k:04d}/"}, "route": {"cluster": "users_service"}}
+             for k in range(n)]
+            + [{"name": "gone", "match": {"safe_regex": {"regex": "/api/item-[0-9]+"}}, "direct_response": {"status": 404}}]
+            + [{"name": f"r{k}", "match": {"safe_regex": {"regex": f"/api/item-[a-z]+Q{k:04d}"}},
+                "route": {"cluster": "users_service"}} for k in range(n)]))
+        other = dict(template, name="other", domains=["other.example.test"],
+                     routes=[{"name": "o", "match": {"path": "/disjoint"}, "direct_response": {"status": 418}}])
+        hcm["route_config"]["virtual_hosts"] = [api, other]
+        with mock.patch.object(ferrum._BarePathIndex, "spelling_buckets", counting):
+            result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        assert_structurally_valid(self, result.config)
+        self.assertLessEqual(reads[0], 20 * n)  # 3,660 on cc1b998
+
+    def test_alternate_virtual_hosts_stop_at_the_route_check_bound(self):
+        # Past the conversion's bound, no other virtual host's route is checked for a later guard (on cc1b998 the
+        # alternate scan went on: 20 checks after the bound here, and the guard that spent it was reported as
+        # analysed); each guard past it reports the bound.
+        from unittest import mock
+        from helpers import read_fixture
+        from ferrum_migration import ferrum
+        late = [0]
+        inner = ferrum._other_route_answer
+
+        def counting(*args, **kwargs):
+            if ferrum._route_checks_spent():
+                late[0] += 1
+            return inner(*args, **kwargs)
+        doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        template = hcm["route_config"]["virtual_hosts"][0]
+        wild = dict(template, name="wild", domains=["*.example.test"],
+                    routes=[{"name": f"p{k}", "match": {"prefix": f"/svc-{k:04d}/"}, "route": {"cluster": "users_service"}}
+                            for k in range(12)])
+        alternate = dict(template, name="h", domains=["h.example.test"],
+                         routes=[{"name": f"x{k}", "match": {"safe_regex": {"regex": f"/svc-[0-9]+Q{k:04d}"}},
+                                  "direct_response": {"status": 418}} for k in range(32)])
+        hcm["route_config"]["virtual_hosts"] = [wild, alternate]
+        with mock.patch.object(ferrum, "_MAX_ROUTE_CHECKS", 50), \
+                mock.patch.object(ferrum, "_other_route_answer", counting):
+            result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        assert_structurally_valid(self, result.config)
+        self.assertEqual(late[0], 0)
+        errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
+        self.assertEqual(len(errors), 12)
+        self.assertNotIn("trailing-slash-prefix", codes(report))
+        self.assertTrue(all("route checks" in c.message for c in errors))
+
+    def test_nginx_includes_recognized_by_name_leave_the_bare_path_answer_unknown(self):
+        # A location-level include recognized by its name (mime.types, proxy_params) is not read either, and the file
+        # can hold any location directive: NGINX 1.31.10 answers /api with 404 when such a mime.types holds
+        # `internal;`. The bare path's answer is unknown: 404 guard with an error, no redirect.
+        for include in ("/case/mime.types", "mime.types", "proxy_params", "/etc/nginx/proxy_params"):
+            with self.subTest(include=include):
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{
+                        listen 8080;
+                        location /api/ {{ include {include}; proxy_pass http://echo-a:8080; }}
+                      }}
+                    }}
+                """)
+                assert_structurally_valid(self, result.config)
+                self.assertNotIn("nginx-bare-path-redirect", codes(report))
+                self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+                self.assertNotEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+
+    def test_nginx_unread_prefix_sibling_keeps_the_exact_locations_redirect(self):
+        # NGINX 1.31.10: `location = /api/` that passes requests on beside `location /api/ { include ...; }` answers
+        # /api with 301 (the exact location is selected for it and sets the node's redirect; the include cannot change
+        # that) and /api/x from the prefix location. The redirect is added; the prefix location stays refused.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                location = /api/ { proxy_pass http://echo-a:8080; }
+                location /api/ { include /case/local.conf; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        self.assertIn("nginx-bare-path-redirect", codes(report))
+        # The exact location itself unread, the prefix one passing requests on: the location selected for /api is
+        # unread, so the answer is unknown (503 with an error).
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                location = /api/ { include /case/local.conf; proxy_pass http://echo-a:8080; }
+                location /api/ { proxy_pass http://echo-a:8080; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        self.assertNotEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+
     def test_compiled_regex_programs_stay_compact_across_virtual_hosts(self):
         # Eight virtual hosts, each with a proxying /api/ prefix and sixteen distinct direct-response regexes whose
         # wide bounded repeats are only ruled out for /api by evaluation, so every regex program is built and kept

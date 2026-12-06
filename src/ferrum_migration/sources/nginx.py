@@ -2126,8 +2126,10 @@ class _Nginx:
         route.source_limit_except = any(d.name == "limit_except" for d in block)
         # An include the conversion did not read can hold anything the find-config phase acts on (internal, a
         # passing directive that makes the node redirect, client_max_body_size): the bare-path answer is unknown.
-        route.source_location_unread = any(problem.startswith("an include directive was not followed")
-                                           for problem in scope.problems)
+        # The includes the conversion recognizes by name (mime.types, proxy_params) are not read either: the file can
+        # hold other location directives.
+        route.source_location_unread = any(d.name == "include" for d in block) \
+            or any(problem.startswith("an include directive was not followed") for problem in scope.problems)
         route.source_error_pages = scope.error_pages
         route.source_server_error_pages = server_scope.error_pages
         # The scope's own lists (shared with every location that inherits them; read-only from here on).

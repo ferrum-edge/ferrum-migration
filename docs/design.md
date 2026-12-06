@@ -115,13 +115,16 @@ raises.
     distinct one. In the check of an explicit exact route that matches only some methods, it stops at the first,
     because any other route answering the remaining methods is an error.
   * Alternate Envoy virtual hosts are visited only when the listener's index of all its routes has a candidate
-    outside the guard's own virtual host (one lookup per guard), and each one visited counts four route checks.
-    Index lookups read only the key lengths a table holds.
+    outside the guard's own virtual host (one lookup per guard, which skips the guard's own routes by their
+    source-order range rather than reading them), and each one visited counts four route checks. Index lookups
+    read only the key lengths a table holds.
   * The guards of one conversion share a bound of 2,000,000 route checks: each check of a candidate route against
     the bare path or its spellings costs one, however cheaply it is ruled out, and every 8 regex element tests or automaton transitions its own budgets paid
     for cost one more. Past the bound, every later guard's answer is unknown (the indexed NGINX answers, its 301
     and the 404 of an `internal` location, are still given), so it answers 404 with error
-    `trailing-slash-bare-path`, and the pass stays bounded however many guards share however many candidates.
+    `trailing-slash-bare-path`, and the pass stays bounded however many guards share however many candidates. The
+    bound is checked before and during the scan of alternate Envoy virtual hosts too, and a guard whose own scan
+    spends it reports it rather than an answer that the remaining scan could change.
 
 #### NGINX
 
@@ -153,6 +156,13 @@ raises.
   read can hold the passing directive that makes its node redirect `/api` (or `internal`), so the answer is
   unknown: unless a location named `/api` is selected instead, the exact route for `/api` is a 503 placeholder,
   with error `trailing-slash-bare-path`, whatever the server's admission.
+* **Includes are never read.** A location-level `include` is unread for the bare path even when the conversion
+  recognizes the file by name (`mime.types`, `proxy_params`), since the file can hold any location directive
+  (`internal`, for example). An unread include in the other location of the node does not matter when a read
+  location of the node passes requests on (so the node redirects) and the location selected for `/api` (the exact
+  one when both exist) is read: `location = /api/ { proxy_pass ...; }` beside `location /api/ { include ...; }`
+  keeps the 301. A migrated exact location whose bare-path answer stays unknown gets the 503 placeholder and the
+  error.
 * **Internal locations.** When the location NGINX selects for `/api` is `internal` (the exact one when both
   exist), the guard answers 404. The same holds when ordinary location selection picks an `internal` location for
   the bare path: its configured answer never runs. Its `error_page` for 404 is error `trailing-slash-bare-path`.
@@ -197,7 +207,8 @@ raises.
   * a prefix location is refused, with error `trailing-slash-guard-conflict`;
   * the message names the lost 301 only when NGINX is proven to send it, and the lost 404 only when the selected
     `internal` location has no `error_page` for 404;
-  * the answer is called unknown when a location of the node includes a file the conversion did not read, or when
+  * the answer is called unknown when the location selected for the bare path, or a location of the node whose
+    redirect is not otherwise known, includes a file the conversion did not read, or when
     the server has directives the conversion does not support (such as a `rewrite`) that run before location
     selection;
   * the message names the `error_page` instead when the redirecting location's `error_page` for 301, its

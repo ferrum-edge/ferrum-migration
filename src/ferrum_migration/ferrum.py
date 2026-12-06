@@ -3859,6 +3859,10 @@ class _BarePathLookup:
             return None
         listener = route.source_vhost.rsplit("|", 2)[0]
         by_header = route.source_vhost_by_header
+        spent = (f"whether another virtual host answers {bare} is unknown: this conversion's bare-path analysis "
+                 f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks")
+        if _route_checks_spent():
+            return spent
         # The spelling checks of the other virtual hosts' routes spend one budget per guard (past it, reported).
         budget = _spelling_budget()
         preempting = self.preempting_vhosts_by_listener.get(listener)
@@ -3879,6 +3883,8 @@ class _BarePathLookup:
                             and matching.ports_compatible(port, other.listen_port) \
                             and (answer := _other_route_answer(other, bare, budget)) is not None:
                         return answer
+                    if _route_checks_spent():
+                        return spent
             return None
         index = self.vhosts_by_listener.get(listener)
         if index is None:
@@ -3886,9 +3892,8 @@ class _BarePathLookup:
         # One lookup in the listener's index of every virtual host's routes first: when no other virtual host has a
         # route that may match the bare path or a spelling of it, none is visited (the listener's candidates are a
         # superset of each virtual host's).
-        if not any(other.source_vhost != route.source_vhost
-                   for bucket in self.routes_by_listener.get(listener, _EMPTY_BARE_PATH_INDEX).spelling_buckets(bare)
-                   for _, other in bucket):
+        if not any(self._has_other_vhost_entry(route, bucket)
+                   for bucket in self.routes_by_listener.get(listener, _EMPTY_BARE_PATH_INDEX).spelling_buckets(bare)):
             return None
         for key in index.keys(guard_hosts, by_header):
             if key == route.source_vhost:
@@ -3898,14 +3903,29 @@ class _BarePathLookup:
             for _ in range(4):
                 _charge_route_check()
             if _route_checks_spent():
-                return (f"whether another virtual host answers {bare} is unknown: this conversion's bare-path "
-                        f"analysis reached its bound of {_MAX_ROUTE_CHECKS:,} route checks")
+                return spent
             for bucket in self.by_vhost.get(key, _EMPTY_BARE_PATH_INDEX).spelling_buckets(bare):
                 for _, other in bucket:
                     if matching.ports_compatible(port, other.listen_port) \
                             and (answer := _other_route_answer(other, bare, budget)) is not None:
                         return answer
+                    if _route_checks_spent():
+                        return spent
         return None
+
+    def _has_other_vhost_entry(self, route: RouteSpec, bucket: list[tuple[int, RouteSpec]]) -> bool:
+        """Whether a listener index bucket holds a route of another virtual host than the guard's: its own entries
+        are one contiguous range of source order when ``vhost_order_range`` records it (two bisections), else each
+        entry read counts as a route check."""
+        own = self.vhost_order_range.get(route.source_vhost)
+        if own is not None:
+            return bisect.bisect_left(bucket, own[0], key=operator.itemgetter(0)) > 0 \
+                or bisect.bisect_right(bucket, own[1], key=operator.itemgetter(0)) < len(bucket)
+        for _, other in bucket:
+            _charge_route_check()
+            if other.source_vhost != route.source_vhost:
+                return True
+        return False
 
     def more_specific_vhost_answer(self, route: RouteSpec, guard_hosts: list[str]) -> str | None:
         """Envoy: what a virtual host of the guard's listener that Envoy selects instead of the guard's own for some
@@ -3926,6 +3946,17 @@ class _BarePathLookup:
         """The NGINX location whose configuration answers the node's redirect: the exact one, else the prefix one."""
         locations = self.nginx_locations.get((vhost, name), {})
         return locations.get("exact") or locations.get("prefix")
+
+
+def _nginx_redirect_read(lookup: _BarePathLookup, vhost: str | None, name: str) -> bool:
+    """Whether NGINX's redirect of the location tree node ``name`` and the location whose configuration answers it
+    are both known from locations the conversion read: a read location of the node passes requests on (so the node
+    redirects whatever an unread include of a sibling holds), and the location selected for the bare path (the exact
+    one, else the prefix one) has no unread include. An include in the other location cannot change that answer."""
+    if (vhost, name) not in lookup.nginx_redirect_names:
+        return False
+    selected = lookup.nginx_redirect_location(vhost, name)
+    return selected is not None and not selected.source_location_unread
 
 
 def _answers_404(route: RouteSpec) -> bool:
@@ -4086,6 +4117,13 @@ def _bare_path_guard_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
                                        route_404_answers)
     if plan.platform != "envoy":
         return outcome
+    if _route_checks_spent():
+        # Past the bound no other virtual host is scanned: an answer that may need them is unknown (one that already
+        # names another route that may answer stays).
+        if outcome[0] == "route" and not outcome[2]:
+            return outcome
+        return ("route", f"whether a source route answers {bare} is unknown: this conversion's bare-path analysis "
+                         f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks", False, None, ())
     if route.source_hcm_pre_route is not None:
         # Before route lookup, for every virtual host: whatever the routes answer, the request may not reach them.
         return ("route", route.source_hcm_pre_route, False, None, ())
@@ -4140,7 +4178,8 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
     404 for no route. See ``_BareOutcome``.
     """
     if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_unread_names \
-            and (route.source_vhost, bare) not in lookup.nginx_location_names:
+            and (route.source_vhost, bare) not in lookup.nginx_location_names \
+            and not _nginx_redirect_read(lookup, route.source_vhost, bare + "/"):
         # The node named {bare}/ is considered for the request first, and an unread include in one of its locations
         # can make it redirect, answer 404 (internal) or reject the request before either.
         return ("route", f"a location named {bare}/ includes a file this conversion did not read, which can make "
@@ -5553,6 +5592,20 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                           kind_label="exact-guard", frontend_source=route)  # that server's 404 (and headers)
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            continue
+        if exact_redirect_only and outcome[0] == "route" \
+                and (route.source_vhost, bare) not in lookup.nginx_location_names:
+            # A migrated `location = /api/` that NGINX selects for /api, whose answer is not established (an unread
+            # include in the location selected for it, for example): the bare path is refused rather than left out.
+            guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
+                          kind_label="refused")
+            candidates.append(guard)
+            exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            report.error("trailing-slash-bare-path", route.ref,
+                         f"NGINX selects this location's node for the bare path {bare}, but its answer is not "
+                         f"established: {outcome[1]}; an exact route answering 503 was added for {bare} (fail "
+                         "closed).",
+                         f"Inline the include (or add an explicit location for {bare}) and convert again.")
             continue
         if exact_redirect_only:
             continue
