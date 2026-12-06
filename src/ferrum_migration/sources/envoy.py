@@ -543,7 +543,10 @@ class _Envoy:
                   "host_dot_stripped": config.get("strip_trailing_host_dot") is True,
                   # Envoy selects the virtual host by this request header instead of the authority.
                   "vhost_header": route_config.get("vhost_header")
-                                  if isinstance(route_config.get("vhost_header"), str) else None}
+                                  if isinstance(route_config.get("vhost_header"), str) else None,
+                  # Virtual hosts that redirect plaintext requests to HTTPS before matching routes (filled per
+                  # virtual host; one list shared by the routes of this configuration).
+                  "tls_vhosts": []}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
@@ -605,6 +608,10 @@ class _Envoy:
                     "authorities ending in one, and none once the connection manager strips that dot "
                     "(strip_trailing_host_dot), while Ferrum matches the host without the dot")
         requires_tls = tls or str(vhost.get("require_tls", "NONE")).upper() == "ALL"
+        if not tls and str(vhost.get("require_tls", "NONE")).upper() in ("ALL", "EXTERNAL_ONLY"):
+            # Envoy redirects a plaintext request to HTTPS once it selects this virtual host, before its routes
+            # (with or without any): another virtual host's guard must not assume a 404 there.
+            shared["tls_vhosts"].append((f"{listener_ref}|{index}|{id(vhost)}", hosts, ref))
         if not tls and str(vhost.get("require_tls", "NONE")).upper() == "EXTERNAL_ONLY":
             requires_tls = True
             self.report.warning("envoy-require-tls", ref, "require_tls EXTERNAL_ONLY is treated as HTTPS-only.")
@@ -618,6 +625,7 @@ class _Envoy:
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
             spec.source_vhost_selection = tuple(selection)
             spec.source_vhost_by_header = bool(shared.get("vhost_header"))
+            spec.source_listener_tls_vhosts = shared["tls_vhosts"]
             spec.source_local_reply = bool(shared.get("has_local_reply"))
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
             spec.source_grpc_web = shared.get("grpc_web_index") is not None

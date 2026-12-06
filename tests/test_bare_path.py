@@ -1572,6 +1572,39 @@ class BarePathTest(unittest.TestCase):
         self.assertLess(run(400), 4000)
         self.assertLess(run(800), 8000)
 
+        # On a named domain with default authority handling, Envoy may send requests for the host to another virtual
+        # host: the lookup for one is made through the listener's virtual hosts by host, so with this single virtual
+        # host it reads no route entry (it walked the shared regex bucket per guard before: 640,800 entries at 800
+        # guards), and the copied 404 is not proven (error).
+        def alternate(n, extra=()):
+            routes = [{"name": f"item-{i:04d}", "match": {"prefix": f"/api/item-{i:04d}/"},
+                       "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}} for i in range(n)]
+            routes.append({"name": "api", "match": {"safe_regex": {"regex": "/api/item-[0-9]+"}},
+                           "direct_response": {"status": 404, "body": {"inline_string": "Retired API"}}})
+            routes += [{"name": f"feature-{i:04d}", "match": {"safe_regex": {"regex": f"/.*feature-{i:04d}.*"}},
+                        "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}} for i in range(n)]
+            real = ferrum_module._BarePathIndex.iter_candidates
+            read = [0]
+
+            def counting(index, bare):
+                for entry in real(index, bare):
+                    read[0] += 1
+                    yield entry
+
+            with mock.patch.object(ferrum_module._BarePathIndex, "iter_candidates", counting):
+                result, report, _ = self.envoy_with(routes, domains=["api.example.test"], extra_vhosts=list(extra))
+            errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+            self.assertEqual(len(errors), n)
+            return read[0]
+
+        self.assertEqual(alternate(100), 0)
+        self.assertEqual(alternate(800), 0)
+        # With other virtual hosts on the listener, only those whose hosts can overlap the guard's are read: a
+        # virtual host for another name adds nothing per guard.
+        other = {"name": "other", "domains": ["other.example.test"], "routes": [
+            {"name": "other", "match": {"prefix": "/"}, "direct_response": {"status": 418}}]}
+        self.assertEqual(alternate(400, [other]), 0)
+
     def test_envoy_port_qualified_virtual_host_404_is_not_copied(self):
         # Envoy matches the request authority's port against the domains: a virtual host for `api.example.test:8080`
         # answers only requests carrying that port, and one for `api.example.test` only requests without a port
@@ -1674,6 +1707,29 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("Retired API", json.dumps(self.guard_termination(result.config)))
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
         self.assertIn("reach no virtual host", caveat.message)
+        # The same with a pass-through health_check filter matching /api (a 404 with exceptions): Envoy 1.39.1 sends
+        # Retired API for `api.example.test` and its own empty 404 for `api.example.test.` and
+        # `api.example.test:8080`, so the response is not copied either.
+        health = {"name": "envoy.filters.http.health_check", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.health_check.v3.HealthCheck",
+            "pass_through_mode": True, "headers": [{"name": ":path", "string_match": {"exact": "/api"}}]}}
+        result, report, _ = self.envoy_with(copied, health, domains=["api.example.test"])
+        self.assertNotIn("Retired API", json.dumps(self.guard_termination(result.config)))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
+        self.assertIn("reach no virtual host", caveat.message)
+        # Another virtual host that requires TLS redirects a plaintext request to HTTPS before matching routes, even
+        # without any (Envoy 1.39.1: 301 for `api.example.test.` and `api.example.test:8080`, which select the `*`
+        # one): an error. One for another host is never selected for the guard's host: no error.
+        for domains, error in ((["*"], True), (["other.example.test"], False)):
+            with self.subTest(tls_domains=domains):
+                tls_only = {"name": "secure", "domains": domains, "require_tls": "ALL", "routes": []}
+                result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[tls_only])
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                if error:
+                    self.assertTrue(any("require_tls" in m and "secure" in m for m in messages), messages)
+                else:
+                    self.assertEqual(messages, [])
 
     def test_envoy_copied_404_reports_other_spellings_of_the_bare_path(self):
         # Ferrum canonicalizes the request path before routing, so the guard's exact route for /api also answers

@@ -161,6 +161,10 @@ class RouteSpec:
     source_vhost_selection: tuple[str, ...] = ()
     #: Envoy only: the route configuration selects virtual hosts by a request header (``vhost_header``).
     source_vhost_by_header: bool = False
+    #: Envoy only: the virtual hosts of the route's plaintext listener that redirect every request to HTTPS
+    #: (``require_tls``) before matching routes, as (``source_vhost`` key, hosts, report ref); one list shared by the
+    #: listener's routes, complete once the listener is read.
+    source_listener_tls_vhosts: list[tuple[str, list[str] | None, str]] = field(default_factory=list)
     #: NGINX only: the location passes requests on (``proxy_pass``, ``grpc_pass``, ``fastcgi_pass``...), so NGINX
     #: answers its name without the trailing '/' with a 301 redirect (``auto_redirect``), whatever else it does.
     source_auto_redirect: bool = False

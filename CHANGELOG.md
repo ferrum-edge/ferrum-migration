@@ -67,9 +67,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `strip_trailing_host_dot: true`), or by a domain ending in a dot (only dotted authorities match it, and none
   once the dot is stripped), and any Envoy virtual host when the route configuration sets `vhost_header` (Envoy
   selects it by that request header instead of the authority): such a virtual host's own 404 response is not
-  copied, and another virtual host of the listener that such requests may reach (one whose hosts can overlap,
-  or any with `vhost_header`) with a route that may match the bare path makes the answer uncertain; when
-  there is none, those requests get Envoy's own 404 for no route and the generic 404 guard stays proven, an
+  copied (also one with exceptions, such as a pass-through health check), and another virtual host of the
+  listener that such requests may reach (one whose hosts can overlap, or any with `vhost_header`) makes the
+  answer uncertain when it requires TLS on a plaintext listener (`require_tls`: Envoy redirects before
+  matching routes, even with none) or has a route that may match the bare path; when there is none, those
+  requests get Envoy's own 404 for no route and the generic 404 guard stays proven, an
   Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location

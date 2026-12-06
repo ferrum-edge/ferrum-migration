@@ -2734,6 +2734,41 @@ class _HostScopedBarePathIndex:
         return found
 
 
+class _VhostHostIndex:
+    """The virtual hosts of one Envoy listener by exact host, by wildcard suffix and for any host (a catch-all or
+    unknown hosts)."""
+
+    def __init__(self) -> None:
+        self.every: list[str] = []
+        self.any_host: list[str] = []
+        self.by_exact: dict[str, list[str]] = {}
+        self.by_suffix: dict[str, list[str]] = {}
+
+    def add(self, key: str, hosts: list[str] | None) -> None:
+        self.every.append(key)
+        if not hosts:
+            self.any_host.append(key)
+            return
+        for host in dict.fromkeys(hosts):
+            if host.startswith("*."):
+                self.by_suffix.setdefault(host[1:], []).append(key)
+            else:
+                self.by_exact.setdefault(host, []).append(key)
+
+    def keys(self, guard_hosts: list[str], every: bool = False) -> list[str]:
+        """The virtual hosts whose hosts can overlap ``guard_hosts`` (each once), or all of them with ``every``."""
+        if every or not guard_hosts or any(host.startswith("*.") for host in guard_hosts) or len(self.every) == 1:
+            return self.every
+        found = list(self.any_host)
+        for host in dict.fromkeys(guard_hosts):
+            found.extend(self.by_exact.get(host, ()))
+            dot = host.find(".")
+            while dot != -1:
+                found.extend(self.by_suffix.get(host[dot:], ()))
+                dot = host.find(".", dot + 1)
+        return list(dict.fromkeys(found))
+
+
 class _BarePathLookup:
     """Per-plan lookups for bare-path decisions: one route index per source virtual host; host-scoped indexes for
     routes without one (all routes, and only those that do not answer 404); and the NGINX locations by name, with
@@ -2755,14 +2790,12 @@ class _BarePathLookup:
             if len(scopes) == 1 and None not in scopes:
                 self.vhost_order_scope[key] = next(iter(scopes))
         self.by_host = _HostScopedBarePathIndex(live)
-        #: Envoy only: every route of each listener's virtual hosts (keyed by the listener part of ``source_vhost``),
-        #: for a virtual host selected by a request header, where any of them can be selected.
-        by_listener: dict[str, list[tuple[int, RouteSpec]]] = {}
+        #: Envoy only: the virtual hosts of each listener (keyed by the listener part of ``source_vhost``), indexed by
+        #: their hosts, to find the other virtual hosts a request for a guard's hosts may reach.
+        self.vhosts_by_listener: dict[str, _VhostHostIndex] = {}
         if plan.platform == "envoy":
-            for order, other in live:
-                if other.source_vhost is not None:
-                    by_listener.setdefault(other.source_vhost.rsplit("|", 2)[0], []).append((order, other))
-        self.by_listener = {key: _BarePathIndex(routes) for key, routes in by_listener.items()}
+            for key, routes in grouped.items():
+                self.vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(key, routes[0][1].hosts)
         #: Routes that do not answer 404: where no precedence proves the answer, only these can change it.
         self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])])
         #: NGINX locations by (server, name): the exact and the prefix location of one location tree node.
@@ -2864,26 +2897,29 @@ class _BarePathLookup:
         for index in self.answering_by_host.indexes(guard_hosts):
             yield from index.iter_candidates(bare)
 
-    def other_vhost_candidate(self, route: RouteSpec, bare: str, guard_hosts: list[str],
-                              port: int | None) -> RouteSpec | None:
-        """Envoy: a route of another virtual host of the guard's listener that a request for the guard's hosts may
-        reach (its hosts can overlap the guard's, or, with a vhost_header, any) and that may match ``bare``."""
+    def other_vhost_answer(self, route: RouteSpec, bare: str, guard_hosts: list[str],
+                           port: int | None) -> str | None:
+        """Envoy: what another virtual host of the guard's listener that a request for the guard's hosts may reach
+        (its hosts can overlap the guard's, or, with a vhost_header, any) answers for ``bare`` otherwise than with
+        Envoy's own 404, described for the report: its plaintext-to-HTTPS redirect (``require_tls``, before route
+        matching), or a route that may match ``bare``. Only the other virtual hosts selected through the listener's
+        host index are traversed, so a listener with one virtual host costs nothing."""
         if route.source_vhost is None:
             return None
         listener = route.source_vhost.rsplit("|", 2)[0]
-        if route.source_vhost_by_header:
-            indexes = [self.by_listener.get(listener, _EMPTY_BARE_PATH_INDEX)]
-        else:
-            indexes = self.by_host.indexes(guard_hosts)
-        for index in indexes:
-            for other in index.iter_candidates(bare):
-                if other.source_vhost is None or other.source_vhost == route.source_vhost \
-                        or other.source_vhost.rsplit("|", 2)[0] != listener:
-                    continue
-                if matching.ports_compatible(port, other.listen_port) and _source_may_match_bare(other, bare) \
-                        and (route.source_vhost_by_header or other.hosts is None
-                             or matching.hosts_overlap(guard_hosts, other.hosts)):
-                    return other
+        by_header = route.source_vhost_by_header
+        for key, hosts, ref in route.source_listener_tls_vhosts:
+            if key != route.source_vhost and (by_header or not hosts or matching.hosts_overlap(guard_hosts, hosts)):
+                return f"{ref} redirects plaintext requests to HTTPS (require_tls) before matching routes"
+        index = self.vhosts_by_listener.get(listener)
+        if index is None:
+            return None
+        for key in index.keys(guard_hosts, by_header):
+            if key == route.source_vhost:
+                continue
+            for other in self.by_vhost.get(key, _EMPTY_BARE_PATH_INDEX).iter_candidates(bare):
+                if matching.ports_compatible(port, other.listen_port) and _source_may_match_bare(other, bare):
+                    return f"{other.ref} can match it"
         return None
 
     def nginx_redirect_location(self, vhost: str | None, name: str) -> RouteSpec | None:
@@ -3016,21 +3052,24 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                               route_404_answers: bool = False) -> _BareOutcome:
     """:func:`_bare_path_vhost_outcome`, for an Envoy virtual host that Envoy may not select for every request for
     the guard's hosts (another port, a trailing dot, a vhost_header value: ``RouteSpec.source_vhost_selection``)
-    also accounting for the other selections: a route of another virtual host of the listener that may be selected
-    for such a request (one whose hosts can overlap the guard's, or any with a vhost_header) and may match the bare
-    path can answer otherwise (error); when there is none, those requests reach no route and get Envoy's own 404,
-    which the guard's generic 404 matches, so only a response copied from a route of this virtual host is not
-    proven (error)."""
+    also accounting for the other selections: another virtual host of the listener that may be selected for such a
+    request (one whose hosts can overlap the guard's, or any with a vhost_header) can answer otherwise when it
+    redirects plaintext requests to HTTPS (``require_tls``, checked before its routes) or has a route that may match
+    the bare path (error); when there is none, those requests reach no route and get Envoy's own 404, which the
+    guard's generic 404 matches, so only a response copied from a route of this virtual host (whatever the outcome
+    kind) is not proven (error)."""
     outcome = _bare_path_vhost_outcome(plan, lookup, route, bare, guard_hosts, port, exclude, excluded_methods,
                                        route_404_answers)
     if plan.platform != "envoy" or not route.source_vhost_selection:
         return outcome
     reasons = "Envoy selects its virtual host " + "; and ".join(route.source_vhost_selection)
-    other = lookup.other_vhost_candidate(route, bare, guard_hosts, port)
+    other = lookup.other_vhost_answer(route, bare, guard_hosts, port)
     if other is not None:
         return ("route", f"{reasons}; such requests for these hosts can reach another virtual host, where "
-                         f"{other.ref} can match it and answer otherwise", False, None, ())
-    if outcome[0] == "404" and outcome[3] is not None:
+                         f"{other} and can answer otherwise", False, None, ())
+    if outcome[3] is not None:
+        # A response this conversion would copy from a route of this virtual host (a proven 404, or one with
+        # exceptions such as a pass-through health check):
         return ("route", f"{reasons}; such requests for these hosts reach no virtual host and get Envoy's own 404 "
                          f"for no route instead of {outcome[3].ref}'s 404 response", False, None, ())
     return outcome

@@ -203,8 +203,9 @@ rather than opening routes or downgrading security:
   as received (a host ending in a dot does not match a domain without one unless the connection manager sets
   `strip_trailing_host_dot: true`) or by a domain ending in a dot, and any Envoy virtual host when the route
   configuration sets `vhost_header` (Envoy selects it by that request header), when another virtual host such
-  requests may reach has a route that may match the bare path or the guard would copy this virtual host's own 404
-  response (otherwise those requests get Envoy's own 404 for no route, as the guard answers), an
+  requests may reach requires TLS on a plaintext listener (`require_tls` redirects before route matching) or has a
+  route that may match the bare path, or the guard would copy this virtual host's own 404 response (otherwise those
+  requests get Envoy's own 404 for no route, as the guard answers), an
   Envoy `local_reply_config`, an HCM fault filter
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven), an HCM health_check filter not in pass-through mode whose header
