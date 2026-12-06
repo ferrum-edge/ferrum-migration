@@ -115,6 +115,11 @@ raises.
   preempting virtual hosts), indexed by domain suffix only on a wildcard guard's first lookup.
   * A translated regex route without a literal prefix is indexed by the literal suffix every match ends with,
     read atom by atom. A regex with neither stays a candidate for every guard.
+  * Envoy and Istio candidates are read lazily in source order (the index buckets merged). Where the guard's
+    indexes hold routes of one ordered list only (one Envoy virtual host, or one Istio VirtualService for the
+    host), the candidates after the first one that certainly matches are neither fetched nor evaluated. Where they
+    hold routes of several lists (VirtualServices merged in an order the input does not fix), every candidate is
+    read, and each read counts one route check.
   * Where no precedence rule applies, a first pass enumerates only routes that do not answer 404, and the first
     one found ends the lookup.
   * When it finds none, a second pass looks for routes answering 404 that may match. It stops at the second
@@ -295,6 +300,13 @@ raises.
     percent-encoded, which Ferrum decodes before routing, and with a query.
   * A pass-through health_check filter that may match the bare path is warning `trailing-slash-bare-path-404`
     instead (503 while Envoy's health check is failed).
+* **Upgrade requests.** Once Envoy selects a route, its connection manager answers an upgrade request (an
+  `Upgrade` header, such as a WebSocket handshake, or CONNECT) whose upgrade the route does not accept with 403
+  before any filter runs. A direct-response route accepts only the upgrade types the connection manager's
+  `upgrade_configs` enable (Envoy 1.39.1: 403 for a WebSocket upgrade to a direct-response 404 route, its 404 for
+  a plain GET). So where an Envoy or Istio route that may match the bare path answers it with its 404, the
+  decision is warning `trailing-slash-bare-path-404` naming that exception, not info `trailing-slash-prefix`; a
+  request no route matches gets the router's 404, upgrade or not, so a routing miss stays info.
 * **Copied responses.** Without a copied response, a route that may match a percent-encoded spelling of the bare
   path, but not the bare path itself, is warning `trailing-slash-bare-path-404`, because Envoy matches the path
   as received. In an ordered list where the answering route is not proven, a route that may answer with its own

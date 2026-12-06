@@ -3286,6 +3286,12 @@ class _BarePathIndex:
     example, which would otherwise be a candidate for every path)."""
 
     def __init__(self, routes: list[tuple[int, RouteSpec]], split_regex: bool = True) -> None:
+        scopes = {other.source_order_scope for _, other in routes}
+        #: The order scope (``source_order_scope``) every route of this index shares (``None`` when the routes have
+        #: none, or differ): with one, its candidates are one ordered list.
+        self.scope: Any = next(iter(scopes)) if len(scopes) == 1 else None
+        #: Whether the index holds no route at all (its candidates are no evidence of another order scope).
+        self.empty = not routes
         self.always: list[tuple[int, RouteSpec]] = []
         #: Routes whose key holds a percent-escape: they may match a percent-encoded spelling of a path whatever its
         #: literal prefix (:func:`_source_may_match_spelling`), so they are candidates for every path (callers confirm).
@@ -3900,6 +3906,51 @@ class _BarePathLookup:
                     break
         return matches
 
+    def first_match_candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str],
+                               relevant: Any) -> list[RouteSpec]:
+        """Envoy and Istio, for a route whose source virtual host is not one indexed ordered list
+        (:meth:`ordered_candidates` gave ``None``; Istio's routes by host, for one): the relevant candidates for
+        ``bare`` in source order, read lazily from the guard's indexes. When every route of those indexes shares the
+        route's order scope, they are one ordered list: the candidates after the first one that certainly matches
+        are neither fetched nor evaluated. Otherwise the order across lists is resolved over every candidate: each
+        one read is charged to the route-check bound (past it, :class:`_RouteChecksSpent`)."""
+        if route.source_vhost is not None:
+            indexes = [self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX)]
+        else:
+            indexes = list(self.by_host.indexes(guard_hosts))
+        scope = route.source_order_scope
+        one_list = scope is not None and all(index.empty or index.scope == scope for index in indexes)
+        merged = heapq.merge(*(index.ordered(bare) for index in indexes), key=operator.itemgetter(0))
+        found: list[RouteSpec] = []
+        last = -1
+        for order, other in merged:
+            if order == last:
+                continue  # the same route from another bucket or index
+            last = order
+            if one_list:
+                if relevant(other):
+                    found.append(other)
+                    if _source_surely_matches_bare(other, bare):
+                        break
+                continue
+            if _route_checks_spent():
+                raise _RouteChecksSpent
+            _charge_route_check()
+            found.append(other)
+        if one_list:
+            return found
+        if scope is not None and all(other.source_order_scope == scope for other in found):
+            # The candidates themselves are one ordered list (the indexes hold routes of other lists that cannot
+            # match): routes after the first one that certainly matches never answer the bare path.
+            matches: list[RouteSpec] = []
+            for other in found:
+                if relevant(other):
+                    matches.append(other)
+                    if _source_surely_matches_bare(other, bare):
+                        break
+            return matches
+        return [other for other in found if relevant(other)]
+
     def regex_candidates_until_certain(self, route: RouteSpec, bare: str, guard_hosts: list[str],
                                        relevant: Any) -> list[RouteSpec]:
         """NGINX: the relevant regex candidates for ``bare`` in source order, up to and including the first one that
@@ -4413,23 +4464,14 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
             # evaluated (earlier ones that may match are kept).
             regexes = lookup.regex_candidates_until_certain(route, bare, guard_hosts, relevant)
             matches = sorted(static + regexes, key=lambda other: lookup.source_order[id(other)])
+    elif plan.platform in _FIRST_MATCH_PLATFORMS:
+        # One ordered list, in source order: routes after the first one that certainly matches never answer the bare
+        # path, so they are neither fetched nor evaluated (a regex route's verdict included); across lists, every
+        # candidate read counts toward the route-check bound.
+        ordered = lookup.ordered_candidates(route, bare, guard_hosts, relevant)
+        matches = ordered if ordered is not None else lookup.first_match_candidates(route, bare, guard_hosts, relevant)
     else:
-        ordered = lookup.ordered_candidates(route, bare, guard_hosts, relevant) \
-            if plan.platform in _FIRST_MATCH_PLATFORMS else None
-        found = lookup.candidates(route, bare, guard_hosts) if ordered is None else []
-        if ordered is not None:
-            matches = ordered
-        elif plan.platform in _FIRST_MATCH_PLATFORMS and route.source_order_scope is not None \
-                and all(other.source_order_scope == route.source_order_scope for other in found):
-            # One ordered list, in source order: routes after the first one that certainly matches never answer the
-            # bare path, so they are not evaluated (a regex route's verdict included).
-            for other in found:
-                if relevant(other):
-                    matches.append(other)
-                    if _source_surely_matches_bare(other, bare):
-                        break
-        else:
-            matches = [other for other in found if relevant(other)]
+        matches = [other for other in lookup.candidates(route, bare, guard_hosts) if relevant(other)]
     if plan.platform == "nginx":
         parent = _nginx_selectable_nested_parent(matches, bare)
         if parent is not None:
@@ -4598,6 +4640,18 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
         if header_sets == ((),):
             header_sets = ()
         return ("404-exceptions" if exceptions else "404", exceptions, True, winner, header_sets)
+    if plan.platform in _FIRST_MATCH_PLATFORMS and (winner is not None or matches):
+        # Once Envoy selects a route, its HTTP connection manager answers an upgrade request (an Upgrade header, such
+        # as a WebSocket handshake, or CONNECT) whose upgrade the route does not accept with 403 before any filter
+        # runs, and a direct-response route accepts only the upgrade types the connection manager's upgrade_configs
+        # enable (Envoy 1.39.1: 403 for a WebSocket upgrade to a direct-response 404 route, its 404 for a plain GET
+        # and for that upgrade once WebSocket upgrades are enabled; a request no route matches gets the router's
+        # 404 either way). Ferrum's exact route answers such a request with the 404 too.
+        selected = winner.ref if winner is not None else (
+            matches[0].ref if len(matches) == 1 else f"{matches[0].ref} or another route that can match it")
+        exceptions.append(f"an upgrade request (an Upgrade header, such as a WebSocket handshake) that {selected} "
+                          "matches gets 403 from Envoy's HTTP connection manager instead when the connection "
+                          "manager's upgrade_configs do not enable its upgrade type")
     if winner is None:
         # Every route that may match answers 404, but which one (or the source's 404 for no route) is not proven:
         # one with its own body or headers can send a response the guard cannot copy (the status is the same).

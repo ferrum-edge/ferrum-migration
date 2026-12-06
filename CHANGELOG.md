@@ -132,7 +132,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   fault abort applying to an Envoy direct 404 route; a pass-through health_check filter that may
   match it (without a cache, or with a `cache_time` under 1 ms, for which Envoy builds none) is warning
   `trailing-slash-bare-path-404`, for its 503 while Envoy's health check is
-  failed, and so is, where no route's 404 is copied, an Envoy or Istio route that may match a percent-encoded
+  failed, and so is an Envoy or Istio route's 404 for the bare path (once a route is selected, Envoy's connection
+  manager answers an upgrade request whose upgrade type its `upgrade_configs` do not enable with 403 first; a
+  routing miss stays info), and so is, where no route's 404 is copied, an Envoy or Istio route that may match a percent-encoded
   spelling of the bare path but not the bare path itself (Envoy matches the path as received: `^/ap[^i]69$`
   answers `/ap%69`), or a route that matches the bare path without matching every spelling of it, with a later
   route that may match a spelling it does not match; the example spelling in the report satisfies both, and
@@ -221,7 +223,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   in source order, lazily), and in an Istio ordered route list, whose candidates are fetched and sorted first,
   they are not evaluated for it; the characters, ends and length of a bare path's percent-encoded spellings
   are read once per path in a conversion, not once per candidate regex; the guards of a conversion share a bound
-  of 2,000,000 route checks (one per check of a candidate route against a bare path or its spellings, however cheaply it is ruled out, a candidate read and discarded for its hosts or ports included, and one per 8
+  of 2,000,000 route checks (one per check of a candidate route against a bare path or its spellings, however cheaply it is ruled out, a candidate read and discarded for its hosts or ports included, one per Envoy or Istio candidate read where the guard's routes form several ordered lists, whose order is resolved over all of them (within one list, the candidates after the first that certainly matches are not read), and one per 8
   regex element tests or automaton transitions its own budgets paid for, and four per alternate Envoy virtual host
   looked up, which happens only when the listener's index of all its routes has a candidate outside the guard's
   own virtual host, found without reading the guard's own routes), past which every later guard's answer is

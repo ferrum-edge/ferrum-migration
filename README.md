@@ -235,7 +235,9 @@ rather than opening routes or downgrading security:
   characters that are not unreserved, as written: a matcher for `/ap%69` then never matches; without
   `normalize_path` on the connection manager (or with a null one), a bootstrap static runtime layer setting
   `http_connection_manager.normalize_path` to 100 or more (a number or a decimal string such as `"100"`), with no
-  disk or RTDS layer after it, counts as set), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
+  disk or RTDS layer after it, counts as set; a connection manager with a `typed_header_validation_config` is never
+  taken as normalizing, for the spellings above too, since a universal header validator's path options can replace
+  `normalize_path`), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
   termination that other plugins on the route (authentication, for example, or a plugin the
   conversion refuses, such as `bot-detection`) run before or on a
   TLS-only route (Kong answers a plaintext request with 426) or a route whose protocols are not only `http` and
@@ -267,7 +269,12 @@ rather than opening routes or downgrading security:
   whether or not a response was copied). An Envoy health_check filter in
   pass-through mode (without a cache, or with a `cache_time` under 1 ms, for which Envoy builds none) that may
   match the bare path is reported in warning
-  `trailing-slash-bare-path-404` (503 while Envoy's health check is failed), and so is, where no route's 404 is
+  `trailing-slash-bare-path-404` (503 while Envoy's health check is failed), and so is an Envoy or Istio route
+  that answers the bare path with its 404 (a direct response, whether or not it is proven to be selected): once a
+  route is selected, Envoy's connection manager answers an upgrade request (an `Upgrade` header, such as a
+  WebSocket handshake) whose upgrade type its `upgrade_configs` do not enable with 403 before the direct response,
+  while the guard answers 404 (a request no route matches gets Envoy's 404 either way, so a routing miss stays
+  info `trailing-slash-prefix`), and so is, where no route's 404 is
   copied, an Envoy or Istio route that may match a percent-encoded spelling of the bare path the guard receives
   but not the bare path itself (Envoy matches the path as received), or a route matching the bare path that does
   not match every such spelling, with a later route that may match a spelling it does not match (a copied

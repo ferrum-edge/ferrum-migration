@@ -42,6 +42,27 @@ def status(proxy):
 
 
 class BarePathTest(unittest.TestCase):
+    #: How the bare-path warning starts Envoy's 403 for an upgrade request to a route it selects.
+    UPGRADE_EXCEPTION = "an upgrade request (an Upgrade header, such as a WebSocket handshake) that "
+
+    def bare_404_exceptions(self, report):
+        """The exceptions of each trailing-slash-bare-path-404 warning other than Envoy's 403 for an upgrade request
+        to a route it selects."""
+        found = []
+        for caveat in report.caveats:
+            if caveat.code == "trailing-slash-bare-path-404":
+                text = caveat.message.split(", except: ", 1)[1].split(". Ferrum matches ", 1)[0]
+                found += [part for part in text.split("; and ") if not part.startswith(self.UPGRADE_EXCEPTION)]
+        return found
+
+    def assert_upgrade_only_404(self, report):
+        """The source answered the bare path with a route's 404, except an upgrade request: one warning, no info."""
+        self.assertNotIn("trailing-slash-prefix", codes(report))
+        caveats = [c for c in report.caveats if c.code == "trailing-slash-bare-path-404"]
+        self.assertTrue(caveats)
+        self.assertTrue(all(self.UPGRADE_EXCEPTION in c.message and c.severity == "warning" for c in caveats))
+        self.assertEqual(self.bare_404_exceptions(report), [])
+
     def test_kong_fallback_that_served_the_bare_path_is_an_error_not_info(self):
         result, report, _ = kong("""
             _format_version: "3.0"
@@ -319,7 +340,12 @@ class BarePathTest(unittest.TestCase):
                 assert_structurally_valid(self, result.config)
                 if served:
                     self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+                elif label == "404 fallback":
+                    # The route Envoy selects answers 404, except an upgrade request (403).
+                    self.assertNotIn("trailing-slash-bare-path", codes(report))
+                    self.assert_upgrade_only_404(report)
                 else:
+                    # A routing miss: Envoy's 404 for no route, for an upgrade request too.
                     self.assertNotIn("trailing-slash-bare-path", codes(report))
                     self.assertIn("trailing-slash-prefix", codes(report, "info"))
                 guards = [p for p in proxies(result.config, "=/api", "a.example.test") if status(p) == "exact-guard"]
@@ -337,7 +363,7 @@ class BarePathTest(unittest.TestCase):
         # Envoy order: /api/ -> backend, /a -> 404, / -> 200. Envoy answers /api with the /a route's 404.
         _, report = emit_plan("envoy", vhost_routes(api, spec("a", "/a", termination=not_found), spec("root", "/")))
         self.assertNotIn("trailing-slash-bare-path", codes(report))
-        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assert_upgrade_only_404(report)
         # The same 404 route with a method condition does not certainly win: the later route may have answered.
         api = spec("api", "/api", trailing_slash=True)
         _, report = emit_plan("envoy", vhost_routes(api, spec("a", "/a", termination=not_found, methods=["GET"]),
@@ -665,6 +691,148 @@ class BarePathTest(unittest.TestCase):
         messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path"]
         self.assertTrue(any("bare path /section/api " in m for m in messages), messages)
 
+    def test_envoy_upgrade_to_a_selected_404_route_is_reported(self):
+        # Envoy 1.39.1, catch-all virtual host with normalize_path, a `/api/` prefix answering 410 and a `^/api$`
+        # regex answering 404 "Retired endpoint": a plain GET /api gets that 404, and a WebSocket upgrade to /api
+        # gets 403 from the connection manager once the route is selected (no upgrade_configs). The guard answers the
+        # copied 404 to both, so the report states the difference (a warning: --strict exits 4).
+        api = {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}}
+        retired = {"name": "retired", "match": {"safe_regex": {"regex": "^/api$"}},
+                   "direct_response": {"status": 404, "body": {"inline_string": "Retired endpoint"}}}
+        result, report = self.envoy_with([api, retired], hcm_fields={"normalize_path": True})[:2]
+        self.assert_upgrade_only_404(report)
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("that envoy route 'retired' in ", caveat.message)
+        self.assertIn("gets 403 from Envoy's HTTP connection manager", caveat.message)
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        # Control: a routing miss (no route matches /api) gets the router's 404 for an upgrade request too.
+        result, report = self.envoy_with([api], hcm_fields={"normalize_path": True})[:2]
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertFalse(any(self.UPGRADE_EXCEPTION in c.message for c in report.caveats))
+        # Control: a later route that matches /api and answers otherwise stays an error.
+        teapot = {"name": "teapot", "match": {"prefix": "/"}, "direct_response": {"status": 418}}
+        report = self.envoy_with([api, teapot], hcm_fields={"normalize_path": True})[1]
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # Istio runs the same connection manager: a selected directResponse 404 is reported the same way (one ordered
+        # list: /api/ -> 410, /a -> 404, / -> backend).
+        not_found = {"status_code": 404, "headers": {}, "body": ""}
+        routes = [spec("api", "/api", trailing_slash=True), spec("a", "/a", termination=not_found), spec("root", "/")]
+        for item in routes:
+            item.source_vhost = item.source_order_scope = "vh"
+        report = emit_plan("istio", routes)[1]
+        self.assert_upgrade_only_404(report)
+
+    def test_istio_routes_after_a_certain_match_are_not_fetched(self):
+        # One Gateway-bound VirtualService (Istio's routes are looked up by host): n `/api/item-N/` prefixes, a 404
+        # regex that certainly matches every bare path, and n later 418 regexes. The candidates are read lazily in
+        # source order, so those after the certain 404 are not fetched (5015373 fetched and sorted all of them per
+        # guard: 10,100 entries at n=100, 160,400 at n=400, of which only the evaluated ones were charged).
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+
+        def run(n):
+            rules = [f"- match: [{{uri: {{prefix: /api/item-{i:05d}/}}}}]\n"
+                     f"  directResponse: {{status: 410, body: {{string: gone}}}}" for i in range(n)]
+            rules.append("- match: [{uri: {regex: '/api/item-[0-9]+'}}]\n"
+                         "  directResponse: {status: 404, body: {string: retired}}")
+            rules += [f"- match: [{{uri: {{regex: '/api/item-[a-z]+Q{i:05d}'}}}}]\n"
+                      f"  directResponse: {{status: 418, body: {{string: tea}}}}" for i in range(n)]
+            doc = textwrap.dedent("""\
+                apiVersion: networking.istio.io/v1
+                kind: Gateway
+                metadata: {name: gw, namespace: default}
+                spec:
+                  selector: {istio: ingressgateway}
+                  servers:
+                    - port: {number: 80, name: http, protocol: HTTP}
+                      hosts: [a.example.test]
+                ---
+                apiVersion: networking.istio.io/v1
+                kind: VirtualService
+                metadata: {name: app, namespace: default}
+                spec:
+                  hosts: [a.example.test]
+                  gateways: [gw]
+                  http:
+                """) + textwrap.indent("\n".join(rules), "    ") + "\n"
+            real_ordered, real_candidates = ferrum_module._BarePathIndex.ordered, ferrum_module._BarePathIndex.candidates
+            read = [0]
+
+            def ordered(index, bare):
+                for entry in real_ordered(index, bare):
+                    read[0] += 1
+                    yield entry
+
+            def candidates(index, bare, regex=True, before=None):
+                found = real_candidates(index, bare, regex, before)
+                read[0] += len(found)
+                return found
+
+            with mock.patch.object(ferrum_module._BarePathIndex, "ordered", ordered), \
+                    mock.patch.object(ferrum_module._BarePathIndex, "candidates", candidates):
+                result, report, _ = migrate("istio", doc)
+            self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+            for i in (0, n - 1):
+                self.assertIn("retired", json.dumps(self.guard_termination(result.config, f"=/api/item-{i:05d}")))
+            return read[0]
+
+        self.assertLess(run(100), 1000)
+        self.assertLess(run(400), 4000)
+        # A second VirtualService for the same host makes two ordered lists, merged in an order the input does not
+        # fix: every candidate is then read, and each read counts toward the route-check bound, so the entries read
+        # stay near the bound (past it, the guards report it).
+        second = textwrap.dedent("""\
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {name: other, namespace: default}
+            spec:
+              hosts: [a.example.test]
+              gateways: [gw]
+              http:
+                - match: [{uri: {prefix: /other/}}]
+                  directResponse: {status: 410, body: {string: other}}
+            """)
+        with mock.patch.object(ferrum_module, "_MAX_ROUTE_CHECKS", 2000):
+            real_ordered = ferrum_module._BarePathIndex.ordered
+            read = [0]
+
+            def ordered_mixed(index, bare):
+                for entry in real_ordered(index, bare):
+                    read[0] += 1
+                    yield entry
+
+            n = 400
+            rules = [f"- match: [{{uri: {{prefix: /api/item-{i:05d}/}}}}]\n"
+                     f"  directResponse: {{status: 410, body: {{string: gone}}}}" for i in range(n)]
+            rules.append("- match: [{uri: {regex: '/api/item-[0-9]+'}}]\n"
+                         "  directResponse: {status: 404, body: {string: retired}}")
+            rules += [f"- match: [{{uri: {{regex: '/api/item-[a-z]+Q{i:05d}'}}}}]\n"
+                      f"  directResponse: {{status: 418, body: {{string: tea}}}}" for i in range(n)]
+            doc = textwrap.dedent("""\
+                apiVersion: networking.istio.io/v1
+                kind: Gateway
+                metadata: {name: gw, namespace: default}
+                spec:
+                  selector: {istio: ingressgateway}
+                  servers:
+                    - port: {number: 80, name: http, protocol: HTTP}
+                      hosts: [a.example.test]
+                ---
+                apiVersion: networking.istio.io/v1
+                kind: VirtualService
+                metadata: {name: app, namespace: default}
+                spec:
+                  hosts: [a.example.test]
+                  gateways: [gw]
+                  http:
+                """) + textwrap.indent("\n".join(rules), "    ") + "\n" + second
+            with mock.patch.object(ferrum_module._BarePathIndex, "ordered", ordered_mixed):
+                _, report, _ = migrate("istio", doc)
+        self.assertLess(read[0], 2000 + 4 * n)
+        self.assertTrue(any("reached its bound of 2,000 route checks" in c.message for c in report.caveats))
+
     def test_istio_method_limited_exact_route_keeps_the_fallback_for_other_methods(self):
         # The exact /api rule matches GET only: Envoy sends POST /api on to the next rule that matches (the
         # unconditional fallback, 418), while Ferrum selects the exact route for every method and answers 405.
@@ -949,9 +1117,9 @@ class BarePathTest(unittest.TestCase):
         result, report, _ = migrate("envoy", yaml.safe_dump(doc))
         # Envoy 1.39 answers /api with the second route's 404: the regex certainly matches it and comes first.
         self.assertNotIn("trailing-slash-bare-path", codes(report))
-        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assert_upgrade_only_404(report)
         # Envoy already answers a native gRPC request's local 404 with HTTP 200 and grpc-status 12: no wire change.
-        note = next(c for c in report.caveats if c.code == "trailing-slash-prefix").message
+        note = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404").message
         self.assertIn("from Envoy as from Ferrum", note)
         self.assertNotIn("instead of the 404", note)
         # Envoy 1.39 sends that bodyless 404 without a Content-Type; the guard (Edge v1.0.1) sends text/plain, which
@@ -1025,7 +1193,7 @@ class BarePathTest(unittest.TestCase):
         # Control: without that header the body-less 404s are the source's 404 (no warning).
         del vhost["routes"][1]["response_headers_to_add"]
         result, report, _ = migrate("envoy", yaml.safe_dump(doc))
-        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertEqual(self.bare_404_exceptions(report), [])
         self.assertNotIn("trailing-slash-bare-path", codes(report))
 
     def test_regex_verdict_is_three_way(self):
@@ -1796,7 +1964,7 @@ class BarePathTest(unittest.TestCase):
                 # Without the filter: no warning, and the note states the difference (Envoy's plain 404).
                 report = self.envoy_with([slash, rest])[1]
                 self.assertFalse(any("grpc_web filter applies" in c.message for c in report.caveats))
-                note = next(c for c in report.caveats if c.code == "trailing-slash-prefix")
+                note = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
                 self.assertIn("gRPC-Web trailer frame", note.message)
                 self.assertIn("plain 404 response without its grpc_web filter", note.message)
         # A proven non-404 answer (Envoy 1.39: HTTP 418 with grpc-status 2 for a gRPC-Web request): the error reports
@@ -2724,7 +2892,7 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
         catch_all = {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 404}}
         result, report, _ = self.envoy_with([api, catch_all, teapot({"safe_regex": {"regex": "^/ap[^i]69$"}})])
-        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertEqual(self.bare_404_exceptions(report), [])
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
         # A regex route without a literal prefix, found by the suffix a spelling ends with (`69`, from /ap%69).
         result, report, _ = self.envoy_with([api, teapot({"safe_regex": {"regex": "(?i)^.*[^I]69$"}})])
@@ -2777,7 +2945,7 @@ class BarePathTest(unittest.TestCase):
         rest = route("rest", {"prefix": "/"}, 404)
         report = self.envoy_with([api, rest], fault)[1]
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
-        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assert_upgrade_only_404(report)
         report = self.envoy_with([api, either, rest], fault)[1]
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
         # normalize_path: true decodes the unreserved escapes before routing, so `^/api$` matches /ap%69 and /%61pi
@@ -2797,7 +2965,7 @@ class BarePathTest(unittest.TestCase):
         everything = route("everything", {"safe_regex": {"regex": "^/.*$"}}, 404)
         report = self.envoy_with([api, exact, everything], fault)[1]
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
-        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertEqual(self.bare_404_exceptions(report), [])
         # A later catch-all with its own answer still answers those spellings otherwise (reported, not an error).
         teapot = route("teapot", {"safe_regex": {"regex": "^/.*$"}}, 418)
         report = self.envoy_with([api, exact, teapot], fault)[1]
@@ -2807,10 +2975,11 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
         self.assertIn("can match envoy route 'teapot'", caveat.message)
-        # Without a winner, a later bodyless `^/.*$` 404 answers as no route does: nothing to report.
+        # Without a winner, a later bodyless `^/.*$` 404 answers as no route does: only a route's 403 for an upgrade
+        # request is reported.
         report = self.envoy_with([api, either, exact, everything], fault)[1]
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
-        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertEqual(self.bare_404_exceptions(report), [])
 
     def test_envoy_fault_abort_reaches_requests_no_virtual_host_matches(self):
         # One virtual host for api.example.test (normalize_path true), an HCM fault filter aborting with 503 at 100%,
@@ -2837,7 +3006,7 @@ class BarePathTest(unittest.TestCase):
                                  hcm_fields={"normalize_path": True, "strip_trailing_host_dot": True},
                                  route_config_fields={"ignore_port_in_host_matching": True})[1]
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
-        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertEqual(self.bare_404_exceptions(report), [])
         # Without the filter-level abort, such requests get Envoy's own 404 for no route, as from the guard.
         report = self.envoy_with(routes, domains=["api.example.test"], hcm_fields={"normalize_path": True})[1]
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
@@ -2879,7 +3048,7 @@ class BarePathTest(unittest.TestCase):
         second = {"name": "second", "match": {"safe_regex": {"regex": "^/a[^a-z]70.*$"}},
                   "direct_response": {"status": 404}}
         report = self.envoy_with(head + [second, teapot])[1]
-        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertEqual(self.bare_404_exceptions(report), [])
         report = self.envoy_with(head + [teapot])[1]
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
         self.assertIn("(such as '/a%70i')", caveat.message)
@@ -2936,7 +3105,7 @@ class BarePathTest(unittest.TestCase):
             with self.subTest(count=count):
                 report = self.envoy_with([api, route("either", "^/ap(i|x)$", 404), route("everything", "^/.*$", 404)]
                                          + later)[1]
-                self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+                self.assertEqual(self.bare_404_exceptions(report), [])
                 self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
                 # Control: after `^/ap(i|x)$` and `^/api$`, N routes `^/ap[0...0]$` that match no spelling of /api:
                 # 64 are proven; past the cap, one is assumed to (reported).
@@ -2944,7 +3113,7 @@ class BarePathTest(unittest.TestCase):
                 report = self.envoy_with([api, route("either", "^/ap(i|x)$", 404), route("exact", "^/api$", 404)]
                                          + later)[1]
                 if count == 64:
-                    self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+                    self.assertEqual(self.bare_404_exceptions(report), [])
                 else:
                     caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
                     self.assertIn("more than 64 of them, not all checked", caveat.message)
@@ -4020,7 +4189,7 @@ class BarePathTest(unittest.TestCase):
         head = [route("api", {"prefix": "/api/"}, 410), route("either", {"safe_regex": {"regex": "^/ap(i|x)$"}}, 404),
                 route("exact", {"safe_regex": {"regex": "^/api$"}}, 404)]
         result, report, _ = self.envoy_with(head + [route("teapot", {"safe_regex": {"regex": "^/ap[i]$"}}, 418)])
-        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertEqual(self.bare_404_exceptions(report), [])
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
         self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
         for regex, example in (("^/ap[^i]69$", "/ap%69"), ("^/[^a]61pi$", "/%61pi"), ("^/ap[^j]6[aA]$", None),
@@ -4028,7 +4197,7 @@ class BarePathTest(unittest.TestCase):
             with self.subTest(regex=regex):
                 report = self.envoy_with(head + [route("teapot", {"safe_regex": {"regex": regex}}, 418)])[1]
                 if example is None:
-                    self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+                    self.assertEqual(self.bare_404_exceptions(report), [])
                     continue
                 caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
                 self.assertIn(f"(such as {example!r}) is not matched by envoy route 'exact' in", caveat.message)
