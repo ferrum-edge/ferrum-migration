@@ -1421,6 +1421,16 @@ class BarePathTest(unittest.TestCase):
                 note = next(c for c in report.caveats if c.code == "trailing-slash-prefix")
                 self.assertIn("gRPC-Web trailer frame", note.message)
                 self.assertIn("plain 404 response without its grpc_web filter", note.message)
+        # A proven non-404 answer (Envoy 1.39: HTTP 418 with grpc-status 2 for a gRPC-Web request): the error reports
+        # it, and the warning states only the guard's framing, not a source 404.
+        teapot = dict(rest, direct_response={"status": 418, "body": {"inline_string": "Teapot"}})
+        report = self.envoy_with([{"name": "api", "match": {"prefix": "/bare/"}, "route": {"cluster": "users_service"}},
+                                  teapot], grpc_web)[1]
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        message = next(c.message for c in report.caveats
+                       if c.code == "trailing-slash-bare-path-response" and "grpc_web" in c.message)
+        self.assertNotIn("as HTTP 404", message)
+        self.assertIn("reported separately", message)
 
     def test_refused_404_response_is_not_copied_to_the_guard(self):
         big = "x" * (1024 * 1024)
@@ -2390,6 +2400,38 @@ class BarePathTest(unittest.TestCase):
         self.assertEqual(guard["headers"].get("x-route-version"), "7")
         self.assertTrue(any("copy budget" in c.message for c in report.caveats))
 
+    def test_bare_path_pass_memory_stays_linear_with_distinct_responses_and_inherited_headers(self):
+        # N distinct `return 404` responses each inheriting the same N 'add_header ... always' headers: what the pass
+        # keeps per response is of fixed size (each outcome builds its own equal header tuples, which must not be
+        # kept per response). Eight times N gives roughly eight times the peak allocations, not sixty-four.
+        import tracemalloc
+        from unittest import mock
+        import ferrum_migration.ferrum as emitter
+
+        def peak(n):
+            headers = "".join(f"add_header X-H{i:04d} v always;\n" for i in range(n))
+            locations = "".join(f'location /item-{i:04d}-v1/ {{ return 410; }}\n'
+                                f'location /item-{i:04d} {{ return 404 "Retired {i:04d}"; }}\n' for i in range(n))
+            config = ("http {\n server {\n listen 8080;\n client_max_body_size 0;\n" + headers + locations
+                      + " }\n}\n")
+            real = emitter._add_trailing_slash_placeholders
+            seen = []
+
+            def measured(*args, **kwargs):
+                tracemalloc.start()
+                try:
+                    return real(*args, **kwargs)
+                finally:
+                    seen.append(tracemalloc.get_traced_memory()[1])
+                    tracemalloc.stop()
+
+            with mock.patch.object(emitter, "_add_trailing_slash_placeholders", side_effect=measured):
+                nginx(config)
+            return seen[0]
+
+        small, large = peak(50), peak(400)
+        self.assertLess(large, 14 * small)  # about 8.7x measured (f2c2e76, keyed per response: about 30x)
+
     def test_shared_bare_path_headers_are_prepared_once(self):
         # Guards inheriting one server's 'add_header' set share one prepared response and its size: the work does not
         # grow with the number of guards, before or after the copy budget runs out.
@@ -2650,6 +2692,36 @@ class BarePathTest(unittest.TestCase):
         self.assertTrue(any("budget" in m for m in messages), messages)
         for i in range(12):
             self.assertEqual(self.guard_termination(result.config, f"=/p{i}")["status_code"], 404)
+
+    def test_response_differences_are_reported_only_for_the_guard_that_copies(self):
+        # One 700 KiB `return 404` under `default_type application/json` answers both bare paths: the first guard
+        # copies it (and reports how the copied response differs), the second answers Ferrum's generic 404 past the
+        # budget and reports only that.
+        body = "t" * (700 * 1024)
+        result, report, _ = nginx(f"""
+            http {{
+              server {{
+                listen 8080;
+                client_max_body_size 0;
+                default_type application/json;
+                location /a/ {{ return 204; }}
+                location /b/ {{ return 204; }}
+                location / {{ return 404 "{body}"; }}
+              }}
+            }}
+        """)
+        assert_structurally_valid(self, result.config)
+        kept = [path for path in ("=/a", "=/b") if body in json.dumps(self.guard_termination(result.config, path))]
+        self.assertEqual(len(kept), 1)
+        by_ref: dict[str, list[str]] = {}
+        for caveat in report.caveats:
+            if caveat.code == "trailing-slash-bare-path-response":
+                by_ref.setdefault(caveat.ref, []).append(caveat.message)
+        self.assertEqual(len(by_ref), 2, by_ref)
+        for messages in by_ref.values():
+            budget = any("copy budget" in m for m in messages)
+            difference = any("which differs" in m or "Content-Type" in m for m in messages)
+            self.assertNotEqual(budget, difference, messages)  # one or the other, never both
 
     def test_copied_nginx_headers_share_the_budget(self):
         # Server-level headers are inherited by every location, so each guard would repeat them: they count toward

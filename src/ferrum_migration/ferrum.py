@@ -3458,13 +3458,13 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
     # Guards inheriting the same 'add_header ... always' set share one prepared header list (whatever 404 response
     # each copies): (headers, dropped labels). Response sizes are kept per response object (owner kept alive so its
     # id stays unique). A redirect's headers are shared per add_header list and Location length.
-    prepared_404_headers: dict[tuple, tuple[dict[str, str], tuple[str, ...]]] = {}
+    prepared_404_headers: dict[tuple, tuple[dict[str, str], tuple[str, ...], int]] = {}
     response_sizes: dict[int, tuple[dict, int]] = {}
     #: Per (response, inherited header sets): whether the response takes the shared headers as they are, and the
     #: size of the combined response (owner kept alive). Only a flag and a number are kept, so no header list is
     #: retained per response, and a guard whose combined response is known not to fit the remaining budget does no
     #: preparation or serialization at all.
-    combined_404: dict[tuple[int, tuple], tuple[dict, bool, int]] = {}
+    combined_404: dict[tuple[int, int], tuple[dict, bool, int]] = {}
     prepared_301: dict[tuple, tuple] = {}
     #: Whether a source 404 response is representable, by response object (validated once however many guards share it).
     winner_problems: dict[int, tuple[dict, str | None]] = {}
@@ -3491,11 +3491,14 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         if hit is None:
             base: dict = {"status_code": 404}
             prepared, dropped = _nginx_404_guard_headers(base, header_sets)
-            hit = prepared_404_headers[header_sets] = (dict(prepared.get("headers") or {}), tuple(dropped))
-        headers, dropped_labels = hit
+            # (The number identifies the header set in the size cache below: each outcome builds its own equal
+            # tuples, which must not be retained per response.)
+            hit = prepared_404_headers[header_sets] = (dict(prepared.get("headers") or {}), tuple(dropped),
+                                                       len(prepared_404_headers))
+        headers, dropped_labels, header_set_number = hit
         if not headers and not response.get("headers"):
             return response, list(dropped_labels), response_size(response)
-        key = (id(response), header_sets)
+        key = (id(response), header_set_number)
         known = combined_404.get(key)
         if known is not None and known[2] > budget:
             # Over the remaining budget (which only decreases): the caller answers Ferrum's generic 404. The shared
@@ -3814,28 +3817,6 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             else:
                 response = winner.termination  # copied below, once accepted within the budget
                 copied = True
-                if plan.platform == "nginx" and winner.source_type_from_uri and "." in bare.rsplit("/", 1)[-1]:
-                    report.warning("trailing-slash-bare-path-response", route.ref,
-                                   f"NGINX sends {winner.ref}'s 404 for {route.path} with the Content-Type its types "
-                                   "map gives the request's extension (before default_type), which this conversion "
-                                   "does not read; the exact route added for it sends the translated Content-Type.",
-                                   f"If clients depend on the Content-Type for {route.path}, add an explicit route for "
-                                   "it in the source and convert again.")
-                if winner.source_bodyless:
-                    report.warning("trailing-slash-bare-path-response", route.ref,
-                                   f"The source answered the bare path {route.path} with the 404 response of "
-                                   f"{winner.ref}, which Envoy sends without a body and without a Content-Type "
-                                   f"header; the exact route added for {route.path} sends the same status and an "
-                                   "empty body with Content-Type: text/plain.",
-                                   f"If clients depend on the absent Content-Type for {route.path}, add an explicit "
-                                   "route for it in the source and convert again.")
-                if winner.source_response_note:
-                    report.warning("trailing-slash-bare-path-response", route.ref,
-                                   f"The source answered the bare path {route.path} with the 404 response of "
-                                   f"{winner.ref}. The exact route added for {route.path} sends that route's "
-                                   f"translated response, which differs: {winner.source_response_note}.",
-                                   f"If clients depend on that response for {route.path}, add an explicit route for "
-                                   "it in the source and convert again.")
         response, dropped_headers, charge = guard_404(response, outcome[4] or (), copy_budget)
         if copied or response.get("headers"):
             # Everything copied from the source (the response and the 'always' headers) counts toward the budget.
@@ -3854,6 +3835,30 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             else:
                 copy_budget -= charge
                 response = copy.deepcopy(response)
+        if copied and winner is not None:
+            # Differences between the copied response and the source's, reported once the budget confirms the copy.
+            if plan.platform == "nginx" and winner.source_type_from_uri and "." in bare.rsplit("/", 1)[-1]:
+                report.warning("trailing-slash-bare-path-response", route.ref,
+                               f"NGINX sends {winner.ref}'s 404 for {route.path} with the Content-Type its types "
+                               "map gives the request's extension (before default_type), which this conversion "
+                               "does not read; the exact route added for it sends the translated Content-Type.",
+                               f"If clients depend on the Content-Type for {route.path}, add an explicit route for "
+                               "it in the source and convert again.")
+            if winner.source_bodyless:
+                report.warning("trailing-slash-bare-path-response", route.ref,
+                               f"The source answered the bare path {route.path} with the 404 response of "
+                               f"{winner.ref}, which Envoy sends without a body and without a Content-Type "
+                               f"header; the exact route added for {route.path} sends the same status and an "
+                               "empty body with Content-Type: text/plain.",
+                               f"If clients depend on the absent Content-Type for {route.path}, add an explicit "
+                               "route for it in the source and convert again.")
+            if winner.source_response_note:
+                report.warning("trailing-slash-bare-path-response", route.ref,
+                               f"The source answered the bare path {route.path} with the 404 response of "
+                               f"{winner.ref}. The exact route added for {route.path} sends that route's "
+                               f"translated response, which differs: {winner.source_response_note}.",
+                               f"If clients depend on that response for {route.path}, add an explicit route for "
+                               "it in the source and convert again.")
         if outcome[4]:
             if dropped_headers:
                 report.warning("nginx-bare-path-404-headers", route.ref,
@@ -3867,11 +3872,18 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         grpc_note = _ENVOY_GRPC_404_NOTE if plan.platform in ("envoy", "istio") else _GRPC_404_NOTE
         if plan.platform == "envoy" and route.source_grpc_web:
             # (From the HTTP connection manager's filters: the filter applies to direct-response routes as well.)
+            if outcome[0] in ("404", "404-exceptions"):
+                source_answer = ("gets the 404 from Envoy as HTTP 404 with grpc-status in the response headers, while "
+                                 "the exact route added for it answers HTTP 200 with the status in a gRPC-Web trailer "
+                                 "frame")
+            else:
+                # The source's answer is not a proven 404 (reported separately): only the guard's framing is stated.
+                source_answer = ("gets HTTP 200 with the 404 status in a gRPC-Web trailer frame from the exact route "
+                                 "added for it; Envoy's grpc_web filter answers such a request with the HTTP status "
+                                 "of the source's own answer, reported separately for this path")
             report.warning("trailing-slash-bare-path-response", route.ref,
                            f"Envoy's grpc_web filter applies to {route.path}: a gRPC-Web request (content-type "
-                           "application/grpc-web or application/grpc-web-text) gets the 404 from Envoy as HTTP 404 "
-                           "with grpc-status in the response headers, while the exact route added for it answers "
-                           "HTTP 200 with the status in a gRPC-Web trailer frame.",
+                           f"application/grpc-web or application/grpc-web-text) {source_answer}.",
                            f"If gRPC-Web clients call {route.path}, add an explicit route for it in the source and "
                            "convert again.")
         if plan.platform == "nginx" and not copied and (winner is None or winner.termination is None

@@ -78,7 +78,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `directResponse`, or a Kong `request-termination` `message` (Kong sends only the message, with
   `application/json; charset=utf-8`), or Envoy's `grpc_web` filter in the HTTP connection manager, for
   any of its routes (a gRPC-Web request gets HTTP 404 with `grpc-status` headers from Envoy, HTTP 200
-  with a trailer frame from Ferrum), the same warning says so), and a native gRPC
+  with a trailer frame from Ferrum; where the source's answer is not a proven 404, the warning states only
+  the guard's framing), the same warning says so; these response notes are reported only for a guard
+  that keeps the copied response within the copy budget), and a native gRPC
   request gets HTTP 200 with `grpc-status: 12` from Ferrum, as from Envoy and Istio's proxies but
   unlike a source that sends the HTTP 404, while a gRPC-Web request gets HTTP 200 with the status in a
   trailer frame from Ferrum, where the source sends HTTP 404 (both noted in the report, with
