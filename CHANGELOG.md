@@ -114,9 +114,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Ferrum answers with 400, never reaches the guard; under the connection manager's `normalize_path`, which runs
   before the filter, the escapes of unreserved characters are decoded first, so a matcher for `/ap%69` never
   matches, while a reserved escape such as `/a%3Ab` keeps its hex case; a connection manager without
-  `normalize_path` normalizes when the bootstrap's runtime sets `http_connection_manager.normalize_path` to 100 in
-  a static layer that no disk or RTDS layer follows, as Envoy reads it when it loads the connection manager, and
-  is read as not normalizing otherwise), an
+  `normalize_path` (or with a null one, an unset wrapper) normalizes when the bootstrap's runtime sets
+  `http_connection_manager.normalize_path` to 100 or more (a number, or a decimal string such as `"100"`, which
+  Envoy reads as a number) in a static layer that no disk or RTDS layer follows, as Envoy reads it when it loads
+  the connection manager, and is read as not normalizing otherwise), an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
   next), or a
@@ -131,9 +132,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   and is read past; a spelling the routes before a later route certainly match together does not reach it, and
   the scan stops once they match every spelling; under `normalize_path` only escapes of characters that are not
   unreserved are spellings; the regex evaluation holds a run of optional or repeated elements as one state, so a
-  wide bounded repeat such as `[a-z]{0,999}` costs one test per character, and the spelling checks of a guard,
-  the regex precheck of routes that answer otherwise included, share one work budget, past which a later route is
-  assumed to answer a spelling). The proven
+  wide bounded repeat such as `[a-z]{0,999}` costs one test per character, and a regex whose mandatory literal
+  elements a path cannot have (its length, literal prefix and suffix, a literal character's count, its leading and
+  trailing mandatory elements; for the spellings, a literal character none has, or a first or last element no
+  spelling's first or last character matches) is ruled out without evaluation; the spelling checks of a guard,
+  the regex precheck of routes that answer otherwise included, share one work budget, and its regex verdicts for
+  the bare path itself share another, past which the answer is unknown (a later route is assumed to answer a
+  spelling, a route to match the bare path) and the report says so; each check charges only its own budget, so
+  conversions running at the same time do not spend each other's). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it

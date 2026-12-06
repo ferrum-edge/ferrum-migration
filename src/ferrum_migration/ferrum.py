@@ -71,6 +71,7 @@ Fail-closed rules applied here (see ``docs/design.md``):
 from __future__ import annotations
 
 import bisect
+import contextvars
 import copy
 import functools
 import heapq
@@ -2512,19 +2513,174 @@ def _regex_verdict(pattern: str, path: str) -> bool | None:
     the work is bounded by the path length times the state count; each atom is tested against one character at a
     time. Non-ASCII patterns or paths (case folding differs between engines), and anything else, are unknown:
     callers treat unknown as "may match" and never as a proven match.
-    """
+
+    A path the pattern's mandatory literals rule out (:func:`_regex_needs`: its length, literal prefix and suffix, and
+    the count of each mandatory literal character) is a proven miss without evaluation. Otherwise the element tests
+    are charged to the guard's work budget (:class:`_GuardWork`, one per guard, shared by every literal-path proof of
+    that guard; a call outside a guard gets a budget of its own of the same size): once it is spent the verdict is
+    unknown. Proven verdicts are reused (they depend on the pattern and path alone)."""
     if not path.isascii() or len(path) > _MAX_EVALUATED_PATH:
+        return None
+    needs = _regex_needs(pattern)
+    if needs is None:
+        return None
+    if not needs.admits(path):
+        return False
+    key = (pattern, path)
+    cached = _REGEX_VERDICTS.get(key)
+    if cached is not None:
+        return cached
+    scope = _GUARD_WORK.get()
+    meter = scope.verdict_budget if scope is not None else [_MAX_VERDICT_WORK]
+    if meter[0] < 0:
+        _note_unknown()
         return None
     program = _regex_program(pattern)
     if program is None:
         return None
     step, start, accepting = program
     current = start
+    verdict = None
     for char in path:
-        current = step(current, char)
+        current = step(current, char, meter)
         if not current:
+            verdict = False
+            break
+        if meter[0] < 0:
+            _note_unknown()
+            return None
+    if verdict is None:
+        verdict = accepting in current
+    if len(_REGEX_VERDICTS) >= _MAX_CACHED_VERDICTS:
+        _REGEX_VERDICTS.clear()
+    _REGEX_VERDICTS[key] = verdict
+    return verdict
+
+
+#: Proven regex verdicts by (pattern, path) (:func:`_regex_verdict`; cleared when full).
+_REGEX_VERDICTS: dict[tuple[str, str], bool] = {}
+_MAX_CACHED_VERDICTS = 65_536
+#: Regex element tests the literal-path proofs of one guard may run together (:func:`_regex_verdict`); past them,
+#: each verdict is unknown (conservative).
+_MAX_VERDICT_WORK = 100_000
+
+
+@dataclass
+class _GuardWork:
+    """The work the regex checks of one bare-path guard may still do (:func:`_bare_path_source_outcome`), and whether
+    one of them stopped at a work bound (its answer unknown, so the guard's report says so)."""
+    verdict_budget: list[int] = field(default_factory=lambda: [_MAX_VERDICT_WORK])
+    unknown: bool = False
+
+
+#: The guard whose checks are running in this thread (or task): each conversion's guards are evaluated one at a time.
+_GUARD_WORK: contextvars.ContextVar[_GuardWork | None] = contextvars.ContextVar("_GUARD_WORK", default=None)
+
+
+def _note_unknown() -> None:
+    """Record that a check of the current guard stopped at its work bound (its answer unknown)."""
+    scope = _GUARD_WORK.get()
+    if scope is not None:
+        scope.unknown = True
+
+
+@dataclass(frozen=True)
+class _RegexNeeds:
+    """What every path an anchored regex route in the evaluated subset matches must have (:func:`_regex_needs`):
+    a length from ``min_length`` to ``max_length`` (``None``: unbounded), a literal ``prefix`` and ``suffix`` (its
+    mandatory literal elements at either end), at least ``counts[c]`` of each mandatory literal character ``c``
+    (compared lowercased with ``fold``), and a character each of its ``head`` and ``tail`` tests accepts at that
+    position from the start and from the end (the mandatory elements before its first optional or repeated one and
+    after its last, at most ``_MAX_EDGE_TESTS`` each: a class such as ``[YZ]`` at the end too)."""
+    min_length: int
+    max_length: int | None
+    prefix: str
+    suffix: str
+    counts: tuple[tuple[str, int], ...]
+    fold: bool
+    head: tuple[Any, ...] = ()
+    tail: tuple[Any, ...] = ()
+
+    def admits(self, path: str) -> bool:
+        """Whether ``path`` has all of it (False: the regex certainly does not match it)."""
+        if len(path) < self.min_length or (self.max_length is not None and len(path) > self.max_length):
             return False
-    return accepting in current
+        text = path.lower() if self.fold else path
+        if not text.startswith(self.prefix) or not text.endswith(self.suffix):
+            return False
+        if not all(test(char) for test, char in zip(self.head, path)) \
+                or not all(test(char) for test, char in zip(self.tail, reversed(path))):
+            return False
+        return all(text.count(char) >= count for char, count in self.counts)
+
+    def admits_spellings(self, bare: str) -> bool:
+        """Whether some spelling of ``bare`` (any of its characters but '/' percent-encoded, in either hex case:
+        :func:`_regex_may_match_spelling`) may have all of it: one of its characters for each mandatory literal, a
+        length in range, a first character the first head test accepts and a last one the first tail test accepts
+        (False: the regex matches no spelling)."""
+        if not bare:
+            return self.min_length == 0
+        escapable = sum(char != "/" for char in bare)
+        if self.min_length > len(bare) + 2 * escapable or (self.max_length is not None
+                                                           and self.max_length < len(bare)):
+            return False
+        alphabet = _spelling_alphabet(bare)
+        letters = {char.lower() for char in alphabet} if self.fold else alphabet
+        if not all(char in letters for char, _ in self.counts):
+            return False
+
+        def spelled(char: str, last: bool) -> set[str]:
+            # The characters a spelling has at that end for ``char``: itself, or the '%' or the last hex digit of
+            # its escape.
+            if char == "/":
+                return {char}
+            digit = f"{ord(char):02x}"[1]
+            return {char, digit.upper(), digit} if last else {char, "%"}
+
+        if self.head and not any(self.head[0](char) for char in spelled(bare[0], False)):
+            return False
+        return not self.tail or any(self.tail[0](char) for char in spelled(bare[-1], True))
+
+
+@functools.lru_cache(maxsize=1024)
+def _regex_needs(pattern: str) -> _RegexNeeds | None:
+    """(Cached per pattern.) The literal requirements of an anchored regex route in the subset :func:`_regex_verdict`
+    evaluates (``None`` outside it): each element that must occur once and is a literal character (unescaped, or an
+    escaped punctuation character) is one character of every match."""
+    parsed = _regex_elements(pattern)
+    if parsed is None:
+        return None
+    elements, fold = parsed
+
+    def literal(atom: str) -> str | None:
+        if len(atom) == 1 and atom != ".":
+            return atom.lower() if fold else atom
+        if len(atom) == 2 and atom[0] == "\\" and not atom[1].isalnum():
+            return atom[1].lower() if fold else atom[1]
+        return None
+
+    letters = [literal(atom) if kind == "one" else None for atom, kind in elements]
+    prefix = "".join(itertools.takewhile(lambda char: char is not None, letters))
+    suffix = "".join(reversed(list(itertools.takewhile(lambda char: char is not None, reversed(letters)))))
+    counts: dict[str, int] = {}
+    for char in letters:
+        if char is not None:
+            counts[char] = counts.get(char, 0) + 1
+    try:
+        flags = re.ASCII | re.IGNORECASE if fold else re.ASCII
+        head = tuple(re.compile(atom, flags).fullmatch for atom, _ in itertools.islice(
+            itertools.takewhile(lambda element: element[1] == "one", elements), _MAX_EDGE_TESTS))
+        tail = tuple(re.compile(atom, flags).fullmatch for atom, _ in itertools.islice(
+            itertools.takewhile(lambda element: element[1] == "one", reversed(elements)), _MAX_EDGE_TESTS))
+    except re.error:
+        return None
+    return _RegexNeeds(sum(kind == "one" for _, kind in elements),
+                       None if any(kind == "star" for _, kind in elements) else len(elements),
+                       prefix, suffix, tuple(sorted(counts.items())), fold, head, tail)
+
+
+#: Mandatory elements at either end of a regex whose tests :func:`_regex_needs` keeps.
+_MAX_EDGE_TESTS = 64
 
 
 def _regex_may_match_spelling(pattern: str, bare: str, budget: list[int] | None = None) -> bool:
@@ -2533,12 +2689,18 @@ def _regex_may_match_spelling(pattern: str, bare: str, budget: list[int] | None 
     percent-encoded, in either hex case (see :func:`_guard_spelling_matches`). ``False`` only when proven for every
     such spelling, by the evaluation of :func:`_regex_verdict` run over all of them at once (each position of the
     spellings is a character of ``bare`` or one of the three characters of its escape), so the work is bounded by
-    three times the path length times the state count. ``budget`` (a one-item list, shared with
-    :func:`_spelling_witness`) is charged the element tests the regex steps run (``_REGEX_WORK``) and one per
-    position; once it is spent the answer is unknown (True)."""
-    if budget is not None and budget[0] < 0:
-        return True
+    three times the path length times the state count. A pattern whose mandatory literals no spelling can hold
+    (:func:`_regex_needs`: a literal character outside every spelling's characters, or a length out of reach) is a
+    proven miss without evaluation (so is one whose first or last mandatory element no spelling's first or last
+    character matches). ``budget`` (a one-item list, shared with :func:`_spelling_witness`) is charged
+    the element tests the regex steps run and one per position; once it is spent the answer is unknown (True)."""
     if not bare.isascii() or "%" in bare or "?" in bare or len(bare) > _MAX_EVALUATED_PATH:
+        return True
+    needs = _regex_needs(pattern)
+    if needs is not None and not needs.admits_spellings(bare):
+        return False
+    if budget is not None and budget[0] < 0:
+        _note_unknown()
         return True
     program = _regex_program(pattern)
     if program is None:
@@ -2562,39 +2724,32 @@ def _regex_may_match_spelling(pattern: str, bare: str, budget: list[int] | None 
         else:
             digit = f"{ord(char):02x}"[stage - 1]
             moves = [(spelled, position + 1) for spelled in dict.fromkeys((digit.upper(), digit))]
-        work = _REGEX_WORK[0]
         for spelled, target in moves:
-            following = step(states, spelled)
+            following = step(states, spelled, budget)
             if following:
                 reached.setdefault(target, set()).update(following)
         if budget is not None:
-            budget[0] -= _REGEX_WORK[0] - work + 1
+            budget[0] -= 1
             if budget[0] < 0:
+                _note_unknown()
                 return True
     return False
 
 
 @functools.lru_cache(maxsize=1024)
-def _regex_program(pattern: str):
-    """(Cached per pattern: the result is never mutated.) The NFA of an anchored regex route in the subset :func:`_regex_verdict` evaluates: ``(step, start,
-    accepting)``, where ``step(states, char)`` gives the states reached by reading ``char`` (closed over optional
-    elements); ``None`` outside the subset.
-
-    A set of states is held as the first state of each run it holds: the closure of a state is that state and every
-    following one up to the next element that must occur once (or the end, ``accepting``), so one index stands for
-    the run (``accepting`` is also held when a run reaches it). A step reads each run's elements by stretches of
-    identical ones, so a wide bounded repeat such as ``[a-z]{0,999}`` costs one test per character, not one per
-    repetition; the tests are counted in ``_REGEX_WORK``."""
+def _regex_elements(pattern: str) -> tuple[tuple[tuple[str, str], ...], bool] | None:
+    """(Cached per pattern.) An anchored regex route in the subset :func:`_regex_verdict` evaluates, as its elements
+    ``(atom, kind)`` (kind ``one``, ``opt`` or ``star``: each bounded repetition expanded) and whether it folds case;
+    ``None`` outside the subset."""
     if not pattern.isascii():
         return None
-    text, flags = pattern, re.ASCII
+    text, fold = pattern, False
     if text.startswith("(?i)"):
-        text, flags = text[4:], re.ASCII | re.IGNORECASE
+        text, fold = text[4:], True
     if text.startswith("^"):
         text = text[1:]
     if text.endswith("$") and not text.endswith("\\$"):
         text = text[:-1]
-    # Each element: (atom, kind) where kind is "one", "opt" or "star".
     elements: list[tuple[str, str]] = []
     pos = 0
     while pos < len(text):
@@ -2624,6 +2779,27 @@ def _regex_program(pattern: str):
         elements.extend([(atom.group(), "star")] if high == -1 else [(atom.group(), "opt")] * (high - low))
         if len(elements) > _MAX_REGEX_STATES:
             return None
+    return tuple(elements), fold
+
+
+@functools.lru_cache(maxsize=1024)
+def _regex_program(pattern: str):
+    """(Cached per pattern: the result is never mutated.) The NFA of an anchored regex route in the subset
+    :func:`_regex_verdict` evaluates: ``(step, start, accepting)``, where ``step(states, char, meter=None)`` gives the
+    states reached by reading ``char`` (closed over optional elements), charging the element tests it runs to
+    ``meter`` (a one-item list the caller owns, so concurrent conversions never charge each other); ``None`` outside
+    the subset.
+
+    A set of states is held as the first state of each run it holds: the closure of a state is that state and every
+    following one up to the next element that must occur once (or the end, ``accepting``), so one index stands for
+    the run (``accepting`` is also held when a run reaches it). A step reads each run's elements by stretches of
+    identical ones, so a wide bounded repeat such as ``[a-z]{0,999}`` costs one test per character, not one per
+    repetition."""
+    parsed = _regex_elements(pattern)
+    if parsed is None:
+        return None
+    elements, fold = parsed
+    flags = re.ASCII | re.IGNORECASE if fold else re.ASCII
     try:
         predicates = {atom: re.compile(atom, flags) for atom, _ in elements}
     except re.error:
@@ -2651,7 +2827,7 @@ def _regex_program(pattern: str):
             states.add(count)
         return states
 
-    def step(current: set[int], char: str) -> set[int]:
+    def step(current: set[int], char: str, meter: list[int] | None = None) -> set[int]:
         following: list[int] = []
         work = 0
         for start in current:
@@ -2669,14 +2845,13 @@ def _regex_program(pattern: str):
                 work += 1
                 if tests[end](char):
                     following.append(end + 1)
-        _REGEX_WORK[0] += work
+        if meter is not None:
+            meter[0] -= work
         return closure(following)
 
     return step, closure((0,)), count
 
 
-#: Element tests the regex steps of :func:`_regex_program` have run (a counter callers read to charge budgets).
-_REGEX_WORK = [0]
 #: Product states kept per spelling position by :func:`_spelling_witness` before it gives up (unknown).
 _MAX_SPELLING_STATES = 4096
 
@@ -2686,7 +2861,7 @@ def _literal_acceptor(value: str, prefix: bool, fold: bool, tag: str):
     with it), compared as a case-insensitive source compares it with ``fold``."""
     end = len(value)
 
-    def step(states, char: str) -> set:
+    def step(states, char: str, meter: list[int] | None = None) -> set:
         following = set()
         for state in states:
             if state[0] != tag:
@@ -2705,7 +2880,8 @@ def _literal_acceptor(value: str, prefix: bool, fold: bool, tag: str):
 def _spelling_acceptor(other: RouteSpec):
     """The paths a source route that matches the path as received (Envoy) may match, as an automaton over the
     characters of a request path: ``(step, start, accepts)``, where ``step(states, char)`` gives the states reached
-    by reading ``char`` and ``accepts(states)`` whether a path that reaches them is matched. ``None`` when the route
+    by reading ``char`` (``step(states, char, meter)`` charges a regex's element tests to ``meter``) and
+    ``accepts(states)`` whether a path that reaches them is matched. ``None`` when the route
     may match any path. For a route without other conditions and with a translated pattern in the evaluated subset
     (:func:`_regex_verdict`), acceptance is exact; otherwise it over-approximates (a regex route is then read as its
     literal prefix followed by anything). A query is not part of the path Envoy matches exact and regex routes
@@ -2722,8 +2898,9 @@ def _spelling_acceptor(other: RouteSpec):
             return None if not literal or "?" in literal else _literal_acceptor(literal, True, fold, "p")
         regex_step, regex_start, accepting = program
 
-        def step(states, char: str) -> set:
-            return {("r", index) for index in regex_step({state[1] for state in states if state[0] == "r"}, char)}
+        def step(states, char: str, meter: list[int] | None = None) -> set:
+            return {("r", index)
+                    for index in regex_step({state[1] for state in states if state[0] == "r"}, char, meter)}
 
         return step, {("r", index) for index in regex_start}, lambda states: ("r", accepting) in states
     value = other.path + ("/" if other.trailing_slash else "")
@@ -2736,7 +2913,8 @@ def _spelling_acceptor(other: RouteSpec):
         return None
     whole_step, whole_start, whole_accepts = _literal_acceptor(base, False, fold, "e")
     under_step, under_start, under_accepts = _literal_acceptor(base + "/", True, fold, "p")
-    return (lambda states, char: whole_step(states, char) | under_step(states, char), whole_start | under_start,
+    return (lambda states, char, meter=None: whole_step(states, char) | under_step(states, char),
+            whole_start | under_start,
             lambda states: whole_accepts(states) or under_accepts(states))
 
 
@@ -2754,11 +2932,12 @@ def _spelling_witness(other: RouteSpec | None, bare: str, covering: "RouteSpec |
     covering route's set of states is followed as one state, since its acceptance decides). The example has the
     fewest escapes; ties are broken by the fixed order in which the spellings are read (an uppercase hex digit
     before a lowercase one), so it does not depend on hashing. ``budget`` (a one-item list) holds the product
-    transitions the caller still allows across its calls (and the regex element tests they run, ``_REGEX_WORK``):
-    each call spends from it, and once it is spent the answer is unknown."""
+    transitions the caller still allows across its calls (and the regex element tests they run, charged by the
+    steps themselves): each call spends from it, and once it is spent the answer is unknown."""
     if not bare.isascii() or "%" in bare or "?" in bare or len(bare) > _MAX_EVALUATED_PATH:
         return None, None
     if budget is not None and budget[0] < 0:
+        _note_unknown()
         return None, None
     accepts_other = _spelling_acceptor(other) if other is not None else None
     coverers = [] if covering is None else [covering] if isinstance(covering, RouteSpec) else list(covering)
@@ -2799,14 +2978,14 @@ def _spelling_witness(other: RouteSpec | None, bare: str, covering: "RouteSpec |
         if budget is not None:
             budget[0] -= len(states) * len(moves) * (1 + len(accepts_covering))
             if budget[0] < 0:
+                _note_unknown()
                 return None, None
-        work = _REGEX_WORK[0]
         for (state, covering_states, escaped), (escapes, spelling) in states.items():
             for spelled, target in moves:
-                following = accepts_other[0]({state}, spelled) if accepts_other is not None else {state}
+                following = accepts_other[0]({state}, spelled, budget) if accepts_other is not None else {state}
                 if not following:
                     continue
-                next_covering = tuple(frozenset(acceptor[0](held, spelled)) if held else held
+                next_covering = tuple(frozenset(acceptor[0](held, spelled, budget)) if held else held
                                       for acceptor, held in zip(accepts_covering, covering_states))
                 opened = spelled == "%"
                 entry = (escapes + opened, spelling + spelled)
@@ -2818,10 +2997,9 @@ def _spelling_witness(other: RouteSpec | None, bare: str, covering: "RouteSpec |
                         table[key] = entry
                 if len(table) > _MAX_SPELLING_STATES:
                     return None, None
-        if budget is not None:
-            budget[0] -= _REGEX_WORK[0] - work  # the regex element tests of the steps
-            if budget[0] < 0:
-                return None, None
+        if budget is not None and budget[0] < 0:  # the regex element tests of the steps
+            _note_unknown()
+            return None, None
     return (True, best[1]) if best is not None else (False, None)
 
 
@@ -2851,17 +3029,17 @@ def _acceptor_may_accept_over(acceptor: Any, alphabet: frozenset[str], budget: l
         states = queue.pop()
         if accepts(states):
             return True
-        work = _REGEX_WORK[0]
         for letter in letters:
-            following = frozenset(step(states, letter))
+            following = frozenset(step(states, letter, budget))
             if following and following not in seen:
                 if len(seen) >= limit:
                     return True
                 seen.add(following)
                 queue.append(following)
         if budget is not None:
-            budget[0] -= len(letters) * max(1, len(states)) + _REGEX_WORK[0] - work
+            budget[0] -= len(letters) * max(1, len(states))
             if budget[0] < 0:
+                _note_unknown()
                 return True
     return False
 
@@ -3713,7 +3891,28 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     guard's generic 404 matches, so only a response copied from a route of this virtual host (whatever the outcome
     kind) is not proven (error). For a virtual host with no such selection reason (a ``*`` catch-all included), a
     more specific virtual host that redirects to HTTPS or has an unread match tree can still answer requests for the
-    guard's hosts first (:meth:`_BarePathLookup.more_specific_vhost_answer`; error)."""
+    guard's hosts first (:meth:`_BarePathLookup.more_specific_vhost_answer`; error).
+
+    The guard's regex checks share one work scope (:class:`_GuardWork`): when one of them stops at its work bound,
+    the answer it gives is unknown, which the outcome's description says."""
+    scope = _GuardWork()
+    token = _GUARD_WORK.set(scope)
+    try:
+        outcome = _bare_path_guard_outcome(plan, lookup, route, bare, guard_hosts, port, exclude, excluded_methods,
+                                           route_404_answers)
+    finally:
+        _GUARD_WORK.reset(token)
+    if scope.unknown and outcome[1]:
+        outcome = (outcome[0], f"{outcome[1]} (whether some source routes match {bare} or a percent-encoded spelling "
+                               "of it is unknown: Ferrum's evaluation of their patterns stopped at its work bound)",
+                   *outcome[2:])
+    return outcome
+
+
+def _bare_path_guard_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str,
+                             guard_hosts: list[str], port: int | None, exclude: tuple[RouteSpec, ...],
+                             excluded_methods: frozenset[str], route_404_answers: bool) -> _BareOutcome:
+    """:func:`_bare_path_source_outcome` within the guard's work scope."""
     outcome = _bare_path_vhost_outcome(plan, lookup, route, bare, guard_hosts, port, exclude, excluded_methods,
                                        route_404_answers)
     if plan.platform != "envoy":
@@ -4155,6 +4354,10 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
         # carry it.
         if not _covers_spellings_certainly(other, guard_hosts):
             return False
+        if other.kind == "regex" and other.path is not None:
+            needs = _regex_needs(other.path)
+            if needs is not None and not needs.admits_spellings(bare):
+                return False  # its mandatory literals rule out every spelling (no evaluation)
         acceptor = _spelling_acceptor(other)
         return acceptor is None or _acceptor_may_accept_over(acceptor, alphabet, budget)
 

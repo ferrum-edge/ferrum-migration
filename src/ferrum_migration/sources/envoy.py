@@ -633,10 +633,11 @@ class _Envoy:
                   "pre_route_answer": pre_route_answer,
                   "hcm_fault_abort": hcm_fault_abort,
                   # RFC 3986 normalization before routing, which decodes percent-encoded unreserved characters.
-                  # Unset, Envoy reads the runtime key http_connection_manager.normalize_path once, when it loads
-                  # the connection manager (default 0): on only where the bootstrap's runtime establishes 100.
+                  # Unset (absent, or null: an unset BoolValue wrapper), Envoy reads the runtime key
+                  # http_connection_manager.normalize_path once, when it loads the connection manager (default 0):
+                  # on only where the bootstrap's runtime establishes 100.
                   "path_normalized": config.get("normalize_path") is True
-                                     or ("normalize_path" not in config and self.runtime_normalize_path),
+                                     or (config.get("normalize_path") is None and self.runtime_normalize_path),
                   "health_checks": health_checks,
                   # Envoy matches the request authority's port against the domains unless the route configuration
                   # or the connection manager drops it first.
@@ -1994,7 +1995,9 @@ def _runtime_feature_always_on(root: dict, key: str) -> bool:
     ``layered_runtime`` Envoy uses an empty static layer and an admin layer; an admin layer starts empty (values are
     only set later through the admin interface), so it does not change a value read at startup. A deprecated
     ``runtime``, an unreadable layer, a key spelled two ways in one layer with different values, or a value of
-    another type (a string, a boolean, a fractional percent) is not established (False, as when it is off)."""
+    another type (a boolean, a fractional percent, a string other than a plain decimal number) is not established
+    (False, as when it is off). A string of decimal digits, with an optional fraction and exponent, is read as the
+    number it spells, as Envoy parses a string runtime value as a number."""
     if root.get("runtime") is not None:
         return False
     layered = root.get("layered_runtime")
@@ -2016,8 +2019,15 @@ def _runtime_feature_always_on(root: dict, key: str) -> bool:
             continue
         else:
             value = _UNKNOWN_RUNTIME  # a disk or RTDS layer (or an unknown kind) may set it
-    # (Envoy 1.39.1 normalizes with 100 and 100.5, and not with 0 or without the key.)
+    # (Envoy 1.39.1 normalizes with 100, 100.5, "100" and "1e2", and not with 0, "0", "abc" or without the key.)
+    if isinstance(value, str) and _DECIMAL_RUNTIME_VALUE.fullmatch(value):
+        value = float(value)
     return isinstance(value, (int, float)) and not isinstance(value, bool) and 100 <= value < 2 ** 63
+
+
+#: A runtime string value read as a number here: decimal digits with an optional fraction and exponent (Envoy reads
+#: more forms; Envoy 1.39.1 normalizes with "100", "100.5" and "1e2", and not with "0" or "abc").
+_DECIMAL_RUNTIME_VALUE = re.compile(r"[0-9]{1,20}(?:\.[0-9]{1,20})?(?:[eE][+-]?[0-9]{1,3})?")
 
 
 _UNKNOWN_RUNTIME = object()

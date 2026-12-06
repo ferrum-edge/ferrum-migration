@@ -2776,9 +2776,9 @@ class BarePathTest(unittest.TestCase):
                 return None
             step, start, accepts = acceptor
 
-            def counted(states, char):
+            def counted(states, char, meter=None):
                 steps[0] += 1
-                return step(states, char)
+                return step(states, char, meter)
             return counted, start, accepts
 
         def route(name, regex):
@@ -2811,9 +2811,9 @@ class BarePathTest(unittest.TestCase):
                 return None
             step, start, accepting = program
 
-            def counted(states, char):
+            def counted(states, char, meter=None):
                 regex_states[0] += len(states)
-                return step(states, char)
+                return step(states, char, meter)
             return counted, start, accepting
 
         teapots = [{"name": f"t{k}", "match": {"safe_regex": {"regex": "^/svc-[^/]{0,999}Q" + "Q" * k + "$"}},
@@ -2823,12 +2823,146 @@ class BarePathTest(unittest.TestCase):
         self.assertLess(regex_states[0], 200_000)
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
         # The precheck spends from the guard's budget (the element tests its steps run): once the budget is spent
-        # the answer is unknown, so the route may match (conservative).
+        # the answer is unknown, so the route may match (conservative). A pattern that needs a character no spelling
+        # has (the 'Q') is a proven miss without evaluation, whatever the budget left; one that needs a '/' just
+        # before its last character (every character it needs occurs in some spelling, and its last element accepts
+        # the last character of one) is evaluated.
         from ferrum_migration.ferrum import _regex_may_match_spelling
-        pattern = "^/svc-[a-z0-9-]{0,99}[ab]{0,99}Q$"
+        pattern = "^/svc-[a-z0-9-]{0,99}[ab]{0,99}/[a-z0-9]$"
         self.assertFalse(_regex_may_match_spelling(pattern, path, [_MAX_WORK]))
         self.assertTrue(_regex_may_match_spelling(pattern, path, [50]))
         self.assertTrue(_regex_may_match_spelling(pattern, path, [-1]))
+        for budget in ([_MAX_WORK], [50], [-1]):
+            self.assertFalse(_regex_may_match_spelling("^/svc-[a-z0-9-]{0,99}[ab]{0,99}Q$", path, budget))
+
+    def test_envoy_literal_path_verdicts_share_the_guard_budget(self):
+        # Guards for slash prefixes /p<g> followed by 200 'a', next to 32 disjoint 418 regexes with an overlapping
+        # bounded repeat, `^/p[0-9]+[a-z]{0,200}[a-z]{100}...$` (up to about 100 active runs, each ending in another
+        # mandatory element). The regex states each step reads are counted.
+        from unittest import mock
+        from ferrum_migration import ferrum
+        regex_states = [0]
+        original_program = ferrum._regex_program
+
+        def counting_program(pattern):
+            program = original_program(pattern)
+            if program is None:
+                return None
+            step, start, accepting = program
+
+            def counted(states, char, meter=None):
+                regex_states[0] += len(states)
+                return step(states, char, meter)
+            return counted, start, accepting
+
+        def run(end, guards=4):
+            head = [{"name": f"p{g}", "match": {"prefix": f"/p{g}" + "a" * 200 + "/"},
+                     "direct_response": {"status": 410}} for g in range(guards)]
+            teapots = [{"name": f"t{k}", "match": {"safe_regex": {
+                "regex": "^/p[0-9]+[a-z]{0,200}[a-z]{100}" + end(k) + "$"}}, "direct_response": {"status": 418}}
+                for k in range(32)]
+            ferrum._REGEX_VERDICTS.clear()
+            regex_states[0] = 0
+            with mock.patch.object(ferrum, "_regex_program", counting_program):
+                return self.envoy_with(head + teapots)[1]
+
+        # A literal no spelling of the bare paths has (Z), or a last element no spelling's last character matches
+        # ([YZ]): the mandatory elements rule every regex out without evaluation, for the bare path and its
+        # spellings (on 648ab16 each guard read about 0.6 million states and reported a spelling at its bound).
+        for name, end in (("literal", lambda k: f"Z{{{k + 1}}}"), ("class", lambda k: f"[YZ]{{{k + 1}}}")):
+            with self.subTest(needs=name):
+                report = run(end)
+                self.assertEqual(regex_states[0], 0)
+                self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+                self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # Only evaluation rules them out: a [b-z] more than 64 elements from the end (past the edge tests) for the
+        # bare path, or one element from the end for its spellings. The literal-path proofs of a guard share one
+        # budget (as its spelling checks share theirs): past it the answer is unknown, reported as such.
+        for name, end, code in (("spelling", lambda k: f"[b-z][a-z]{{{k + 1}}}", "trailing-slash-bare-path-404"),
+                                ("verdict", lambda k: f"[b-z][a-z]{{{66 + k}}}", "trailing-slash-bare-path")):
+            with self.subTest(evaluated=name):
+                report = run(end)
+                self.assertLess(regex_states[0], 4 * 3 * ferrum._MAX_VERDICT_WORK)
+                caveats = [c for c in report.caveats if c.code == code]
+                self.assertEqual(len(caveats), 4)
+                for caveat in caveats:
+                    self.assertIn("unknown: Ferrum's evaluation of their patterns stopped at its work bound",
+                                  caveat.message)
+        # The verdict itself: proven within a fresh budget, unknown once the guard's budget is spent (noted on the
+        # guard's scope), and a proven verdict is reused without work.
+        from ferrum_migration.ferrum import _GUARD_WORK, _GuardWork, _regex_verdict
+        pattern, path = "^/p[0-9]+[a-z]{0,200}[a-z]{100}[b-z][a-z]{66}$", "/p0" + "a" * 200
+        ferrum._REGEX_VERDICTS.clear()
+        scope = _GuardWork(verdict_budget=[50])
+        token = _GUARD_WORK.set(scope)
+        try:
+            self.assertIsNone(_regex_verdict(pattern, path))
+            self.assertTrue(scope.unknown)
+        finally:
+            _GUARD_WORK.reset(token)
+        self.assertIs(_regex_verdict(pattern, path), False)  # outside a guard: a budget of its own
+        scope = _GuardWork(verdict_budget=[-1])
+        token = _GUARD_WORK.set(scope)
+        try:
+            self.assertIs(_regex_verdict(pattern, path), False)  # reused
+            self.assertFalse(scope.unknown)
+            self.assertIs(_regex_verdict("^/p[0-9]+[a-z]{0,200}Z$", path), False)  # its literals rule it out
+            self.assertIs(_regex_verdict("^/p[0-9]+[a-z]{0,200}$", path), None)  # evaluation needed: budget spent
+        finally:
+            _GUARD_WORK.reset(token)
+        # The literal requirements are sound: they never rule out a path Python's engine matches.
+        import random
+        import re
+        from ferrum_migration.ferrum import _regex_needs
+        rng = random.Random(60)
+        atoms = ["a", "b", "/", "[ab]", "[^/]", ".", "\\.", "[YZ]"]
+        for _ in range(3000):
+            regex = "^" + "".join(rng.choice(atoms) + rng.choice(["", "", "?", "*", "+", "{0,2}", "{2}"])
+                                  for _ in range(rng.randint(1, 6))) + "$"
+            needs = _regex_needs(regex)
+            if needs is None:
+                continue
+            for _ in range(5):
+                candidate = "".join(rng.choice("ab/.YZ") for _ in range(rng.randint(0, 8)))
+                if re.fullmatch(regex, candidate):
+                    self.assertTrue(needs.admits(candidate), (regex, candidate))
+
+    def test_concurrent_conversions_do_not_charge_each_other(self):
+        # Each regex step charges the meter its caller passes, so work another conversion does in between (here,
+        # a whole conversion run at the first step of a precheck) does not spend this guard's budget: the precheck
+        # proves the same miss with the same budget left as when it runs alone.
+        from unittest import mock
+        from ferrum_migration import ferrum
+        from ferrum_migration.ferrum import _regex_may_match_spelling
+        path = "/svc-" + "segment-" * 24 + "end"
+        pattern = "^/svc-[a-z0-9-]{0,99}[ab]{0,99}/[a-z0-9]$"
+        alone = [100_000]
+        self.assertFalse(_regex_may_match_spelling(pattern, path, alone))
+        original_program = ferrum._regex_program
+        interleaved = [False]
+
+        def interleaving_program(regex):
+            program = original_program(regex)
+            if program is None or regex != pattern:
+                return program
+            step, start, accepting = program
+
+            def interleaving(states, char, meter=None):
+                if not interleaved[0]:
+                    interleaved[0] = True
+                    other = [{"name": "svc", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}}] + [
+                        {"name": f"t{k}", "match": {"safe_regex": {"regex": f"^/ap[a-z]{{0,99}}[b-z]{{{k + 1}}}$"}},
+                         "direct_response": {"status": 418}} for k in range(16)]
+                    self.envoy_with(other)
+                return step(states, char, meter)
+            return interleaving, start, accepting
+
+        ferrum._regex_program.cache_clear()
+        budget = [100_000]
+        with mock.patch.object(ferrum, "_regex_program", interleaving_program):
+            self.assertFalse(_regex_may_match_spelling(pattern, path, budget))
+        self.assertTrue(interleaved[0])
+        self.assertEqual(budget, alone)
 
     def test_envoy_folded_suffix_regex_matches_escapes_of_uppercase_characters(self):
         # `prefix: /apJ/` (410) and `(?i)^.*[^J]4A$` (418): Envoy 1.39.1 answers /apJ with 404 and both /ap%4A and
@@ -3293,16 +3427,22 @@ class BarePathTest(unittest.TestCase):
         # http_connection_manager.normalize_path when it loads it. Envoy 1.39.1 answers /ap%69 with 404 from a
         # matcher for /ap%69 when a static layer sets it to 100 (flat or nested, also before an admin layer), and
         # with 200 when it is 0, when a disk layer after it sets 0, or when the connection manager sets
-        # normalize_path false.
+        # normalize_path false. A null normalize_path is an unset wrapper (404 with the static 100), and a string
+        # value is read as a number: 404 with "100", "100.5" and "1e2", 200 with "0" and "abc".
         key = "http_connection_manager.normalize_path"
         static = {"name": "static", "static_layer": {key: 100}}
         nested = {"name": "static", "static_layer": {"http_connection_manager": {"normalize_path": 100}}}
         admin = {"name": "admin", "admin_layer": {}}
         disk = {"name": "disk", "disk_layer": {"symlink_root": "/srv/runtime/current", "subdirectory": "envoy"}}
+        def text(value):
+            return [{"name": "static", "static_layer": {key: value}}]
+
         for layers, hcm, reaches in (([static], None, False), ([nested, admin], None, False),
                                      ([{"name": "static", "static_layer": {key: 0}}], None, True),
                                      ([static, disk], None, True), ([static], {"normalize_path": False}, True),
-                                     (None, None, True)):
+                                     (None, None, True), ([static], {"normalize_path": None}, False),
+                                     (text("100"), None, False), (text("100.5"), None, False),
+                                     (text("1e2"), None, False), (text("0"), None, True), (text("abc"), None, True)):
             with self.subTest(runtime=layers, hcm=hcm):
                 bootstrap = {"layered_runtime": {"layers": layers}} if layers is not None else None
                 report = self.envoy_with(routes, health([{"name": ":path", "string_match": {"exact": "/ap%69"}}]),

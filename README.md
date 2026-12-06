@@ -228,8 +228,9 @@ rather than opening routes or downgrading security:
   percent-encoded, such as `/ap%69`, which Ferrum decodes to it, and with a query; Ferrum answers an encoded `/`
   with 400; under the connection manager's `normalize_path`, which runs before the filter, only escapes of
   characters that are not unreserved, as written: a matcher for `/ap%69` then never matches; without
-  `normalize_path` on the connection manager, a bootstrap static runtime layer setting
-  `http_connection_manager.normalize_path` to 100, with no disk or RTDS layer after it, counts as set), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
+  `normalize_path` on the connection manager (or with a null one), a bootstrap static runtime layer setting
+  `http_connection_manager.normalize_path` to 100 or more (a number or a decimal string such as `"100"`), with no
+  disk or RTDS layer after it, counts as set), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
   termination that other plugins on the route (authentication, for example, or a plugin the
   conversion refuses, such as `bot-detection`) run before or on a
   TLS-only route (Kong answers a plaintext request with 426) or a route whose protocols are not only `http` and
