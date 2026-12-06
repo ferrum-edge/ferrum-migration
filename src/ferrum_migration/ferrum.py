@@ -2653,6 +2653,15 @@ def _route_bound_outcome(bare: str) -> "_BareOutcome":
                      f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks", False, None, ())
 
 
+def _charge_repeated_read() -> None:
+    """Count a source route read again from another index of a guard's lookup (Istio indexes a VirtualService's
+    routes under each of its hosts, so a guard on many hosts reads each route once per host) toward the conversion's
+    bound like any other read: past it, :class:`_RouteChecksSpent` (raised before the read is counted)."""
+    if _route_checks_spent():
+        raise _RouteChecksSpent
+    _charge_route_check()
+
+
 def _route_checks_spent() -> bool:
     """Whether the conversion's bound on route checks (:data:`_MAX_ROUTE_CHECKS`) is spent."""
     caches = _CONVERSION_CACHES.get()
@@ -3912,8 +3921,9 @@ class _BarePathLookup:
         (:meth:`ordered_candidates` gave ``None``; Istio's routes by host, for one): the relevant candidates for
         ``bare`` in source order, read lazily from the guard's indexes. When every route of those indexes shares the
         route's order scope, they are one ordered list: the candidates after the first one that certainly matches
-        are neither fetched nor evaluated. Otherwise the order across lists is resolved over every candidate: each
-        one read is charged to the route-check bound (past it, :class:`_RouteChecksSpent`)."""
+        are neither fetched nor evaluated. Otherwise the order across lists is resolved over every candidate. Every
+        entry read is charged to the route-check bound (past it, :class:`_RouteChecksSpent`), a repeat of a route
+        from another host's index included (:func:`_charge_repeated_read`)."""
         if route.source_vhost is not None:
             indexes = [self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX)]
         else:
@@ -3925,10 +3935,11 @@ class _BarePathLookup:
         last = -1
         for order, other in merged:
             if order == last:
-                continue  # the same route from another bucket or index
+                _charge_repeated_read()  # the same route from another bucket or index
+                continue
             last = order
             if one_list:
-                if relevant(other):
+                if relevant(other):  # (charged as it is read: :func:`_bare_path_vhost_outcome`'s in_scope)
                     found.append(other)
                     if _source_surely_matches_bare(other, bare):
                         break
@@ -3965,7 +3976,8 @@ class _BarePathLookup:
         last = -1
         for order, other in heapq.merge(*buckets, key=operator.itemgetter(0)):
             if order == last:
-                continue  # the same route from another bucket
+                _charge_repeated_read()  # the same route from another bucket or index
+                continue
             last = order
             if relevant(other):
                 found.append(other)
@@ -3989,6 +4001,8 @@ class _BarePathLookup:
             if order != last:
                 unique.append(other)
                 last = order
+            else:
+                _charge_repeated_read()  # the same route from another index
         return unique
 
     def iter_candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str]) -> Iterator[RouteSpec]:
@@ -4725,7 +4739,9 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
     (:func:`_covers_spellings_certainly`) are collected: a spelling reaches a later route only when none of them
     matches it (in one ordered list), and once together they match every spelling, no later route answers one and
     every spelling is routed (``routed_all``). A route that answers as no route does (:func:`_answers_like_no_route`)
-    is not reported, but counts towards ``routed_all``. At most ``_MAX_SPELLED_SCAN`` later entries are read per
+    is not reported for its answer, but counts towards ``routed_all``, and an upgrade request it can match gets 403
+    from Envoy's connection manager once it is selected (unless the connection manager's upgrade_configs enable the
+    upgrade type), while a request no route matches gets the router's 404: that is reported when no other answer is. At most ``_MAX_SPELLED_SCAN`` later entries are read per
     guard; past them, a later route is assumed (reported, conservative). With ``need_routed_all`` the scan goes on
     after an exception, to decide ``routed_all``."""
     ordered = route.source_vhost is not None and route.source_order_scope is not None \
@@ -4739,6 +4755,7 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
     why = ("because Envoy matches its routes against the path as received (or as its own path normalization settings "
            f"leave it), while Ferrum decodes the path to {bare} before routing and answers it as it answers {bare}")
     exception: str | None = None
+    upgrade: str | None = None  # an upgrade request's 403 from a route that answers like no route (reported last)
     last = -1
     covering: RouteSpec | None = None  # the first route that certainly matches bare (ordered list only)
     coverers: list[RouteSpec] = []  # the routes read that certainly match the spellings they match
@@ -4762,6 +4779,14 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
 
     alphabet = _spelling_alphabet(bare, normalized)
 
+    def upgrade_note(other: RouteSpec, example: str | None) -> str:
+        # Envoy 1.39.1 (normalize_path false): a WebSocket handshake to /ap%69 that selects a bodyless direct 404
+        # route gets 403, and one that matches no route the router's 404; Ferrum Edge v1.0.1 answers 404 to both.
+        return (f"an upgrade request (an Upgrade header, such as a WebSocket handshake) that writes {bare} with "
+                f"percent-escapes{f' (such as {example!r})' if example else ''} can match {other.ref}, which answers "
+                "other requests as no route does, and get 403 from Envoy's HTTP connection manager instead when the "
+                f"connection manager's upgrade_configs do not enable its upgrade type, {why}")
+
     def adds_coverage(other: RouteSpec) -> bool:
         # A route that certainly matches the spellings it matches covers some only when it may match one: one that
         # needs a character no spelling has (such as `^/.*[A0][X].*$`) is not collected, so the joint checks do not
@@ -4777,30 +4802,34 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
 
     for order, other in entries:
         if order == last:
-            continue  # the same route from another bucket
+            _charge_repeated_read()  # the same route from another bucket or index
+            continue
         last = order
         if exception is not None and not need_routed_all:
-            return exception, False, None
+            return exception, False, None  # (not None here)
         if covering is not None:
             read_after += 1
             if read_after > _MAX_SPELLED_SCAN:
                 if exception is None:
                     routed, example = _spelling_witness(None, bare, coverers, normalized, budget)
                     if routed is False:
-                        return None, True, None  # the routes read already match every spelling
+                        return upgrade, True, None  # the routes read already match every spelling
                     exception = (f"a request that writes {bare} with percent-escapes"
                                  f"{f' (such as {example!r})' if example else ''} is not matched by {covering.ref}, "
                                  f"which matches {bare} itself, nor by the routes read after it, and may reach one of "
                                  f"the later routes (more than {_MAX_SPELLED_SCAN} of them, not all checked) and get "
                                  f"another answer there, {why}")
-                return exception, False, None
+                return exception, False, None  # (not None here)
             if not in_scope(other):
                 continue
-            if exception is None and not _answers_like_no_route(other) \
+            like_no_route = _answers_like_no_route(other)
+            if exception is None and not (like_no_route and upgrade is not None) \
                     and _source_may_match_spelling(other, bare, budget):
                 # Only a spelling the routes before it do not certainly match reaches a later route.
                 reaches, example = _spelling_witness(other, bare, coverers, normalized, budget)
-                if reaches is not False:
+                if reaches is not False and like_no_route:
+                    upgrade = upgrade_note(other, example)
+                elif reaches is not False:
                     exception = (f"a request that writes {bare} with percent-escapes"
                                  f"{f' (such as {example!r})' if example else ''} is not matched by {covering.ref}, "
                                  f"which matches {bare} itself, and can match {other.ref} and get that route's "
@@ -4808,20 +4837,23 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
             if adds_coverage(other):
                 coverers.append(other)
                 if all_routed_now():
-                    return exception, True, None
+                    return exception or upgrade, True, None
             continue
         if not in_scope(other):
             continue
         if ordered and _source_surely_matches_bare(other, bare):
             coverers.append(other)
             if _source_surely_matches_bare_spellings(other, bare) or all_routed():
-                return exception, True, None
+                return exception or upgrade, True, None
             covering = other
             continue
-        if exception is None and not _answers_like_no_route(other) and not _source_may_match_bare(other, bare) \
-                and _source_may_match_spelling(other, bare, budget):
+        like_no_route = _answers_like_no_route(other)
+        if exception is None and not (like_no_route and upgrade is not None) \
+                and not _source_may_match_bare(other, bare) and _source_may_match_spelling(other, bare, budget):
             reaches, example = _spelling_witness(other, bare, coverers if ordered else None, normalized, budget)
-            if reaches is not False:
+            if reaches is not False and like_no_route:
+                upgrade = upgrade_note(other, example)
+            elif reaches is not False:
                 exception = (f"a request that writes {bare} with percent-escapes"
                              f"{f' (such as {example!r})' if example else ''} can match {other.ref}, which does not "
                              f"match {bare} itself, and get that route's answer, {why}")
@@ -4830,11 +4862,11 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
             # one is still read; a spelling it matches is routed all the same.)
             coverers.append(other)
             if ordered and all_routed_now():
-                return exception, True, None
+                return exception or upgrade, True, None
     if exception is not None and not need_routed_all:
         return exception, False, None
     reaches, example = _spelling_witness(None, bare, coverers, normalized, budget)
-    return exception, reaches is False, example if reaches else None
+    return exception or upgrade, reaches is False, example if reaches else None
 
 
 #: Entries read after the first route that certainly matches a bare path, looking for a later route a percent-encoded

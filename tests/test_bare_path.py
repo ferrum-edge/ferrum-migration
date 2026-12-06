@@ -723,6 +723,33 @@ class BarePathTest(unittest.TestCase):
         report = emit_plan("istio", routes)[1]
         self.assert_upgrade_only_404(report)
 
+    def test_envoy_upgrade_to_a_404_route_a_spelling_selects_is_reported(self):
+        # Envoy 1.39.1 without normalize_path: a `/api/` prefix answering 410 and a `^/ap[^i]69$` regex answering a
+        # bodyless 404. A plain GET gets 404 on /api (no route) and on /ap%69 (the regex), but a WebSocket upgrade to
+        # /ap%69 selects the regex route and gets 403 from the connection manager, while one to /api gets the
+        # router's 404. Edge v1.0.1 answers both with the guard's 404, so the report states the difference (a
+        # warning: --strict exits 4).
+        api = {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}}
+        spelled = {"name": "spelled", "match": {"safe_regex": {"regex": "^/ap[^i]69$"}},
+                   "direct_response": {"status": 404}}
+        result, report = self.envoy_with([api, spelled])[:2]
+        self.assert_upgrade_only_404(report)
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("writes /api with percent-escapes", caveat.message)
+        self.assertIn("can match envoy route 'spelled' in ", caveat.message)
+        self.assertIn("and get 403 from Envoy's HTTP connection manager", caveat.message)
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        # Control: a true routing miss (no route matches /api or a spelling of it) gets the router's 404 for an
+        # upgrade request too: no warning.
+        report = self.envoy_with([api])[1]
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertFalse(any(self.UPGRADE_EXCEPTION in c.message for c in report.caveats))
+        # With normalize_path, Envoy decodes /ap%69 to /api before routing: no spelling reaches the regex.
+        report = self.envoy_with([api, spelled], hcm_fields={"normalize_path": True})[1]
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        self.assertFalse(any(self.UPGRADE_EXCEPTION in c.message for c in report.caveats))
+
     def test_istio_routes_after_a_certain_match_are_not_fetched(self):
         # One Gateway-bound VirtualService (Istio's routes are looked up by host): n `/api/item-N/` prefixes, a 404
         # regex that certainly matches every bare path, and n later 418 regexes. The candidates are read lazily in
@@ -828,6 +855,46 @@ class BarePathTest(unittest.TestCase):
                   gateways: [gw]
                   http:
                 """) + textwrap.indent("\n".join(rules), "    ") + "\n" + second
+            with mock.patch.object(ferrum_module._BarePathIndex, "ordered", ordered_mixed):
+                _, report, _ = migrate("istio", doc)
+        self.assertLess(read[0], 2000 + 4 * n)
+        self.assertTrue(any("reached its bound of 2,000 route checks" in c.message for c in report.caveats))
+        # With the two VirtualServices on 40 shared hosts, Istio's routes are indexed under each host, so a guard
+        # reads every route once per host: each repeated read counts toward the bound too (fe6cc46 read 28,280
+        # entries for 1,996 charged checks).
+        n = 100
+        aliases = ", ".join(f"h{i:03d}.example.test" for i in range(40))
+        rules = [f"- match: [{{uri: {{prefix: /api/item-{i:05d}/}}}}]\n"
+                 f"  directResponse: {{status: 410, body: {{string: gone}}}}" for i in range(n)]
+        rules.append("- match: [{uri: {regex: '/api/item-[0-9]+'}}]\n"
+                     "  directResponse: {status: 404, body: {string: retired}}")
+        others = [f"- match: [{{uri: {{regex: '/api/item-[a-z]+Q{i:05d}'}}}}]\n"
+                  f"  directResponse: {{status: 418, body: {{string: tea}}}}" for i in range(n)]
+
+        def service(name, items):
+            return textwrap.dedent(f"""\
+                ---
+                apiVersion: networking.istio.io/v1
+                kind: VirtualService
+                metadata: {{name: {name}, namespace: default}}
+                spec:
+                  hosts: [{aliases}]
+                  gateways: [gw]
+                  http:
+                """) + textwrap.indent("\n".join(items), "    ") + "\n"
+
+        doc = textwrap.dedent("""\
+            apiVersion: networking.istio.io/v1
+            kind: Gateway
+            metadata: {name: gw, namespace: default}
+            spec:
+              selector: {istio: ingressgateway}
+              servers:
+                - port: {number: 80, name: http, protocol: HTTP}
+                  hosts: ["*"]
+            """) + service("app", rules) + service("other", others)
+        with mock.patch.object(ferrum_module, "_MAX_ROUTE_CHECKS", 2000):
+            read = [0]
             with mock.patch.object(ferrum_module._BarePathIndex, "ordered", ordered_mixed):
                 _, report, _ = migrate("istio", doc)
         self.assertLess(read[0], 2000 + 4 * n)

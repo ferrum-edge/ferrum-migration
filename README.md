@@ -274,7 +274,8 @@ rather than opening routes or downgrading security:
   route is selected, Envoy's connection manager answers an upgrade request (an `Upgrade` header, such as a
   WebSocket handshake) whose upgrade type its `upgrade_configs` do not enable with 403 before the direct response,
   while the guard answers 404 (a request no route matches gets Envoy's 404 either way, so a routing miss stays
-  info `trailing-slash-prefix`), and so is, where no route's 404 is
+  info `trailing-slash-prefix`; a route answering a bodyless 404 that a percent-encoded spelling of the bare path
+  may select is reported the same way), and so is, where no route's 404 is
   copied, an Envoy or Istio route that may match a percent-encoded spelling of the bare path the guard receives
   but not the bare path itself (Envoy matches the path as received), or a route matching the bare path that does
   not match every such spelling, with a later route that may match a spelling it does not match (a copied
