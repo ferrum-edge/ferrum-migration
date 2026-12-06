@@ -173,7 +173,7 @@ rather than opening routes or downgrading security:
   prefix location is refused with error `trailing-slash-guard-conflict`; the message names a lost 301, or the
   404 of an `internal` location, only when NGINX is proven to send it, and otherwise calls the answer unknown
   (an unread include in the node, or server directives such as a `rewrite` that run before location
-  selection) or names the `error_page` for 301 or 404 that can replace it; the location's static `add_header` headers are
+  selection) or names the `error_page` for 301, 413 (over `client_max_body_size`) or 404 that can replace it; the location's static `add_header` headers are
   sent with it, others are listed in warning `nginx-bare-path-redirect-headers`, and an
   `error_page` for 301 there is error `nginx-bare-path-error-page`), and 404 elsewhere; a refused
   location keeps its refusal (a refused exact `location = /api/`, which NGINX still selects for

@@ -8,6 +8,7 @@ problem so the caller can refuse it instead of emitting an invalid route.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 from decimal import Decimal, DecimalException
 import ipaddress
@@ -671,6 +672,7 @@ def regex_alternation_unproven(pattern: object) -> bool:
     return depths is None or any(depth == 0 for depth in depths)
 
 
+@functools.lru_cache(maxsize=8192)  # pure; route checks read each pattern's prefix many times
 def regex_literal_prefix(pattern: str) -> str:
     """Literal text every match must start with (pattern is anchored at the start).
 

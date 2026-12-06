@@ -2431,6 +2431,7 @@ def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> 
 
 def _source_may_match_bare(other: RouteSpec, bare: str) -> bool:
     """Whether ``other`` could have matched the bare path in the source (conservative: unknown means yes)."""
+    _charge_route_check()
     if not other.path_ok or other.kind == "hostonly" or other.path is None:
         return True
     target = bare.lower() if other.case_insensitive else bare
@@ -2456,6 +2457,7 @@ def _source_may_match_spelling(other: RouteSpec, bare: str, budget: list[int] | 
     request path the exact route added for ``bare`` receives: ``bare`` with characters percent-encoded
     (:func:`_guard_spelling_matches`), the literal one included (conservative: unknown means yes). A regex route's
     evaluation spends from ``budget`` (see :func:`_regex_may_match_spelling`)."""
+    _charge_route_check()
     if not other.path_ok or other.kind == "hostonly" or other.path is None:
         return True
     fold = other.case_insensitive
@@ -2598,11 +2600,64 @@ def _conversion_cached(function):
     return cached
 
 
+#: Checks of a source route against a bare path (or its spellings) that the bare-path guards of one conversion may
+#: run together (:func:`_charge_route_check`): each check of a candidate route costs one, however cheaply it is ruled
+#: out, and the regex work each guard's own budgets paid for counts too (:func:`_charge_guard_work`). Once they are spent, every later guard's answer is unknown (a source route may answer it), so
+#: the pass stays bounded however many guards share however many candidates.
+_MAX_ROUTE_CHECKS = 2_000_000
+
+
+def _charge_route_check() -> None:
+    """Count one check of a source route against a bare path toward the conversion's bound (:data:`_MAX_ROUTE_CHECKS`;
+    none outside a conversion)."""
+    caches = _CONVERSION_CACHES.get()
+    if caches is not None:
+        meter = caches.get("_route_checks")
+        if meter is None:
+            meter = caches["_route_checks"] = [_MAX_ROUTE_CHECKS]
+        meter[0] -= 1
+
+
+def _spelling_budget() -> list[int]:
+    """A spelling-check budget of :data:`_MAX_SPELLING_WORK` for the current guard, recorded in its work scope."""
+    budget = [_MAX_SPELLING_WORK]
+    scope = _GUARD_WORK.get()
+    if scope is not None:
+        scope.spelling_budgets.append(budget)
+    return budget
+
+
+#: Regex element tests and automaton transitions (the work the guards' own budgets meter) that count as one route
+#: check toward :data:`_MAX_ROUTE_CHECKS`.
+_WORK_PER_ROUTE_CHECK = 8
+
+
+def _charge_guard_work(scope: "_GuardWork") -> None:
+    """Count the regex work a guard spent from its own budgets toward the conversion's bound, so guards that each
+    spend their budgets cannot add up without limit either."""
+    spent = _MAX_VERDICT_WORK - scope.verdict_budget[0] + sum(_MAX_SPELLING_WORK - budget[0]
+                                                               for budget in scope.spelling_budgets)
+    caches = _CONVERSION_CACHES.get()
+    if caches is not None and spent > 0:
+        _charge_route_check()
+        caches["_route_checks"][0] -= spent // _WORK_PER_ROUTE_CHECK
+
+
+def _route_checks_spent() -> bool:
+    """Whether the conversion's bound on route checks (:data:`_MAX_ROUTE_CHECKS`) is spent."""
+    caches = _CONVERSION_CACHES.get()
+    meter = caches.get("_route_checks") if caches is not None else None
+    return meter is not None and meter[0] < 0
+
+
 @dataclass
 class _GuardWork:
     """The work the regex checks of one bare-path guard may still do (:func:`_bare_path_source_outcome`), and whether
     one of them stopped at a work bound (its answer unknown, so the guard's report says so)."""
     verdict_budget: list[int] = field(default_factory=lambda: [_MAX_VERDICT_WORK])
+    #: The spelling-check budgets the guard opened (:func:`_spelling_budget`), so their work counts toward the
+    #: conversion's bound when the guard ends.
+    spelling_budgets: list[list[int]] = field(default_factory=list)
     unknown: bool = False
     #: Proven regex verdicts by (pattern, path) within this guard (:func:`_regex_verdict`): at most one per proof the
     #: budget paid for.
@@ -2639,6 +2694,7 @@ class _RegexNeeds:
 
     def admits(self, path: str) -> bool:
         """Whether ``path`` has all of it (False: the regex certainly does not match it)."""
+        _charge_route_check()
         if len(path) < self.min_length or (self.max_length is not None and len(path) > self.max_length):
             return False
         text = path.lower() if self.fold else path
@@ -2654,28 +2710,42 @@ class _RegexNeeds:
         :func:`_regex_may_match_spelling`) may have all of it: one of its characters for each mandatory literal, a
         length in range, a first character the first head test accepts and a last one the first tail test accepts
         (False: the regex matches no spelling)."""
+        _charge_route_check()
         if not bare:
             return self.min_length == 0
-        escapable = sum(char != "/" for char in bare)
-        if self.min_length > len(bare) + 2 * escapable or (self.max_length is not None
-                                                           and self.max_length < len(bare)):
+        facts = _spelling_facts(bare)  # read once per path in a conversion, not per regex
+        if self.min_length > len(bare) + 2 * facts.escapable or (self.max_length is not None
+                                                                 and self.max_length < len(bare)):
             return False
-        alphabet = _spelling_alphabet(bare)
-        letters = {char.lower() for char in alphabet} if self.fold else alphabet
+        letters = facts.folded if self.fold else facts.alphabet
         if not all(char in letters for char, _ in self.counts):
             return False
-
-        def spelled(char: str, last: bool) -> set[str]:
-            # The characters a spelling has at that end for ``char``: itself, or the '%' or the last hex digit of
-            # its escape.
-            if char == "/":
-                return {char}
-            digit = f"{ord(char):02x}"[1]
-            return {char, digit.upper(), digit} if last else {char, "%"}
-
-        if self.head and not any(self.head[0](char) for char in spelled(bare[0], False)):
+        if self.head and not any(self.head[0](char) for char in facts.first):
             return False
-        return not self.tail or any(self.tail[0](char) for char in spelled(bare[-1], True))
+        return not self.tail or any(self.tail[0](char) for char in facts.last)
+
+
+@dataclass(frozen=True)
+class _SpellingFacts:
+    """What :meth:`_RegexNeeds.admits_spellings` reads of a path's spellings (:func:`_spelling_facts`)."""
+    escapable: int  # characters that can be percent-encoded (all but '/')
+    alphabet: frozenset[str]  # every character a spelling can hold (:func:`_spelling_alphabet`)
+    folded: frozenset[str]  # the same, lowercased
+    first: frozenset[str]  # the characters a spelling can start with: the first one, or '%' for its escape
+    last: frozenset[str]  # the characters it can end with: the last one, or the last hex digit of its escape
+
+
+@_conversion_cached
+def _spelling_facts(bare: str) -> _SpellingFacts:
+    """(Cached per path for the conversion.) The facts of the spellings of a non-empty ``bare`` (any of its
+    characters but '/' percent-encoded, in either hex case) that :meth:`_RegexNeeds.admits_spellings` checks, so a
+    guard's candidate regexes do not each rescan the path."""
+    alphabet = _spelling_alphabet(bare)
+    first, last = bare[0], bare[-1]
+    digit = f"{ord(last):02x}"[1]
+    return _SpellingFacts(sum(char != "/" for char in bare), alphabet, frozenset(char.lower() for char in alphabet),
+                          frozenset({first} if first == "/" else {first, "%"}),
+                          frozenset({last} if last == "/" else {last, digit.upper(), digit}))
 
 
 @_conversion_cached
@@ -3773,7 +3843,7 @@ class _BarePathLookup:
         listener = route.source_vhost.rsplit("|", 2)[0]
         by_header = route.source_vhost_by_header
         # The spelling checks of the other virtual hosts' routes spend one budget per guard (past it, reported).
-        budget = [_MAX_SPELLING_WORK]
+        budget = _spelling_budget()
         preempting = self.preempting_vhosts_by_listener.get(listener)
         if preempting is not None:
             for key in preempting.iter_keys(guard_hosts, by_header):
@@ -3962,6 +4032,9 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
 
     The guard's regex checks share one work scope (:class:`_GuardWork`): when one of them stops at its work bound,
     the answer it gives is unknown, which the outcome's description says."""
+    if _route_checks_spent():
+        return ("route", f"whether a source route answers {bare} is unknown: this conversion's bare-path analysis "
+                         f"reached its bound of {_MAX_ROUTE_CHECKS:,} route checks before this guard", False, None, ())
     scope = _GuardWork()
     token = _GUARD_WORK.set(scope)
     try:
@@ -3969,6 +4042,7 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                                            route_404_answers)
     finally:
         _GUARD_WORK.reset(token)
+        _charge_guard_work(scope)
     if scope.unknown and outcome[1]:
         outcome = (outcome[0], f"{outcome[1]} (whether some source routes match {bare} or a percent-encoded spelling "
                                "of it is unknown: Ferrum's evaluation of their patterns stopped at its work bound)",
@@ -4398,7 +4472,7 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
     read_after = 0
     # The automaton transitions the spelling checks of this guard may still spend, all together: past them, each
     # answer is unknown (a later route may answer a spelling; not every spelling is proven routed).
-    budget = [_MAX_SPELLING_WORK]
+    budget = _spelling_budget()
 
     def all_routed() -> bool:
         return _spelling_witness(None, bare, coverers, normalized, budget)[0] is False
@@ -4786,8 +4860,9 @@ def _nginx_node_answer(lookup: _BarePathLookup, route: RouteSpec, bare: str) -> 
     redirect, answer 404 or answer otherwise); ``("404", location)`` when the location NGINX selects there is
     ``internal`` (the find-config phase answers 404 before any redirect), ``("internal_error_page", location)`` when
     that internal location has an ``error_page`` for 404, which can replace the 404; ``("error_page", location)`` when
-    the selected location has an ``error_page`` for 301, which replaces the redirect, and ``("301", location)`` for the
-    redirect. ``None`` when a location named like the bare path is selected instead, or when the node does not answer
+    the selected location has an ``error_page`` for 301, which replaces the redirect, or for 413, which answers a
+    request whose Content-Length exceeds its ``client_max_body_size`` before the redirect
+    (:func:`_redirect_error_pages`), and ``("301", location)`` for the redirect. ``None`` when a location named like the bare path is selected instead, or when the node does not answer
     it (no location of the node passes requests on: the server's other locations decide)."""
     vhost = route.source_vhost
     if (vhost, bare) in lookup.nginx_location_names:
@@ -4801,9 +4876,25 @@ def _nginx_node_answer(lookup: _BarePathLookup, route: RouteSpec, bare: str) -> 
     selected = lookup.nginx_redirect_location(vhost, bare + "/")
     if selected is not None and selected.source_internal:
         return ("internal_error_page" if 404 in (selected.source_error_pages or ()) else "404"), selected
-    if selected is not None and 301 in (selected.source_error_pages or ()):
+    if selected is not None and _redirect_error_pages(selected):
         return "error_page", selected
     return "301", selected
+
+
+def _redirect_error_pages(selected: RouteSpec) -> str:
+    """The error pages of an NGINX location that redirects a bare path which can replace that 301 redirect, as a
+    phrase (empty when none does): its ``error_page`` for 301, and its ``error_page`` for 413, which NGINX applies to
+    a request whose Content-Length exceeds the location's ``client_max_body_size`` (checked when the location is
+    selected, before the redirect; 1 MiB unless set, none when 0)."""
+    pages = selected.source_error_pages or ()
+    limit = selected.source_body_limit if selected.source_body_limit is not None else 1024 * 1024
+    found = []
+    if 301 in pages:
+        found.append(f"the error_page for 301 of {selected.ref}, for every request")
+    if limit and 413 in pages:
+        found.append(f"the error_page for 413 of {selected.ref}, for a request whose Content-Length exceeds its "
+                     f"client_max_body_size ({_format_bytes(limit)}, checked before the redirect)")
+    return " and ".join(found)
 
 
 def _conflict_answer(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str) -> str:
@@ -4823,8 +4914,8 @@ def _conflict_answer(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare
         return (f"guard for NGINX's answer to {bare}: it selects the internal location {answer[1].ref}, whose "
                 "error_page for 404 can replace the 404 it answers (its status, headers or body can differ)")
     if answer[0] == "error_page":
-        return (f"guard for NGINX's answer to {bare}: the response of the error_page for 301 of {answer[1].ref}, "
-                f"which replaces its 301 redirect to {bare}/ (its status, headers or body can differ)")
+        return (f"guard for NGINX's answer to {bare}: it replaces its 301 redirect to {bare}/ with the response of "
+                f"{_redirect_error_pages(answer[1])} (whose status, headers or body can differ)")
     return f"guard for NGINX's 301 redirect of {bare} to {bare}/ (a location named {bare}/ passes requests on)"
 
 
@@ -4866,9 +4957,8 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
         return
     if kind == "error_page":
         report.error("nginx-bare-path-redirect-lost", route.ref,
-                     f"NGINX answers a request for {bare} with the response of the error_page for 301 of "
-                     f"{selected.ref}, which replaces its 301 redirect to {bare}/ (its status, headers or body can "
-                     f"differ), but {conflict}",
+                     f"NGINX replaces the 301 redirect to {bare}/ it sends for {bare} with the response of "
+                     f"{_redirect_error_pages(selected)} (whose status, headers or body can differ), but {conflict}",
                      f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
         return
     report.error("nginx-bare-path-redirect-lost", route.ref,

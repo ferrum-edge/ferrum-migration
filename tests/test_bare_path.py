@@ -558,6 +558,35 @@ class BarePathTest(unittest.TestCase):
                     self.assertNotIn("with 404 (", message)
                     self.assertNotIn("301 redirect of", message)
                     self.assertIn("error_page for 404" if name == "internal error_page" else "unknown", message)
+        # NGINX 1.31.10: `client_max_body_size 1` with `error_page 413 =418 /replacement` on the redirecting location
+        # (prefix or exact) answers a two-byte POST to /docs with 418 and a one-byte one with 301, checked before the
+        # redirect. The conflicts name that error_page beside the 301; with `client_max_body_size 0` (no check) the
+        # plain 301 is the answer.
+        for shape in ("location /docs/", "location = /docs/"):
+            for limit in ("1", "0"):
+                with self.subTest(location=shape, client_max_body_size=limit):
+                    result, report, _ = nginx(f"""
+                        http {{
+                          server {{
+                            listen 8080 default_server;
+                            {shape} {{ client_max_body_size {limit}; error_page 413 =418 /replacement;
+                                       proxy_pass http://echo-a:8080; }}
+                            location = /replacement {{ return 418; }}
+                          }}
+                          server {{ listen 8080; server_name named.example.test; location = /docs {{ return 204; }} }}
+                        }}
+                    """)
+                    conflicts = [c.message for c in report.caveats
+                                 if c.code in ("trailing-slash-guard-conflict", "nginx-bare-path-redirect-lost")]
+                    self.assertTrue(conflicts)
+                    for message in conflicts:
+                        if limit == "1":
+                            self.assertIn("error_page for 413", message)
+                            self.assertIn("client_max_body_size (1, checked before the redirect)", message)
+                            self.assertNotIn("301 redirect of", message)
+                        else:
+                            self.assertNotIn("error_page for 413", message)
+                            self.assertIn("301 redirect", message)
 
     def test_nginx_longest_prefix_404_is_the_sources_answer(self):
         result, report, _ = nginx("""
@@ -3090,6 +3119,59 @@ class BarePathTest(unittest.TestCase):
             for patch in patches:
                 patch.stop()
         self.assertEqual(builds["_regex_elements"], 1060)
+
+    def test_spelling_facts_are_read_once_per_bare_path(self):
+        # Long bare paths (/svc-NNNN-<380 a>) and a large candidate set every guard shares (each regex has the literal
+        # prefix /svc- and a mandatory Q that rules out every spelling): the characters, ends and length of a bare
+        # path's spellings are read once per path in the conversion, not once per candidate regex (on 0d4dffb the
+        # spelling alphabet was built twice per guard and candidate: 9,600 times here, 320,400 for 400 x 400).
+        from unittest import mock
+        from ferrum_migration import ferrum
+        calls = [0]
+        inner = ferrum._spelling_alphabet
+
+        def counting(*args, **kwargs):
+            calls[0] += 1
+            return inner(*args, **kwargs)
+        guards, regexes = 40, 120
+        routes = [{"name": f"p{g}", "match": {"prefix": f"/svc-{g:04d}-{'a' * 380}/"}, "route": {"cluster": "users_service"}}
+                  for g in range(guards)]
+        routes += [{"name": f"r{k}", "match": {"safe_regex": {"regex": "^/svc-[^/]{0,480}Q[0-9][%05d]{0}$" % k}},
+                    "direct_response": {"status": 418}} for k in range(regexes)]
+        with mock.patch.object(ferrum, "_spelling_alphabet", counting):
+            result, report, _ = self.envoy_with(routes)
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertEqual(len(proxies(result.config, "=/svc-0000-" + "a" * 380)), 1)
+        self.assertLessEqual(calls[0], 3 * guards)
+
+    def test_route_checks_are_bounded_per_conversion(self):
+        # The guards of one conversion share a bound on route checks (each check of a candidate route costs one, however
+        # cheaply it is ruled out, and the regex work of each guard's own budgets counts too): past it, every later
+        # guard's answer is unknown, so it answers 404 with error trailing-slash-bare-path. Lowered here to show it;
+        # 400 guards sharing 400 candidates fit the real bound (1,280,000 checks), and with 3,200 of each the bare-path
+        # pass stays about 2 s (21 s on 0d4dffb for 400 of each).
+        from unittest import mock
+        from ferrum_migration import ferrum
+        guards, regexes = 12, 30
+        routes = [{"name": f"p{g}", "match": {"prefix": f"/svc-{g:04d}-{'a' * 40}/"}, "route": {"cluster": "users_service"}}
+                  for g in range(guards)]
+        routes += [{"name": f"r{k}", "match": {"safe_regex": {"regex": "^/svc-[^/]{0,80}Q[0-9][%05d]{0}$" % k}},
+                    "direct_response": {"status": 418}} for k in range(regexes)]
+        result, report, _ = self.envoy_with(routes)
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        with mock.patch.object(ferrum, "_MAX_ROUTE_CHECKS", 1000):
+            first, first_report, _ = self.envoy_with(routes)
+            again, again_report, _ = self.envoy_with(routes)
+        bounded = [c for c in first_report.caveats if c.code == "trailing-slash-bare-path"]
+        self.assertTrue(bounded)
+        self.assertLess(len(bounded), guards)  # the guards before the bound keep their analysis
+        for caveat in bounded:
+            self.assertIn("reached its bound of 1,000 route checks", caveat.message)
+        self.assertEqual([(c.code, c.message) for c in first_report.caveats],
+                         [(c.code, c.message) for c in again_report.caveats])  # deterministic
+        assert_structurally_valid(self, first.config)
+        self.assertEqual(len(proxies(first.config, "=/svc-0011-" + "a" * 40)), 1)
 
     def test_compiled_regex_programs_stay_compact_across_virtual_hosts(self):
         # Eight virtual hosts, each with a proxying /api/ prefix and sixteen distinct direct-response regexes whose

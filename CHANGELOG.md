@@ -31,8 +31,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   location is refused with error `trailing-slash-guard-conflict`. The message names the lost 301, or the
   lost 404 of an `internal` location, only when NGINX is proven to send it: an unread include in the node,
   or server directives the conversion does not support (such as a `rewrite`) that run before location
-  selection, make the lost answer unknown, and an `error_page` for 301 on the redirecting location, or for
-  404 on the selected `internal` location, is named instead, for an exact location too. A refused exact `location = /api/`,
+  selection, make the lost answer unknown, and an `error_page` for 301 on the redirecting location, or for 413
+  there (a request over its `client_max_body_size`, checked before the redirect), or for 404 on the selected
+  `internal` location, is named instead, for an exact location too. A refused exact `location = /api/`,
   which NGINX still selects for `/api`, gets that bare-path route too: the 301 when it redirects,
   as does a refused prefix `location /api/` that passes requests on (NGINX redirects `/api` before the
   location's own handlers run, or answers 404 when it is `internal`; the slash path keeps its refusal), unless
@@ -214,7 +215,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   that one bare path); in an Envoy virtual host, the routes after the first one that certainly matches the
   bare path (a regex route included) are neither fetched from the index nor evaluated for it (the index is read
   in source order, lazily), and in an Istio ordered route list, whose candidates are fetched and sorted first,
-  they are not evaluated for it. An `error_page` code with more
+  they are not evaluated for it; the characters, ends and length of a bare path's percent-encoded spellings
+  are read once per path in a conversion, not once per candidate regex; the guards of a conversion share a bound
+  of 2,000,000 route checks (one per check of a candidate route against a bare path or its spellings, however cheaply it is ruled out, and one per 8
+  regex element tests or automaton transitions its own budgets paid for), past which every later guard's answer
+  is unknown (404 with error `trailing-slash-bare-path`). An `error_page` code with more
   than three significant digits, which NGINX rejects, is an input error; such a `limit_req_status`
   is unreadable (its status is not known). A bare-path answer taken from an NGINX location's server (its
   301, or the 404 for a refused exact location) is replaced by a 503 placeholder with error
