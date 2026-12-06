@@ -79,6 +79,8 @@ def _disabled_http_service(service: dict) -> bool | None:
     if enabled is not False:
         return None
     url, explicit = service.get("url"), service.get("protocol")
+    if (url is not None and not isinstance(url, str)) or (explicit is not None and not isinstance(explicit, str)):
+        return None  # a value Kong's schema rejects: not verified
     if url is not None:
         try:
             util.split_url(url, {protocol: 0 for protocol in HTTP_PROTOCOLS})

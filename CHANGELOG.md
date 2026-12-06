@@ -45,7 +45,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `return`), unless an NGINX `error_page` for 404 applies to it (a `return 404` without text, or an
   `internal` location;
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
-  plugins run before (translated or refused ones), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either (a Kong route whose service has `enabled: false` is not a candidate), nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
+  plugins run before (translated or refused ones), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either (a Kong route whose service has `enabled: false` and a verified HTTP-subsystem protocol is not a candidate; with another or an unreadable protocol it stays one), nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
   location matches, an Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location

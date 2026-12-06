@@ -974,6 +974,25 @@ class BarePathTest(unittest.TestCase):
         guards = [p for p in result.config["proxies"] if str(p.get("listen_path", "")).startswith("=/api-")]
         self.assertEqual(len(guards), 400)
 
+    def test_nginx_regex_with_a_hex_escape_stays_a_bare_path_candidate(self):
+        # NGINX 1.31 answers GET /api from the first matching regex location, `ap\x69$` (418): the suffix index must
+        # not file it under `69`, or the guard would copy the later `^/api$` location's 404 without reporting it.
+        result, report, _ = nginx("""
+            http {
+              server {
+                listen 8080;
+                client_max_body_size 0;
+                location ^~ /api/ { return 410; }
+                location ~ "ap\\x69$" { return 418 "Hex regex"; }
+                location ~ ^/api$ { return 404 "Fallback regex"; }
+              }
+            }
+        """)
+        errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].severity, "error")
+        self.assertIn("/api", errors[0].message)
+
     def test_regex_literal_suffix(self):
         from ferrum_migration.ferrum import _regex_literal_suffix as suffix
         self.assertEqual(suffix(".*asset-0001"), "asset-0001")
@@ -987,6 +1006,15 @@ class BarePathTest(unittest.TestCase):
             with self.subTest(pattern=pattern):
                 self.assertEqual(suffix(pattern), "")
         self.assertEqual(suffix(r".*a\$"), "a$")
+        # An escape is read whole, from the start of the pattern: a hex, braced, octal, Unicode or quoting escape
+        # proves no suffix (`ap\x69` ends with `api`, not `69`), a class escape or a class resets it, and a literal
+        # after them still counts.
+        for pattern in (r".*ap\x69", r".*ap\x{69}", r".*ap\151", r".*\p{L}a", r".*\QA\E", r".*a\N{U+41}", r".*\cA"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(suffix(pattern), "")
+        self.assertEqual(suffix(r".*\d+/users"), "/users")
+        self.assertEqual(suffix(r".*[x\]]a"), "a")
+        self.assertEqual(suffix(r".*[]a]b"), "b")
 
     def test_kong_termination_after_other_plugins_is_not_a_certain_404(self):
         def run(plugins):
@@ -1024,7 +1052,7 @@ class BarePathTest(unittest.TestCase):
     def test_kong_fallback_404_response_is_kept(self):
         # The only route that can match /api is an unconditional fallback answering its own 404: Kong 3.10 sends its
         # configured body at GET /api, and the bare-path route sends the same translated response.
-        def run(match, web_fields=""):
+        def run(match, web_fields="", web_url="url: http://echo-c:8080"):
             return kong(f"""
                 _format_version: "3.0"
                 services:
@@ -1032,7 +1060,7 @@ class BarePathTest(unittest.TestCase):
                     url: http://echo-a:8080
                     routes: [{{name: api, paths: ["/api/"], strip_path: false}}]
                   - name: web
-                    url: http://echo-c:8080{web_fields}
+                    {web_url}{web_fields}
                     routes:
                       - name: web
                         {match}
@@ -1069,6 +1097,16 @@ class BarePathTest(unittest.TestCase):
         termination = next(pl["config"] for pl in plugins_of(result.config, guard)
                            if pl["plugin_name"] == "request_termination")
         self.assertNotEqual(termination.get("body"), "Retired endpoint")
+        # A disabled service whose protocol is a list or a mapping (Kong's schema rejects both), with or without a
+        # url: not verified either, and the conversion completes with the same report.
+        for web_url in ("url: http://echo-c:8080", "host: echo-c"):
+            for protocol in ("[http]", "{a: http}"):
+                with self.subTest(web_url=web_url, protocol=protocol):
+                    result, report, _ = run('paths: ["/"]', f"\n                    enabled: false\n"
+                                            f"                    protocol: {protocol}", web_url)
+                    caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+                    self.assertEqual(caveat.severity, "error")
+                    self.assertIn("kong route 'web'", caveat.message)
         # A fallback that matches only some requests (GET only): its 404 or a 404 for no route (POST), so the
         # response difference is reported and the guard answers Ferrum's generic 404.
         result, report, _ = run('paths: ["/"]\n                        methods: [GET]')

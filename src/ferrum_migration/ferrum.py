@@ -2545,34 +2545,54 @@ _LITERAL_REGEX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST
 _ESCAPED_LITERAL_CHARS = frozenset("/.-_~:@!$&'*+,;=?#[](){}|^")
 
 
+#: Escapes two characters long that are not a literal: classes, assertions, control characters and an escaped
+#: backslash. Any other escape (``\\x69``, ``\\x{..}``, ``\\p{..}``, digits, ``\\Q``...) may span more characters.
+_TWO_CHARACTER_ESCAPES = frozenset("dDwWsSbBAzZGhHvVRXKnrtfae\\")
+
+
 def _regex_literal_suffix(pattern: str) -> str:
     """Literal text every path a translated regex route matches must end with (routes match the whole path), or
     ``""`` when not proven: the unquantified literal characters at the end of the pattern (before an optional
     trailing ``$``), with no inline flag group but a leading ``(?i)`` (the caller folds case then) and no
-    alternation that may be top-level."""
+    alternation that may be top-level. The pattern is read from the start, atom by atom, so an escape is never
+    split; an escape whose length is not known here (a hex, octal, Unicode or quoting escape) proves nothing."""
     text = pattern[4:] if pattern.startswith("(?i)") else pattern
     if "(?" in text or util.regex_alternation_unproven(text):
         return ""
     if util.ends_with_unescaped_dollar(text):
         text = text[:-1]
-    out: list[str] = []
-    index = len(text) - 1
-    while index >= 0:
+    run: list[str] = []  # the literal atoms read since the last atom that is not one
+    index, length = 0, len(text)
+    while index < length:
         char = text[index]
-        slashes = 0
-        while index - slashes - 1 >= 0 and text[index - slashes - 1] == "\\":
-            slashes += 1
-        if slashes % 2:
-            if char not in _ESCAPED_LITERAL_CHARS:
-                break  # a class escape (\d, \w...) or an assertion
-            out.append(char)
-            index -= 2
+        if char == "\\":
+            escaped = text[index + 1:index + 2]
+            if escaped in _ESCAPED_LITERAL_CHARS:
+                run.append(escaped)
+            elif escaped in _TWO_CHARACTER_ESCAPES:
+                run = []
+            else:
+                return ""
+            index += 2
             continue
-        if char not in _LITERAL_REGEX_CHARS:
-            break  # a quantifier, class, group, anchor, '.', or a character not established as literal everywhere
-        out.append(char)
-        index -= 1
-    return "".join(reversed(out))
+        if char == "[":
+            # A class: skip to its closing bracket (a ']' first in it is a member); the atom is not a literal.
+            index += 1
+            if text.startswith("^", index):
+                index += 1
+            if text.startswith("]", index):
+                index += 1
+            while index < length and text[index] != "]":
+                index += 2 if text[index] == "\\" else 1
+            run = []
+            index += 1
+            continue
+        if char in _LITERAL_REGEX_CHARS:
+            run.append(char)
+        else:
+            run = []  # a quantifier (the atom before it is optional or repeated), group, anchor or '.'
+        index += 1
+    return "".join(run)
 
 
 class _BarePathIndex:
