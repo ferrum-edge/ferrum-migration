@@ -113,12 +113,16 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   percent-encoded, such as `/ap%69`, which Ferrum decodes before routing, and with a query; an encoded `/`, which
   Ferrum answers with 400, never reaches the guard; under the connection manager's `normalize_path`, which runs
   before the filter, the escapes of unreserved characters are decoded first, so a matcher for `/ap%69` never
-  matches, while a reserved escape such as `/a%3Ab` keeps its hex case), an
+  matches, while a reserved escape such as `/a%3Ab` keeps its hex case; a connection manager without
+  `normalize_path` normalizes when the bootstrap's runtime sets `http_connection_manager.normalize_path` to 100 in
+  a static layer that no disk or RTDS layer follows, as Envoy reads it when it loads the connection manager, and
+  is read as not normalizing otherwise), an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
   next), or a
   fault abort applying to an Envoy direct 404 route; a pass-through health_check filter that may
-  match it is warning `trailing-slash-bare-path-404`, for its 503 while Envoy's health check is
+  match it (without a cache, or with a `cache_time` under 1 ms, for which Envoy builds none) is warning
+  `trailing-slash-bare-path-404`, for its 503 while Envoy's health check is
   failed, and so is, where no route's 404 is copied, an Envoy or Istio route that may match a percent-encoded
   spelling of the bare path but not the bare path itself (Envoy matches the path as received: `^/ap[^i]69$`
   answers `/ap%69`), or a route that matches the bare path without matching every spelling of it, with a later
@@ -126,7 +130,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   does not depend on the hash seed; a route that answers a bodyless 404 nothing preempts answers as no route does,
   and is read past; a spelling the routes before a later route certainly match together does not reach it, and
   the scan stops once they match every spelling; under `normalize_path` only escapes of characters that are not
-  unreserved are spellings). The proven
+  unreserved are spellings; the regex evaluation holds a run of optional or repeated elements as one state, so a
+  wide bounded repeat such as `[a-z]{0,999}` costs one test per character, and the spelling checks of a guard,
+  the regex precheck of routes that answer otherwise included, share one work budget, past which a later route is
+  assumed to answer a spelling). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
   Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
   rule, such as Kong, the answering route is proven when it is the only route that may match and it

@@ -227,7 +227,9 @@ rather than opening routes or downgrading security:
   matchers do not exclude it (a `:path` matcher is read against the bare path with any characters but `/`
   percent-encoded, such as `/ap%69`, which Ferrum decodes to it, and with a query; Ferrum answers an encoded `/`
   with 400; under the connection manager's `normalize_path`, which runs before the filter, only escapes of
-  characters that are not unreserved, as written: a matcher for `/ap%69` then never matches), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
+  characters that are not unreserved, as written: a matcher for `/ap%69` then never matches; without
+  `normalize_path` on the connection manager, a bootstrap static runtime layer setting
+  `http_connection_manager.normalize_path` to 100, with no disk or RTDS layer after it, counts as set), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
   termination that other plugins on the route (authentication, for example, or a plugin the
   conversion refuses, such as `bot-detection`) run before or on a
   TLS-only route (Kong answers a plaintext request with 426) or a route whose protocols are not only `http` and
@@ -257,7 +259,8 @@ rather than opening routes or downgrading security:
   report notes; with Envoy's `grpc_web` filter, a gRPC-Web request gets HTTP 404 with `grpc-status` headers
   from Envoy and HTTP 200 with a trailer frame from Ferrum (warning `trailing-slash-bare-path-response`,
   whether or not a response was copied). An Envoy health_check filter in
-  pass-through mode that may match the bare path is reported in warning
+  pass-through mode (without a cache, or with a `cache_time` under 1 ms, for which Envoy builds none) that may
+  match the bare path is reported in warning
   `trailing-slash-bare-path-404` (503 while Envoy's health check is failed), and so is, where no route's 404 is
   copied, an Envoy or Istio route that may match a percent-encoded spelling of the bare path the guard receives
   but not the bare path itself (Envoy matches the path as received), or a route matching the bare path that does

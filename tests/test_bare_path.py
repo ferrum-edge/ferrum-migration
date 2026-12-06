@@ -909,6 +909,29 @@ class BarePathTest(unittest.TestCase):
         self.assertFalse(_regex_certainly_matches("(/api)", "/api"))
         self.assertFalse(_regex_certainly_misses("(/api)", "/api"))
 
+    def test_regex_verdict_agrees_with_a_backtracking_engine(self):
+        # The evaluator holds each run of optional or repeated elements by its first state and reads stretches of
+        # identical elements at once (so `[a-z]{0,999}` costs one test per character): on random patterns of the
+        # evaluated subset (bounded and unbounded repeats of literals, classes and '.') and random paths, every
+        # proven verdict agrees with Python's re, and a spelling of a path that matches is never proven to miss.
+        import random
+        import re
+        from ferrum_migration.ferrum import _regex_may_match_spelling, _regex_verdict
+        rng = random.Random(59)
+        atoms = ["a", "b", "/", "[ab]", "[^a]", ".", "[a-c]", "%", "1"]
+        quantifiers = ["", "", "?", "*", "+", "{2}", "{0,3}", "{1,}", "{0,40}"]
+        for _ in range(1500):
+            pattern = "^" + "".join(rng.choice(atoms) + rng.choice(quantifiers) for _ in range(rng.randint(1, 6))) + "$"
+            for _ in range(6):
+                path = "".join(rng.choice("ab/c1") for _ in range(rng.randint(0, 9)))
+                verdict = _regex_verdict(pattern, path)
+                with self.subTest(pattern=pattern, path=path):
+                    self.assertIn(verdict, (True, False))
+                    self.assertEqual(verdict, re.fullmatch(pattern[1:-1], path, re.ASCII) is not None)
+                    spelled = path.replace("a", "%61", 1)
+                    if "%" not in path and re.fullmatch(pattern[1:-1], spelled, re.ASCII) is not None:
+                        self.assertTrue(_regex_may_match_spelling(pattern, path))
+
     def test_many_hosts_sharing_a_fallback_path_are_indexed_by_host(self):
         import time
         routes = []
@@ -1604,10 +1627,11 @@ class BarePathTest(unittest.TestCase):
                     if p["id"] in ids and p["plugin_name"] == "request_termination")
 
     def envoy_with(self, routes, http_filter=None, domains=("*",), extra_vhosts=(), hcm_fields=None,
-                   route_config_fields=None):
+                   route_config_fields=None, bootstrap_fields=None):
         import yaml
         from helpers import read_fixture
         doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
+        doc.update(bootstrap_fields or {})
         hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
         hcm.update(hcm_fields or {})
         hcm["route_config"].update(route_config_fields or {})
@@ -2742,6 +2766,7 @@ class BarePathTest(unittest.TestCase):
         # counted.
         from unittest import mock
         from ferrum_migration import ferrum
+        _MAX_WORK = 100_000
         steps = [0]
         original = ferrum._spelling_acceptor
 
@@ -2772,6 +2797,38 @@ class BarePathTest(unittest.TestCase):
                     report = self.envoy_with(head + shared)[1]
                 self.assertLess(steps[0], bound, name)
                 self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # Routes that answer otherwise (418) are first evaluated over every spelling at once (the regex precheck),
+        # which spends the same budget. 32 shared 418 regexes with a wide bounded repeat that need a 'Q' no spelling
+        # has: each run of identical optional elements is read as one state (on d829577 the scan read about 84
+        # million regex states and took 13 seconds; Envoy 1.39.1 answers no spelling of the bare path from them, so
+        # nothing is reported). The states each regex step reads are counted.
+        regex_states = [0]
+        original_program = ferrum._regex_program
+
+        def counting_program(pattern):
+            program = original_program(pattern)
+            if program is None:
+                return None
+            step, start, accepting = program
+
+            def counted(states, char):
+                regex_states[0] += len(states)
+                return step(states, char)
+            return counted, start, accepting
+
+        teapots = [{"name": f"t{k}", "match": {"safe_regex": {"regex": "^/svc-[^/]{0,999}Q" + "Q" * k + "$"}},
+                    "direct_response": {"status": 418}} for k in range(32)]
+        with mock.patch.object(ferrum, "_regex_program", counting_program):
+            report = self.envoy_with(head[:1] + teapots)[1]
+        self.assertLess(regex_states[0], 200_000)
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # The precheck spends from the guard's budget (the element tests its steps run): once the budget is spent
+        # the answer is unknown, so the route may match (conservative).
+        from ferrum_migration.ferrum import _regex_may_match_spelling
+        pattern = "^/svc-[a-z0-9-]{0,99}[ab]{0,99}Q$"
+        self.assertFalse(_regex_may_match_spelling(pattern, path, [_MAX_WORK]))
+        self.assertTrue(_regex_may_match_spelling(pattern, path, [50]))
+        self.assertTrue(_regex_may_match_spelling(pattern, path, [-1]))
 
     def test_envoy_folded_suffix_regex_matches_escapes_of_uppercase_characters(self):
         # `prefix: /apJ/` (410) and `(?i)^.*[^J]4A$` (418): Envoy 1.39.1 answers /apJ with 404 and both /ap%4A and
@@ -3232,12 +3289,41 @@ class BarePathTest(unittest.TestCase):
                 report = self.envoy_with(prefix, health([{"name": ":path", "string_match": {"exact": exact}}]),
                                          hcm_fields=normalize)[1]
                 self.assertEqual("trailing-slash-bare-path" in codes(report, "error"), reaches)
+        # Without normalize_path on the connection manager, Envoy reads the runtime key
+        # http_connection_manager.normalize_path when it loads it. Envoy 1.39.1 answers /ap%69 with 404 from a
+        # matcher for /ap%69 when a static layer sets it to 100 (flat or nested, also before an admin layer), and
+        # with 200 when it is 0, when a disk layer after it sets 0, or when the connection manager sets
+        # normalize_path false.
+        key = "http_connection_manager.normalize_path"
+        static = {"name": "static", "static_layer": {key: 100}}
+        nested = {"name": "static", "static_layer": {"http_connection_manager": {"normalize_path": 100}}}
+        admin = {"name": "admin", "admin_layer": {}}
+        disk = {"name": "disk", "disk_layer": {"symlink_root": "/srv/runtime/current", "subdirectory": "envoy"}}
+        for layers, hcm, reaches in (([static], None, False), ([nested, admin], None, False),
+                                     ([{"name": "static", "static_layer": {key: 0}}], None, True),
+                                     ([static, disk], None, True), ([static], {"normalize_path": False}, True),
+                                     (None, None, True)):
+            with self.subTest(runtime=layers, hcm=hcm):
+                bootstrap = {"layered_runtime": {"layers": layers}} if layers is not None else None
+                report = self.envoy_with(routes, health([{"name": ":path", "string_match": {"exact": "/ap%69"}}]),
+                                         hcm_fields=hcm, bootstrap_fields=bootstrap)[1]
+                self.assertEqual("trailing-slash-bare-path" in codes(report, "error"), reaches)
         # Pass-through mode answers 404 while healthy and 503 after POST /healthcheck/fail (Envoy 1.39): reported.
-        report = self.envoy_with(routes, health([{"name": ":path", "string_match": {"exact": "/api"}}],
-                                                pass_through_mode=True))[1]
-        self.assertNotIn("trailing-slash-bare-path", codes(report))
-        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
-        self.assertIn("503", caveat.message)
+        # Envoy builds its cache only for a cache_time of at least 1 ms: Envoy 1.39.1 answers /api with 404 alike
+        # with cache_time omitted, 0s and 0.0004s, so those are pass-through too; a 5s cache is read as answering.
+        for cache_time in (None, "0s", "0.0004s", {"seconds": 0, "nanos": 400000}, "5s"):
+            with self.subTest(cache_time=cache_time):
+                extra = {"pass_through_mode": True}
+                if cache_time is not None:
+                    extra["cache_time"] = cache_time
+                report = self.envoy_with(routes, health([{"name": ":path", "string_match": {"exact": "/api"}}],
+                                                        **extra))[1]
+                if cache_time == "5s":
+                    self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+                    continue
+                self.assertNotIn("trailing-slash-bare-path", codes(report))
+                caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+                self.assertIn("503", caveat.message)
 
     def test_envoy_route_fault_abort_preempts_a_direct_404(self):
         def run(per_filter):

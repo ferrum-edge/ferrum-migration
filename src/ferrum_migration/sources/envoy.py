@@ -275,6 +275,9 @@ class _Envoy:
         self.plan = Plan(platform=PLATFORM)
         self.clusters: dict[str, dict] = {}
         self.has_runtime = bool(root.get("layered_runtime") or root.get("runtime"))
+        #: Whether the bootstrap's runtime establishes http_connection_manager.normalize_path at 100 (path
+        #: normalization on for a connection manager that does not set normalize_path).
+        self.runtime_normalize_path = _runtime_feature_always_on(root, "http_connection_manager.normalize_path")
         self.redirect_vhosts: list[tuple[str, list[str] | None, int | None, list[RouteSpec]]] = []
         self._cors_origin_cache: dict[int, tuple[Any, list[Any], str | None, str]] = {}
         self._cors_config_cache: dict[tuple, tuple[Any, dict | None, str | None]] = {}
@@ -535,13 +538,17 @@ class _Envoy:
                 self.report.warning("envoy-http-filter-omitted", ref, f"HTTP filter {kind} is not migrated.")
                 if kind == "health_check":
                     # It answers matching requests itself before routing; in pass-through mode (without a cache) only
-                    # while Envoy's health check is failed (503, for example after POST /healthcheck/fail).
+                    # while Envoy's health check is failed (503, for example after POST /healthcheck/fail). Envoy
+                    # builds the cache only for a cache_time of at least 1 ms (truncated, as Envoy reads it): a zero
+                    # one is no cache (an unreadable one is read as a cache: conservative).
                     pass_through = typed.get("pass_through_mode")
                     if isinstance(pass_through, dict):
                         pass_through = pass_through.get("value")
                     matchers = seq(typed.get("headers")) if isinstance(typed.get("headers"), list) \
                         else [{"unreadable": True}]
-                    health_checks.append((matchers, pass_through is True and typed.get("cache_time") is None))
+                    cache_time = typed.get("cache_time")
+                    no_cache = cache_time is None or util.proto_duration_ms(cache_time) == 0
+                    health_checks.append((matchers, pass_through is True and no_cache))
             elif kind == "buffer":
                 # Envoy's buffer filter buffers the entire request body before forwarding or running local replies
                 # (returning HTTP 413 on oversized chunked uploads), whereas Ferrum request_size_limiting streams
@@ -625,9 +632,11 @@ class _Envoy:
                   "has_local_reply": has_local_reply,
                   "pre_route_answer": pre_route_answer,
                   "hcm_fault_abort": hcm_fault_abort,
-                  # RFC 3986 normalization before routing, which decodes percent-encoded unreserved characters
-                  # (unset is off; a runtime override is not read, so it stays off here: conservative).
-                  "path_normalized": config.get("normalize_path") is True,
+                  # RFC 3986 normalization before routing, which decodes percent-encoded unreserved characters.
+                  # Unset, Envoy reads the runtime key http_connection_manager.normalize_path once, when it loads
+                  # the connection manager (default 0): on only where the bootstrap's runtime establishes 100.
+                  "path_normalized": config.get("normalize_path") is True
+                                     or ("normalize_path" not in config and self.runtime_normalize_path),
                   "health_checks": health_checks,
                   # Envoy matches the request authority's port against the domains unless the route configuration
                   # or the connection manager drops it first.
@@ -1976,6 +1985,64 @@ def _parse_envoy_compressor(typed: dict) -> tuple[str, Any]:
     cfg, err = compression_config([algo], min_content_length=min_len, content_types=content_types,
                                   allow_ranges=False, remove_accept_encoding=remove_ae)
     return ("plugin", (cfg, dropped_wild)) if cfg is not None else ("refuse", err)
+
+
+def _runtime_feature_always_on(root: dict, key: str) -> bool:
+    """Whether Envoy's runtime, as the bootstrap configures it, certainly enables the feature ``key`` for every check
+    of ``featureEnabled(key, 0)``: its value is a number of at least 100 (a percentage) in the last static layer that
+    sets it, and no disk or RTDS layer (whose values come from outside the file) follows that layer. Without
+    ``layered_runtime`` Envoy uses an empty static layer and an admin layer; an admin layer starts empty (values are
+    only set later through the admin interface), so it does not change a value read at startup. A deprecated
+    ``runtime``, an unreadable layer, a key spelled two ways in one layer with different values, or a value of
+    another type (a string, a boolean, a fractional percent) is not established (False, as when it is off)."""
+    if root.get("runtime") is not None:
+        return False
+    layered = root.get("layered_runtime")
+    if layered is None:
+        return False
+    if not isinstance(layered, dict) or not isinstance(layered.get("layers", []), list):
+        return False
+    value: Any = None
+    for layer in layered.get("layers", []):
+        if not isinstance(layer, dict):
+            return False
+        if "static_layer" in layer:
+            values = _flattened_runtime(layer["static_layer"])
+            if values is None:
+                return False
+            if key in values:
+                value = values[key]
+        elif "admin_layer" in layer:
+            continue
+        else:
+            value = _UNKNOWN_RUNTIME  # a disk or RTDS layer (or an unknown kind) may set it
+    # (Envoy 1.39.1 normalizes with 100 and 100.5, and not with 0 or without the key.)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 100 <= value < 2 ** 63
+
+
+_UNKNOWN_RUNTIME = object()
+
+
+def _flattened_runtime(layer: Any, prefix: str = "") -> dict[str, Any] | None:
+    """A static runtime layer's values by dotted key, as Envoy flattens nested mappings (a mapping with a
+    ``numerator`` or ``denominator``, or an empty one, is a value itself); a key reached two ways with different
+    values maps to ``_UNKNOWN_RUNTIME``. ``None`` when the layer is not a mapping."""
+    if not isinstance(layer, dict):
+        return None
+    values: dict[str, Any] = {}
+    for name, item in layer.items():
+        key = f"{prefix}{name}"
+        if isinstance(item, dict) and item and "numerator" not in item and "denominator" not in item:
+            nested = _flattened_runtime(item, key + ".") or {}
+            items = nested.items()
+        else:
+            items = ((key, item),)
+        for flat, flat_value in items:
+            if flat in values and values[flat] != flat_value:
+                values[flat] = _UNKNOWN_RUNTIME
+            else:
+                values.setdefault(flat, flat_value)
+    return values
 
 
 def _parse_envoy_fault(typed: dict, *, has_runtime: bool = False) -> tuple[str, Any]:
