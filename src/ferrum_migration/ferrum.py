@@ -3666,9 +3666,9 @@ class _VhostHostIndex:
                 self.by_exact.setdefault(host, []).append(key)
 
     def _build_under(self, wanted: set[str]) -> None:
-        """Adds the virtual hosts under each suffix of ``wanted`` (not yet built) to the suffix tables, in the order
-        they were indexed (repeated once per host under the suffix): each host's own suffixes are sliced once and
-        kept only where wanted."""
+        """Adds the virtual hosts under each suffix of ``wanted`` (not yet built) to the suffix tables, each once, in
+        the order they were indexed (a virtual host with many hosts under the suffix is listed once): each host's own
+        suffixes are sliced once and kept only where wanted."""
         assert self._exact_under is not None
         for table, source, wildcard in ((self._exact_under, self.by_exact, False),
                                         (self._wildcard_under, self.by_suffix, True)):
@@ -3683,7 +3683,7 @@ class _VhostHostIndex:
                         found.setdefault(suffix, []).extend(keys)
                     dot = name.find(".", dot + 1)
             for suffix in wanted:
-                table[suffix] = sorted(found.get(suffix, ()), key=self._position.__getitem__)
+                table[suffix] = sorted(set(found.get(suffix, ())), key=self._position.__getitem__)
 
     def _under(self, wildcard: bool, suffix: str) -> list[str]:
         """The virtual hosts with a wildcard (``wildcard``) or an exact host under ``suffix``."""
@@ -4009,9 +4009,12 @@ class _BarePathLookup:
         if not any(self._has_other_vhost_entry(route, bucket)
                    for bucket in self.routes_by_listener.get(listener, _EMPTY_BARE_PATH_INDEX).spelling_buckets(bare)):
             return None
-        for key in index.keys(guard_hosts, by_header):
-            if key == route.source_vhost:
+        # Lazily, each virtual host once (the first answer ends the lookup before the rest are enumerated).
+        visited: set[str] = set()
+        for key in index.iter_keys(guard_hosts, by_header):
+            if key == route.source_vhost or key in visited:
                 continue
+            visited.add(key)
             # Each virtual host looked up counts, whether or not it holds a candidate (a lookup costs about four
             # route checks).
             for _ in range(4):

@@ -3751,6 +3751,45 @@ class BarePathTest(unittest.TestCase):
                 self.assertEqual(sum(map(len, index._exact_under.values())), 0)
                 self.assertEqual(set(index._wildcard_under), {".guard.test"})
 
+    def test_envoy_vhost_lookup_stops_at_the_first_answer_without_enumerating_every_host(self):
+        # A wildcard guard's lookup reads the virtual hosts under its suffix lazily, each once, and stops at the first
+        # that answers: 300 slash prefixes on *.example.test beside 300 exact virtual hosts with 21 aliases each, the
+        # first answering `/` and the others on disjoint exact paths, read one key per guard (on 5a597f1 every guard
+        # enumerated all 300 first, and each virtual host once per alias). A virtual host with many aliases under a
+        # suffix is listed once in its table.
+        import yaml as yaml_module
+        from unittest import mock
+        from helpers import read_fixture
+        from ferrum_migration import ferrum
+        yielded = []
+        inner = ferrum._VhostHostIndex.iter_keys
+
+        def counting(self, *args, **kwargs):
+            for key in inner(self, *args, **kwargs):
+                yielded.append(key)
+                yield key
+
+        doc = yaml_module.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["route_config"]["virtual_hosts"] = [
+            {"name": "guard", "domains": ["*.example.test"],
+             "routes": [{"match": {"prefix": f"/p{k}/"}, "route": {"cluster": "users_service"}} for k in range(300)]},
+            {"name": "h0", "domains": ["h0.example.test"] + [f"a{j}.h0.example.test" for j in range(20)],
+             "routes": [{"match": {"prefix": "/"}, "route": {"cluster": "users_service"}}]}] + [
+            {"name": f"h{k}", "domains": [f"h{k}.example.test"] + [f"a{j}.h{k}.example.test" for j in range(20)],
+             "routes": [{"match": {"path": f"/q{k}"}, "route": {"cluster": "users_service"}}]} for k in range(1, 300)]
+        with mock.patch.object(ferrum._VhostHostIndex, "iter_keys", counting):
+            result, report, _ = migrate("envoy", yaml_module.safe_dump(doc))
+        assert_structurally_valid(self, result.config)
+        guards = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
+        self.assertTrue(guards)
+        self.assertEqual(len(guards), 300)
+        self.assertLess(len(yielded), 3 * 300)
+        index = ferrum._VhostHostIndex()
+        for k in range(50):
+            index.add(f"v{k}", [f"a{j}.v{k}.example.test" for j in range(20)])
+        self.assertEqual(index._under(False, ".example.test"), [f"v{k}" for k in range(50)])
+
     def test_envoy_listener_index_builds_suffix_tables_only_for_wildcard_guards(self):
         # The same for the virtual hosts of an Envoy listener (and the listener's preempting virtual hosts): no
         # domain-suffix table before a wildcard guard asks, and then only its own suffix's (on 9c2e57a every ancestor
