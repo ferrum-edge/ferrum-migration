@@ -10,7 +10,7 @@ includes outside the given input and never starts or deploys anything.
 #: version, ``ferrum-migrate --version`` prints it, and reports record it as
 #: ``tool_version``. A plain ``X.Y.Z`` literal; the release workflow requires the
 #: pushed ``vX.Y.Z`` tag to equal it.
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 #: Ferrum Edge commit whose config structs, plugin validators and settings
 #: inventory the mappings were verified against.
