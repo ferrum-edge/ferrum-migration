@@ -27,10 +27,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   gRPC-Web trailer frame, `Location` kept), unless a location named `/api` in that server is selected
   instead; when another server's exact `/api` route prevents the redirect, error
   `nginx-bare-path-redirect-lost` is reported for an exact `location = /api/` (error
-  `trailing-slash-guard-conflict`, naming the lost 404, when it is `internal`), and a prefix
-  location is refused with error `trailing-slash-guard-conflict`, naming the lost 301 (an unread include in
-  the node makes the lost answer unknown, and an `error_page` for 301 on the redirecting location names that
-  error page's response instead, for an exact location too). A refused exact `location = /api/`,
+  `trailing-slash-guard-conflict` when it is `internal` or its answer is unknown), and a prefix
+  location is refused with error `trailing-slash-guard-conflict`. The message names the lost 301, or the
+  lost 404 of an `internal` location, only when NGINX is proven to send it: an unread include in the node,
+  or server directives the conversion does not support (such as a `rewrite`) that run before location
+  selection, make the lost answer unknown, and an `error_page` for 301 on the redirecting location, or for
+  404 on the selected `internal` location, is named instead, for an exact location too. A refused exact `location = /api/`,
   which NGINX still selects for `/api`, gets that bare-path route too: the 301 when it redirects,
   as does a refused prefix `location /api/` that passes requests on (NGINX redirects `/api` before the
   location's own handlers run, or answers 404 when it is `internal`; the slash path keeps its refusal), unless

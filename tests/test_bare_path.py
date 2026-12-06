@@ -529,6 +529,35 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("error_page for 301", message)
         self.assertNotIn("301 redirect of", message)
         self.assertEqual([status(p) for p in proxies(result.config, "/docs")], ["refused"])
+        # NGINX 1.31.10, another server's `location = /docs { return 204; }` occupying the slot: the default server
+        # answers /docs with 418 when the node's exact sibling is internal with `error_page 404 =418 /replacement`,
+        # and when a server-level rewrite sends /docs to /replacement before location selection. The conflicts do
+        # not claim a lost 404 or 301: they name the error_page, or call the answer unknown.
+        replacement = "location = /replacement { return 418; }"
+        for name, server in (
+                ("internal error_page", "location /docs/ { proxy_pass http://echo-a:8080; } "
+                                        "location = /docs/ { internal; error_page 404 =418 /replacement; "
+                                        "proxy_pass http://echo-a:8080; } " + replacement),
+                ("server rewrite, prefix", "rewrite ^/docs$ /replacement last; "
+                                           "location /docs/ { proxy_pass http://echo-a:8080; } " + replacement),
+                ("server rewrite, exact", "rewrite ^/docs$ /replacement last; "
+                                          "location = /docs/ { proxy_pass http://echo-a:8080; } " + replacement)):
+            with self.subTest(conflict=name):
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{ listen 8080 default_server; {server} }}
+                      server {{ listen 8080; server_name named.example.test; location = /docs {{ return 204; }} }}
+                    }}
+                """)
+                conflicts = [c.message for c in report.caveats
+                             if c.code in ("trailing-slash-guard-conflict", "nginx-bare-path-redirect-lost")]
+                self.assertTrue(conflicts)
+                self.assertNotIn("nginx-bare-path-redirect-lost", codes(report))
+                for message in conflicts:
+                    self.assertNotIn("404 guard", message)
+                    self.assertNotIn("with 404 (", message)
+                    self.assertNotIn("301 redirect of", message)
+                    self.assertIn("error_page for 404" if name == "internal error_page" else "unknown", message)
 
     def test_nginx_longest_prefix_404_is_the_sources_answer(self):
         result, report, _ = nginx("""
@@ -3061,6 +3090,47 @@ class BarePathTest(unittest.TestCase):
             for patch in patches:
                 patch.stop()
         self.assertEqual(builds["_regex_elements"], 1060)
+
+    def test_compiled_regex_programs_stay_compact_across_virtual_hosts(self):
+        # Eight virtual hosts, each with a proxying /api/ prefix and sixteen distinct direct-response regexes whose
+        # wide bounded repeats are only ruled out for /api by evaluation, so every regex program is built and kept
+        # for the conversion. Each keeps a few values per stretch of identical elements, not per expanded
+        # repetition: the conversion's traced peak stays a few MiB (30.7 MiB on a6adb3e, which kept every element
+        # of each [xy]{0,999}[xz]{0,999}; with 64 such hosts of 64 routes its peak RSS was 1,028 MiB, 129 MiB now).
+        import tracemalloc
+        from unittest import mock
+        from ferrum_migration import ferrum
+        builds = [0]
+        inner = ferrum._regex_program.__wrapped__
+
+        def counting(pattern):
+            builds[0] += 1
+            return inner(pattern)
+
+        def host_routes(v):
+            return [{"name": f"api{v}", "match": {"prefix": "/api/"}, "route": {"cluster": "users_service"}}] + [
+                {"name": f"r{v}-{k}", "match": {"safe_regex": {
+                    "regex": "^/ap[xy]{0,999}[xz]{0,999}[0-9][i][%05d]{0}$" % (v * 16 + k)}},
+                 "direct_response": {"status": 418}} for k in range(16)]
+        extra = [{"name": f"vh{v}", "domains": [f"h{v}.example.test"], "routes": host_routes(v)} for v in range(1, 8)]
+        tracemalloc.start()
+        try:
+            with mock.patch.object(ferrum._regex_program, "__wrapped__", counting):
+                result, report, _ = self.envoy_with(host_routes(0), domains=("h0.example.test",),
+                                                    extra_vhosts=extra)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(builds[0], 128)
+        self.assertEqual(result.stats["proxies"], 152)
+        self.assertLess(peak, 8 * 2 ** 20)
+        # The compact form reads as the expanded one did: a wide repeat is one stretch, and the verdicts hold.
+        runs, fold = ferrum._regex_elements("^/ap[xy]{0,999}[xz]{0,999}[0-9][i][00001]{0}$")
+        self.assertEqual(runs, (("/", "one", 1), ("a", "one", 1), ("p", "one", 1), ("[xy]", "opt", 999),
+                                ("[xz]", "opt", 999), ("[0-9]", "one", 1), ("[i]", "one", 1)))
+        self.assertFalse(fold)
+        self.assertTrue(ferrum._regex_verdict("^/ap[xy]{0,999}[xz]{0,999}[0-9][i]$", "/apxxz7i"))
+        self.assertFalse(ferrum._regex_verdict("^/ap[xy]{0,999}[xz]{0,999}[0-9][i]$", "/api"))
 
     def test_concurrent_conversions_do_not_charge_each_other(self):
         # Each regex step charges the meter its caller passes, so work another conversion does in between (here,

@@ -44,7 +44,7 @@ input file --(safe_load / nginx parser)--> source translator --> Plan (IR) --> e
 | Frontend client CA: one listener-wide bundle only when every migrated route that required client certificates named the same single bundle; otherwise those routes are refused (`frontend-client-ca-scope`) and no bundle is configured. Unreproducible per-scope trust (no CA file, Envoy SAN/hash pins) refuses that scope's routes | Ferrum file mode has one client CA bundle per HTTPS listener. Concatenating bundles from separate NGINX servers, Envoy listeners, Istio Gateway servers or Traefik TLS options would let clients trusted by one scope reach another. Separately configured frontends keep the boundaries. |
 | Traefik `default` TLS options `clientAuth` (Traefik's built-in default only on the operator's statement) becomes the client CA of every HTTPS route; a malformed entry, unverified types (`RequestClientCert`/`RequireAnyClientCert`) or anything but one `caFiles` path refuses every HTTPS route (`traefik-client-auth`). Other options never reach this step (`traefik-tls-options-scope`) | Traefik enforces client certificates in the TLS handshake. Treating clientAuth as metadata would drop mandatory client certificates from the migrated routes. |
 | Projected backend timeouts carry a `timeout-approximate` warning | Same unit, different semantics: Ferrum's `backend_read_timeout_ms` is applied separately to header wait, stream idle time, and buffered client-body collection before dispatch (`backend_write_timeout_ms` separately bounds upstream write idle time). |
-| Exact route for the bare path of a trailing-slash prefix: 301 to `/api/` for a migrated NGINX location named `/api/` (prefix or exact: they share one location tree node, which redirects when either of them passes requests on, so a migrated exact `location = /api/` gets the redirect even when its prefix sibling is refused, and a refused prefix `location /api/` that passes requests on keeps its redirect too, since NGINX redirects in the find-config phase before the location's handlers run; its slash path keeps the 503 placeholder) served on every listener Ferrum opens, whose server's client-certificate verification Ferrum enforces and whose server's admission the conversion does not refuse (`RouteSpec.admission_refusals`: listeners, `ssl_reject_handshake`, address-specific listeners, host ownership, nested wildcard scopes, default-server conflicts, `server_name`) (otherwise a 503 placeholder with error `trailing-slash-bare-path`, also for the 404 of a refused exact location: Ferrum would send that server's answer to requests it never admitted) with `proxy_pass`/`grpc_pass`/other `*_pass` (also with `return` or `deny`; 404 when the location NGINX selects for `/api`, the exact one when both exist, is `internal`, and likewise when ordinary location selection picks an `internal` location for the bare path: its configured answer never runs, and its `error_page` for 404 is an error; an explicit `location = /api` keeps precedence, and an explicit exact route that matches only some methods, which Ferrum selects for every method (405 for the others), is error `trailing-slash-bare-path` when the source may have answered the other methods from another route that matches one of them (a route's own 404 included; per host); a refused location keeps its refusal, and a refused exact `location = /api/`, which NGINX still selects for `/api`, also gets its bare-path route: the 301 when it redirects, 404 when it is `internal`, with error `trailing-slash-bare-path` when its `error_page` for 404 can change that answer, whichever location of the node is declared first; a 503 with that error when the server has directives the conversion does not support, such as a `rewrite`, which run before location selection; a cross-server conflict for an `internal` one is error `trailing-slash-guard-conflict`), otherwise 404, with error `trailing-slash-bare-path` when another route of the same source virtual host could have served it with any method (a 404 route that the source's precedence proves to answer it counts as the source's 404: NGINX's exact location, else its longest prefix location with `^~`, else the first regex location in source order when it provably matches (none possibly matching earlier; a location that may be selected for it (the longest matching prefix, or a regex location tried before one that certainly matches) with nested locations, which are not migrated and which NGINX searches next in the selected location, leaves the answer unknown: error), else the longest prefix location, the first matching route of an Envoy virtual host or of the only Istio VirtualService for the host; regex routes in a small ASCII subset are evaluated against the bare path with a Thompson NFA bounded by path length times states, so a proven match can win and a proven miss does not count, others may match; any NGINX `error_page` for 404 on the answering location (when its 404 comes from NGINX's special-response handler, a `return 404` without text; a `return 404 "text"` is sent as it is), or on the server when no location may match, is an error, because '=', a redirect target or an error raised by the handler changes the status; in an ordered list, routes after the first one that certainly matches are not candidates; a Kong 404 termination that other plugins (translated or refused ones) run before or that has a `condition` (Kong skips it when the condition is false), on a TLS-only route (426 for plaintext), on a route without `protocols` (Kong 3.16 defaults them to `https` alone, Kong 3.10 to `http` and `https`) or on a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415 before its plugins run), NGINX server-level access rules that can deny (a `deny` reached before any `allow all`) when no location may match, an NGINX `error_page` for 413 on the configuration whose nonzero `client_max_body_size` is checked first, a server `error_page` for `limit_req`'s status (503 or `limit_req_status`) or the static handler's 301 or 405 when no location matches (for the redirect: error `nginx-bare-path-error-page`), an `if` block, a `rewrite` or a `break` before the `return` of a location NGINX may select for it, a source route whose hosts the conversion cannot represent (it may overlap the guard's hosts), an Envoy `typed_per_filter_config` the conversion does not read on the answering route (it can enable a filter that answers first), an Envoy `local_reply_config`, an Envoy virtual host selected by the request authority's port as well as its host (a domain with a port matches only that port, and one without a port only authorities without one, unless the route configuration sets `ignore_port_in_host_matching: true` or the connection manager `strip_any_host_port: true`; Ferrum matches the host whatever the port) or by the authority as received (a host ending in a dot does not match a domain without one unless the connection manager sets `strip_trailing_host_dot: true`) or by a domain ending in a dot (only dotted authorities match it, none once the dot is stripped), and any Envoy virtual host when the route configuration sets `vhost_header` (Envoy selects it by that request header instead of the authority), each when another virtual host of the listener that such requests may reach (hosts that can overlap, among the domains a request authority can select (`RouteSpec.source_vhost_reachable_hosts`), compared without a dot ending them as Ferrum matches them, through the listener's virtual hosts and its virtual hosts that may answer first (`require_tls` on a plaintext listener, an unread `matcher`: `RouteSpec.source_listener_preempting_vhosts`) indexed by exact host, wildcard suffix and the domain suffixes hosts fall under, so a listener with one virtual host, or with others for disjoint hosts, exact or wildcard, reads no route and no `require_tls` entry per guard; or any with `vhost_header`, whose routes are looked up once per guard in one listener index) requires TLS on a plaintext listener (`require_tls` redirects before route matching, even with no routes) or has a route that may match the bare path, or when the guard would copy this virtual host's own 404 response, with exceptions or not (otherwise those requests get Envoy's own 404 for no route, which the generic guard matches: `RouteSpec.source_vhost_selection`, `_BarePathLookup.other_vhost_answer`; with a `vhost_header` the reachable domains are those left after the route configuration's `ignore_port_in_host_matching`, the connection manager's rewrites not applying to the header; and for a virtual host with no selection reason, a `*` catch-all included, a more specific virtual host that may answer first, `_BarePathLookup.more_specific_vhost_answer`, read lazily up to the first one; a TLS listener's `require_tls` virtual host whose connection manager keeps a client's X-Forwarded-Proto, or on any listener whose connection manager's `scheme_header_transformation` sets `http`, preempts its own guards too, `_BarePathLookup.self_preempting_vhosts` (one setting `https` never redirects, so it preempts nothing, and its routes are converted for plaintext); connection-manager processing before route lookup (`RouteSpec.source_hcm_pre_route`: a rejecting or unread original IP detection extension, early header mutations) makes every guard of that connection manager uncertain; a listener-wide route lookup for a vhost_header or catch-all guard skips the guard's own virtual host's entries by bisection on source order (`_BarePathLookup.vhost_order_range`); an NGINX location selected (or possibly selected) for the bare path with a `limit_except` block makes the answer uncertain (`RouteSpec.source_limit_except`); a `vhost_header` is ignored for a route configuration with only the `*` virtual host), an Envoy route `match` on `cookies` or another field the conversion does not read (refused), an Envoy HCM fault filter abort when no route certainly matches (when one does, selected or not, the matching route's effective fault configuration decides), an HCM health_check filter not in pass-through mode whose header matchers do not exclude the bare path (a `:path` matcher is read against every request the guard receives: the bare path with any characters percent-encoded, which Ferrum decodes before routing, and with a query), and a fault abort that applies to an Envoy direct 404 route make the 404 uncertain (error), and a pass-through health_check filter that may match it is warning `trailing-slash-bare-path-404` (503 while Envoy's health check is failed); the proven answering route's 404 termination (for a source without a precedence rule, such as Kong, the only route that may match, when it certainly matches on every host of the guard, with warning `trailing-slash-bare-path-404` for a Kong route with hosts whose copy is kept, since Kong matches a Host with a trailing dot or in other letter case to no route while Ferrum sends the copy; for Envoy and Istio without a copied response, the same warning for a route that may match a percent-encoded spelling of the bare path, which Envoy matches as received, but not the bare path itself; a 404 route that only may answer is warning `trailing-slash-bare-path-404` (and, in an ordered Envoy or Istio list where the answering route is not proven, a route that may answer with its own 404 body or headers, including headers only the source sends, such as Envoy's `response_headers_to_add`)) is copied to the guard only when that route is migrated and the conversion's 1 MiB copy budget allows it (shared by every copied 404 response with its `always` headers and every redirect's copied headers; past it a 404 guard answers the generic 404 with warning `trailing-slash-bare-path-response`, and a redirect keeps its 301 and `Location` without the headers, listed in `nginx-bare-path-redirect-headers`; guards sharing inherited headers share one prepared copy, its size and its list of headers not sent (each inherited `add_header` list read once, by list identity; a response that cannot take the prepared headers sends none of them; which of a redirect's headers fit is decided once per list for the shortest and the longest Location, which bound every redirect's size, and per Location size only when those two differ, near Ferrum's 1 MiB limit), so the work stays linear) (a refused one, for example over Ferrum's 1 MiB plugin config limit, leaves Ferrum's generic 404 and warning `trailing-slash-bare-path-response`), its other plugins are not, and for NGINX the static `add_header ... always` headers in effect for the configuration that answers the 404 are added (others, credential-like values, and headers that differ between possible answering locations, are listed in warning `nginx-bare-path-404-headers`, at most ten entries of at most 100 characters per caveat, a list shared by several routes spelled out once; with `add_header_inherit`, which is not migrated, no header is copied to the 404 or the 301); where the copied translated response differs from the source's own (NGINX's built-in HTML page for `return 404` without text, a `default_type` other than `text/plain`, a Content-Type NGINX picks from the bare path's extension, Envoy `response_headers_to_add` or `body_format` on a direct response, an Envoy or Istio direct response without a body, body format or response header operations (sent without a Content-Type; `RouteSpec.source_bodyless`), a Kong `request-termination` `message` (Kong sends only the message with `application/json; charset=utf-8`), Istio `headers.response` on a `directResponse`, NGINX `gzip on` or `charset` in effect for the `return`), warning `trailing-slash-bare-path-response` says so; a 404 proven to come from an Envoy or Istio route (copied, or the generic 404 when the copy is refused or past the budget) is also warning `trailing-slash-bare-path-spelling` (Ferrum decodes percent-escapes in the request path before routing, so the guard answers other spellings of the bare path, such as `/ap%69`, or `/%2D` for `/-`, which Envoy matches as received and can route elsewhere; likewise a response copied from Kong for a bare path with an RFC 3986 reserved character, such as `/retired%3Aitem/next`, since Kong's router decodes only unreserved characters); the report notes that Ferrum answers native gRPC with HTTP 200 and `grpc-status: 12` (as Envoy and Istio's proxies do; a change from sources that send the HTTP 404); for an NGINX 404, warning `nginx-bare-path-404` reports the answering configuration's `client_max_body_size` 413 (for a declared `Content-Length`) and, when no location may match, the server's effective `limit_req` and the implicit static handler: a file, a 301 for a directory of that name, 405 for other methods). An NGINX location named like the bare path is selected before the redirect; another server's exact bare-path route that prevents the redirect is reported (`nginx-bare-path-redirect-lost` for an exact `= /api/` location; a prefix location is refused with `trailing-slash-guard-conflict`, which names the lost 301, or an answer that is unknown (an unread include in the node) or that the redirecting location's `error_page` for 301 replaces, as the exact location's error does). The redirect carries the static `add_header` headers in effect for the redirecting location (the exact one when both exist; NGINX sends them with a 301 even without `always`), lists the rest (`nginx-bare-path-redirect-headers`), and an `error_page` for 301 there is an error (`nginx-bare-path-error-page`) | Source `/api/` did not match `/api`; Ferrum's `/api` would. NGINX's `auto_redirect` answers that bare path in the find-config phase, before `return`, access rules and proxying (its `client_max_body_size` 413 is not kept, and Edge answers a native gRPC request with HTTP 200 and `grpc-status: 13` instead of the 301, and a gRPC-Web request with HTTP 200 and `grpc-status: 13` in a gRPC-Web trailer frame, keeping `Location`); other sources pass it to their next matching route, which the output cannot reproduce for that path. The guard has no method condition, and routes are indexed once per source virtual host (or, without one, by exact host, wildcard suffix and any-host) by literal prefix (a translated regex route without one by the literal suffix every match ends with, read atom by atom; a regex with neither stays a candidate for every guard) rather than scanned per guard; where no precedence rule applies, a first pass enumerates only routes that do not answer 404, and the first one found ends the lookup; when it finds none, a second pass looks for routes answering 404 that may match, and stops at the second distinct one (or at the first in the check of an explicit exact route that matches only some methods, where any other route answering the remaining methods is an error). |
+| Exact route for the bare path of a trailing-slash prefix (`/api` for `/api/`): the source's answer where it is proven (an NGINX 301 or 404, a copied 404 response), else 404, or a 503 placeholder where the answer cannot be established; conditions and diagnostic codes by source in [Bare paths of trailing-slash prefixes](#bare-paths-of-trailing-slash-prefixes) | Source `/api/` did not match `/api`; Ferrum's `/api` would. NGINX's `auto_redirect` answers that bare path in the find-config phase, before `return`, access rules and proxying; other sources pass it to their next matching route, which the output cannot reproduce for that path. |
 | Host-only 404 route per closed host scope (NGINX server, Envoy vhost, Istio host); only a closure for the same host names counts. When an overlapping host-only route blocks it, a `~/.*` regex 404 route appended after the scope's routes closes it. When neither fits, every emitted route that could receive the scope's unmatched requests (catch-all, or a covering wildcard of another scope) is refused (`scope-closure-skipped`) | Those sources never fall through to other hosts' routes; Ferrum's host tiers do. Ferrum tries every matching wildcard pattern's exact, prefix and regex routes before any wildcard host-only route, so a covering wildcard closure does not close a narrower scope. Ferrum rejects overlapping host-only proxies, but a regex route is not host-only; within a tier it runs after exact and prefix routes (regex in config order), so at worst it shadows another route with a 404. |
 | A wildcard host scope covering another scope's narrower wildcard: routes carrying the broader pattern refused (`nested-wildcard-scope`) | The source sends the narrower hosts only to the narrower scope. Ferrum's wildcard tier compares the path routes of every matching pattern, so the broader scope's routes could answer them, and no closure can prevent that. |
 | NGINX default server with a `server_name` that another server on the same listener covers keeps its named hosts (`nginx-default-server-named`). Default roles are taken only from the listeners Ferrum serves the server on: a default on some of them only keeps its named hosts (`nginx-default-server-listener`); different default servers on the main plaintext and TLS listeners have their catch-all routes refused (`nginx-default-server-conflict`) | NGINX prefers it for its own names; as a Ferrum catch-all those names would go to the other server's exact/wildcard tier. The fallback role for unknown names is not migrated. Dropped extra ports must not create a catch-all, and Ferrum's port-agnostic catch-all tier cannot keep two default servers apart. |
@@ -63,6 +63,214 @@ input file --(safe_load / nginx parser)--> source translator --> Plan (IR) --> e
 | Envoy routes/vhosts with non-CORS `typed_per_filter_config` are refused | Per-route config can re-enable a filter disabled at the HCM (for example authentication). |
 | Istio policies refuse a Gateway's routes in any namespace unless provably unrelated: a `targetRef` to another resource, or a selector pinning one of the Gateway selector's label keys to another value. Extra label keys and namespace-wide policies refuse (outside the Gateway/root namespace also `istio-policy-scope-unknown`) | Neither the gateway pods' namespace nor their labels are part of the input; one pod can carry every label of both selectors. |
 | Istio plaintext/HTTPS servers sharing hosts: merged only for the same host names or a catch-all side; a shared projection keeps both server ports, so `match.port` routes in it are refused; overlap through different names with a stricter HTTPS server or `match.port` routes refuses both projections (`istio-shared-host-scope`) | Ferrum serves port-agnostic routes on both listeners; equality of the strings is not the same as equal host scopes, and one port's view of `match.port` must not serve the other listener. |
+
+### Bare paths of trailing-slash prefixes
+
+A source prefix `/api/` does not match the bare path `/api`, but Ferrum's `/api/` prefix would. The emitter adds
+an exact route for each such bare path. It answers what the source answered when that is proven, and otherwise
+404. Where the answer cannot be established, the guard is a 503 placeholder and the route is reported. The guard
+has no method condition. The subsections below give the conditions by source, each with the diagnostic it
+raises.
+
+#### Every source
+
+* **Default answer.** The guard answers 404, the source's answer when no route served the bare path.
+* **Another route may have answered.** Another route of the same source virtual host may have served the bare
+  path with any method. The guard still answers 404, with error `trailing-slash-bare-path`. A route whose 404 the
+  source's precedence proves to answer counts as the source's 404. A source route whose hosts the conversion
+  cannot represent is a candidate, because it may overlap the guard's hosts.
+* **Explicit exact route for only some methods.** Ferrum selects such a route for every method and answers 405 for
+  the others. When the source may have answered those methods from another route that matches one of them, the
+  result is error `trailing-slash-bare-path`. This includes a route's own 404, and is checked per host.
+* **Regex routes.** Regex routes in a small ASCII subset are evaluated against the bare path with a Thompson NFA,
+  bounded by path length times states. A proven match can win and a proven miss does not count. Any other regex
+  route may match.
+* **Ordered lists.** In an ordered list, routes after the first one that certainly matches are not candidates.
+* **Copying the proven route's 404.** The proven answering route's 404 termination is copied to the guard. This
+  applies only when that route is migrated and the conversion's 1 MiB copy budget allows it.
+  * The copy budget is shared by every copied 404 response, with its `always` headers, and every redirect's copied
+    headers.
+  * Past the budget, or when the copied plugin is refused (for example over Ferrum's 1 MiB plugin config limit), a
+    404 guard answers the generic 404, with warning `trailing-slash-bare-path-response`.
+  * Only the termination is copied. The route's other plugins are not.
+  * Guards sharing inherited headers share one prepared copy, its size and its list of headers not sent. Each
+    inherited `add_header` list is read once, by list identity. A response that cannot take the prepared headers
+    sends none of them.
+  * Where the copied response differs from the source's own, warning `trailing-slash-bare-path-response` says so.
+    The differences covered are listed with each source below.
+* **A 404 route that only may answer** gives warning `trailing-slash-bare-path-404`.
+* **gRPC.** The report notes that Ferrum answers native gRPC with HTTP 200 and `grpc-status: 12`. Envoy and Istio's
+  proxies do the same; sources that send the HTTP 404 do not.
+* **Lookup cost.** Routes are indexed once per source virtual host (or, without one, by exact host, wildcard
+  suffix and any-host) by literal prefix, rather than scanned per guard.
+  * A translated regex route without a literal prefix is indexed by the literal suffix every match ends with,
+    read atom by atom. A regex with neither stays a candidate for every guard.
+  * Where no precedence rule applies, a first pass enumerates only routes that do not answer 404, and the first
+    one found ends the lookup.
+  * When it finds none, a second pass looks for routes answering 404 that may match. It stops at the second
+    distinct one. In the check of an explicit exact route that matches only some methods, it stops at the first,
+    because any other route answering the remaining methods is an error.
+
+#### NGINX
+
+* **Redirect.** A migrated location named `/api/` that passes requests on gets a guard answering 301 to `/api/`.
+  * Passing requests on means `proxy_pass`, `grpc_pass` or another `*_pass`, also next to `return` or `deny`.
+    NGINX's `auto_redirect` answers the bare path in the find-config phase, before `return`, access rules and
+    proxying.
+  * The prefix and exact locations named `/api/` share one location tree node. It redirects when either of them
+    passes requests on. A migrated exact `location = /api/` gets the redirect even when its prefix sibling is
+    refused. A refused prefix `location /api/` that passes requests on keeps its redirect too. Its slash path keeps
+    the 503 placeholder.
+  * The redirect is served on every listener Ferrum opens, when that server's client-certificate verification is
+    enforced and its admission is not refused. Otherwise the guard is a 503 placeholder with error
+    `trailing-slash-bare-path`, because Ferrum would send that server's answer to requests it never admitted. The
+    admission refusals are in `RouteSpec.admission_refusals`: listeners, `ssl_reject_handshake`, address-specific
+    listeners, host ownership, nested wildcard scopes, default-server conflicts and `server_name`. The same applies
+    to the 404 of a refused exact location.
+  * The redirect is warning `nginx-bare-path-redirect`. Its `client_max_body_size` 413 is not kept. Edge answers a
+    native gRPC request with HTTP 200 and `grpc-status: 13` instead of the 301, and a gRPC-Web request with HTTP 200
+    and `grpc-status: 13` in a gRPC-Web trailer frame, keeping `Location`.
+  * The redirect carries the static `add_header` headers in effect for the redirecting location (the exact one
+    when both exist). NGINX sends them with a 301 even without `always`. The rest are listed in warning
+    `nginx-bare-path-redirect-headers`. Which headers fit is decided once per list, for the shortest and the
+    longest Location, which bound every redirect's size, and per Location size only when those two differ, near
+    Ferrum's 1 MiB limit. Past the copy budget the redirect keeps its 301 and `Location` without the headers.
+  * An `error_page` for 301 on the redirecting location is error `nginx-bare-path-error-page`. So is an
+    `error_page` for 413 on the configuration whose nonzero `client_max_body_size` is checked first.
+* **Internal locations.** When the location NGINX selects for `/api` is `internal` (the exact one when both
+  exist), the guard answers 404. The same holds when ordinary location selection picks an `internal` location for
+  the bare path: its configured answer never runs. Its `error_page` for 404 is error `trailing-slash-bare-path`.
+* **Precedence.** An explicit `location = /api` keeps precedence. A refused location keeps its refusal.
+  * A refused exact `location = /api/` is still selected by NGINX for `/api`, so it gets its bare-path route: the
+    301 when it redirects, or 404 when it is `internal`. Error `trailing-slash-bare-path` is raised when its
+    `error_page` for 404 can change that answer, whichever location of the node is declared first.
+  * The answering location is NGINX's exact location, else its longest prefix location with `^~`, else the first
+    regex location in source order that provably matches (none possibly matching earlier), else the longest
+    prefix location.
+  * A location that may be selected for the bare path and has nested locations leaves the answer unknown (error).
+    Nested locations are not migrated, and NGINX searches them next in the selected location. This covers the
+    longest matching prefix, and a regex location tried before one that certainly matches.
+* **Processing that makes the answer uncertain** (error `trailing-slash-bare-path`):
+  * server directives the conversion does not support, such as a `rewrite`, which run before location selection
+    (a 503 placeholder);
+  * an `error_page` for 404 on the answering location (when its 404 comes from NGINX's special-response handler,
+    a `return 404` without text), or on the server when no location may match, because `=`, a redirect target or
+    an error raised by the handler changes the status (a `return 404 "text"` is sent as it is);
+  * server-level access rules that can deny (a `deny` reached before any `allow all`) when no location may match;
+  * a server `error_page` for `limit_req`'s status (503 or `limit_req_status`), or for the static handler's 301 or
+    405, when no location matches;
+  * an `if` block, a `rewrite` or a `break` before the `return` of a location NGINX may select;
+  * a `limit_except` block on a location selected, or possibly selected, for the bare path
+    (`RouteSpec.source_limit_except`).
+* **Copied 404 headers.** The static `add_header ... always` headers in effect for the configuration that answers
+  the 404 are added. Other headers, credential-like values, and headers that differ between possible answering
+  locations are listed in warning `nginx-bare-path-404-headers`. Each caveat lists at most ten entries of at most
+  100 characters, and a list shared by several routes is spelled out once. With `add_header_inherit`, which is not
+  migrated, no header is copied to the 404 or the 301.
+* **Copied 404 differences** (warning `trailing-slash-bare-path-response`): NGINX's built-in HTML page for
+  `return 404` without text, a `default_type` other than `text/plain`, a Content-Type NGINX picks from the bare
+  path's extension, and `gzip on` or `charset` in effect for the `return`.
+* **Other 404 notes.** Warning `nginx-bare-path-404` reports the answering configuration's `client_max_body_size`
+  413 (for a declared `Content-Length`). When no location may match, it also reports the server's effective
+  `limit_req` and the implicit static handler: a file, a 301 for a directory of that name, and 405 for other
+  methods.
+* **Another server's exact bare-path route** can prevent adding the guard. A location named like the bare path in
+  this server is selected before the redirect, so nothing is lost there. Otherwise the report names the answer
+  that was lost, and only claims a status the source is proven to send:
+  * an exact `location = /api/` that redirects keeps its location, with error `nginx-bare-path-redirect-lost`;
+  * a prefix location is refused, with error `trailing-slash-guard-conflict`;
+  * the message names the lost 301 only when NGINX is proven to send it, and the lost 404 only when the selected
+    `internal` location has no `error_page` for 404;
+  * the answer is called unknown when a location of the node includes a file the conversion did not read, or when
+    the server has directives the conversion does not support (such as a `rewrite`) that run before location
+    selection;
+  * the message names the `error_page` instead when the redirecting location's `error_page` for 301, or the
+    selected `internal` location's `error_page` for 404, can replace the status.
+
+#### Envoy and Istio
+
+* **Answering route.** The first matching route of an Envoy virtual host, or of the only Istio VirtualService for
+  the host, answers.
+* **Virtual host selection** (error `trailing-slash-bare-path` when another virtual host of the listener that such
+  requests may reach requires TLS on a plaintext listener, has a route that may match the bare path, or when the
+  guard would copy this virtual host's own 404 response). This applies to an Envoy virtual host selected by:
+  * the request authority's port as well as its host. A domain with a port matches only that port, and one
+    without a port only authorities without one, unless the route configuration sets
+    `ignore_port_in_host_matching: true` or the connection manager sets `strip_any_host_port: true`. Ferrum matches
+    the host whatever the port;
+  * the authority as received. A host ending in a dot does not match a domain without one, unless the connection
+    manager sets `strip_trailing_host_dot: true`;
+  * a domain ending in a dot. Only dotted authorities match it, and none once the dot is stripped;
+  * any virtual host when the route configuration sets `vhost_header`. Envoy then selects by that request header
+    instead of the authority. The reachable domains are those left after the route configuration's
+    `ignore_port_in_host_matching`; the connection manager's rewrites do not apply to the header. A `vhost_header`
+    is ignored for a route configuration with only the `*` virtual host.
+  * Otherwise those requests get Envoy's own 404 for no route, which the generic guard matches
+    (`RouteSpec.source_vhost_selection`, `_BarePathLookup.other_vhost_answer`).
+* **Which other virtual hosts count.** They are compared by the hosts that can overlap, among the domains a request
+  authority can select (`RouteSpec.source_vhost_reachable_hosts`), without a dot ending them, as Ferrum matches
+  them. They are found through the listener's virtual hosts and its virtual hosts that may answer first:
+  `require_tls` on a plaintext listener, or an unread `matcher` (`RouteSpec.source_listener_preempting_vhosts`).
+  * The index is by exact host, wildcard suffix and the domain suffixes hosts fall under. A listener with one
+    virtual host, or with others for disjoint hosts, reads no route and no `require_tls` entry per guard. With
+    `vhost_header`, routes are looked up once per guard in one listener index.
+  * For a virtual host with no selection reason, a `*` catch-all included, a more specific virtual host that may
+    answer first counts (`_BarePathLookup.more_specific_vhost_answer`, read lazily up to the first one).
+  * A listener-wide route lookup for a `vhost_header` or catch-all guard skips the guard's own virtual host's
+    entries by bisection on source order (`_BarePathLookup.vhost_order_range`).
+* **`require_tls`.** `require_tls` redirects before route matching, even with no routes. A TLS listener's
+  `require_tls` virtual host whose connection manager keeps a client's X-Forwarded-Proto preempts its own guards
+  too. So does one on any listener whose connection manager's `scheme_header_transformation` sets `http`
+  (`_BarePathLookup.self_preempting_vhosts`). One setting `https` never redirects, so it preempts nothing, and its
+  routes are converted for plaintext.
+* **Processing before route lookup.** Connection-manager processing before route lookup makes every guard of that
+  connection manager uncertain (`RouteSpec.source_hcm_pre_route`): a rejecting or unread original IP detection
+  extension, and early header mutations.
+* **Other uncertain 404s** (error `trailing-slash-bare-path`):
+  * a `typed_per_filter_config` the conversion does not read on the answering route (it can enable a filter that
+    answers first);
+  * a `local_reply_config`;
+  * a route `match` on `cookies` or another field the conversion does not read (that route is refused);
+  * an HCM fault filter abort when no route certainly matches (when one does, selected or not, the matching
+    route's effective fault configuration decides), and a fault abort that applies to a direct 404 route;
+  * an HCM health_check filter not in pass-through mode whose header matchers do not exclude the bare path. A
+    `:path` matcher is read against every request the guard receives: the bare path with any characters
+    percent-encoded, which Ferrum decodes before routing, and with a query.
+  * A pass-through health_check filter that may match the bare path is warning `trailing-slash-bare-path-404`
+    instead (503 while Envoy's health check is failed).
+* **Copied responses.** Without a copied response, a route that may match a percent-encoded spelling of the bare
+  path, but not the bare path itself, is warning `trailing-slash-bare-path-404`, because Envoy matches the path
+  as received. In an ordered list where the answering route is not proven, a route that may answer with its own
+  404 body or headers is warning `trailing-slash-bare-path-404`. This includes headers only the source sends, such
+  as Envoy's `response_headers_to_add`.
+* **Copied 404 differences** (warning `trailing-slash-bare-path-response`): Envoy `response_headers_to_add` or
+  `body_format` on a direct response, an Envoy or Istio direct response without a body, body format or response
+  header operations (sent without a Content-Type; `RouteSpec.source_bodyless`), and Istio `headers.response` on a
+  `directResponse`.
+* **Spellings.** A 404 proven to come from an Envoy or Istio route is also warning
+  `trailing-slash-bare-path-spelling`. This holds whether it is copied or the generic 404 because the copy is
+  refused or past the budget. Ferrum decodes percent-escapes in the request path before routing, so the guard
+  answers other spellings of the bare path, such as `/ap%69`, or `/%2D` for `/-`. Envoy matches those as received
+  and can route them elsewhere.
+
+#### Kong
+
+* **Answering route.** For a source without a precedence rule the conversion follows, such as Kong, the answering
+  route is the only route that may match, when it certainly matches on every host of the guard.
+* **Copied response from a route with hosts.** It is warning `trailing-slash-bare-path-404`. Kong matches a Host
+  with a trailing dot or in other letter case to no route, while Ferrum sends the copy.
+* **Uncertain 404s** (error `trailing-slash-bare-path`): a 404 termination
+  * that other plugins, translated or refused, run before;
+  * that has a `condition` (Kong skips it when the condition is false);
+  * on a TLS-only route (426 for plaintext);
+  * on a route without `protocols` (Kong 3.16 defaults them to `https` alone, Kong 3.10 to `http` and `https`);
+  * or on a route whose protocols are not only `http` and `https`. A gRPC route answers a request that is not gRPC
+    with 415 before its plugins run.
+* **Copied 404 differences** (warning `trailing-slash-bare-path-response`): a `request-termination` `message`.
+  Kong sends only the message, with `application/json; charset=utf-8`.
+* **Spellings.** A response copied from Kong for a bare path with an RFC 3986 reserved character, such as
+  `/retired%3Aitem/next`, is warning `trailing-slash-bare-path-spelling`. Kong's router decodes only unreserved
+  characters.
 
 ### Precedence analysis
 

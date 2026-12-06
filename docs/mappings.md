@@ -148,7 +148,7 @@ proxies:
 | listener port, downstream TLS | main ports, TLS-only, frontend cert paths | inline/SDS material never copied; a plaintext listener on another port is **not migrated** (`extra-listener-refused`). Each route has exactly one source frontend (its listener), so a plan with live plaintext routes gets `FERRUM_PROXY_HTTPS_PORT=0` and no frontend TLS settings, even when the TLS listener itself was skipped (RDS) |
 | `require_client_certificate` or `validation_context` with a file `trusted_ca` | frontend client CA | optional `validation_context` becomes mandatory (`envoy-mtls-optional`, stricter); inline/SDS/combined/missing CA or extra validation constraints (SAN/hash/SPKI pins, CRLs) → listener's routes refused (`envoy-client-ca`) |
 | HCM with inline `route_config` | routes | RDS/scoped routes/xDS not read |
-| virtual host `domains` | `hosts` (+ host-only 404 closure) | prefix wildcards refused; a port in a domain is dropped. Envoy matches the request authority's port against the domains: a domain with a port selects the virtual host only for that port, and a domain without one only for authorities without a port, unless the route configuration sets `ignore_port_in_host_matching: true` or the HTTP connection manager `strip_any_host_port: true` (`strip_matching_host_port` strips only the listener's port and does not count). Envoy also compares the authority as received: a host ending in a dot (`api.example.test.`) does not match a domain without one, and reaches another virtual host (such as a `*` catch-all), unless the connection manager sets `strip_trailing_host_dot: true`; and it compares the domains as configured, so a domain ending in a dot (`api.example.test.`, which the converted host drops) matches only dotted authorities, and none once the dot is stripped (Envoy 1.39.1 sends both spellings to the `*` virtual host then), unless the undotted domain is listed too. Ferrum matches the host whatever the port, so for such a virtual host (any but a `*` catch-all) the 404 a bare-path guard would take from it is not proven: the guard answers Ferrum's generic 404 (error `trailing-slash-bare-path`). With the route configuration's `vhost_header`, Envoy selects every virtual host, a `*` catch-all included, by that request header instead of the authority (unless the route configuration has only the `*` virtual host: Envoy returns it before reading the header, so the header is then no selection reason), which the converted hosts do not match on: the same error applies to every bare-path guard taken from it. In each case the error applies when another virtual host of the listener that such requests may reach (one whose hosts can overlap the guard's, compared without a dot ending them as Ferrum matches them, so one for `api.example.test.` counts for a guard on `api.example.test`, and counting only the domains a request authority can select: a domain with a port is never selected when request ports are stripped, `ignore_port_in_host_matching` or `strip_any_host_port`, nor one with the listener's own port with `strip_matching_host_port`, and a domain ending in a dot never with `strip_trailing_host_dot`; with a `vhost_header` Envoy compares that header's value, which the connection manager does not rewrite, so only the route configuration's `ignore_port_in_host_matching` applies, removing the value's port, and a domain with a port is then never selected; the guard's own virtual host when no authority selects it answers nothing from its routes; a trailing-dot authority selects the guard's virtual host when every domain is also listed with the dot, so that selection reason then does not apply; or any such one with `vhost_header`, whose routes are then looked up in one listener index) requires TLS on a plaintext listener (`require_tls` `ALL` or `EXTERNAL_ONLY`, by name or enum number 2 or 1: Envoy redirects to HTTPS before matching routes, even when it has none), or on a TLS listener whose connection manager keeps a client's `X-Forwarded-Proto` (no `use_remote_address: true`, or `xff_num_trusted_hops` set: Envoy redirects requests sending `X-Forwarded-Proto: http`, the guard's own virtual host included), or on any listener whose connection manager's `scheme_header_transformation` sets `scheme_to_overwrite: http` (Envoy sets X-Forwarded-Proto to it after its forwarded-header handling: every request redirects, every one the connection manager classifies as external for `EXTERNAL_ONLY`; with `https` none does, so such a virtual host does not count, and its routes, which then answer plaintext requests, are converted for plaintext), or when the connection manager can answer or change the request before route lookup (an `original_ip_detection_extensions` entry that can reject, custom_header with `reject_with_status` answering 400 without its header, or one the conversion does not read, and `early_header_mutation_extensions`; warning `envoy-hcm-pre-route`), or has a route that may match the bare path, or when the guard would copy a 404 response from this virtual host (with exceptions such as a pass-through health check or not); otherwise those requests reach no route and get Envoy's own 404, as the generic guard answers, and no error is reported, unless the connection manager has a fault filter whose filter-level abort can answer them (Envoy applies it to a request that matches no route): the guard then answers Ferrum's generic 404 where Envoy can abort with another status (error `trailing-slash-bare-path`). Even without such a selection reason (a `*` catch-all, or a wildcard listed with and without the dot under `ignore_port_in_host_matching`), Envoy selects a more specific virtual host for the hosts it lists (an exact domain over a wildcard, a longer suffix over a shorter one, anything over the catch-all): the same error applies when such a virtual host, among the domains a request can select, requires TLS on a plaintext listener or selects its routes with a match tree (its routes are converted with their hosts, which Ferrum prefers alike) |
+| virtual host `domains` | `hosts` (+ host-only 404 closure) | prefix wildcards refused; a port in a domain is dropped. Where Envoy selects a virtual host by more than the host (a port, a trailing dot, `vhost_header`) or prefers a more specific one, a bare-path guard can answer Ferrum's generic 404 with error `trailing-slash-bare-path`: see [Virtual host selection and bare-path guards](#virtual-host-selection-and-bare-path-guards) |
 | virtual host `matcher` (match tree) | — | not migrated: error `envoy-vhost-matcher`; for the bare-path guards of the listener's other virtual hosts it is a virtual host that may answer (like a `require_tls` redirect) |
 | route `prefix` / `path` / `safe_regex` / `path_separated_prefix` | prefix / exact / regex / prefix (segment, no guard) | header/query/cookie/grpc/runtime matchers (and `tls_context`, `dynamic_metadata`, `filter_state`, `cel_expr`, or any other `match` field this conversion does not read) refused + poisoning. `prefix` is a string prefix (`/api` also matched `/apix`): never widened, `prefix-string-siblings` error when such siblings do not reach an equivalent route |
 | `case_sensitive: false` (prefix, path, path_separated_prefix) | exact-case path only | Ferrum matches paths case-sensitively; every route that could receive the case variants (`/API` for `/api`) is refused (route-refused). Overlap/coverage is compared case-folded |
@@ -166,6 +166,81 @@ proxies:
 | `route`/`virtual_host`/`route_config` `request_mirror_policies` | dropped (warning `envoy-mirror`) | resolved most-specific non-empty across route, virtual host, and route configuration; Envoy mirrors preserve or append `-shadow` to `:authority` whereas Ferrum file-mode `request_mirror` strips `Host` to the mirror endpoint's authority; explicitly 0%-percentage mirrors (`runtime_fraction: {}` or 0%) are treated as inert |
 | HTTP filters other than router/cors/grpc_web/compressor/fault/grpc_stats/health_check (including `buffer` and `jwt_authn`) | every route in that HCM refused | filters with `disabled: true` are skipped (except disabled `fault`/`cors` filters still count toward the single-filter limit). `buffer` is refused fail-closed because Envoy buffers and rejects oversized chunked uploads with HTTP 413 before forwarding or local replies whereas Ferrum `request_size_limiting` streams unknown-length chunked bodies. `jwt_authn` is refused fail-closed because Ferrum `jwks_auth` requires every JWT header to carry a matching `kid` (whereas Envoy verifies kid-less tokens) and omits non-integer float claim headers; configure `jwks_auth` manually after confirming IdP token format |
 | non-CORS, non-fault `typed_per_filter_config` on a route, virtual host or route configuration | route refused | it can re-enable a disabled filter for that route |
+
+### Virtual host selection and bare-path guards
+
+Ferrum matches a route's host whatever the request's port, and compares hosts without a dot ending them.
+Envoy selects a virtual host by more than that, and these selection reasons can change which answer the
+bare path `/api` of a trailing-slash prefix `/api/` gets:
+
+* **Ports.** A domain with a port selects the virtual host only for that port, and a domain without one only
+  for authorities without a port, unless the route configuration sets `ignore_port_in_host_matching: true` or
+  the HTTP connection manager sets `strip_any_host_port: true`. `strip_matching_host_port` strips only the
+  listener's port and does not count.
+* **Trailing dots.** Envoy compares the authority as received: a host ending in a dot (`api.example.test.`)
+  does not match a domain without one, and reaches another virtual host (such as a `*` catch-all), unless the
+  connection manager sets `strip_trailing_host_dot: true`. It compares the domains as configured, so a domain
+  ending in a dot (`api.example.test.`, which the converted host drops) matches only dotted authorities, and
+  none once the dot is stripped (Envoy 1.39.1 then sends both spellings to the `*` virtual host), unless the
+  undotted domain is listed too. A trailing-dot authority selects the guard's virtual host when every domain
+  is also listed with the dot, so this reason then does not apply.
+* **`vhost_header`.** With the route configuration's `vhost_header`, Envoy selects every virtual host, a `*`
+  catch-all included, by that request header instead of the authority, and the converted hosts do not match
+  on it. It is no selection reason when the route configuration has only the `*` virtual host: Envoy returns
+  it before reading the header.
+
+#### Guards of a virtual host with a selection reason
+
+Error `trailing-slash-bare-path`: for a virtual host with a port or trailing-dot selection reason (any but a
+`*` catch-all), and for every virtual host with a `vhost_header`, the 404 a bare-path guard would take from it
+is not proven, and the guard answers Ferrum's generic 404 when any of these holds:
+
+* the guard would copy a 404 response from this virtual host (with exceptions such as a pass-through health
+  check);
+* another virtual host that such requests may reach (see below) requires TLS on a plaintext listener
+  (`require_tls` `ALL` or `EXTERNAL_ONLY`, by name or enum number 2 or 1): Envoy redirects to HTTPS before
+  matching routes, even when it has none;
+* such a virtual host requires TLS on a TLS listener whose connection manager keeps a client's
+  `X-Forwarded-Proto` (no `use_remote_address: true`, or `xff_num_trusted_hops` set): Envoy redirects
+  requests sending `X-Forwarded-Proto: http`, the guard's own virtual host included;
+* such a virtual host requires TLS on any listener whose connection manager's `scheme_header_transformation`
+  sets `scheme_to_overwrite: http`: Envoy sets `X-Forwarded-Proto` to it after its forwarded-header handling,
+  so every request redirects (with `EXTERNAL_ONLY`, every one the connection manager classifies as external).
+  With `https` none does: such a virtual host does not count, and its routes, which then answer plaintext
+  requests, are converted for plaintext;
+* the connection manager can answer or change the request before route lookup: an
+  `original_ip_detection_extensions` entry that can reject (`custom_header` with `reject_with_status`,
+  answering 400 without its header, or one the conversion does not read), or
+  `early_header_mutation_extensions` (these also get warning `envoy-hcm-pre-route`);
+* such a virtual host has a route that may match the bare path, or selects its routes with a match tree
+  (error `envoy-vhost-matcher` for the match tree itself).
+
+The other virtual hosts that such requests may reach are those of the same listener whose hosts can overlap
+the guard's, compared without a dot ending them as Ferrum matches them (one for `api.example.test.` counts for
+a guard on `api.example.test`), counting only the domains a request authority can select:
+
+* a domain with a port is never selected when request ports are stripped (`ignore_port_in_host_matching` or
+  `strip_any_host_port`), nor one with the listener's own port with `strip_matching_host_port`;
+* a domain ending in a dot is never selected with `strip_trailing_host_dot`;
+* with a `vhost_header`, Envoy compares that header's value, which the connection manager does not rewrite,
+  so only the route configuration's `ignore_port_in_host_matching` applies (it removes the value's port, and
+  a domain with a port is then never selected), and any virtual host of the listener counts, its routes being
+  looked up in one listener index;
+* the guard's own virtual host, when no authority selects it, answers nothing from its routes.
+
+Otherwise those requests reach no route and get Envoy's own 404, as the generic guard answers, and no
+diagnostic is reported, unless the connection manager has a fault filter whose filter-level abort can answer
+them (Envoy applies it to a request that matches no route): the guard then answers Ferrum's generic 404 where
+Envoy can abort with another status (error `trailing-slash-bare-path`).
+
+#### More specific virtual hosts
+
+Error `trailing-slash-bare-path` also applies without a selection reason (a `*` catch-all, or a wildcard
+listed with and without the dot under `ignore_port_in_host_matching`): Envoy selects a more specific virtual
+host for the hosts it lists (an exact domain over a wildcard, a longer suffix over a shorter one, anything
+over the catch-all), so the error is reported when such a virtual host, among the domains a request can
+select, requires TLS on a plaintext listener or selects its routes with a match tree. Its other routes are
+converted with their hosts, which Ferrum prefers alike.
 
 ## Istio networking CRDs
 

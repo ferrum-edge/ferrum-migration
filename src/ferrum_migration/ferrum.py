@@ -2686,7 +2686,8 @@ def _regex_needs(pattern: str) -> _RegexNeeds | None:
     parsed = _regex_elements(pattern)
     if parsed is None:
         return None
-    elements, fold = parsed
+    runs, fold = parsed
+    elements = [(atom, kind) for atom, kind, size in runs for _ in range(size)]  # read here only, not kept
 
     def literal(atom: str) -> str | None:
         if len(atom) == 1 and atom != ".":
@@ -2773,10 +2774,11 @@ def _regex_may_match_spelling(pattern: str, bare: str, budget: list[int] | None 
 
 
 @_conversion_cached
-def _regex_elements(pattern: str) -> tuple[tuple[tuple[str, str], ...], bool] | None:
+def _regex_elements(pattern: str) -> tuple[tuple[tuple[str, str, int], ...], bool] | None:
     """(Cached per pattern.) An anchored regex route in the subset :func:`_regex_verdict` evaluates, as its elements
-    ``(atom, kind)`` (kind ``one``, ``opt`` or ``star``: each bounded repetition expanded) and whether it folds case;
-    ``None`` outside the subset."""
+    (kind ``one``, ``opt`` or ``star``: each bounded repetition expanded, at most ``_MAX_REGEX_STATES``) held as runs
+    ``(atom, kind, count)`` of identical consecutive elements, so a wide repeat such as ``[xy]{0,999}`` is one run,
+    and whether it folds case; ``None`` outside the subset."""
     if not pattern.isascii():
         return None
     text, fold = pattern, False
@@ -2786,7 +2788,17 @@ def _regex_elements(pattern: str) -> tuple[tuple[tuple[str, str], ...], bool] | 
         text = text[1:]
     if text.endswith("$") and not text.endswith("\\$"):
         text = text[:-1]
-    elements: list[tuple[str, str]] = []
+    runs: list[tuple[str, str, int]] = []
+    total = 0
+
+    def add(atom: str, kind: str, size: int) -> None:
+        if size <= 0:
+            return
+        if runs and runs[-1][0] == atom and runs[-1][1] == kind:
+            runs[-1] = (atom, kind, runs[-1][2] + size)
+        else:
+            runs.append((atom, kind, size))
+
     pos = 0
     while pos < len(text):
         atom = _SAFE_REGEX_ATOM.match(text, pos)
@@ -2811,11 +2823,15 @@ def _regex_elements(pattern: str) -> tuple[tuple[tuple[str, str], ...], bool] | 
                     return None
             if pos < len(text) and text[pos] in "?+*{":
                 return None  # lazy, possessive or stacked quantifiers
-        elements.extend([(atom.group(), "one")] * low)
-        elements.extend([(atom.group(), "star")] if high == -1 else [(atom.group(), "opt")] * (high - low))
-        if len(elements) > _MAX_REGEX_STATES:
+        total += low + (1 if high == -1 else high - low)
+        if total > _MAX_REGEX_STATES:
             return None
-    return tuple(elements), fold
+        add(atom.group(), "one", low)
+        if high == -1:
+            add(atom.group(), "star", 1)
+        else:
+            add(atom.group(), "opt", high - low)
+    return tuple(runs), fold
 
 
 @_conversion_cached
@@ -2826,36 +2842,50 @@ def _regex_program(pattern: str):
     ``meter`` (a one-item list the caller owns, so concurrent conversions never charge each other); ``None`` outside
     the subset.
 
-    A set of states is held as the first state of each run it holds: the closure of a state is that state and every
-    following one up to the next element that must occur once (or the end, ``accepting``), so one index stands for
-    the run (``accepting`` is also held when a run reaches it). A step reads each run's elements by stretches of
-    identical ones, so a wide bounded repeat such as ``[a-z]{0,999}`` costs one test per character, not one per
-    repetition."""
+    A state is an element's index (``accepting`` is the end). A set of states is held as the first state of each run
+    it holds: the closure of a state is that state and every following one up to the next element that must occur
+    once (or the end), so one index stands for the run (``accepting`` is also held when a run reaches it). A step
+    reads each run's elements by stretches of identical ones, so a wide bounded repeat such as ``[a-z]{0,999}`` costs
+    one test per character, not one per repetition. The program keeps a few values per stretch
+    (:func:`_regex_elements`), not per element, so what a conversion keeps for its patterns grows with their text,
+    not with their expanded repetitions."""
     parsed = _regex_elements(pattern)
     if parsed is None:
         return None
-    elements, fold = parsed
+    runs, fold = parsed
     flags = re.ASCII | re.IGNORECASE if fold else re.ASCII
     try:
-        predicates = {atom: re.compile(atom, flags) for atom, _ in elements}
+        predicates = {atom: re.compile(atom, flags) for atom, _, _ in runs}
     except re.error:
         return None
-    count = len(elements)
-    kinds = [kind for _, kind in elements]
-    tests = [predicates[atom].fullmatch for atom, _ in elements]
-    # run_end[i]: the last state of the closure of i (the first element at or after i that must occur once, or the
-    # end); stretch_end[i]: the first element after i that differs from it (atom or kind).
-    run_end = [count] * (count + 1)
-    stretch_end = [count] * (count + 1)
-    for index in range(count - 1, -1, -1):
-        run_end[index] = index if kinds[index] == "one" else run_end[index + 1]
-        stretch_end[index] = stretch_end[index + 1] if index + 1 < count and elements[index + 1] == elements[index] \
-            else index + 1
+    # starts[r]: the index of stretch r's first element (starts[-1] is the end); kinds and tests per stretch;
+    # next_one[r]: the first element at or after stretch r that must occur once (or the end).
+    starts = [0]
+    for _, _, size in runs:
+        starts.append(starts[-1] + size)
+    count = starts[-1]
+    kinds = tuple(kind for _, kind, _ in runs)
+    tests = tuple(predicates[atom].fullmatch for atom, _, _ in runs)
+    next_one = [count] * (len(runs) + 1)
+    for index in range(len(runs) - 1, -1, -1):
+        next_one[index] = starts[index] if kinds[index] == "one" else next_one[index + 1]
+    starts_t, next_one_t = tuple(starts), tuple(next_one)
+    del starts, next_one, predicates
+
+    def stretch(index: int) -> int:
+        return bisect.bisect_right(starts_t, index) - 1
+
+    def run_end(index: int) -> int:
+        # The last state of the closure of index: itself when its element must occur once, else the next such.
+        if index >= count:
+            return count
+        at = stretch(index)
+        return index if kinds[at] == "one" else next_one_t[at + 1]
 
     def closure(starts: Iterable[int]) -> set[int]:
         first_by_end: dict[int, int] = {}
         for start in starts:
-            end = run_end[start]
+            end = run_end(start)
             if start < first_by_end.get(end, count + 1):
                 first_by_end[end] = start
         states = set(first_by_end.values())
@@ -2867,19 +2897,20 @@ def _regex_program(pattern: str):
         following: list[int] = []
         work = 0
         for start in current:
-            end = run_end[start]
+            end = run_end(start)
             index = start
             while index < end:
                 # The first optional or repeated element of the run that reads char: the states it reaches cover
                 # those any later one in the run reaches.
                 work += 1
-                if tests[index](char):
-                    following.append(index if kinds[index] == "star" else index + 1)
+                at = stretch(index)
+                if tests[at](char):
+                    following.append(index if kinds[at] == "star" else index + 1)
                     break
-                index = min(stretch_end[index], end)
+                index = min(starts_t[at + 1], end)
             if end < count:
                 work += 1
-                if tests[end](char):
+                if tests[stretch(end)](char):
                     following.append(end + 1)
         if meter is not None:
             meter[0] -= work
@@ -4747,23 +4778,29 @@ def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str,
 
 
 def _nginx_node_answer(lookup: _BarePathLookup, route: RouteSpec, bare: str) -> tuple[str, RouteSpec | None] | None:
-    """What NGINX answers for ``bare`` from the location tree node named ``bare/`` in the route's server (as
-    :func:`_bare_path_source_outcome` reads it), when that node answers it: ``("unknown", None)`` when a location of
-    the node includes a file the conversion did not read (it can redirect, answer 404 or answer otherwise),
-    ``("404", location)`` when the location NGINX selects is ``internal``, ``("error_page", location)`` when that
-    location has an ``error_page`` for 301, which replaces the redirect, and ``("301", location)`` for the redirect.
-    ``None`` when the node does not answer it (a location named like the bare path is selected instead, or no
-    location of the node passes requests on)."""
+    """What NGINX answers for ``bare`` in the route's server when no location named like it exists there, under the
+    conditions the guard analysis reads it with (:func:`_bare_path_vhost_outcome`, and the server-level check of the
+    guard emission): ``("server", None)`` when the server has directives the conversion does not support (a
+    ``rewrite``, for example), which run before location selection and can answer it otherwise; ``("unknown",
+    None)`` when a location of the node named ``bare/`` includes a file the conversion did not read (it can
+    redirect, answer 404 or answer otherwise); ``("404", location)`` when the location NGINX selects there is
+    ``internal`` (the find-config phase answers 404 before any redirect), ``("internal_error_page", location)`` when
+    that internal location has an ``error_page`` for 404, which can replace the 404; ``("error_page", location)`` when
+    the selected location has an ``error_page`` for 301, which replaces the redirect, and ``("301", location)`` for the
+    redirect. ``None`` when a location named like the bare path is selected instead, or when the node does not answer
+    it (no location of the node passes requests on: the server's other locations decide)."""
     vhost = route.source_vhost
     if (vhost, bare) in lookup.nginx_location_names:
         return None
+    if route.source_server_unsupported:
+        return "server", None
     if (vhost, bare + "/") in lookup.nginx_unread_names:
         return "unknown", None
     if (vhost, bare + "/") not in lookup.nginx_redirect_names:
         return None
     selected = lookup.nginx_redirect_location(vhost, bare + "/")
     if selected is not None and selected.source_internal:
-        return "404", selected
+        return ("internal_error_page" if 404 in (selected.source_error_pages or ()) else "404"), selected
     if selected is not None and 301 in (selected.source_error_pages or ()):
         return "error_page", selected
     return "301", selected
@@ -4776,9 +4813,15 @@ def _conflict_answer(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare
     answer = _nginx_node_answer(lookup, route, bare) if plan.platform == "nginx" else None
     if answer is None or answer[0] == "404":
         return "404 guard"
+    if answer[0] == "server":
+        return (f"guard for NGINX's answer to {bare}, which is unknown (this server has directives the conversion does "
+                "not support, such as a rewrite, which run before location selection and can answer it otherwise)")
     if answer[0] == "unknown":
         return (f"guard for NGINX's answer to {bare}, which is unknown (a location named {bare}/ includes a file the "
                 "conversion did not read, which can make NGINX redirect it, answer 404 or answer otherwise)")
+    if answer[0] == "internal_error_page":
+        return (f"guard for NGINX's answer to {bare}: it selects the internal location {answer[1].ref}, whose "
+                "error_page for 404 can replace the 404 it answers (its status, headers or body can differ)")
     if answer[0] == "error_page":
         return (f"guard for NGINX's answer to {bare}: the response of the error_page for 301 of {answer[1].ref}, "
                 f"which replaces its 301 redirect to {bare}/ (its status, headers or body can differ)")
@@ -4793,13 +4836,17 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
     if answer is None:
         return  # NGINX selects the location named like the bare path in this server; no answer was lost
     kind, selected = answer
-    if kind == "unknown":
-        report.error("trailing-slash-guard-conflict", route.ref,
-                     f"NGINX's answer to {bare} is unknown (a location named {bare}/ includes a file the conversion "
-                     "did not read, which can make NGINX redirect it, answer 404 or answer otherwise), and an exact "
-                     f"route for {bare} in another server prevents adding a guard for this server's hosts in Ferrum, "
-                     f"so {bare} is answered by Ferrum's other routes instead.",
-                     f"Inline the include, or add an explicit 'location = {bare}' in this server, and convert again.")
+    conflict = (f"an exact route for {bare} in another server prevents adding a guard for this server's hosts in "
+                f"Ferrum, so {bare} is answered by Ferrum's other routes instead.")
+    if kind in ("server", "unknown"):
+        cause = ("this server has directives the conversion does not support (a rewrite, for example), which run "
+                 "before location selection and can answer it otherwise" if kind == "server" else
+                 f"a location named {bare}/ includes a file the conversion did not read, which can make NGINX "
+                 "redirect it, answer 404 or answer otherwise")
+        report.error("trailing-slash-guard-conflict", route.ref, f"NGINX's answer to {bare} is unknown ({cause}), and "
+                     + conflict,
+                     "Resolve the server's refusal (or inline the include), or add an explicit "
+                     f"'location = {bare}' in this server, and convert again.")
         return
     if kind == "404":
         # The find-config phase answers 404 for the internal location before any redirect.
@@ -4810,18 +4857,23 @@ def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: Rout
                      f"{bare} is answered by Ferrum's other routes instead.",
                      f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
         return
+    if kind == "internal_error_page":
+        report.error("trailing-slash-guard-conflict", route.ref,
+                     f"NGINX selects the internal location {selected.ref} for {bare}, whose error_page for 404 can "
+                     "replace the 404 the find-config phase answers (its status, headers or body can differ), and "
+                     + conflict,
+                     f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
+        return
     if kind == "error_page":
         report.error("nginx-bare-path-redirect-lost", route.ref,
                      f"NGINX answers a request for {bare} with the response of the error_page for 301 of "
                      f"{selected.ref}, which replaces its 301 redirect to {bare}/ (its status, headers or body can "
-                     f"differ), but an exact route for {bare} in another server prevents adding a guard for this "
-                     f"server's hosts in Ferrum, so {bare} is answered by Ferrum's other routes instead.",
+                     f"differ), but {conflict}",
                      f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
         return
     report.error("nginx-bare-path-redirect-lost", route.ref,
                  f"NGINX answers a request for {bare} with a 301 redirect to {bare}/ (this location passes requests "
-                 f"on), but an exact route for {bare} in another server prevents adding that redirect for this "
-                 f"server's hosts in Ferrum, so {bare} is answered by Ferrum's other routes instead.",
+                 f"on), but {conflict}",
                  f"If clients request {bare}, add an explicit 'location = {bare}' in this server and convert again.")
 
 
