@@ -2022,6 +2022,7 @@ class _Nginx:
         route.client_cas = list(base["client_cas"])
         if base["client_ca_problem"]:
             route.refuse(base["client_ca_problem"])
+            route.client_admission_unenforceable = True
         return route
 
     def _tls_setting(self, server: Directive, name: str) -> str | None:

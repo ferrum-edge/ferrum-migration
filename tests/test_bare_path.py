@@ -1206,6 +1206,23 @@ class BarePathTest(unittest.TestCase):
         report = run(False)
         self.assertNotIn("trailing-slash-bare-path", codes(report))
 
+    def test_envoy_grpc_only_fallback_is_conditional(self):
+        # Envoy 1.39: a gRPC-only route (grpc: {}) does not answer an ordinary GET /api, which reaches the later
+        # ^/api$ route (204). Its empty matcher is a condition: the later route is kept, and the gRPC-only 404 is not
+        # copied as the certain answer for /api.
+        result, report, _ = self.envoy_with([
+            {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 201}},
+            {"name": "grpc-only", "match": {"prefix": "/", "grpc": {}}, "direct_response": {"status": 404}},
+            {"name": "exact-api", "match": {"safe_regex": {"regex": "^/api$"}}, "direct_response": {"status": 204}},
+        ])
+        assert_structurally_valid(self, result.config)
+        self.assertEqual(status(one_proxy(self, result.config, "~^/api$")), "terminated")
+        self.assertNotIn("trailing-slash-prefix", codes(report))
+        caveat = next(c for c in report.caveats if c.code == "route-refused" and "grpc-only" in c.ref)
+        self.assertIn("grpc", caveat.message)
+        self.assertFalse([p for p in result.config["proxies"]
+                          if p.get("listen_path") == "=/api" and status(p) != "refused"])
+
     def test_envoy_route_fault_override_wins_over_the_hcm_abort(self):
         hcm_abort = {"name": "envoy.filters.http.fault", "typed_config": {
             "@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault",
@@ -1648,6 +1665,10 @@ class BarePathTest(unittest.TestCase):
             + server("b.example.test", "/etc/synthetic/ca-b.pem", other),
             "CA used only by a refused location": server("a.example.test", "/etc/synthetic/ca-a.pem", refused_exact)
             + server("b.example.test", "", other),
+            # Revocation checking Ferrum cannot reproduce: the server's routes are refused for it.
+            "revocation checking": server("a.example.test", "/etc/synthetic/ca-a.pem",
+                                          "ssl_crl /etc/synthetic/ca-a.crl; " + exact)
+            + server("b.example.test", "/etc/synthetic/ca-a.pem", other),
         }
         for label, servers in cases.items():
             with self.subTest(label):

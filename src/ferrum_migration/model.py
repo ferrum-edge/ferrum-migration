@@ -137,6 +137,9 @@ class RouteSpec:
     refusals: list[str] = field(default_factory=list)
     extra_conditions: bool = False
     client_cas: list[str] = field(default_factory=list)
+    #: The source required a client-certificate policy this conversion cannot reproduce (the route is refused for
+    #: it), so its server's admission cannot be enforced in Ferrum.
+    client_admission_unenforceable: bool = False
     case_insensitive: bool = False
     protocols: frozenset[str] | None = None
     skip: bool = False

@@ -694,7 +694,9 @@ class _Envoy:
                                 "response, and routes that could receive them were refused.")
         for key in ("headers", "query_parameters", "grpc", "runtime_fraction", "tls_context", "dynamic_metadata",
                     "filter_state", "cel_expr"):
-            if match.get(key):
+            # Presence decides for message fields: an empty 'grpc: {}' restricts the route to gRPC requests.
+            value = match.get(key)
+            if value is not None and value != []:
                 spec.extra_conditions = True
                 spec.refuse(f"matches on {key}, which Ferrum cannot express")
         # Per-route/vhost filter config is keyed by the exact HCM filter name (including disabled filters) and can

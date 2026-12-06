@@ -3172,7 +3172,8 @@ def _bare_path_admission_problem(plan: Plan, route: RouteSpec, mode: str) -> str
     if not FRONTEND_MODES[mode] <= (_effective_protocols(route) or frozenset()):
         return ("Ferrum serves routes on every listener it opens, including ones this location was not served on "
                 "(another server can answer the bare path there)")
-    if route.client_cas and sorted(set(route.client_cas)) != sorted(set(plan.settings.client_ca_paths)):
+    if route.client_admission_unenforceable or \
+            (route.client_cas and sorted(set(route.client_cas)) != sorted(set(plan.settings.client_ca_paths))):
         return ("the client-certificate verification its server requires is not configured in Ferrum (NGINX checks "
                 "it before selecting a location)")
     return None

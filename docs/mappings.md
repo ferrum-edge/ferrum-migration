@@ -237,7 +237,7 @@ only when neither side has one, and `/` when both are empty (`with_backend_path_
 path without it (plus an exact route for the bare path, unless the source has an explicit route for
 it, such as NGINX's `location = /api`, which keeps its own answer: a 301 to the slash path for a
 migrated NGINX location that passes requests on, unless the location NGINX selects for the bare
-path is `internal` (404), and a 404 elsewhere; see the README's trailing-slash notes), so its remainder keeps that slash. Each
+path is `internal` (404), and a 404 elsewhere, or a 503 placeholder where the source's answer cannot be reproduced or confined to the requests its server admitted; see the README's trailing-slash notes), so its remainder keeps that slash. Each
 source sets the `backend_path` that reproduces its own composition:
 
 | Source | Composition | `backend_path` |
