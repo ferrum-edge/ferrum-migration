@@ -2733,6 +2733,46 @@ class BarePathTest(unittest.TestCase):
                     caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
                     self.assertIn("more than 64 of them, not all checked", caveat.message)
 
+    def test_envoy_spelling_scan_work_is_bounded_with_shared_regexes(self):
+        # A long bare path (about 200 characters) after an unproven `(a|b)$` regex and a regex matching it literally
+        # (bodyless 404s), then 64 shared bodyless 404 regexes. `^/.*[A<k>][X].*$` needs an 'X', which no spelling of
+        # the bare path has: such a route is not collected for the joint coverage checks (the scan recomputed their
+        # product for each). Routes that each match some spellings (`^/.*.7<h>.*$`, an escape of 's', 't' or 'v')
+        # are collected, and the checks of the guard together stop at the work bound. The automaton transitions are
+        # counted.
+        from unittest import mock
+        from ferrum_migration import ferrum
+        steps = [0]
+        original = ferrum._spelling_acceptor
+
+        def counting(route):
+            acceptor = original(route)
+            if acceptor is None:
+                return None
+            step, start, accepts = acceptor
+
+            def counted(states, char):
+                steps[0] += 1
+                return step(states, char)
+            return counted, start, accepts
+
+        def route(name, regex):
+            return {"name": name, "match": {"safe_regex": {"regex": regex}}, "direct_response": {"status": 404}}
+
+        path = "/svc-" + "segment-" * 24 + "end"
+        head = [{"name": "svc", "match": {"prefix": path + "/"}, "direct_response": {"status": 410}},
+                route("either", "^" + path[:-1] + "(a|b)$"), route("exact", "^" + path + "$")]
+        for name, shared, bound in (
+                ("miss", [route(f"s{k}", f"^/.*[A{k}][X].*$") for k in range(64)], 20_000),
+                ("partial", [route(f"s{k}", "^/.*.7" + "0123456789abcdef"[k % 16] + ".*" * (1 + k // 16) + "$")
+                             for k in range(64)], 250_000)):
+            with self.subTest(shared=name):
+                steps[0] = 0
+                with mock.patch.object(ferrum, "_spelling_acceptor", counting):
+                    report = self.envoy_with(head + shared)[1]
+                self.assertLess(steps[0], bound, name)
+                self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+
     def test_envoy_folded_suffix_regex_matches_escapes_of_uppercase_characters(self):
         # `prefix: /apJ/` (410) and `(?i)^.*[^J]4A$` (418): Envoy 1.39.1 answers /apJ with 404 and both /ap%4A and
         # /ap%4a with 418 (the escape of 'J' is %4A, whatever the pattern's case folding); Edge v1.0.1 decodes both
@@ -3179,6 +3219,18 @@ class BarePathTest(unittest.TestCase):
         for exact, reaches in (("/section%2Fapi", False), ("/section%2fapi", False), ("/section/ap%69", True)):
             with self.subTest(exact=exact):
                 report = self.envoy_with(section, health([{"name": ":path", "string_match": {"exact": exact}}]))[1]
+                self.assertEqual("trailing-slash-bare-path" in codes(report, "error"), reaches)
+        # The HCM's normalize_path runs before the filter reads the path: it decodes the escapes of unreserved
+        # characters and keeps the others as written. Envoy 1.39.1 with it answers /api, /ap%69 and /%61pi with 404
+        # from a matcher for /ap%69 (normalize_path false: 200 for /ap%69, above), and /a%3Ab with 200 from a matcher
+        # for /a%3Ab (a reserved escape, kept; /a%3ab gets 404); a matcher for /api still answers all three (200).
+        normalize = {"normalize_path": True}
+        for slash, exact, reaches in (("/api/", "/ap%69", False), ("/api/", "/%61pi", False), ("/api/", "/api", True),
+                                      ("/a:b/", "/a%3Ab", True), ("/a:b/", "/a%3ab", True), ("/a:b/", "/%61:b", False)):
+            with self.subTest(normalized=exact):
+                prefix = [{"name": "api", "match": {"prefix": slash}, "route": {"cluster": "users_service"}}]
+                report = self.envoy_with(prefix, health([{"name": ":path", "string_match": {"exact": exact}}]),
+                                         hcm_fields=normalize)[1]
                 self.assertEqual("trailing-slash-bare-path" in codes(report, "error"), reaches)
         # Pass-through mode answers 404 while healthy and 503 after POST /healthcheck/fail (Envoy 1.39): reported.
         report = self.envoy_with(routes, health([{"name": ":path", "string_match": {"exact": "/api"}}],

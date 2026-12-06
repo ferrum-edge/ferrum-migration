@@ -111,7 +111,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   applies), an HCM health_check filter not in pass-through mode that may match it (a `:path`
   matcher is read against every request the guard receives: the bare path with any characters but `/`
   percent-encoded, such as `/ap%69`, which Ferrum decodes before routing, and with a query; an encoded `/`, which
-  Ferrum answers with 400, never reaches the guard), an
+  Ferrum answers with 400, never reaches the guard; under the connection manager's `normalize_path`, which runs
+  before the filter, the escapes of unreserved characters are decoded first, so a matcher for `/ap%69` never
+  matches, while a reserved escape such as `/a%3Ab` keeps its hex case), an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
   next), or a

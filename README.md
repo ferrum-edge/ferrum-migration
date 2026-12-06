@@ -226,7 +226,8 @@ rather than opening routes or downgrading security:
   domains do not match), an HCM health_check filter not in pass-through mode whose header
   matchers do not exclude it (a `:path` matcher is read against the bare path with any characters but `/`
   percent-encoded, such as `/ap%69`, which Ferrum decodes to it, and with a query; Ferrum answers an encoded `/`
-  with 400), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
+  with 400; under the connection manager's `normalize_path`, which runs before the filter, only escapes of
+  characters that are not unreserved, as written: a matcher for `/ap%69` then never matches), an Envoy fault abort that applies to a direct 404 route, or a Kong 404
   termination that other plugins on the route (authentication, for example, or a plugin the
   conversion refuses, such as `bot-detection`) run before or on a
   TLS-only route (Kong answers a plaintext request with 426) or a route whose protocols are not only `http` and

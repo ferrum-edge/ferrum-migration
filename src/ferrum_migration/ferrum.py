@@ -2697,7 +2697,7 @@ def _spelling_acceptor(other: RouteSpec):
 
 
 def _spelling_witness(other: RouteSpec | None, bare: str, covering: "RouteSpec | list[RouteSpec] | None" = None,
-                      normalized: bool = False) -> tuple[bool | None, str | None]:
+                      normalized: bool = False, budget: list[int] | None = None) -> tuple[bool | None, str | None]:
     """Whether some request path the exact route added for ``bare`` receives, written with at least one
     percent-escape (:func:`_guard_spelling_matches`, without a query), may be matched by ``other`` (any route when
     ``None``) while none of the ``covering`` routes (a route, or a list of routes, each of whose acceptance is exact:
@@ -2709,8 +2709,12 @@ def _spelling_witness(other: RouteSpec | None, bare: str, covering: "RouteSpec |
     :func:`_regex_may_match_spelling`, with the states of every route's automaton (:func:`_spelling_acceptor`; each
     covering route's set of states is followed as one state, since its acceptance decides). The example has the
     fewest escapes; ties are broken by the fixed order in which the spellings are read (an uppercase hex digit
-    before a lowercase one), so it does not depend on hashing."""
+    before a lowercase one), so it does not depend on hashing. ``budget`` (a one-item list) holds the product
+    transitions the caller still allows across its calls: each call spends from it, and once it is spent the answer
+    is unknown."""
     if not bare.isascii() or "%" in bare or "?" in bare or len(bare) > _MAX_EVALUATED_PATH:
+        return None, None
+    if budget is not None and budget[0] < 0:
         return None, None
     accepts_other = _spelling_acceptor(other) if other is not None else None
     coverers = [] if covering is None else [covering] if isinstance(covering, RouteSpec) else list(covering)
@@ -2748,6 +2752,10 @@ def _spelling_witness(other: RouteSpec | None, bare: str, covering: "RouteSpec |
         else:
             digit = f"{ord(char):02x}"[stage - 1]
             moves = [(spelled, position + 1) for spelled in dict.fromkeys((digit.upper(), digit))]
+        if budget is not None:
+            budget[0] -= len(states) * len(moves) * (1 + len(accepts_covering))
+            if budget[0] < 0:
+                return None, None
         for (state, covering_states, escaped), (escapes, spelling) in states.items():
             for spelled, target in moves:
                 following = accepts_other[0]({state}, spelled) if accepts_other is not None else {state}
@@ -2766,6 +2774,45 @@ def _spelling_witness(other: RouteSpec | None, bare: str, covering: "RouteSpec |
                 if len(table) > _MAX_SPELLING_STATES:
                     return None, None
     return (True, best[1]) if best is not None else (False, None)
+
+
+def _spelling_alphabet(bare: str, normalized: bool = False) -> frozenset[str]:
+    """Every character a spelling of ``bare`` (:func:`_spelling_witness`) can hold: those of ``bare``, and for a
+    character that can be escaped (not '/', nor, with ``normalized``, an unreserved one), '%' and the hex digits of
+    its byte in either case."""
+    chars = set(bare)
+    for char in bare:
+        if char != "/" and not (normalized and char in _UNRESERVED_PATH_CHARS):
+            digits = f"{ord(char):02x}"
+            chars.update("%" + digits + digits.upper())
+    return frozenset(chars)
+
+
+def _acceptor_may_accept_over(acceptor: Any, alphabet: frozenset[str], budget: list[int] | None = None,
+                              limit: int = 256) -> bool:
+    """Whether the automaton ``acceptor`` (:func:`_spelling_acceptor`) may accept some string of characters of
+    ``alphabet``: False only when no set of states it reaches over them accepts (a subset construction of at most
+    ``limit`` sets, spending from ``budget`` as :func:`_spelling_witness` does; past either, True)."""
+    step, start, accepts = acceptor
+    letters = sorted(alphabet)
+    first = frozenset(start)
+    seen, queue = {first}, [first]
+    while queue:
+        states = queue.pop()
+        if accepts(states):
+            return True
+        if budget is not None:
+            budget[0] -= len(letters)
+            if budget[0] < 0:
+                return True
+        for letter in letters:
+            following = frozenset(step(states, letter))
+            if following and following not in seen:
+                if len(seen) >= limit:
+                    return True
+                seen.add(following)
+                queue.append(following)
+    return False
 
 
 def _covers_spellings_certainly(other: RouteSpec, guard_hosts: list[str]) -> bool:
@@ -3838,7 +3885,8 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
                 return ("route", f"another source route, {other.ref}, can match it and may have answered it", False,
                         None, ())
     health_checks = [pass_through for matchers, pass_through in route.source_health_checks or ()
-                     if not _envoy_matchers_exclude(matchers, bare)] if plan.platform == "envoy" else []
+                     if not _envoy_matchers_exclude(matchers, bare, route.source_path_normalized)] \
+        if plan.platform == "envoy" else []
     if any(not pass_through for pass_through in health_checks):
         return ("route", "the HCM health_check filter can answer it before routing (its header matchers do not "
                          "exclude it)", False, None, ())
@@ -4028,9 +4076,33 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
     covering: RouteSpec | None = None  # the first route that certainly matches bare (ordered list only)
     coverers: list[RouteSpec] = []  # the routes read that certainly match the spellings they match
     read_after = 0
+    # The automaton transitions the spelling checks of this guard may still spend, all together: past them, each
+    # answer is unknown (a later route may answer a spelling; not every spelling is proven routed).
+    budget = [_MAX_SPELLING_WORK]
 
     def all_routed() -> bool:
-        return _spelling_witness(None, bare, coverers, normalized)[0] is False
+        return _spelling_witness(None, bare, coverers, normalized, budget)[0] is False
+
+    # The joint check that ends the scan early runs when the collected routes reach 1, 2, 4, 8... (each run reads
+    # every spelling against all of them; the scan's last answer runs it once more, so a proof is never lost).
+    next_joint_check = [1]
+
+    def all_routed_now() -> bool:
+        if len(coverers) < next_joint_check[0]:
+            return False
+        next_joint_check[0] = 2 * len(coverers)
+        return all_routed()
+
+    alphabet = _spelling_alphabet(bare, normalized)
+
+    def adds_coverage(other: RouteSpec) -> bool:
+        # A route that certainly matches the spellings it matches covers some only when it may match one: one that
+        # needs a character no spelling has (such as `^/.*[A0][X].*$`) is not collected, so the joint checks do not
+        # carry it.
+        if not _covers_spellings_certainly(other, guard_hosts):
+            return False
+        acceptor = _spelling_acceptor(other)
+        return acceptor is None or _acceptor_may_accept_over(acceptor, alphabet, budget)
 
     for order, other in entries:
         if order == last:
@@ -4042,7 +4114,9 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
             read_after += 1
             if read_after > _MAX_SPELLED_SCAN:
                 if exception is None:
-                    example = _spelling_witness(None, bare, coverers, normalized)[1]
+                    routed, example = _spelling_witness(None, bare, coverers, normalized, budget)
+                    if routed is False:
+                        return None, True, None  # the routes read already match every spelling
                     exception = (f"a request that writes {bare} with percent-escapes"
                                  f"{f' (such as {example!r})' if example else ''} is not matched by {covering.ref}, "
                                  f"which matches {bare} itself, nor by the routes read after it, and may reach one of "
@@ -4053,15 +4127,15 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
                 continue
             if exception is None and not _answers_like_no_route(other) and _source_may_match_spelling(other, bare):
                 # Only a spelling the routes before it do not certainly match reaches a later route.
-                reaches, example = _spelling_witness(other, bare, coverers, normalized)
+                reaches, example = _spelling_witness(other, bare, coverers, normalized, budget)
                 if reaches is not False:
                     exception = (f"a request that writes {bare} with percent-escapes"
                                  f"{f' (such as {example!r})' if example else ''} is not matched by {covering.ref}, "
                                  f"which matches {bare} itself, and can match {other.ref} and get that route's "
                                  f"answer, {why}")
-            if _covers_spellings_certainly(other, guard_hosts):
+            if adds_coverage(other):
                 coverers.append(other)
-                if all_routed():
+                if all_routed_now():
                     return exception, True, None
             continue
         if not in_scope(other):
@@ -4074,26 +4148,29 @@ def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, g
             continue
         if exception is None and not _answers_like_no_route(other) and not _source_may_match_bare(other, bare) \
                 and _source_may_match_spelling(other, bare):
-            reaches, example = _spelling_witness(other, bare, coverers if ordered else None, normalized)
+            reaches, example = _spelling_witness(other, bare, coverers if ordered else None, normalized, budget)
             if reaches is not False:
                 exception = (f"a request that writes {bare} with percent-escapes"
                              f"{f' (such as {example!r})' if example else ''} can match {other.ref}, which does not "
                              f"match {bare} itself, and get that route's answer, {why}")
-        if _covers_spellings_certainly(other, guard_hosts):
+        if adds_coverage(other):
             # (Without one ordered list, which route answers a spelling is not proven, so every route that may match
             # one is still read; a spelling it matches is routed all the same.)
             coverers.append(other)
-            if ordered and all_routed():
+            if ordered and all_routed_now():
                 return exception, True, None
     if exception is not None and not need_routed_all:
         return exception, False, None
-    reaches, example = _spelling_witness(None, bare, coverers, normalized)
+    reaches, example = _spelling_witness(None, bare, coverers, normalized, budget)
     return exception, reaches is False, example if reaches else None
 
 
 #: Entries read after the first route that certainly matches a bare path, looking for a later route a percent-encoded
 #: spelling of it can reach (:func:`_envoy_spelling_scan`).
 _MAX_SPELLED_SCAN = 64
+#: Product automaton transitions the spelling checks of one guard may spend together (:func:`_envoy_spelling_scan`,
+#: :func:`_spelling_witness`); past them, each answer is unknown (conservative).
+_MAX_SPELLING_WORK = 100_000
 
 
 def _trailing_dot_example(hosts: list[str]) -> str:
@@ -4106,15 +4183,17 @@ def _trailing_dot_example(hosts: list[str]) -> str:
     return host + "."
 
 
-def _guard_spelling_matches(value: str, bare: str, prefix: bool, fold: bool = False) -> bool:
+def _guard_spelling_matches(value: str, bare: str, prefix: bool, fold: bool = False, normalized: bool = False) -> bool:
     """Whether some request path (query included) that the exact route added for ``bare`` receives equals ``value``
     (or, with ``prefix``, starts with it). Ferrum decodes percent-escapes before routing, so that route receives
     ``bare`` with any of its characters percent-encoded (either hex case: Ferrum Edge v1.0.1 sends ``/ap%69`` and
     ``/%61pi`` to the exact route for ``/api``), optionally followed by '?' and a query; it answers a dot or empty
     segment, an encoded '/' and a double encoding with 400 itself, so a '/' is never encoded. With ``fold``, ``value``
     is compared as a case-insensitive source compares it (a literal character in either case; an escape stands for
-    the character of ``bare`` it decodes to). A ``bare`` this check does not spell (non-ASCII, or with '%' or '?')
-    may match anything."""
+    the character of ``bare`` it decodes to). With ``normalized`` (Envoy's ``normalize_path``, applied before its
+    HTTP filters see the path), ``value`` is compared with the paths as normalized: an unreserved character is never
+    escaped there, while the escape of another keeps its hex case. A ``bare`` this check does not spell (non-ASCII,
+    or with '%' or '?') may match anything."""
     if not bare.isascii() or "%" in bare or "?" in bare:
         return True
     index = 0
@@ -4126,6 +4205,8 @@ def _guard_spelling_matches(value: str, bare: str, prefix: bool, fold: bool = Fa
             continue
         if char == "/":
             return False  # Ferrum answers an encoded '/' with 400
+        if normalized and char in _UNRESERVED_PATH_CHARS:
+            return False  # decoded by the normalization
         escape = f"%{ord(char):02x}"
         part = value[index:index + 3]
         if part.lower() != escape[:len(part)]:
@@ -4137,10 +4218,11 @@ def _guard_spelling_matches(value: str, bare: str, prefix: bool, fold: bool = Fa
     return rest == "" or rest.startswith("?")
 
 
-def _envoy_matchers_exclude(matchers: list, bare: str) -> bool:
+def _envoy_matchers_exclude(matchers: list, bare: str, normalized: bool = False) -> bool:
     """Whether Envoy header matchers (all must match) certainly exclude every request for ``bare``: one of them is a
     non-inverted ``:path`` exact or prefix match that no request path the exact route added for ``bare`` receives
-    satisfies (:func:`_guard_spelling_matches`: ``bare`` with characters percent-encoded, and with a query)."""
+    satisfies (:func:`_guard_spelling_matches`: ``bare`` with characters percent-encoded, and with a query; with
+    ``normalized``, the HCM's ``normalize_path``, as that normalization leaves the path the filter reads)."""
     for matcher in matchers:
         if not isinstance(matcher, dict) or matcher.get("name") != ":path" or matcher.get("invert_match"):
             continue
@@ -4151,9 +4233,9 @@ def _envoy_matchers_exclude(matchers: list, bare: str) -> bool:
             exact, prefix = string_match.get("exact"), string_match.get("prefix")
         else:
             exact, prefix = matcher.get("exact_match"), matcher.get("prefix_match")
-        if isinstance(exact, str) and not _guard_spelling_matches(exact, bare, prefix=False):
+        if isinstance(exact, str) and not _guard_spelling_matches(exact, bare, prefix=False, normalized=normalized):
             return True
-        if isinstance(prefix, str) and not _guard_spelling_matches(prefix, bare, prefix=True):
+        if isinstance(prefix, str) and not _guard_spelling_matches(prefix, bare, prefix=True, normalized=normalized):
             return True
     return False
 
