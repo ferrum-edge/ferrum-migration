@@ -3515,33 +3515,67 @@ _EMPTY_BARE_PATH_INDEX = _BarePathIndex([])
 
 
 class _HostScopedBarePathIndex:
-    """Route indexes by exact host, by wildcard suffix and for any-host routes, plus one for all routes: a guard on
-    exact hosts only enumerates routes whose hosts can overlap its own."""
+    """Route indexes by exact host, by wildcard suffix and for any-host routes, plus one for all routes: a guard
+    enumerates only routes whose hosts can overlap its own (:func:`matching.host_overlap`). For a wildcard guard host
+    ``*.example.test`` those are any-host routes, exact hosts under ``.example.test``, wildcards under it (its own
+    suffix included) and wildcards above it (``*.test``); the indexes by domain suffix are built on first use."""
 
     def __init__(self, routes: list[tuple[int, RouteSpec]]) -> None:
         self.all = _BarePathIndex(routes)
         any_host: list[tuple[int, RouteSpec]] = []
         by_exact: dict[str, list[tuple[int, RouteSpec]]] = {}
         by_suffix: dict[str, list[tuple[int, RouteSpec]]] = {}
+        #: Domain suffix ('.example.test') -> routes with an exact host under it, or a wildcard whose suffix ends
+        #: with it ('*.a.example.test', and '*.example.test' itself).
+        self._exact_under: dict[str, list[tuple[int, RouteSpec]]] = {}
+        self._wildcard_under: dict[str, list[tuple[int, RouteSpec]]] = {}
         for order, other in routes:
             if not other.hosts:
                 any_host.append((order, other))  # every host ([]) or unknown hosts (None)
                 continue
             for host in dict.fromkeys(other.hosts):
                 if host.startswith("*."):
-                    by_suffix.setdefault(host[1:], []).append((order, other))
+                    suffix = host[1:]
+                    by_suffix.setdefault(suffix, []).append((order, other))
+                    dot = 0
+                    while dot != -1:
+                        self._wildcard_under.setdefault(suffix[dot:], []).append((order, other))
+                        dot = suffix.find(".", dot + 1)
                 else:
                     by_exact.setdefault(host, []).append((order, other))
+                    dot = host.find(".")
+                    while dot != -1:
+                        self._exact_under.setdefault(host[dot:], []).append((order, other))
+                        dot = host.find(".", dot + 1)
         self.any_host = _BarePathIndex(any_host)
         self.by_exact_host = {key: _BarePathIndex(items) for key, items in by_exact.items()}
         self.by_wildcard_suffix = {key: _BarePathIndex(items) for key, items in by_suffix.items()}
+        self._under_indexes: dict[tuple[bool, str], _BarePathIndex] = {}
+
+    def _under(self, wildcard: bool, suffix: str) -> _BarePathIndex:
+        key = (wildcard, suffix)
+        index = self._under_indexes.get(key)
+        if index is None:
+            items = (self._wildcard_under if wildcard else self._exact_under).get(suffix)
+            index = self._under_indexes[key] = _BarePathIndex(items) if items else _EMPTY_BARE_PATH_INDEX
+        return index
 
     def indexes(self, guard_hosts: list[str]) -> list[_BarePathIndex]:
-        if not guard_hosts or any(host.startswith("*.") for host in guard_hosts):
+        if not guard_hosts:
             return [self.all]
-        # An exact guard host overlaps any-host routes, routes naming that host, and wildcards covering it.
         found = [self.any_host]
         for host in dict.fromkeys(guard_hosts):
+            if host.startswith("*."):
+                # A wildcard guard host overlaps exact hosts and wildcards under its suffix, and wildcards above it.
+                suffix = host[1:]
+                found.append(self._under(False, suffix))
+                found.append(self._under(True, suffix))
+                dot = suffix.find(".", 1)
+                while dot != -1:
+                    found.append(self.by_wildcard_suffix.get(suffix[dot:], _EMPTY_BARE_PATH_INDEX))
+                    dot = suffix.find(".", dot + 1)
+                continue
+            # An exact guard host overlaps any-host routes, routes naming that host, and wildcards covering it.
             found.append(self.by_exact_host.get(host, _EMPTY_BARE_PATH_INDEX))
             dot = host.find(".")
             while dot != -1:
@@ -4239,6 +4273,12 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
     def in_scope(other: RouteSpec) -> bool:
         if _route_checks_spent():
             raise _RouteChecksSpent  # the bound is checked before each candidate is read (caught by the caller)
+        if scoped(other):
+            return True
+        _charge_route_check()  # a candidate read and discarded counts too (one kept is charged when checked)
+        return False
+
+    def scoped(other: RouteSpec) -> bool:
         if other is route or any(other is skipped for skipped in exclude) or other.source_never_selected \
                 or (route.source_vhost is not None and other.source_vhost != route.source_vhost):
             return False

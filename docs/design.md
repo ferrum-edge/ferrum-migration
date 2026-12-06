@@ -106,7 +106,9 @@ raises.
 * **gRPC.** The report notes that Ferrum answers native gRPC with HTTP 200 and `grpc-status: 12`. Envoy and Istio's
   proxies do the same; sources that send the HTTP 404 do not.
 * **Lookup cost.** Routes are indexed once per source virtual host (or, without one, by exact host, wildcard
-  suffix and any-host) by literal prefix, rather than scanned per guard.
+  suffix and any-host) by literal prefix, rather than scanned per guard. Without a virtual host, a wildcard guard
+  host `*.example.test` reads only the routes that may share a host with it: any-host routes, exact hosts and
+  wildcards under `.example.test`, and wildcards above it (`*.test`), never routes on disjoint hosts.
   * A translated regex route without a literal prefix is indexed by the literal suffix every match ends with,
     read atom by atom. A regex with neither stays a candidate for every guard.
   * Where no precedence rule applies, a first pass enumerates only routes that do not answer 404, and the first
@@ -119,7 +121,8 @@ raises.
     source-order range rather than reading them), and each one visited counts four route checks. Index lookups
     read only the key lengths a table holds.
   * The guards of one conversion share a bound of 2,000,000 route checks: each check of a candidate route against
-    the bare path or its spellings costs one, however cheaply it is ruled out, and every 8 regex element tests or automaton transitions its own budgets paid
+    the bare path or its spellings costs one, however cheaply it is ruled out (a candidate read and discarded for
+    its hosts or ports included), and every 8 regex element tests or automaton transitions its own budgets paid
     for cost one more. Past the bound, every later guard's answer is unknown (the indexed NGINX answers, its 301
     and the 404 of an `internal` location, are still given), so it answers 404 with error
     `trailing-slash-bare-path`, and the pass stays bounded however many guards share however many candidates. The
@@ -162,7 +165,9 @@ raises.
   of that level (`internal` in a location; a `return` or `rewrite` in a server, which runs before location
   selection). A server-level one makes every bare-path answer of the server unknown (404 guard with error
   `trailing-slash-bare-path`). An http-level `include mime.types`, as in NGINX's default configuration, is still
-  taken as the types map. An unread include in the other location of the node does not matter when a read
+  taken as the types map without being read, with warning `nginx-mime-types-assumed`: any other directive in that
+  file (an inherited `error_page` or `add_header`, for example) is not migrated, for the bare paths as for every
+  route. An unread include in the other location of the node does not matter when a read
   location of the node passes requests on (so the node redirects) and the location selected for `/api` (the exact
   one when both exist) is read: `location = /api/ { proxy_pass ...; }` beside `location /api/ { include ...; }`
   keeps the 301, in a slot conflict too (reported as the lost 301). When the node's exact location has an unread

@@ -217,14 +217,15 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   in source order, lazily), and in an Istio ordered route list, whose candidates are fetched and sorted first,
   they are not evaluated for it; the characters, ends and length of a bare path's percent-encoded spellings
   are read once per path in a conversion, not once per candidate regex; the guards of a conversion share a bound
-  of 2,000,000 route checks (one per check of a candidate route against a bare path or its spellings, however cheaply it is ruled out, and one per 8
+  of 2,000,000 route checks (one per check of a candidate route against a bare path or its spellings, however cheaply it is ruled out, a candidate read and discarded for its hosts or ports included, and one per 8
   regex element tests or automaton transitions its own budgets paid for, and four per alternate Envoy virtual host
   looked up, which happens only when the listener's index of all its routes has a candidate outside the guard's
   own virtual host, found without reading the guard's own routes), past which every later guard's answer is
   unknown (404 with error `trailing-slash-bare-path`; NGINX's indexed 301 and `internal` 404 are still given, and
-  no further candidate of the guard's own or an alternate Envoy virtual host is read); index lookups read only the key lengths a table holds. A
+  no further candidate of the guard's own or an alternate Envoy virtual host is read); index lookups read only the key lengths a table holds, and a wildcard guard host without a virtual host reads only routes whose hosts may overlap its own (indexed by domain suffix), not routes on disjoint hosts. A
   location-level or server-level NGINX `include` is never taken as read for the bare path, `mime.types` and
-  `proxy_params` included (an http-level `include mime.types` is still taken as the types map), while an unread
+  `proxy_params` included (an http-level `include mime.types` is still taken as the types map, unread, and the
+  report says so with warning `nginx-mime-types-assumed`), while an unread
   include in the other location of a node does not hide the 301 a read location establishes for the exact location
   selected for it, in a slot conflict too; an unread exact location of a node gets the 503 placeholder whichever
   location of the node is declared first. An `error_page` code with more

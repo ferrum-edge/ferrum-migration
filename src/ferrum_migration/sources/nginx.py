@@ -319,6 +319,18 @@ class _Nginx:
                 target = args[0] if args else ""
                 base = target.rsplit("/", 1)[-1]
                 if base == "mime.types":
+                    if ref == "nginx http":
+                        # NGINX's default configuration includes it in the http block: taken as the types map (not
+                        # read), which every location inherits from, so the assumption is reported once.
+                        self.report.warning(
+                            "nginx-mime-types-assumed", ref,
+                            f"include {safe_label(target, 120)} in the http block was assumed to hold only the MIME "
+                            "types map and was not read. Any other directive in it is not migrated, including ones "
+                            "every location inherits that change NGINX's answers (an error_page for 301 or 404, "
+                            "client_max_body_size, add_header): the redirects and 404 responses added for bare "
+                            "paths, like every route, follow the configuration as read.",
+                            "If the file holds anything but the types map, inline those directives and convert "
+                            "again.")
                     continue
                 if base == "proxy_params":
                     level.setdefault("proxy_set_header", []).extend([[k, v] for k, v in PROXY_PARAMS])
@@ -2141,7 +2153,8 @@ class _Nginx:
         route.source_server_rate_limit = bool(server_scope.arrays.get("limit_req"))
         # A server-level include is not read, even one recognized by name (mime.types, proxy_params): it can hold a
         # `return` or `rewrite` that runs before location selection (NGINX 1.31.10 answers /api with 418 for an
-        # included `return 418`).
+        # included `return 418`). (An http-level mime.types is taken as the types map, with warning
+        # nginx-mime-types-assumed.)
         route.source_server_unsupported = bool(server_scope.problems) or server_scope.own_include
         # Rewrite-module directives run in order until a 'return': an 'if' block, a 'rewrite' or a 'break' before the
         # first 'return' can answer the request otherwise (another status, a redirect, another location, or, after

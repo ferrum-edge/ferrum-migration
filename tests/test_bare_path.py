@@ -3406,6 +3406,34 @@ class BarePathTest(unittest.TestCase):
             }
         """)
         self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        self.assertIn("nginx-mime-types-assumed", codes(report, "warning"))
+
+    def test_nginx_http_level_mime_types_assumption_is_reported(self):
+        # An http-level `include mime.types` (NGINX's default nginx.conf) is taken as the types map, not read: the
+        # report says so once, with what an unread directive there could change, and the conversion still succeeds
+        # with the bare-path redirect. Another http-level include is reported as not followed, as before.
+        for target in ("mime.types", "/etc/nginx/mime.types"):
+            with self.subTest(include=target):
+                result, report, _ = nginx(f"""
+                    http {{
+                      include {target};
+                      server {{ listen 8080; location /api/ {{ proxy_pass http://echo-a:8080; }} }}
+                    }}
+                """)
+                assert_structurally_valid(self, result.config)
+                warnings = [item for item in report.ordered() if item.code == "nginx-mime-types-assumed"]
+                self.assertEqual(len(warnings), 1)
+                self.assertEqual(warnings[0].severity, "warning")
+                self.assertIn("not read", warnings[0].message)
+                self.assertIn("inline", warnings[0].action)
+                self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
+        result, report, _ = nginx("""
+            http {
+              include conf.d/*.conf;
+              server { listen 8080; location /api/ { proxy_pass http://echo-a:8080; } }
+            }
+        """)
+        self.assertNotIn("nginx-mime-types-assumed", codes(report))
 
     def test_own_candidate_scan_stops_at_the_route_check_bound(self):
         # The bound is checked before each of the guard's own candidates is read: past it no candidate route is
@@ -3443,6 +3471,60 @@ class BarePathTest(unittest.TestCase):
                 errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
                 self.assertEqual(len(errors), 1)
                 self.assertIn("bound of 5 route checks", errors[0].message)
+
+    def test_host_scoped_index_reads_only_overlapping_hosts(self):
+        # A wildcard guard reads the routes whose hosts can overlap its own (any-host routes, exact hosts and
+        # wildcards under its suffix, wildcards above it), never fewer: random host sets against the overlap rule.
+        import random
+        from ferrum_migration import ferrum, matching
+        rng = random.Random(7)
+        labels = ["a", "b", "example", "test", "x"]
+
+        def host():
+            name = ".".join(rng.choice(labels) for _ in range(rng.randint(1, 4)))
+            return ("*." + name) if rng.random() < 0.4 else name
+        routes = []
+        for k in range(300):
+            hosts = None if rng.random() < 0.05 else [host() for _ in range(rng.randint(0, 2))]
+            routes.append((k, spec(f"r{k}", "/")))
+            routes[-1][1].hosts = hosts
+        index = ferrum._HostScopedBarePathIndex(routes)
+        for _ in range(300):
+            guard_hosts = [host() for _ in range(rng.randint(1, 2))]
+            read = {id(other) for found in index.indexes(guard_hosts) for _, other in found.candidates("/x")}
+            for _, other in routes:
+                if matching.hosts_overlap(guard_hosts, other.hosts):
+                    self.assertIn(id(other), read, (guard_hosts, other.hosts))
+
+        # Kong: n slash prefixes on *.example.test and n `/` routes on disjoint exact hosts: the guards read none of
+        # the disjoint routes (on cd54254 they read all n x n, uncharged).
+        import json as json_module
+        from unittest import mock
+        n = 200
+        services = [{"name": "api", "url": "http://api.internal:8080",
+                     "routes": [{"name": f"a{k}", "hosts": ["*.example.test"], "paths": [f"/api-{k}/"],
+                                 "strip_path": False} for k in range(n)]}]
+        services += [{"name": f"s{k}", "url": "http://other.internal:8080",
+                      "routes": [{"name": f"r{k}", "hosts": [f"p{k}.separate.test"], "paths": ["/"],
+                                  "strip_path": False}]} for k in range(n)]
+        checks, entries = [0], [0]
+        inner, inner_buckets = ferrum._charge_route_check, ferrum._BarePathIndex._buckets
+
+        def counting():
+            checks[0] += 1
+            inner()
+
+        def counting_buckets(self, *args, **kwargs):
+            found = inner_buckets(self, *args, **kwargs)
+            entries[0] += sum(map(len, found))
+            return found
+        with mock.patch.object(ferrum, "_charge_route_check", counting), \
+                mock.patch.object(ferrum._BarePathIndex, "_buckets", counting_buckets):
+            result, report, _ = migrate("kong", json_module.dumps({"_format_version": "3.0", "services": services}))
+        assert_structurally_valid(self, result.config)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        self.assertLess(checks[0], 10 * n)
+        self.assertLess(entries[0], 10 * n)
 
     def test_compiled_regex_programs_stay_compact_across_virtual_hosts(self):
         # Eight virtual hosts, each with a proxying /api/ prefix and sixteen distinct direct-response regexes whose
