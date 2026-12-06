@@ -2789,7 +2789,8 @@ _SOURCE_404: _BareOutcome = ("404", "", True, None, ())
 
 def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str,
                               guard_hosts: list[str], port: int | None,
-                              exclude: tuple[RouteSpec, ...] = ()) -> _BareOutcome:
+                              exclude: tuple[RouteSpec, ...] = (), excluded_methods: frozenset[str] = frozenset(),
+                              route_404_answers: bool = False) -> _BareOutcome:
     """What the source answered for the bare path of a trailing-slash prefix route, when it was not a 404.
 
     NGINX redirects the bare path of a location named with the trailing '/' that passes requests on (301 to the path
@@ -2798,7 +2799,10 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     virtual host when the source selects one first, may have served it (with any method: the guard answers every
     method). When the source's precedence proves which one answered, its answer decides (a 404 is the guard's own
     answer); otherwise any non-404 candidate is reported as a possible answer. Routes in ``exclude`` are left out
-    (method-limited exact routes, when asking what answered the other methods). See ``_BareOutcome``.
+    (method-limited exact routes, when asking what answered the other methods), and so are routes that match only
+    methods in ``excluded_methods`` (theirs). With ``route_404_answers``, a 404 that a source route itself sends (the
+    route the source selects, or one that may match) is reported as that route's answer rather than as the source's
+    404 for no route. See ``_BareOutcome``.
     """
     if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_redirect_names \
             and (route.source_vhost, bare) not in lookup.nginx_location_names:
@@ -2809,6 +2813,9 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         # prefix one) with 404, through NGINX's special-response handler.
         selected = lookup.nginx_redirect_location(route.source_vhost, bare + "/")
         if selected is not None and selected.source_internal:
+            if route_404_answers:
+                return ("route", f"NGINX answers it with 404 from the internal location {selected.ref} it selects",
+                        True, None, ())
             if 404 in (selected.source_error_pages or ()):
                 return ("route", f"NGINX answers it with 404 because it selects the internal location {selected.ref}, "
                                  "and that location's error_page for 404 can change the response status", False, None,
@@ -2822,6 +2829,8 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
         if other is route or any(other is skipped for skipped in exclude) \
                 or (route.source_vhost is not None and other.source_vhost != route.source_vhost):
             return False
+        if excluded_methods and other.methods is not None and set(other.methods) <= excluded_methods:
+            return False  # it matches none of the methods asked about
         # Unknown hosts (a source host pattern Ferrum cannot represent) may overlap the guard's in the source.
         return matching.ports_compatible(port, other.listen_port) \
             and (other.hosts is None or matching.hosts_overlap(guard_hosts, other.hosts)) \
@@ -2834,6 +2843,11 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             if relevant(other):
                 return ("route", f"another source route, {other.ref}, can match it and may have answered it", False,
                         None, ())
+        if route_404_answers:
+            for other in lookup.candidates(route, bare, guard_hosts):
+                if relevant(other):
+                    return ("route", f"another source route, {other.ref}, can match it and may have answered it with "
+                                     "its own 404 response", False, None, ())
         return _SOURCE_404
     matches: list[RouteSpec] = []
     for other in lookup.candidates(route, bare, guard_hosts):
@@ -2856,6 +2870,11 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
                 covered = True
                 break
     winner = _proven_bare_path_winner(plan, route, matches, bare) if matches else None
+    if route_404_answers and winner is not None:
+        return ("route", f"it was answered by {winner.ref}, the route the source selects for it", True, None, ())
+    if route_404_answers and matches:
+        return ("route", f"another source route, {matches[0].ref}, can match it and may have answered it", False,
+                None, ())
     if plan.platform == "nginx" and winner is not None and winner.source_internal:
         # The find-config phase answers an external request for an 'internal' location with 404 through NGINX's
         # special-response handler before the location's own handlers (return, proxying) or its body-size check run,
@@ -3195,21 +3214,23 @@ _BARE_PATH_COPY_BUDGET = 1024 * 1024
 def _check_method_limited_cover(plan: Plan, lookup: "_BarePathLookup", route: RouteSpec, bare: str,
                                 hosts: list[str], port: int | None, covering: list["_Cand"], report: Report) -> None:
     """An existing exact route for ``bare`` keeps its own answer instead of a bare-path route. When every such route
-    matches only some methods in the source, Ferrum still selects it for every method (and answers 405 for the
-    others), while the source let those requests reach its other routes: report an error when one of them may have
-    answered (a source 404 differs only in status)."""
+    (for one host: the caller checks each host on its own) matches only some methods in the source, Ferrum still
+    selects it for every method (and answers 405 for the others), while the source let those requests reach its
+    other routes: report an error when one of them that matches another method may have answered, a 404 it sends
+    itself included (only the source's 404 for no matching route differs from the 405 in status alone)."""
     limited = [c.route for c in covering if not c.placeholder and c.route.methods is not None]
     if not limited or len(limited) != len(covering):
         return
-    outcome = _bare_path_source_outcome(plan, lookup, route, bare, hosts, port, exclude=tuple(limited))
+    taken = frozenset(m for r in limited for m in r.methods or ())
+    outcome = _bare_path_source_outcome(plan, lookup, route, bare, hosts, port, exclude=tuple(limited),
+                                        excluded_methods=taken, route_404_answers=True)
     if outcome[0] in ("404", "404-exceptions"):
         return
     methods = ", ".join(sorted({m for r in limited for m in r.methods or ()}))[:200]
     report.error("trailing-slash-bare-path", limited[0].ref,
                  f"Ferrum selects this exact route for {bare} for every method and answers 405 for methods other "
-                 f"than {methods}, but for those methods the source "
-                 f"{'did not answer' if outcome[2] else 'may not have answered'} {bare} with 404 or 405: "
-                 f"{outcome[1]}.",
+                 f"than {methods}, but for those methods the source {'answered' if outcome[2] else 'may have answered'} "
+                 f"{bare} otherwise: {outcome[1]}.",
                  f"Match every method on the exact route for {bare}, or add an explicit route for the other methods "
                  "in the source, and convert again.")
 
@@ -3343,9 +3364,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             wi_par = idx.wild_by_parent.get(port, {}) if idx is not None else {}
             guard_hosts = []
             blocked = False
-            # Hosts whose bare path an existing exact route covers, with those routes.
-            covered_hosts: list[str] = []
-            covering: list[_Cand] = []
+            # Hosts whose bare path an existing exact route covers, each with its covering routes.
+            covered_hosts: list[tuple[str, list[_Cand]]] = []
             for host in cand.hosts:
                 if host.startswith("*."):
                     suffix = host[1:]
@@ -3358,8 +3378,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                 break
                             dot = suffix.find(".", dot + 1)
                     if cover:
-                        covered_hosts.append(host)
-                        covering.extend(cover)
+                        covered_hosts.append((host, cover))
                         continue
                     if suffix in wi_par:
                         blocked = True
@@ -3367,12 +3386,13 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                     guard_hosts.append(host)
                 else:
                     if host in ex_map:
-                        covered_hosts.append(host)
-                        covering.extend(ex_map[host])
+                        covered_hosts.append((host, ex_map[host]))
                         continue
                     guard_hosts.append(host)
-            if covered_hosts and not blocked:
-                _check_method_limited_cover(plan, lookup, route, bare, covered_hosts, port, covering, report)
+            if not blocked:
+                # Ferrum selects each host's own exact route, so each host's coverage is checked on its own.
+                for host, cover in covered_hosts:
+                    _check_method_limited_cover(plan, lookup, route, bare, [host], port, cover, report)
             if blocked and exact_redirect_only:
                 _report_lost_nginx_redirect(plan, lookup, route, bare, report)
                 continue

@@ -92,7 +92,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `server_name` it cannot represent) (Ferrum would send it to requests that server never admitted); an explicit exact
   route for the bare path that matches only some methods, which Ferrum selects for every method (405 for the
   others), is error `trailing-slash-bare-path` when the source may have answered the other methods from another
-  route (an Istio fallback, for example); an Envoy `typed_per_filter_config` the conversion does not read
+  route that matches one of them (an Istio fallback, for example, including one that answers 404 itself; checked
+  for each host on its own); an Envoy `typed_per_filter_config` the conversion does not read
   on the answering route (a `BufferPerRoute`, for example) makes its direct 404 uncertain; an Envoy
   match with an empty message field such as `grpc: {}` is a condition (refused), not an unconditional
   match; and a source route whose hosts the conversion cannot represent

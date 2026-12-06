@@ -3,6 +3,8 @@ import json
 import textwrap
 import unittest
 
+import yaml
+
 from helpers import assert_structurally_valid, codes, migrate, one_proxy, proxies
 
 from ferrum_migration.errors import InputError
@@ -517,13 +519,15 @@ class BarePathTest(unittest.TestCase):
     def test_istio_method_limited_exact_route_keeps_the_fallback_for_other_methods(self):
         # The exact /api rule matches GET only: Envoy sends POST /api on to the next rule that matches (the
         # unconditional fallback, 418), while Ferrum selects the exact route for every method and answers 405.
-        def istio(exact_match, fallback=True):
+        teapot = "- directResponse: {status: 418, body: {string: teapot}}\n"
+
+        def istio(exact_match, fallback=teapot):
             rules = textwrap.indent(textwrap.dedent(f"""
                 - match: [{{uri: {{prefix: /api/}}}}]
                   directResponse: {{status: 410, body: {{string: gone}}}}
                 - match: [{exact_match}]
                   directResponse: {{status: 404, body: {{string: none}}}}
-            """) + ("- directResponse: {status: 418, body: {string: teapot}}\n" if fallback else ""), "    ")
+            """) + (fallback or ""), "    ")
             return migrate("istio", textwrap.dedent("""
                 apiVersion: networking.istio.io/v1
                 kind: Gateway
@@ -546,15 +550,55 @@ class BarePathTest(unittest.TestCase):
         assert_structurally_valid(self, result.config)
         errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error"]
         self.assertTrue(any("405" in c.message and "GET" in c.message for c in errors), errors)
+        # A fallback that answers 404 itself is the source's answer for the other methods too (its body and headers
+        # are lost behind Ferrum's 405), and so is a fallback for another method than the exact route's.
+        get_only = "{uri: {exact: /api}, method: {exact: GET}}"
+        for fallback in ("- directResponse: {status: 404, body: {string: custom fallback 404}}\n",
+                         "- match: [{method: {exact: POST}}]\n  directResponse: {status: 418, body: {string: teapot}}\n"):
+            with self.subTest(fallback=fallback):
+                result, report, _ = istio(get_only, fallback)
+                assert_structurally_valid(self, result.config)
+                errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertTrue(any("405" in c.message for c in errors), errors)
         # Controls: an unconditional exact route answers every method in both; without a fallback the other methods
-        # get 404 in the source (405 in Ferrum: only the status differs).
-        for exact_match, fallback in (("{uri: {exact: /api}}", True), ("{uri: {exact: /api}, method: {exact: GET}}",
-                                                                       False)):
+        # get 404 in the source (405 in Ferrum: only the status differs), and so they do when the only fallback
+        # matches the exact route's own method (GET), which never reaches it.
+        for exact_match, fallback in (("{uri: {exact: /api}}", teapot), (get_only, None),
+                                      (get_only, "- match: [{method: {exact: GET}}]\n"
+                                                 "  directResponse: {status: 418, body: {string: teapot}}\n")):
             with self.subTest(exact_match=exact_match, fallback=fallback):
                 result, report, _ = istio(exact_match, fallback)
                 assert_structurally_valid(self, result.config)
                 self.assertFalse([c for c in report.caveats if c.code == "trailing-slash-bare-path"
                                   and c.severity == "error"])
+
+    def test_method_limited_exact_route_is_checked_per_host(self):
+        # Ferrum selects each host's own exact route: an unconditional exact /api on b.example.test does not keep the
+        # GET-only exact /api on a.example.test from losing a.example.test's fallback for other methods.
+        def traefik(b_rule):
+            doc = {"http": {
+                "routers": {
+                    "api": {"rule": "(Host(`a.example.test`) || Host(`b.example.test`)) && PathPrefix(`/api/`)",
+                            "service": "svc"},
+                    "a-exact": {"rule": "Host(`a.example.test`) && Path(`/api`) && Method(`GET`)", "service": "svc"},
+                    "a-fallback": {"rule": "Host(`a.example.test`) && PathPrefix(`/`)", "service": "svc",
+                                   "priority": 1},
+                    "b-exact": {"rule": b_rule, "service": "svc"},
+                },
+                "services": {"svc": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:8080"}]}}},
+            }}
+            return migrate("traefik", yaml.safe_dump(doc), traefik_controls_asserted=True)
+
+        def bare_path_errors(report):
+            return [c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+
+        result, report, _ = traefik("Host(`b.example.test`) && Path(`/api`)")
+        assert_structurally_valid(self, result.config)
+        self.assertTrue(any("405" in c.message and "GET" in c.message for c in bare_path_errors(report)),
+                        bare_path_errors(report))
+        # Control: the same GET-only exact route on b.example.test, which has no fallback, adds nothing for b.
+        result, report, _ = traefik("Host(`b.example.test`) && Path(`/api`) && Method(`GET`)")
+        self.assertEqual(len(bare_path_errors(report)), 1, bare_path_errors(report))
 
     def test_many_disjoint_trailing_slash_routes_are_indexed(self):
         import time
