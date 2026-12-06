@@ -122,7 +122,9 @@ raises.
     because any other route answering the remaining methods is an error.
   * Alternate Envoy virtual hosts are visited only when the listener's index of all its routes has a candidate
     outside the guard's own virtual host (one lookup per guard, which skips the guard's own routes by their
-    source-order range rather than reading them), and each one visited counts four route checks. Index lookups
+    source-order range rather than reading them), and each one visited counts four route checks. They are read
+    lazily, each once, so the first answer ends the lookup; a virtual host met again (under another of the
+    guard's wildcard domains) or the guard's own counts one route check before it is skipped. Index lookups
     read only the key lengths a table holds.
   * The guards of one conversion share a bound of 2,000,000 route checks: each check of a candidate route against
     the bare path or its spellings costs one, however cheaply it is ruled out (a candidate read and discarded for
@@ -159,7 +161,10 @@ raises.
     longest Location, which bound every redirect's size, and per Location size only when those two differ, near
     Ferrum's 1 MiB limit. Past the copy budget the redirect keeps its 301 and `Location` without the headers.
   * An `error_page` for 301 on the redirecting location is error `nginx-bare-path-error-page`. So is an
-    `error_page` for 413 on the configuration whose nonzero `client_max_body_size` is checked first.
+    `error_page` for 413 on the configuration whose nonzero `client_max_body_size` is checked first, and
+    `msie_refresh` on the redirecting location (NGINX answers a client whose User-Agent names MSIE with an HTML
+    refresh page, status 200 without `Location`, instead of the 301; the location itself is refused, since the
+    directive is not supported).
 * **Unread include in an exact location.** An exact `location = /api/` with an `include` the conversion did not
   read can hold the passing directive that makes its node redirect `/api` (or `internal`), so the answer is
   unknown: unless a location named `/api` is selected instead, the exact route for `/api` is a 503 placeholder,

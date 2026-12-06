@@ -47,8 +47,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   can change that answer, whichever location of the node is declared first; a 503 with that error when the server has
   directives the conversion does not support, such as a `rewrite`, which run before location selection). The redirect carries the static `add_header`
   headers in effect for that location (others are listed in warning
-  `nginx-bare-path-redirect-headers`), and an `error_page` for 301 there is error
-  `nginx-bare-path-error-page`. A prefix whose name keeps an empty segment once its trailing `/` is set aside,
+  `nginx-bare-path-redirect-headers`), and an `error_page` for 301 there, or `msie_refresh` (an MSIE client gets
+  an HTML refresh page instead), is error `nginx-bare-path-error-page`. A prefix whose name keeps an empty segment once its trailing `/` is set aside,
   such as `location /api//`, is refused as written (it was migrated as the prefix `/api/`, matching `/api/x`
   too), and no redirect is added for it: NGINX's 301 from `/api/` to `/api//` leads to no migrated path (Ferrum
   Edge rejects `//` with 400). When another source route (such as a `/` fallback,

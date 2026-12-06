@@ -175,7 +175,7 @@ rather than opening routes or downgrading security:
   (an unread include in the node, or server directives such as a `rewrite` that run before location
   selection) or names the `error_page` for 301, 413 (over `client_max_body_size`) or 404 that can replace it; the location's static `add_header` headers are
   sent with it, others are listed in warning `nginx-bare-path-redirect-headers`, and an
-  `error_page` for 301 there is error `nginx-bare-path-error-page`), and 404 elsewhere; a refused
+  `error_page` for 301 or `msie_refresh` there is error `nginx-bare-path-error-page`), and 404 elsewhere; a refused
   location keeps its refusal (a refused exact `location = /api/`, which NGINX still selects for
   `/api`, also gets its bare-path route: the 301 when it redirects, 404 when it is `internal`, and so does a
   refused prefix `location /api/` that passes requests on, whose slash path still answers 503; a location with

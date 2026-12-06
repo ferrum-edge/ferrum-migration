@@ -3790,6 +3790,42 @@ class BarePathTest(unittest.TestCase):
             index.add(f"v{k}", [f"a{j}.v{k}.example.test" for j in range(20)])
         self.assertEqual(index._under(False, ".example.test"), [f"v{k}" for k in range(50)])
 
+    def test_envoy_vhost_keys_repeated_across_guard_domains_count_toward_the_bound(self):
+        # A guard with many wildcard domains reads one alternate virtual host once per domain it has an alias under;
+        # each repeated key counts as a route check before it is discarded, so the walk ends at the conversion's
+        # bound: 100 slash prefixes on 24 disjoint wildcard domains, 100 path-disjoint virtual hosts with one alias
+        # under each, and a `/` route on a disjoint host that passes the listener-wide precheck. With the bound at
+        # 20,000 checks the lookup stops near it (on d4e1863 it read 118,842 keys, the repeats uncharged).
+        import yaml as yaml_module
+        from unittest import mock
+        from helpers import read_fixture
+        from ferrum_migration import ferrum
+        yielded = []
+        inner = ferrum._VhostHostIndex.iter_keys
+
+        def counting(self, *args, **kwargs):
+            for key in inner(self, *args, **kwargs):
+                yielded.append(key)
+                yield key
+
+        doc = yaml_module.safe_load(read_fixture("envoy", "envoy.yaml"))
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        domains = [f"d{i}.test" for i in range(24)]
+        hcm["route_config"]["virtual_hosts"] = [
+            {"name": "guard", "domains": [f"*.{domain}" for domain in domains],
+             "routes": [{"match": {"prefix": f"/p{k}/"}, "route": {"cluster": "users_service"}} for k in range(100)]},
+            {"name": "other", "domains": ["other.test"],
+             "routes": [{"match": {"prefix": "/"}, "route": {"cluster": "users_service"}}]}] + [
+            {"name": f"v{k}", "domains": [f"v{k}.{domain}" for domain in domains],
+             "routes": [{"match": {"path": f"/q{k}"}, "route": {"cluster": "users_service"}}]} for k in range(100)]
+        with mock.patch.object(ferrum, "_MAX_ROUTE_CHECKS", 20_000), \
+                mock.patch.object(ferrum._VhostHostIndex, "iter_keys", counting):
+            result, report, _ = migrate("envoy", yaml_module.safe_dump(doc))
+        assert_structurally_valid(self, result.config)
+        self.assertLess(len(yielded), 21_000)
+        messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path"]
+        self.assertTrue(any("bound of 20,000 route checks" in message for message in messages), messages[:3])
+
     def test_envoy_listener_index_builds_suffix_tables_only_for_wildcard_guards(self):
         # The same for the virtual hosts of an Envoy listener (and the listener's preempting virtual hosts): no
         # domain-suffix table before a wildcard guard asks, and then only its own suffix's (on 9c2e57a every ancestor
@@ -5713,6 +5749,45 @@ class BarePathTest(unittest.TestCase):
         self.assertLessEqual(with_header * 24 * len(value), 1024 * 1024)
         messages = [c.message for c in report.caveats if c.code == "nginx-bare-path-redirect-headers"]
         self.assertTrue(any("budget" in m for m in messages), messages)
+
+    def test_nginx_msie_refresh_on_the_redirecting_location_is_an_error(self):
+        # NGINX 1.31.10 answers GET /legacy with 301 for an ordinary client and, with `msie_refresh on` on the
+        # redirecting location, with 200 and an HTML meta refresh (no Location) for a User-Agent naming MSIE 6.0;
+        # Ferrum's guard answers 301 to both. The emitted redirect and the slot-conflict diagnosis both name it.
+        def run(directives, other_server=""):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080 default_server;
+                    location /legacy/ {{ {directives} proxy_pass http://127.0.0.1:9000; }}
+                    location / {{ return 418; }}
+                  }}
+                  {other_server}
+                }}
+            """)
+
+        result, report, _ = run("msie_refresh on;")
+        assert_structurally_valid(self, result.config)
+        caveat = next(c for c in report.caveats if c.code == "nginx-bare-path-error-page")
+        self.assertIn("msie_refresh", caveat.message)
+        self.assertIn("MSIE", caveat.message)
+        self.assertEqual(status(one_proxy(self, result.config, "=/legacy")), "exact-redirect")
+        conflict = "server { listen 8080; server_name named.example.test; location = /legacy { return 204; } }"
+        result, report, _ = run("msie_refresh on;", conflict)
+        message = next(c.message for c in report.caveats
+                       if c.code in ("trailing-slash-guard-conflict", "nginx-bare-path-redirect-lost"))
+        self.assertIn("msie_refresh", message)
+        self.assertNotIn("301 redirect of", message)
+        # Controls: without msie_refresh, and with it off, the 301 is the answer for every client.
+        for directives in ("", "msie_refresh off;", "msie_refresh OFF;"):
+            with self.subTest(control=directives):
+                _, report, _ = run(directives)
+                self.assertNotIn("nginx-bare-path-error-page", codes(report))
+                _, report, _ = run(directives, conflict)
+                message = next(c.message for c in report.caveats
+                               if c.code in ("trailing-slash-guard-conflict", "nginx-bare-path-redirect-lost"))
+                self.assertIn("301 redirect", message)
+                self.assertNotIn("msie_refresh", message)
 
     def test_nginx_error_page_for_413_is_an_error(self):
         def run(api, root=""):

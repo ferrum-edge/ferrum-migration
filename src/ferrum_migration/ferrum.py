@@ -4009,10 +4009,15 @@ class _BarePathLookup:
         if not any(self._has_other_vhost_entry(route, bucket)
                    for bucket in self.routes_by_listener.get(listener, _EMPTY_BARE_PATH_INDEX).spelling_buckets(bare)):
             return None
-        # Lazily, each virtual host once (the first answer ends the lookup before the rest are enumerated).
+        # Lazily, each virtual host once (the first answer ends the lookup before the rest are enumerated). A key
+        # yielded again (one virtual host under several of the guard's wildcard domains) or the guard's own counts
+        # as a route check before it is discarded, so the traversal stays within the conversion's bound.
         visited: set[str] = set()
         for key in index.iter_keys(guard_hosts, by_header):
             if key == route.source_vhost or key in visited:
+                _charge_route_check()
+                if _route_checks_spent():
+                    return spent
                 continue
             visited.add(key)
             # Each virtual host looked up counts, whether or not it holds a candidate (a lookup costs about four
@@ -5075,8 +5080,8 @@ def _nginx_node_answer(lookup: _BarePathLookup, route: RouteSpec, bare: str) -> 
     ``internal`` (the find-config phase answers 404 before any redirect), ``("internal_error_page", location)`` when
     that internal location has an ``error_page`` for 404, which can replace the 404; ``("error_page", location)`` when
     the selected location has an ``error_page`` for 301, which replaces the redirect, or for 413, which answers a
-    request whose Content-Length exceeds its ``client_max_body_size`` before the redirect
-    (:func:`_redirect_error_pages`), and ``("301", location)`` for the redirect. ``None`` when a location named like the bare path is selected instead, or when the node does not answer
+    request whose Content-Length exceeds its ``client_max_body_size`` before the redirect, or sets ``msie_refresh``,
+    which replaces it for an MSIE client (:func:`_redirect_error_pages`), and ``("301", location)`` for the redirect. ``None`` when a location named like the bare path is selected instead, or when the node does not answer
     it (no location of the node passes requests on: the server's other locations decide)."""
     vhost = route.source_vhost
     if (vhost, bare) in lookup.nginx_location_names:
@@ -5150,7 +5155,8 @@ def _redirect_error_pages(selected: RouteSpec) -> str:
     """The error pages of an NGINX location that redirects a bare path which can replace that 301 redirect, as a
     phrase (empty when none does): its ``error_page`` for 301, and its ``error_page`` for 413, which NGINX applies to
     a request whose Content-Length exceeds the location's ``client_max_body_size`` (checked when the location is
-    selected, before the redirect; 1 MiB unless set, none when 0)."""
+    selected, before the redirect; 1 MiB unless set, none when 0), and its ``msie_refresh``, with which NGINX's
+    special-response handler answers a client whose User-Agent names MSIE with an HTML refresh page instead."""
     pages = selected.source_error_pages or ()
     limit = selected.source_body_limit if selected.source_body_limit is not None else 1024 * 1024
     found = []
@@ -5159,6 +5165,9 @@ def _redirect_error_pages(selected: RouteSpec) -> str:
     if limit and 413 in pages:
         found.append(f"the error_page for 413 of {selected.ref}, for a request whose Content-Length exceeds its "
                      f"client_max_body_size ({_format_bytes(limit)}, checked before the redirect)")
+    if selected.source_msie_refresh:
+        found.append(f"the msie_refresh of {selected.ref}, for a client whose User-Agent names MSIE (an HTML page "
+                     "with a refresh, status 200, without Location)")
     return " and ".join(found)
 
 
@@ -5751,6 +5760,13 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                              "or body can differ); Ferrum answers it with the plain 301 redirect.",
                              f"Remove the error_page for 301 from that location, or add an explicit route for {bare} "
                              "in the source, and convert again.")
+            if source.source_msie_refresh:
+                report.error("nginx-bare-path-error-page", route.ref,
+                             f"{source.ref} sets msie_refresh, so NGINX answers a client whose User-Agent names MSIE "
+                             f"with an HTML page with a refresh (status 200, without Location) instead of its 301 "
+                             f"redirect for {bare}; Ferrum answers every client with the 301 redirect to {location}.",
+                             f"Remove msie_refresh from that location, or add an explicit route for {bare} in the "
+                             "source, and convert again.")
             continue
         if prefix_redirect_only:
             selected = lookup.nginx_redirect_location(route.source_vhost, route.path + "/")

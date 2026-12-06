@@ -2141,6 +2141,11 @@ class _Nginx:
         # passes requests on; the find-config phase runs before `return` (rewrite) and `deny` (access).
         route.source_auto_redirect = any(d.name in AUTO_REDIRECT_DIRECTIVES for d in block)
         route.source_internal = any(d.name == "internal" for d in block)
+        # NGINX's special-response handler sends an MSIE client an HTML refresh page (200, no Location) instead of
+        # a 301 or 302 when the selected location sets msie_refresh (anything but 'off' counts, fail closed; a
+        # server- or http-level one is an unsupported server directive, which makes the bare-path answer unknown).
+        route.source_msie_refresh = any(d.name == "msie_refresh" and (not d.args or d.args[0].lower() != "off")
+                                        for d in block)
         # NGINX switches to the limit_except block's configuration for the methods it excludes when it selects the
         # location (ngx_http_update_location_config), so those requests can get another answer (403 for `deny all`).
         route.source_limit_except = any(d.name == "limit_except" for d in block)

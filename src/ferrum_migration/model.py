@@ -185,6 +185,9 @@ class RouteSpec:
     #: NGINX only: the effective ``client_max_body_size`` of the location and of its server level, in bytes (0:
     #: unlimited); NGINX answers 413 for a larger body before the location's own answer.
     source_body_limit: int | None = None
+    #: NGINX: the location sets ``msie_refresh on``, so a 301 or 302 it sends to a client whose User-Agent names
+    #: MSIE is replaced by an HTML page with a refresh (status 200, no Location).
+    source_msie_refresh: bool = False
     source_server_body_limit: int | None = None
     #: NGINX only: the server level has access rules (allow/deny, auth_basic), which answer a request that matches
     #: no location before the static handler does.
