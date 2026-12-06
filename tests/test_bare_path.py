@@ -1917,6 +1917,106 @@ class BarePathTest(unittest.TestCase):
                                             route_config_fields={"vhost_header": "x-tenant-host"})
         self.assertIn("trailing-slash-bare-path", codes(report, "error"))
 
+    def test_envoy_more_specific_virtual_host_preempts_an_unconditioned_guard(self):
+        # Envoy selects an exact domain before a wildcard and anything before the `*` catch-all, so a guard whose own
+        # virtual host has no selection reason (a catch-all, or a wildcard listed with and without the dot under
+        # ignore_port_in_host_matching) still loses some requests for its hosts to a more specific virtual host. One
+        # that redirects plaintext to HTTPS (require_tls) answers them before routes, even with none: Envoy 1.39.1
+        # answers 301 for `GET /api` with `api.example.test` next to a `*` `/api/` 410 route, and 301 for
+        # `api.example.test.` only next to `*.example.test`/`*.example.test.` (404 for `api.example.test`,
+        # `x.example.test` and `api.example.test:8888`), where Edge v1.0.1 answers the guard's 404: an error. A less
+        # specific one (a catch-all next to a wildcard, a shorter wildcard), or one for disjoint hosts, never takes
+        # them: no error.
+        api = [{"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}}]
+        ignore_ports = {"ignore_port_in_host_matching": True}
+        wildcard = ["*.example.test", "*.example.test."]
+        for guard_domains, tls_domains, error in (
+                (["*"], ["api.example.test"], True), (["*"], ["*.example.test"], True),
+                (wildcard, ["api.example.test."], True), (wildcard, ["api.example.test"], True),
+                (wildcard, ["*"], False), (wildcard, ["*.test"], False),
+                (wildcard, ["api.other.test"], False)):
+            with self.subTest(guard=guard_domains, tls=tls_domains):
+                tls_only = {"name": "secure", "domains": tls_domains, "require_tls": "ALL", "routes": []}
+                result, report, _ = self.envoy_with(api, domains=guard_domains, extra_vhosts=[tls_only],
+                                                    route_config_fields=ignore_ports)
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("more specific virtual host" in m and "require_tls" in m and "secure" in m
+                                     for m in messages), error, messages)
+                if not error:
+                    self.assertEqual(messages, [])
+                    self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        # A narrower wildcard under the guard's refuses the route itself (nested-wildcard-scope): no guard.
+        result, report, _ = self.envoy_with(api, domains=wildcard, extra_vhosts=[
+            {"name": "secure", "domains": ["*.a.example.test"], "require_tls": "ALL", "routes": []}],
+            route_config_fields=ignore_ports)
+        self.assertIn("nested-wildcard-scope", codes(report, "error"))
+        # The same with an unread match tree; a domain no authority selects (a port, with ports ignored) is no
+        # preemption.
+        tree = {"on_no_match": {"action": {"name": "route", "typed_config": {
+            "@type": "type.googleapis.com/envoy.config.route.v3.Route", "match": {"prefix": "/"},
+            "direct_response": {"status": 418}}}}}
+        result, report, _ = self.envoy_with(api, domains=["*"], extra_vhosts=[
+            {"name": "tree", "domains": ["api.example.test"], "matcher": tree}])
+        self.assertTrue(any("more specific virtual host" in c.message and "match tree" in c.message
+                            for c in report.caveats if c.code == "trailing-slash-bare-path"))
+        result, report, _ = self.envoy_with(api, domains=["*"], extra_vhosts=[
+            {"name": "secure", "domains": ["api.example.test:8888"], "require_tls": "ALL", "routes": []}],
+            route_config_fields=ignore_ports)
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+
+    def test_envoy_vhost_header_reachability_follows_the_route_configuration_port_stripping(self):
+        # With a vhost_header, Envoy compares that header's value with the domains after the route configuration's
+        # ignore_port_in_host_matching removes its port (the connection manager's rewrites apply to the authority
+        # only): a `require_tls` virtual host whose only domain has a port is then never selected. Envoy 1.39.1 and
+        # Edge v1.0.1 both answer 404 for `GET /api` with x-tenant-host `other.example.test:8888`,
+        # `other.example.test` and `api.example.test`: the guard's 404 stays (the vhost_header reason itself is still
+        # reported, since Ferrum matches the Host). With ports kept, Envoy answers 301 for `other.example.test:8888`:
+        # the secure virtual host is named. strip_any_host_port (a connection manager rewrite) does not make it
+        # unreachable.
+        api = [{"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}}]
+        tls_only = {"name": "secure", "domains": ["other.example.test:8888"], "require_tls": "ALL", "routes": []}
+        for route_config_fields, hcm_fields, named in (
+                ({"vhost_header": "x-tenant-host", "ignore_port_in_host_matching": True}, None, False),
+                ({"vhost_header": "x-tenant-host"}, None, True),
+                ({"vhost_header": "x-tenant-host"}, {"strip_any_host_port": True}, True)):
+            with self.subTest(route_config=route_config_fields, hcm=hcm_fields):
+                result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[tls_only],
+                                                    route_config_fields=route_config_fields, hcm_fields=hcm_fields)
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("secure" in m for m in messages), named, messages)
+        # A route of a virtual host no header value selects is not looked up either (the listener index holds only
+        # reachable virtual hosts' routes).
+        rest = {"name": "rest", "domains": ["other.example.test:8888"], "routes": [
+            {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 418}}]}
+        result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[rest],
+                                            route_config_fields={"vhost_header": "x-tenant-host",
+                                                                 "ignore_port_in_host_matching": True})
+        self.assertFalse(any("rest" in c.message for c in report.caveats if c.code == "trailing-slash-bare-path"))
+
+    def test_envoy_cookie_condition_is_not_an_unconditional_answer(self):
+        # Envoy 1.39.1 matches a route's `cookies` against the request: next to a `/api/` 410 route, a `^/api$`
+        # direct 404 ("Cookie retirement") with `cookies: [{name: retired, string_match: {exact: "yes"}}]` and a later
+        # `/.*` 418, it answers 418 for `GET /api` without the cookie (or with `retired=no`) and the 404 with
+        # `retired=yes`. Edge v1.0.1 answered the copied 404 for all three. The cookie condition cannot be expressed:
+        # the route is refused, and so is any other match field this conversion does not read.
+        routes = [{"name": "api", "match": {"prefix": "/api/"},
+                   "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}},
+                  {"name": "cookie", "match": {"safe_regex": {"regex": "^/api$"},
+                                               "cookies": [{"name": "retired", "string_match": {"exact": "yes"}}]},
+                   "direct_response": {"status": 404, "body": {"inline_string": "Cookie retirement"}}},
+                  {"name": "rest", "match": {"safe_regex": {"regex": "/.*"}},
+                   "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}}]
+        result, report, _ = self.envoy_with(routes)
+        self.assertNotIn("Cookie retirement", json.dumps(result.config))
+        self.assertTrue(any("matches on cookies" in c.message for c in report.caveats if c.code == "route-refused"))
+        unknown = [dict(routes[0]), {"name": "future", "match": {"prefix": "/x/", "future_condition": {"a": 1}},
+                                     "direct_response": {"status": 404}}]
+        result, report, _ = self.envoy_with(unknown)
+        self.assertTrue(any("matches on future_condition, which this conversion does not read" in c.message
+                            for c in report.caveats if c.code == "route-refused"))
+
     def test_envoy_copied_404_reports_other_spellings_of_the_bare_path(self):
         # Ferrum canonicalizes the request path before routing, so the guard's exact route for /api also answers
         # /ap%69 (Edge v1.0.1), while Envoy 1.39 matches `^/api$` against the path as received (no normalize_path):

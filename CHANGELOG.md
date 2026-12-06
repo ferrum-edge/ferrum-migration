@@ -71,14 +71,21 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   listener that such requests may reach (one whose hosts can overlap, compared without a dot ending them, as
   Ferrum matches them, so a `require_tls` virtual host for `api.example.test.` counts, among the domains a request
   authority can select: none with a port when request ports are stripped (or with the listener's port with
-  `strip_matching_host_port`), none ending in a dot with `strip_trailing_host_dot`; the guard's own virtual host,
+  `strip_matching_host_port`), none ending in a dot with `strip_trailing_host_dot`, and with `vhost_header` none
+  with a port when the route configuration sets `ignore_port_in_host_matching`, which also strips the header
+  value's port (the connection manager's rewrites do not apply to it); the guard's own virtual host,
   when no authority selects it, answers nothing from its routes; a host listed with and without the dot needs no
-  trailing-dot reason; or any with `vhost_header`, looked up in one listener index; found through the
+  trailing-dot reason; or any such one with `vhost_header`, looked up in one listener index; found through the
   listener's virtual hosts indexed by host, wildcard guards included) makes the
   answer uncertain when it requires TLS on a plaintext listener (`require_tls`, by name or enum number: Envoy
   redirects before matching routes, even with none), selects its routes with a match tree (`matcher`, not read;
   the match tree itself is error `envoy-vhost-matcher`) or has a route that may match the bare path; when there is none, those
-  requests get Envoy's own 404 for no route and the generic 404 guard stays proven, an
+  requests get Envoy's own 404 for no route and the generic 404 guard stays proven; even for a `*` catch-all or a
+  virtual host with no such selection reason, a more specific virtual host (an exact domain over a wildcard, a
+  longer suffix, anything over the catch-all) that requires TLS on a plaintext listener or has a match tree makes
+  the answer uncertain too (Envoy 1.39.1 redirects `GET /api` for `api.example.test` next to a `*` `/api/` route), an
+  Envoy route matching on `cookies` (or on any other `match` field the conversion does not read) is refused like
+  one matching on headers, so its response is no longer copied as an unconditional answer, an
   Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location

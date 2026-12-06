@@ -175,6 +175,15 @@ def _kind(item: Any) -> str:
 
 
 
+#: Envoy ``RouteMatch`` fields this conversion reads: the path specifiers and ``case_sensitive``, and the conditions it
+#: refuses by name (``headers``, ``query_parameters``, ``cookies``, ``grpc``, ``runtime_fraction``, ``tls_context``,
+#: ``dynamic_metadata``, ``filter_state``, ``cel_expr``). A route matching on any other field is refused.
+_READ_ROUTE_MATCH_FIELDS = frozenset({
+    "prefix", "path", "safe_regex", "path_separated_prefix", "path_match_policy", "connect_matcher", "case_sensitive",
+    "headers", "query_parameters", "cookies", "grpc", "runtime_fraction", "tls_context", "dynamic_metadata",
+    "filter_state", "cel_expr"})
+
+
 def _require_tls(value: Any) -> str | None:
     """A virtual host's ``require_tls`` as its enum name (``NONE`` when unset), from the name (any case) or the enum
     number Envoy also accepts (0, 1, 2); ``None`` for a value Envoy rejects."""
@@ -560,6 +569,9 @@ class _Envoy:
                   # or the connection manager drops it first.
                   "host_ports_ignored": route_config.get("ignore_port_in_host_matching") is True
                                         or config.get("strip_any_host_port") is True,
+                  # The route configuration's own port stripping, which also applies to a vhost_header value (the
+                  # connection manager's rewrites apply to the authority only).
+                  "route_ports_ignored": route_config.get("ignore_port_in_host_matching") is True,
                   # Envoy compares the authority as received, a trailing dot included, unless the connection manager
                   # removes the dot first.
                   "host_dot_stripped": config.get("strip_trailing_host_dot") is True,
@@ -635,19 +647,23 @@ class _Envoy:
                     "by the domains as configured, so a domain ending in a dot (such as example.com.) matches only "
                     "authorities ending in one, and none once the connection manager strips that dot "
                     "(strip_trailing_host_dot), while Ferrum matches the host without the dot")
-        # The hosts a request authority can select this virtual host by: Envoy compares the domains as configured
-        # with the authority after the connection manager and route configuration have stripped what they strip.
-        # (With a vhost_header every domain counts: the header's value is not the authority the connection manager
-        # rewrites.)
+        # The hosts a request can select this virtual host by: Envoy compares the domains as configured with the
+        # authority after the connection manager and route configuration have stripped what they strip. With a
+        # vhost_header Envoy compares them with that header's value instead, which the connection manager does not
+        # rewrite, while the route configuration's ignore_port_in_host_matching still removes its port.
         reachable_hosts: list[str] | None = hosts
         unreachable = False
-        if hosts and not shared.get("vhost_header"):
+        by_header = bool(shared.get("vhost_header"))
+        if hosts:
             reachable: list[str] = []
             for domain in raw_domains or ():
                 host, colon, port_text = domain.lower().rpartition(":")
                 if not (colon and port_text.isdigit()):
                     host, port_text = domain.lower(), ""
-                if (port_text and shared.get("host_ports_ignored")) or \
+                if by_header:
+                    if port_text and shared.get("route_ports_ignored"):
+                        continue  # the header value's port is removed before the domains are compared
+                elif (port_text and shared.get("host_ports_ignored")) or \
                         (port_text and shared.get("listener_port_stripped") and int(port_text) == shared.get("listener_port")) or \
                         (host.endswith(".") and shared.get("host_dot_stripped")):
                     continue  # the request authority never carries that port (a trailing dot) here
@@ -818,13 +834,19 @@ class _Envoy:
                                 "case_sensitive: false: Ferrum matches this path case-sensitively. Only the "
                                 "exact-case path is routed here; other case variants answer 404 or a fail-closed "
                                 "response, and routes that could receive them were refused.")
-        for key in ("headers", "query_parameters", "grpc", "runtime_fraction", "tls_context", "dynamic_metadata",
-                    "filter_state", "cel_expr"):
+        for key in ("headers", "query_parameters", "cookies", "grpc", "runtime_fraction", "tls_context",
+                    "dynamic_metadata", "filter_state", "cel_expr"):
             # Presence decides for message fields: an empty 'grpc: {}' restricts the route to gRPC requests.
             value = match.get(key)
             if value is not None and value != []:
                 spec.extra_conditions = True
                 spec.refuse(f"matches on {key}, which Ferrum cannot express")
+        for key in match:
+            # Any other match field (a newer Envoy condition, or another spelling) is a condition this conversion
+            # does not read: the route may not match every request its path matches (fail closed).
+            if key not in _READ_ROUTE_MATCH_FIELDS and match.get(key) is not None and match.get(key) != []:
+                spec.extra_conditions = True
+                spec.refuse(f"matches on {safe_label(str(key))}, which this conversion does not read")
         # Per-route/vhost filter config is keyed by the exact HCM filter name (including disabled filters) and can
         # re-enable an authentication filter for this route only. Resolve every key against hcm_filter_kinds and its
         # override @type rather than matching substrings on the filter name.

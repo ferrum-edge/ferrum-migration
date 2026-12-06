@@ -2748,6 +2748,8 @@ class _VhostHostIndex:
     def __init__(self) -> None:
         self.every: list[str] = []
         self.any_host: list[str] = []
+        #: Virtual hosts whose hosts are not known (domains this conversion cannot represent).
+        self.unknown: list[str] = []
         self.by_exact: dict[str, list[str]] = {}
         self.by_suffix: dict[str, list[str]] = {}
         #: Domain suffix ('.example.test') -> virtual hosts with an exact host under it ('a.example.test').
@@ -2757,13 +2759,15 @@ class _VhostHostIndex:
         self.wildcard_under: dict[str, list[str]] = {}
 
     def add(self, key: str, hosts: list[str] | None, reachable: bool = True) -> None:
-        """Index a virtual host by the hosts a request authority can select it by; one no authority selects
-        (``reachable`` false) is listed only for a vhost_header lookup."""
-        self.every.append(key)
+        """Index a virtual host by the hosts a request can select it by; one no request selects (``reachable``
+        false) is not indexed."""
         if not reachable:
             return
+        self.every.append(key)
         if not hosts:
             self.any_host.append(key)
+            if hosts is None:
+                self.unknown.append(key)
             return
         for host in dict.fromkeys(_undotted_host(host) for host in hosts):
             if host.startswith("*."):
@@ -2776,6 +2780,23 @@ class _VhostHostIndex:
             while dot != -1:
                 under.setdefault(suffix[dot:], []).append(key)
                 dot = suffix.find(".", dot + 1)
+
+    def more_specific_keys(self, guard_hosts: list[str]) -> list[str]:
+        """The virtual hosts Envoy selects instead of a virtual host whose hosts are ``guard_hosts`` (``[]`` for a
+        ``*`` catch-all) for some request for those hosts: Envoy selects an exact domain before a suffix wildcard, a
+        longer suffix before a shorter one, and a catch-all last. For a catch-all every other virtual host; for a
+        wildcard the exact hosts and wildcards under its suffix (an equal suffix included); for an exact host one
+        listing it too; and in every case those with unknown hosts."""
+        if not guard_hosts:
+            return self.every
+        found = list(self.unknown)
+        for host in dict.fromkeys(_undotted_host(host) for host in guard_hosts):
+            if host.startswith("*."):
+                found.extend(self.exact_under.get(host[1:], ()))
+                found.extend(self.wildcard_under.get(host[1:], ()))
+            else:
+                found.extend(self.by_exact.get(host, ()))
+        return list(dict.fromkeys(found))
 
     def keys(self, guard_hosts: list[str], every: bool = False) -> list[str]:
         """The virtual hosts whose hosts can overlap ``guard_hosts`` (each once), or all of them with ``every`` or
@@ -2844,7 +2865,8 @@ class _BarePathLookup:
                     self.by_vhost[key] = _EMPTY_BARE_PATH_INDEX
                 self.vhosts_by_listener.setdefault(listener, _VhostHostIndex()).add(
                     key, first.source_vhost_reachable_hosts, not first.source_vhost_unreachable)
-                by_listener.setdefault(listener, []).extend(routes)
+                if not first.source_vhost_unreachable:
+                    by_listener.setdefault(listener, []).extend(routes)
             self.routes_by_listener = {key: _BarePathIndex(routes) for key, routes in by_listener.items()}
             # One list per route configuration, shared by its routes: each is read once.
             read_lists: set[int] = set()
@@ -2995,6 +3017,21 @@ class _BarePathLookup:
                     return f"{other.ref} can match it"
         return None
 
+    def more_specific_vhost_answer(self, route: RouteSpec, guard_hosts: list[str]) -> str | None:
+        """Envoy: what a virtual host of the guard's listener that Envoy selects instead of the guard's own for some
+        request for the guard's hosts (a more specific domain match) answers before or without the routes this
+        conversion reads (its ``require_tls`` redirect, an unread match tree), described for the report. (Routes of
+        such a virtual host are converted with their hosts, which Ferrum prefers to the guard's alike.)"""
+        if route.source_vhost is None or route.source_vhost_by_header:
+            return None
+        preempting = self.preempting_vhosts_by_listener.get(route.source_vhost.rsplit("|", 2)[0])
+        if preempting is None:
+            return None
+        for key in preempting.more_specific_keys(guard_hosts):
+            if key != route.source_vhost:
+                return self.preempting_vhost_answers[key]
+        return None
+
     def nginx_redirect_location(self, vhost: str | None, name: str) -> RouteSpec | None:
         """The NGINX location whose configuration answers the node's redirect: the exact one, else the prefix one."""
         locations = self.nginx_locations.get((vhost, name), {})
@@ -3130,10 +3167,21 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     redirects plaintext requests to HTTPS (``require_tls``, checked before its routes) or has a route that may match
     the bare path (error); when there is none, those requests reach no route and get Envoy's own 404, which the
     guard's generic 404 matches, so only a response copied from a route of this virtual host (whatever the outcome
-    kind) is not proven (error)."""
+    kind) is not proven (error). For a virtual host with no such selection reason (a ``*`` catch-all included), a
+    more specific virtual host that redirects to HTTPS or has an unread match tree can still answer requests for the
+    guard's hosts first (:meth:`_BarePathLookup.more_specific_vhost_answer`; error)."""
     outcome = _bare_path_vhost_outcome(plan, lookup, route, bare, guard_hosts, port, exclude, excluded_methods,
                                        route_404_answers)
-    if plan.platform != "envoy" or not route.source_vhost_selection:
+    if plan.platform != "envoy":
+        return outcome
+    if not route.source_vhost_selection:
+        # Envoy selects this virtual host for every authority its domains match, except where another one matches
+        # more specifically (an exact domain over a wildcard, a longer suffix, anything over a catch-all): one of
+        # those that redirects to HTTPS or has an unread match tree answers such requests otherwise.
+        preempting = lookup.more_specific_vhost_answer(route, guard_hosts)
+        if preempting is not None:
+            return ("route", f"Envoy selects a more specific virtual host for some requests for these hosts, where "
+                             f"{preempting} and can answer otherwise", False, None, ())
         return outcome
     reasons = "Envoy selects its virtual host " + "; and ".join(route.source_vhost_selection)
     other = lookup.other_vhost_answer(route, bare, guard_hosts, port)
