@@ -79,9 +79,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   a 1 MiB budget per conversion: past it a 404 guard answers Ferrum's generic 404 (warning
   `trailing-slash-bare-path-response`) and a redirect keeps its 301 and `Location` without the
   headers (warning `nginx-bare-path-redirect-headers`); guards that share inherited headers (and,
-  for a 404, a source response) share one prepared copy and its size, so conversion time stays
-  linear past the budget. An `error_page` or `limit_req_status` code with more than three
-  significant digits, which NGINX rejects, is an input error (#15).
+  for a 404, a source response) share one prepared copy and its size, and a shared source 404 is
+  validated once, so conversion time stays linear past the budget. An `error_page` code with more
+  than three significant digits, which NGINX rejects, is an input error; such a `limit_req_status`
+  is unreadable (its status is not known). A bare-path 301 for an NGINX location that is not served on
+  every listener Ferrum opens is replaced by a 503 with error `trailing-slash-bare-path` (Ferrum would
+  send it on the other listeners too), and a source route whose hosts the conversion cannot represent
+  (a Kong `example.*`, for example) counts as one that may answer the bare path (#15).
 
 ## [1.0.0] - 2026-12-04
 

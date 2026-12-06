@@ -91,6 +91,28 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
 
+    def test_kong_fallback_with_unrepresentable_hosts_counts(self):
+        # Kong 3.10 answered GET /api with Host example.com from the example.* fallback (418): a source host the
+        # conversion cannot represent may overlap the guard's hosts, so the 404 is not certain.
+        result, report, _ = kong("""
+            _format_version: "3.0"
+            services:
+              - name: api
+                url: http://echo-a:8080
+                routes: [{name: api, hosts: [example.com], paths: ["/api/"], strip_path: false}]
+              - name: web
+                url: http://echo-c:8080
+                routes:
+                  - name: fallback
+                    hosts: ["example.*"]
+                    paths: ["/"]
+                    plugins: [{name: request-termination, config: {status_code: 418, message: fallback}}]
+        """)
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertEqual(caveat.severity, "error")
+        self.assertIn("fallback", caveat.message)
+        self.assertNotIn("trailing-slash-prefix", codes(report))
+
     def test_kong_fallback_with_other_methods_counts(self):
         # The guard answers every method, so a POST-only fallback that served POST /api is changed to 404 too.
         result, report, _ = kong("""
@@ -1541,6 +1563,55 @@ class BarePathTest(unittest.TestCase):
                 self.assertFalse([c for c in report.caveats if c.code == "trailing-slash-bare-path" and "/api/" in c.ref])
                 self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
 
+    def test_nginx_bare_path_redirect_is_confined_to_its_listeners(self):
+        # NGINX 1.31: the plaintext default server answers /api with 204, the HTTPS default server's exact
+        # location = /api/ redirects it. Ferrum serves an exact route on every listener it opens, so the 301 would
+        # reach plaintext clients too: a fail-closed 503 is added instead.
+        result, report, _ = nginx("""
+            http {
+              server { listen 80 default_server; location / { return 204; } }
+              server {
+                listen 443 ssl default_server;
+                ssl_certificate /etc/synthetic/server.crt;
+                ssl_certificate_key /etc/synthetic/server.key;
+                location = /api/ { proxy_pass http://127.0.0.1:9000; }
+              }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        termination = self.guard_termination(result.config)
+        self.assertEqual(termination["status_code"], 503)
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("listeners", caveat.message)
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+
+    def test_shared_fallback_404_is_validated_once(self):
+        # Many guards share one large source 404: it is validated once, however many guards fall past the copy
+        # budget (the work does not grow with the number of guards).
+        from unittest import mock
+        import ferrum_migration.ferrum as emitter
+        body = "x" * (300 * 1024)
+
+        def validations(count):
+            routes = [{"name": f"p{i}", "match": {"prefix": f"/p{i}/"}, "route": {"cluster": "users_service"}}
+                      for i in range(count)]
+            routes.append({"name": "rest", "match": {"prefix": "/"},
+                           "direct_response": {"status": 404, "body": {"inline_string": body}}})
+            original = emitter.validate_termination_config
+            seen = []
+
+            def counting(termination):
+                if isinstance(termination, dict) and termination.get("body") == body:
+                    seen.append(1)
+                return original(termination)
+
+            with mock.patch.object(emitter, "validate_termination_config", side_effect=counting):
+                result, report, _ = self.envoy_with(routes)
+            assert_structurally_valid(self, result.config)
+            return len(seen)
+
+        self.assertEqual(validations(10), validations(40))
+
     def test_shared_bare_path_headers_are_prepared_once(self):
         # Guards inheriting one server's 'add_header' set share one prepared response and its size: the work does not
         # grow with the number of guards, before or after the copy budget runs out.
@@ -1719,6 +1790,8 @@ class BarePathTest(unittest.TestCase):
         self.assertLessEqual(with_header * 24 * len(value), 1024 * 1024)
         messages = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"]
         self.assertTrue(any("budget" in m for m in messages), messages)
+        # The source answered with its own text ('return 404 "Gone"'), never NGINX's built-in HTML page.
+        self.assertFalse([c.message for c in report.caveats if "built-in HTML" in c.message])
         # The redirect variant keeps every 301 and Location and lists the headers it could not copy.
         result, report, _ = run("proxy_pass http://127.0.0.1:9000;", "")
         assert_structurally_valid(self, result.config)

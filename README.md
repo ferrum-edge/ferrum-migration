@@ -153,7 +153,9 @@ rather than opening routes or downgrading security:
   policy, a `request_termination` guard (`trigger.path_prefix`) is added so `/apix` cannot
   reach it. Trailing-slash prefixes (`/api/`) get an exact route for the bare path `/api`, which
   Ferrum would otherwise send to `/api/`'s backend. It answers 301 to `/api/` for a migrated NGINX
-  location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`, `grpc_pass`...,
+  location named `/api/` (prefix or exact) that passes requests on (`proxy_pass`, `grpc_pass`...;
+  a 503 with error `trailing-slash-bare-path` instead when that location is not served on every listener
+  Ferrum opens,
   unless the location NGINX selects for `/api`, the exact one when both exist, is `internal`: NGINX
   then answers 404;
   warning `nginx-bare-path-redirect`, which also notes that Ferrum's `Location` is relative and drops the

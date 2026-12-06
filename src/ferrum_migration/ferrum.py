@@ -140,6 +140,9 @@ class _Cand:
     termination: dict | None = None
     guards: list[str] = field(default_factory=list)
     kind_label: str = "migrated"
+    #: A synthetic route that answers as a source route does (a bare-path 301): its frontends are that route's, so it
+    #: is held to the frontend invariant even though it is a placeholder.
+    frontend_source: RouteSpec | None = None
 
 
 def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
@@ -185,7 +188,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     )
     staged_report = Report(report.platform, report.input_label)
     _add_scope_closures(plan, candidates, staged_report)
-    _add_trailing_slash_placeholders(plan, candidates, staged_report)
+    _add_trailing_slash_placeholders(plan, candidates, staged_report, mode)
     _add_divergence_guards(plan, candidates, staged_report)
     candidates = _finalize_https_redirects(plan, routes, candidates, mode, options, report, staged_report,
                                            pre_closure_state)
@@ -260,7 +263,7 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
     rebuilt = _drop_off_protocol_slot_conflicts(plan, rebuilt, mode)
     rebuilt = _resolve_conflicts(rebuilt, report)
     _add_scope_closures(plan, rebuilt, report)
-    _add_trailing_slash_placeholders(plan, rebuilt, report)
+    _add_trailing_slash_placeholders(plan, rebuilt, report, mode)
     _add_divergence_guards(plan, rebuilt, report)
     return rebuilt
 
@@ -274,9 +277,9 @@ def _assert_frontend_protocols(candidates: list[_Cand], mode: str) -> None:
     """
     required = FRONTEND_MODES[mode]
     for cand in candidates:
-        if cand.placeholder:
+        if cand.placeholder and cand.frontend_source is None:
             continue
-        protocols = _effective_protocols(cand.route)
+        protocols = _effective_protocols(cand.frontend_source or cand.route)
         if protocols is None or not required <= protocols:
             raise AssertionError("a live route would be served on a frontend protocol the source never served it on")
 
@@ -2797,7 +2800,9 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     def relevant(other: RouteSpec) -> bool:
         if other is route or (route.source_vhost is not None and other.source_vhost != route.source_vhost):
             return False
-        return matching.ports_compatible(port, other.listen_port) and matching.hosts_overlap(guard_hosts, other.hosts) \
+        # Unknown hosts (a source host pattern Ferrum cannot represent) may overlap the guard's in the source.
+        return matching.ports_compatible(port, other.listen_port) \
+            and (other.hosts is None or matching.hosts_overlap(guard_hosts, other.hosts)) \
             and _source_may_match_bare(other, bare)
 
     if plan.platform not in _FIRST_MATCH_PLATFORMS and plan.platform != "nginx":
@@ -3160,13 +3165,22 @@ _NGINX_HTML_404_NOTE = "NGINX sends its built-in HTML 404 page (text/html); Ferr
 _BARE_PATH_COPY_BUDGET = 1024 * 1024
 
 
-def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report) -> None:
+def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report,
+                                     mode: str = "both") -> None:
     lookup = _BarePathLookup(plan)
     copy_budget = _BARE_PATH_COPY_BUDGET
     # Guards inheriting the same headers (and, for a 404, the same source response) share one prepared response and
     # its serialized size: (404: owner kept alive so its id stays unique; prepared, dropped labels, charge).
     prepared_404: dict[tuple, tuple] = {}
     prepared_301: dict[tuple, tuple] = {}
+    #: Whether a source 404 response is representable, by response object (validated once however many guards share it).
+    winner_problems: dict[int, tuple[dict, str | None]] = {}
+
+    def winner_problem(termination: dict) -> str | None:
+        hit = winner_problems.get(id(termination))
+        if hit is None:
+            hit = winner_problems[id(termination)] = (termination, validate_termination_config(termination))
+        return hit[1]
 
     def guard_404(response: dict, header_sets: tuple) -> tuple[dict, list[str], int]:
         key = (id(response), header_sets)
@@ -3313,6 +3327,21 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                          f"{bare} (fail closed).",
                          "Resolve the server's refusal and convert again.")
             continue
+        if outcome[0] == "redirect" and not FRONTEND_MODES[mode] <= (_effective_protocols(route) or frozenset()):
+            # Ferrum serves the exact route on every listener it opens; NGINX redirects only on this location's
+            # listeners (another server can answer the bare path on the others), so the 301 cannot be confined.
+            guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
+                          kind_label="exact-guard")
+            candidates.append(guard)
+            exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            report.error("trailing-slash-bare-path", route.ref,
+                         f"NGINX answers {bare} with a 301 redirect to {bare}/ only on the listeners this location is "
+                         "served on, but Ferrum serves routes on every listener it opens, including ones this "
+                         f"location was not served on; an exact route answering 503 was added for {bare} (fail "
+                         "closed).",
+                         f"Add an explicit location for {bare} in each server, or serve this location on every "
+                         "listener, and convert again.")
+            continue
         if outcome[0] == "redirect":
             location = bare + "/"
             source = lookup.nginx_redirect_location(route.source_vhost, location) or route
@@ -3332,7 +3361,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                          "request whose Content-Length exceeds it gets 413 there but 301 here. ") if limit else ""
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                           termination={"status_code": 301, "headers": headers, "body": ""},
-                          kind_label="exact-redirect")
+                          kind_label="exact-redirect", frontend_source=route)
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             report.warning("nginx-bare-path-redirect", route.ref,
@@ -3417,7 +3446,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         response: dict = NOT_FOUND_TERMINATION
         copied = False
         if outcome[0] in ("404", "404-exceptions") and winner is not None and winner.termination is not None:
-            if winner.refusals or validate_termination_config(winner.termination):
+            if winner.refusals or winner_problem(winner.termination):
                 report.warning("trailing-slash-bare-path-response", route.ref,
                                f"The source answered the bare path {route.path} with the 404 response of "
                                f"{winner.ref}, which this conversion refuses, so the exact route added for "
@@ -3471,7 +3500,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
         grpc_note = _GRPC_404_NOTE
-        if plan.platform == "nginx" and not copied:
+        if plan.platform == "nginx" and not copied and (winner is None or winner.termination is None
+                                                         or winner.source_special_response):
+            # NGINX's own 404 page; a 'return 404 "text"' that was not copied is reported above instead.
             grpc_note = f"{_NGINX_HTML_404_NOTE} {grpc_note}"
         answer = f"{winner.ref}'s 404 response" if copied and winner is not None else "404"
         if outcome[4] and response.get("headers"):
