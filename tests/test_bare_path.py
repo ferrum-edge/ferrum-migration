@@ -1629,11 +1629,11 @@ class BarePathTest(unittest.TestCase):
                 # The route configuration's require_tls list (one object shared by its routes), counted as iterated.
                 wrapped = {}
                 for spec in plan.routes:
-                    entries = spec.source_listener_tls_vhosts
+                    entries = spec.source_listener_preempting_vhosts
                     if entries:
                         if id(entries) not in wrapped:
                             wrapped[id(entries)] = CountingList(entries)
-                        spec.source_listener_tls_vhosts = wrapped[id(entries)]
+                        spec.source_listener_preempting_vhosts = wrapped[id(entries)]
                 real_init(lookup, plan)
 
             def keys(index, guard_hosts, every=False):
@@ -1653,6 +1653,31 @@ class BarePathTest(unittest.TestCase):
             tls_read, keys_read = disjoint(n)
             self.assertLessEqual(tls_read, n)
             self.assertLessEqual(keys_read, n)
+
+        # With a vhost_header every virtual host of the listener can be selected: its routes are looked up in one
+        # listener index, one path lookup per guard (N virtual hosts with one `/api-NNNN/` route each: it made
+        # N - 1 per guard before, 639,200 at N = 800, none yielding a route).
+        def by_header(n):
+            vhosts = [{"name": f"api-{i:04d}", "domains": [f"api-{i:04d}.example.test"], "routes": [
+                {"name": f"api-{i:04d}", "match": {"prefix": f"/api-{i:04d}/"}, "route": {"cluster": "users_service"}}]}
+                for i in range(1, n)]
+            real = ferrum_module._BarePathIndex.iter_candidates
+            calls = [0]
+
+            def counting(index, bare):
+                calls[0] += 1
+                yield from real(index, bare)
+
+            api = [{"name": "api-0000", "match": {"prefix": "/api-0000/"}, "route": {"cluster": "users_service"}}]
+            with mock.patch.object(ferrum_module._BarePathIndex, "iter_candidates", counting):
+                result, report, _ = self.envoy_with(api, domains=["api-0000.example.test"], extra_vhosts=vhosts,
+                                                    route_config_fields={"vhost_header": "x-tenant-host"})
+            self.assertEqual([c for c in report.caveats if c.code == "trailing-slash-bare-path"], [])
+            self.assertEqual(sum(c.code == "trailing-slash-prefix" for c in report.caveats), n)
+            return calls[0]
+
+        for n in (100, 400, 800):
+            self.assertLessEqual(by_header(n), n)
 
     def test_envoy_port_qualified_virtual_host_404_is_not_copied(self):
         # Envoy matches the request authority's port against the domains: a virtual host for `api.example.test:8080`
@@ -1782,6 +1807,49 @@ class BarePathTest(unittest.TestCase):
                     self.assertTrue(any("require_tls" in m and "secure" in m for m in messages), messages)
                 else:
                     self.assertEqual(messages, [])
+        # require_tls as its enum number (Envoy 1.39.1 accepts `require_tls: 2` and redirects `api.example.test.`
+        # with 301), EXTERNAL_ONLY (1) too; NONE (0) does not redirect.
+        for value, error in (("ALL", True), (2, True), ("EXTERNAL_ONLY", True), (1, True), ("NONE", False),
+                             (0, False)):
+            with self.subTest(require_tls=value):
+                tls_only = {"name": "secure", "domains": ["api.example.test."], "require_tls": value, "routes": []}
+                result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[tls_only])
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("require_tls" in m and "secure" in m for m in messages), error, messages)
+        # A domain no request authority carries is never selected: with request ports stripped
+        # (`ignore_port_in_host_matching: true`), a domain with a port (Envoy 1.39.1 and Edge v1.0.1: 404 for
+        # `api.example.test`, `api.example.test.`, `api.example.test:8888` and `api.example.test.:8888`); with
+        # `strip_trailing_host_dot: true`, a domain ending in a dot. With ports kept, the port-qualified one is selected
+        # for that port: an error.
+        for domain, route_config_fields, hcm_fields, error in (
+                ("api.example.test:8888", {"ignore_port_in_host_matching": True}, None, False),
+                ("api.example.test:8888", None, None, True),
+                ("api.example.test.", None, {"strip_trailing_host_dot": True}, False)):
+            with self.subTest(unreachable=domain, route_config=route_config_fields, hcm=hcm_fields):
+                tls_only = {"name": "secure", "domains": [domain], "require_tls": "ALL", "routes": []}
+                result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[tls_only],
+                                                    route_config_fields=route_config_fields, hcm_fields=hcm_fields)
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("require_tls" in m and "secure" in m for m in messages), error, messages)
+                if not error:
+                    self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # A virtual host with a match tree (`matcher`) instead of routes is not read, so it may answer: Envoy 1.39.1
+        # answers 418 from its `on_no_match` route for `api.example.test.` and `api.example.test:8888`, where Edge
+        # v1.0.1 answers the guard's 404. An error; one for another host is never selected.
+        tree = {"on_no_match": {"action": {"name": "route", "typed_config": {
+            "@type": "type.googleapis.com/envoy.config.route.v3.Route", "match": {"prefix": "/"},
+            "direct_response": {"status": 418, "body": {"inline_string": "Alternate match tree"}}}}}}
+        for domains, error in ((["*"], True), (["other.example.test"], False)):
+            with self.subTest(matcher_domains=domains):
+                fallback = {"name": "fallback-tree", "domains": domains, "matcher": tree}
+                result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[fallback])
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertEqual(any("match tree" in m and "fallback-tree" in m for m in messages), error, messages)
+                # The match tree itself is not migrated (Envoy 1.39.1 answers 418 for `other.test` too): an error.
+                self.assertIn("envoy-vhost-matcher", codes(report, "error"))
         # The same for another virtual host with a route that may match the bare path: one for `api.example.test.`
         # takes the authority `api.example.test.` (a 418 there), which Ferrum's guard answers: an error.
         for domains, error in ((["api.example.test."], True), (["other.example.test."], False)):

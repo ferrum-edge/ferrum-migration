@@ -175,6 +175,20 @@ def _kind(item: Any) -> str:
 
 
 
+def _require_tls(value: Any) -> str | None:
+    """A virtual host's ``require_tls`` as its enum name (``NONE`` when unset), from the name (any case) or the enum
+    number Envoy also accepts (0, 1, 2); ``None`` for a value Envoy rejects."""
+    if value is None:
+        return "NONE"
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return {0: "NONE", 1: "EXTERNAL_ONLY", 2: "ALL"}.get(value)
+    if isinstance(value, str) and value.upper() in ("NONE", "EXTERNAL_ONLY", "ALL"):
+        return value.upper()
+    return None
+
+
 def _undotted_domain(domain: str) -> str:
     """An Envoy virtual host domain without the dot ending its host part (``a.test.:8080`` -> ``a.test:8080``)."""
     host, colon, port = domain.rpartition(":")
@@ -544,9 +558,9 @@ class _Envoy:
                   # Envoy selects the virtual host by this request header instead of the authority.
                   "vhost_header": route_config.get("vhost_header")
                                   if isinstance(route_config.get("vhost_header"), str) else None,
-                  # Virtual hosts that redirect plaintext requests to HTTPS before matching routes (filled per
+                  # Virtual hosts that may answer before or without the routes this conversion reads (filled per
                   # virtual host; one list shared by the routes of this configuration).
-                  "tls_vhosts": []}
+                  "preempting_vhosts": []}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
@@ -607,12 +621,47 @@ class _Envoy:
                     "by the domains as configured, so a domain ending in a dot (such as example.com.) matches only "
                     "authorities ending in one, and none once the connection manager strips that dot "
                     "(strip_trailing_host_dot), while Ferrum matches the host without the dot")
-        requires_tls = tls or str(vhost.get("require_tls", "NONE")).upper() == "ALL"
-        if not tls and str(vhost.get("require_tls", "NONE")).upper() in ("ALL", "EXTERNAL_ONLY"):
+        # The hosts a request authority can select this virtual host by: Envoy compares the domains as configured
+        # with the authority after the connection manager and route configuration have stripped what they strip.
+        reachable_hosts: list[str] | None = hosts
+        unreachable = False
+        if hosts:
+            reachable: list[str] = []
+            for domain in raw_domains or ():
+                host, colon, port_text = domain.lower().rpartition(":")
+                if not (colon and port_text.isdigit()):
+                    host, port_text = domain.lower(), ""
+                if (port_text and shared.get("host_ports_ignored")) or \
+                        (host.endswith(".") and shared.get("host_dot_stripped")):
+                    continue  # the request authority never carries a port (a trailing dot) here
+                if host not in reachable:
+                    reachable.append(host)
+            reachable_hosts, unreachable = reachable, not reachable
+        vhost_key = f"{listener_ref}|{index}|{id(vhost)}"
+        require_tls = _require_tls(vhost.get("require_tls"))
+        if require_tls is None:
+            # Envoy rejects the configuration; read it as requiring TLS (fail closed).
+            self.report.error("envoy-require-tls", ref, "require_tls is not NONE, EXTERNAL_ONLY or ALL (or 0, 1, 2); "
+                              "it is read as ALL.")
+            require_tls = "ALL"
+        requires_tls = tls or require_tls == "ALL"
+        if not tls and require_tls in ("ALL", "EXTERNAL_ONLY"):
             # Envoy redirects a plaintext request to HTTPS once it selects this virtual host, before its routes
             # (with or without any): another virtual host's guard must not assume a 404 there.
-            shared["tls_vhosts"].append((f"{listener_ref}|{index}|{id(vhost)}", hosts, ref))
-        if not tls and str(vhost.get("require_tls", "NONE")).upper() == "EXTERNAL_ONLY":
+            shared["preempting_vhosts"].append(
+                (vhost_key, reachable_hosts, not unreachable, ref,
+                 "redirects plaintext requests to HTTPS (require_tls) before matching routes"))
+        if vhost.get("matcher") is not None:
+            # A match tree (instead of routes) selects this virtual host's routes; it is not read, so it may answer.
+            self.report.error("envoy-vhost-matcher", ref,
+                              "The virtual host selects its routes with a match tree (matcher), which is not "
+                              "migrated: its requests are not routed by the converted configuration.",
+                              "Rewrite the match tree as a routes list and convert again.")
+            shared["preempting_vhosts"].append(
+                (vhost_key, reachable_hosts, not unreachable, ref,
+                 "selects its routes with a match tree (matcher), which this conversion does not read, so it may "
+                 "answer"))
+        if not tls and require_tls == "EXTERNAL_ONLY":
             requires_tls = True
             self.report.warning("envoy-require-tls", ref, "require_tls EXTERNAL_ONLY is treated as HTTPS-only.")
         routes: list[RouteSpec] = []
@@ -625,7 +674,9 @@ class _Envoy:
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
             spec.source_vhost_selection = tuple(selection)
             spec.source_vhost_by_header = bool(shared.get("vhost_header"))
-            spec.source_listener_tls_vhosts = shared["tls_vhosts"]
+            spec.source_listener_preempting_vhosts = shared["preempting_vhosts"]
+            spec.source_vhost_reachable_hosts = reachable_hosts
+            spec.source_vhost_unreachable = unreachable
             spec.source_local_reply = bool(shared.get("has_local_reply"))
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
             spec.source_grpc_web = shared.get("grpc_web_index") is not None

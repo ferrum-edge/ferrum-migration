@@ -2756,8 +2756,12 @@ class _VhostHostIndex:
         #: '*.example.test' itself, for '.example.test').
         self.wildcard_under: dict[str, list[str]] = {}
 
-    def add(self, key: str, hosts: list[str] | None) -> None:
+    def add(self, key: str, hosts: list[str] | None, reachable: bool = True) -> None:
+        """Index a virtual host by the hosts a request authority can select it by; one no authority selects
+        (``reachable`` false) is listed only for a vhost_header lookup."""
         self.every.append(key)
+        if not reachable:
+            return
         if not hosts:
             self.any_host.append(key)
             return
@@ -2821,24 +2825,35 @@ class _BarePathLookup:
         #: Envoy only: the virtual hosts of each listener (keyed by the listener part of ``source_vhost``), indexed by
         #: their hosts, to find the other virtual hosts a request for a guard's hosts may reach.
         self.vhosts_by_listener: dict[str, _VhostHostIndex] = {}
-        #: Envoy only: the virtual hosts of each listener that redirect plaintext requests to HTTPS before matching
-        #: routes (``require_tls``, with or without routes), indexed the same way, with their report references.
-        self.tls_vhosts_by_listener: dict[str, _VhostHostIndex] = {}
-        self.tls_vhost_refs: dict[str, str] = {}
+        #: Envoy only: every route of each listener in one index, for a lookup where every virtual host can be
+        #: selected (a vhost_header): one path lookup per guard, whatever the number of virtual hosts.
+        self.routes_by_listener: dict[str, _BarePathIndex] = {}
+        #: Envoy only: the virtual hosts of each listener that may answer before or without the routes this conversion
+        #: reads (a ``require_tls`` redirect on a plaintext listener, an unread match tree), indexed the same way,
+        #: with what each does, described for the report.
+        self.preempting_vhosts_by_listener: dict[str, _VhostHostIndex] = {}
+        self.preempting_vhost_answers: dict[str, str] = {}
         if plan.platform == "envoy":
+            by_listener: dict[str, list[tuple[int, RouteSpec]]] = {}
             for key, routes in grouped.items():
-                self.vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(key, routes[0][1].hosts)
+                first = routes[0][1]
+                listener = key.rsplit("|", 2)[0]
+                self.vhosts_by_listener.setdefault(listener, _VhostHostIndex()).add(
+                    key, first.source_vhost_reachable_hosts, not first.source_vhost_unreachable)
+                by_listener.setdefault(listener, []).extend(routes)
+            self.routes_by_listener = {key: _BarePathIndex(routes) for key, routes in by_listener.items()}
             # One list per route configuration, shared by its routes: each is read once.
             read_lists: set[int] = set()
             for _, other in live:
-                tls_vhosts = other.source_listener_tls_vhosts
-                if not tls_vhosts or id(tls_vhosts) in read_lists:
+                preempting = other.source_listener_preempting_vhosts
+                if not preempting or id(preempting) in read_lists:
                     continue
-                read_lists.add(id(tls_vhosts))
-                for key, hosts, ref in tls_vhosts:
-                    if key not in self.tls_vhost_refs:
-                        self.tls_vhost_refs[key] = ref
-                        self.tls_vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(key, hosts)
+                read_lists.add(id(preempting))
+                for key, hosts, reachable, ref, answer in preempting:
+                    if key not in self.preempting_vhost_answers:
+                        self.preempting_vhost_answers[key] = f"{ref} {answer}"
+                        self.preempting_vhosts_by_listener.setdefault(key.rsplit("|", 2)[0], _VhostHostIndex()).add(
+                            key, hosts, reachable)
         #: Routes that do not answer 404: where no precedence proves the answer, only these can change it.
         self.answering_by_host = _HostScopedBarePathIndex([item for item in live if not _answers_404(item[1])])
         #: NGINX locations by (server, name): the exact and the prefix location of one location tree node.
@@ -2945,19 +2960,26 @@ class _BarePathLookup:
         """Envoy: what another virtual host of the guard's listener that a request for the guard's hosts may reach
         (its hosts can overlap the guard's, or, with a vhost_header, any) answers for ``bare`` otherwise than with
         Envoy's own 404, described for the report: its plaintext-to-HTTPS redirect (``require_tls``, before route
-        matching), or a route that may match ``bare``. Only the other virtual hosts selected through the listener's
-        host indexes are traversed (hosts compared as Ferrum matches them, a dot ending one removed), so a listener
-        with one virtual host, or with others for disjoint hosts, costs nothing per guard."""
+        matching), an unread match tree, or a route that may match ``bare``. Only the other virtual hosts selected
+        through the listener's host indexes are traversed (by the hosts a request authority can select them by,
+        compared as Ferrum matches them, a dot ending one removed), so a listener with one virtual host, or with others
+        for disjoint hosts, costs nothing per guard; when every virtual host can be selected (a vhost_header), the
+        listener's routes are looked up once in one index."""
         if route.source_vhost is None:
             return None
         listener = route.source_vhost.rsplit("|", 2)[0]
         by_header = route.source_vhost_by_header
-        tls = self.tls_vhosts_by_listener.get(listener)
-        if tls is not None:
-            for key in tls.keys(guard_hosts, by_header):
+        preempting = self.preempting_vhosts_by_listener.get(listener)
+        if preempting is not None:
+            for key in preempting.keys(guard_hosts, by_header):
                 if key != route.source_vhost:
-                    return (f"{self.tls_vhost_refs[key]} redirects plaintext requests to HTTPS (require_tls) before "
-                            "matching routes")
+                    return self.preempting_vhost_answers[key]
+        if by_header or not guard_hosts:
+            for other in self.routes_by_listener.get(listener, _EMPTY_BARE_PATH_INDEX).iter_candidates(bare):
+                if other.source_vhost != route.source_vhost and matching.ports_compatible(port, other.listen_port) \
+                        and _source_may_match_bare(other, bare):
+                    return f"{other.ref} can match it"
+            return None
         index = self.vhosts_by_listener.get(listener)
         if index is None:
             return None

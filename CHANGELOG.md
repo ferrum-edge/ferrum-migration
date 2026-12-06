@@ -69,10 +69,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   selects it by that request header instead of the authority): such a virtual host's own 404 response is not
   copied (also one with exceptions, such as a pass-through health check), and another virtual host of the
   listener that such requests may reach (one whose hosts can overlap, compared without a dot ending them, as
-  Ferrum matches them, so a `require_tls` virtual host for `api.example.test.` counts; or any with `vhost_header`;
-  found through the listener's virtual hosts indexed by host, wildcard guards included) makes the
-  answer uncertain when it requires TLS on a plaintext listener (`require_tls`: Envoy redirects before
-  matching routes, even with none) or has a route that may match the bare path; when there is none, those
+  Ferrum matches them, so a `require_tls` virtual host for `api.example.test.` counts, among the domains a request
+  authority can select: none with a port when request ports are stripped, none ending in a dot with
+  `strip_trailing_host_dot`; or any with `vhost_header`, looked up in one listener index; found through the
+  listener's virtual hosts indexed by host, wildcard guards included) makes the
+  answer uncertain when it requires TLS on a plaintext listener (`require_tls`, by name or enum number: Envoy
+  redirects before matching routes, even with none), selects its routes with a match tree (`matcher`, not read;
+  the match tree itself is error `envoy-vhost-matcher`) or has a route that may match the bare path; when there is none, those
   requests get Envoy's own 404 for no route and the generic 404 guard stays proven, an
   Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
