@@ -5,7 +5,7 @@ import unittest
 
 import yaml
 
-from helpers import assert_structurally_valid, codes, migrate, one_proxy, proxies
+from helpers import assert_structurally_valid, codes, migrate, one_proxy, plugins_of, proxies
 
 from ferrum_migration.errors import InputError
 from ferrum_migration.ferrum import EmitOptions, emit
@@ -600,6 +600,37 @@ class BarePathTest(unittest.TestCase):
         result, report, _ = traefik("Host(`b.example.test`) && Path(`/api`) && Method(`GET`)")
         self.assertEqual(len(bare_path_errors(report)), 1, bare_path_errors(report))
 
+        # Ferrum also selects an exact host's route before a wildcard's exact route, or the wildcard route's own
+        # guard. Traefik answers POST /api on a.example.test from the wildcard exact route, or from the
+        # wildcard fallback; Edge v1.0.1 answers 405 with Allow: GET from the GET-only exact route.
+        def routers(**extra):
+            doc = {"http": {"routers": {
+                "a-exact": {"rule": "Host(`a.example.test`) && Path(`/api`) && Method(`GET`)", "service": "svc",
+                            "priority": 40}, **extra},
+                "services": {"svc": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:8080"}]}}}}}
+            return migrate("traefik", yaml.safe_dump(doc), traefik_controls_asserted=True)
+
+        wildcard_api = {"rule": "Host(`*.example.test`) && PathPrefix(`/api/`)", "service": "svc", "priority": 30}
+        for name, extra in (
+                ("wildcard exact route", {"api": wildcard_api, "wild-exact": {
+                    "rule": "Host(`*.example.test`) && Path(`/api`)", "service": "svc", "priority": 20}}),
+                ("wildcard fallback", {"api": wildcard_api, "wild-fallback": {
+                    "rule": "Host(`*.example.test`) && PathPrefix(`/`)", "service": "svc", "priority": 1}})):
+            with self.subTest(name):
+                result, report, _ = routers(**extra)
+                assert_structurally_valid(self, result.config)
+                self.assertTrue(any("405" in c.message and "GET" in c.message for c in bare_path_errors(report)),
+                                [c.message for c in report.caveats])
+        # Control: the GET-only exact route on a host outside the wildcard is not checked for it.
+        doc = {"http": {"routers": {
+            "a-exact": {"rule": "Host(`a.other.test`) && Path(`/api`) && Method(`GET`)", "service": "svc",
+                        "priority": 40},
+            "api": wildcard_api,
+            "wild-exact": {"rule": "Host(`*.example.test`) && Path(`/api`)", "service": "svc", "priority": 20}},
+            "services": {"svc": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:8080"}]}}}}}
+        result, report, _ = migrate("traefik", yaml.safe_dump(doc), traefik_controls_asserted=True)
+        self.assertEqual(bare_path_errors(report), [])
+
     def test_many_disjoint_trailing_slash_routes_are_indexed(self):
         import time
         routes = [spec(f"r{i}", f"/svc{i}", trailing_slash=True) for i in range(8000)]
@@ -842,6 +873,9 @@ class BarePathTest(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 10)  # 0.5 s; enumerating every fallback per guard took 16 s
             errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
             self.assertEqual(len(errors), 0 if termination else 4000)
+            # A host-scoped fallback's own 404 can answer it on that host: the response difference is reported.
+            responses = [c for c in report.caveats if c.code == "trailing-slash-bare-path-404"]
+            self.assertEqual(len(responses), 4000 if termination else 0)
 
     def test_kong_termination_after_other_plugins_is_not_a_certain_404(self):
         def run(plugins):
@@ -875,6 +909,45 @@ class BarePathTest(unittest.TestCase):
         _, report, _ = run("[{name: request-termination, config: {status_code: 404}}]")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
+
+    def test_kong_fallback_404_response_is_kept(self):
+        # The only route that can match /api is an unconditional fallback answering its own 404: Kong 3.10 sends its
+        # configured body at GET /api, and the bare-path route sends the same translated response.
+        def run(match):
+            return kong(f"""
+                _format_version: "3.0"
+                services:
+                  - name: api
+                    url: http://echo-a:8080
+                    routes: [{{name: api, paths: ["/api/"], strip_path: false}}]
+                  - name: web
+                    url: http://echo-c:8080
+                    routes:
+                      - name: web
+                        {match}
+                        plugins: [{{name: request-termination, config: {{status_code: 404, content_type: text/plain,
+                                   body: Retired endpoint}}}}]
+            """)
+
+        result, report, _ = run('paths: ["/"]')
+        self.assertFalse(report.has_errors, report.caveats)
+        guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
+        termination = next(pl["config"] for pl in plugins_of(result.config, guard)
+                           if pl["plugin_name"] == "request_termination")
+        self.assertEqual((termination["status_code"], termination["body"]), (404, "Retired endpoint"))
+        self.assertIn("kong route 'web''s 404 response", next(c.message for c in report.caveats
+                                                             if c.code == "trailing-slash-prefix"))
+        # A fallback that matches only some requests (GET only): its 404 or a 404 for no route (POST), so the
+        # response difference is reported and the guard answers Ferrum's generic 404.
+        result, report, _ = run('paths: ["/"]\n                        methods: [GET]')
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertEqual(caveat.severity, "warning")
+        self.assertIn("kong route 'web'", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+        guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
+        termination = next(pl["config"] for pl in plugins_of(result.config, guard)
+                           if pl["plugin_name"] == "request_termination")
+        self.assertNotEqual(termination.get("body"), "Retired endpoint")
 
     def test_nginx_404_exceptions_are_reported(self):
         def run(server_level, root_location):

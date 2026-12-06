@@ -2843,11 +2843,23 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             if relevant(other):
                 return ("route", f"another source route, {other.ref}, can match it and may have answered it", False,
                         None, ())
-        if route_404_answers:
-            for other in lookup.candidates(route, bare, guard_hosts):
-                if relevant(other):
-                    return ("route", f"another source route, {other.ref}, can match it and may have answered it with "
-                                     "its own 404 response", False, None, ())
+        responders = []  # the routes answering 404 that may match it
+        for other in lookup.candidates(route, bare, guard_hosts):
+            if relevant(other):
+                if route_404_answers:
+                    return ("route", f"another source route, {other.ref}, can match it and may have answered it "
+                                     "with its own 404 response", False, None, ())
+                responders.append(other)
+                if len(responders) > 1:
+                    break
+        if len(responders) == 1 and _source_surely_matches_bare(responders[0], bare):
+            # The only route that may match certainly does: its 404 response is the answer, which the guard copies.
+            return ("404", "", True, responders[0], ())
+        if responders:
+            # Its own 404 response or the source's 404 for no route: which one is not proven, and the responses can
+            # differ (the status does not).
+            return ("404-exceptions", f"{responders[0].ref}, which can match it, answers with its own 404 response, "
+                                      "whose body and headers can differ", True, None, ())
         return _SOURCE_404
     matches: list[RouteSpec] = []
     for other in lookup.candidates(route, bare, guard_hosts):
@@ -3235,6 +3247,26 @@ def _check_method_limited_cover(plan: Plan, lookup: "_BarePathLookup", route: Ro
                  "in the source, and convert again.")
 
 
+def _check_inner_host_covers(plan: Plan, lookup: "_BarePathLookup", route: RouteSpec, bare: str, port: int | None,
+                             idx: "_PortHostIndex", suffix: str, own: set[str], report: Report) -> None:
+    """Check, as its own case, every host of an exact route for ``bare`` inside the wildcard ``*{suffix}`` (exact
+    hosts and narrower wildcards), which Ferrum selects before the wildcard's own exact route or guard. Hosts in
+    ``own`` are the route's own, checked by the caller."""
+    ex_map = idx.exact.get(port, {})
+    wi_map = idx.wild.get(port, {})
+    inner = list(idx.exact_by_suffix.get(port, {}).get(suffix, ())) + \
+        list(idx.wild_by_parent.get(port, {}).get(suffix, ()))
+    seen: set[str] = set()
+    for other in inner:
+        for host in other.hosts:
+            if host in own or host in seen or not host.endswith(suffix) or host == "*" + suffix:
+                continue
+            seen.add(host)
+            cover = wi_map.get(host[1:]) if host.startswith("*.") else ex_map.get(host)
+            if cover:
+                _check_method_limited_cover(plan, lookup, route, bare, [host], port, cover, report)
+
+
 def _bare_path_admission_problem(plan: Plan, route: RouteSpec, mode: str) -> str | None:
     """Why a bare-path answer taken from ``route``'s server cannot be confined to the requests that server admitted
     (``None`` when it can): Ferrum serves the exact route on every listener it opens and enforces one listener-wide
@@ -3390,9 +3422,16 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                         continue
                     guard_hosts.append(host)
             if not blocked:
-                # Ferrum selects each host's own exact route, so each host's coverage is checked on its own.
+                # Ferrum selects each host's own exact route, so each host's coverage is checked on its own, and so
+                # is each more specific host inside one of this route's wildcards (an exact host, or a narrower
+                # wildcard), which Ferrum selects before the wildcard's route or guard.
                 for host, cover in covered_hosts:
                     _check_method_limited_cover(plan, lookup, route, bare, [host], port, cover, report)
+                if idx is not None:
+                    own = set(cand.hosts)
+                    for host in cand.hosts:
+                        if host.startswith("*."):
+                            _check_inner_host_covers(plan, lookup, route, bare, port, idx, host[1:], own, report)
             if blocked and exact_redirect_only:
                 _report_lost_nginx_redirect(plan, lookup, route, bare, report)
                 continue

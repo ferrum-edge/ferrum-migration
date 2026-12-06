@@ -54,7 +54,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   match it is warning `trailing-slash-bare-path-404`, for its 503 while Envoy's health check is
   failed). The proven
   answering route's 404 termination is copied to the guard when that route is migrated (otherwise
-  Ferrum's generic 404, warning `trailing-slash-bare-path-response`), with the NGINX `add_header ...
+  Ferrum's generic 404, warning `trailing-slash-bare-path-response`; for sources without a precedence
+  rule, such as Kong, the answering route is proven when it is the only route that may match and it
+  certainly matches, and a 404 route that only may answer is warning `trailing-slash-bare-path-404`
+  because its response can differ from the 404 for no route), with the NGINX `add_header ...
   always` headers in effect for the answering configuration (others listed in warning
   `nginx-bare-path-404-headers`, credential-like values included, at most ten names per caveat, a
   list shared by several routes spelled out once;
@@ -93,7 +96,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   route for the bare path that matches only some methods, which Ferrum selects for every method (405 for the
   others), is error `trailing-slash-bare-path` when the source may have answered the other methods from another
   route that matches one of them (an Istio fallback, for example, including one that answers 404 itself; checked
-  for each host on its own); an Envoy `typed_per_filter_config` the conversion does not read
+  for each host on its own, including an exact host or narrower wildcard inside the route's wildcard, which
+  Ferrum selects before the wildcard's exact route or guard); an Envoy `typed_per_filter_config` the conversion does not read
   on the answering route (a `BufferPerRoute`, for example) makes its direct 404 uncertain; an Envoy
   match with an empty message field such as `grpc: {}` is a condition (refused), not an unconditional
   match; and a source route whose hosts the conversion cannot represent
