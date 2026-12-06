@@ -10,8 +10,27 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Added
+
+- **`ferrum.env`**: `convert` also writes the profile's settings as an env file for
+  `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`, with exactly the active
+  settings of `ferrum.conf`. A value that these loaders do not all read literally (whitespace,
+  quotes, `$`, `\`, `#`, backticks), or a line over 4096 bytes, cannot be written to an env file and
+  rejects the input (exit 3).
+
 ### Fixed
 
+- **Listener settings could be overridden by the container environment.** Ferrum Edge reads
+  `ferrum.conf` only for settings the environment does not set, and the official image sets
+  `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443`. Run in
+  file mode with the generated `ferrum.conf` alone, as the README and next steps showed, that image
+  reopened the plaintext listener of an HTTPS-only (including mTLS) profile. The report now explains
+  the precedence (`settings-env-precedence`: a warning when the profile disables the plaintext
+  listener, info when it disables HTTPS; for `--run-mode cp`, what every data plane must set), and
+  the next steps and README run Ferrum with `--mode file`, `--env-file ferrum.env` and the output
+  owner's UID. Control-plane output now tells operators to generate the data planes' settings by
+  repeating the conversion with the same options in `--run-mode dp` (listeners, frontend TLS, client CA), and the README says to deploy the files of
+  one successful run together.
 - **More credential-like header and query names are recognized.** Static values for names such as
   `X-Auth-Key`, `X-Upstream-Signature`, `X-UpstreamSignature`, `*-Sig`, `X-Upstream-Key`,
   `X-AccessKeyId`, `X-ClientAuth`, `X-Key2` and the `key=`/`sig=`/`user[key]=` query parameters

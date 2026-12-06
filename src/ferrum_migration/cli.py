@@ -23,7 +23,8 @@ from typing import Sequence
 import yaml
 
 from . import FERRUM_EDGE_REFERENCE_COMMIT, __version__
-from .envprofile import RUN_MODES, next_steps, render
+from .envprofile import (DATA_PLANE_LISTENERS, ENV_FILE_NAME, IMAGE_ENVIRONMENT_TEXT, RUN_MODES, next_steps, render,
+                          render_env)
 from .errors import InputError, OutputError
 from .ferrum import EmitOptions, emit
 from .limits import ABSOLUTE_MAX_INPUT_BYTES, Limits
@@ -176,6 +177,43 @@ CONTROLS_ASSERTION_SCOPE = (f"ferrum-migrate: {CONTROLS_ASSERTION_FLAG} applies 
                             "Nothing was written.")
 
 
+def _report_settings_precedence(report: Report, run_mode: str, frontend_protocols: str) -> None:
+    """Warn that a listener the profile disables reopens when the environment overrides ferrum.conf."""
+    if frontend_protocols not in ("https", "http"):
+        return
+    if run_mode == "cp":
+        # The control plane opens no proxy listener: the requirement falls on every data plane's own environment.
+        message = (f"These resources must be served by data planes that open only the "
+                   f"{DATA_PLANE_LISTENERS[frontend_protocols]}. A data plane's environment overrides its settings "
+                   f"file, and the official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}.")
+        action = (f"{ENV_FILE_NAME} configures the control plane only. Repeat this conversion with the same input and "
+                  "options (for example --tls-only), changing only --run-mode cp to --run-mode dp, and apply that run's "
+                  f"{ENV_FILE_NAME} to every data plane (listeners, frontend TLS and any client CA).")
+        if frontend_protocols == "https":
+            report.warning("settings-env-precedence", "ferrum.conf", message, action)
+        else:
+            report.info("settings-env-precedence", "ferrum.conf", message, action)
+        return
+    action = (f"Apply {ENV_FILE_NAME} as environment variables to the Ferrum process (`docker run --env-file "
+              f"{ENV_FILE_NAME}`, Compose `env_file`, or a Kubernetes ConfigMap from it with envFrom) and make sure "
+              "nothing else sets FERRUM_MODE, FERRUM_PROXY_* or FERRUM_FRONTEND_TLS_* variables (Compose "
+              "`environment:`, Kubernetes `env` or a later envFrom source, FERRUM_*_SOURCE aliases).")
+    if frontend_protocols == "https":
+        report.warning("settings-env-precedence", "ferrum.conf",
+                       "The profile disables Ferrum's plaintext listener (FERRUM_PROXY_HTTP_PORT=0) because the "
+                       "migrated routes are to be served over HTTPS only (because the source served them that way, "
+                       "or --tls-only), but environment variables override ferrum.conf. "
+                       f"The official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}: run with ferrum.conf "
+                       "alone, even with the mode selected on the command line (`--mode file`), it "
+                       "serves these routes over plaintext HTTP as well, without TLS and without any client "
+                       "certificate the source required.", action)
+    else:
+        report.info("settings-env-precedence", "ferrum.conf",
+                    "The profile disables Ferrum's HTTPS listener (FERRUM_PROXY_HTTPS_PORT=0), but environment "
+                    f"variables override ferrum.conf (the official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}).",
+                    action)
+
+
 def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     if args.allow_insecure_backend_tls:
         print(INSECURE_TLS_REFUSAL, file=sys.stderr)
@@ -205,12 +243,15 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     resources_name = RESOURCES_JSON if getattr(args, "resources_format", "yaml") == "json" else RESOURCES_YAML
     summary = dict(result.stats)
     summary["run_mode"] = args.run_mode
-    steps = next_steps(args.run_mode, resources_name, result.tls_only, result.basic_auth_used, result.secrets_emitted)
-    exit_code = EXIT_REVIEW if report.has_errors or (args.strict and report.has_warnings) else EXIT_OK
-    # Rendered for `check` too, so a source value that cannot be written safely in ferrum.conf syntax is rejected
-    # (exit 3) by both commands, before anything is written.
+    steps = next_steps(args.run_mode, resources_name, result.tls_only, result.basic_auth_used, result.secrets_emitted,
+                       result.frontend_protocols)
+    # Rendered for `check` too, so a source value that cannot be written safely in ferrum.conf or ferrum.env syntax
+    # is rejected (exit 3) by both commands, before anything is written.
     profile = render(args.run_mode, args.platform, plan.settings, result.tls_only, result.basic_auth_used,
                      resources_name)
+    env_profile = render_env(profile, args.run_mode)
+    _report_settings_precedence(report, args.run_mode, result.frontend_protocols)
+    exit_code = EXIT_REVIEW if report.has_errors or (args.strict and report.has_warnings) else EXIT_OK
 
     if args.command == "check":
         if args.json:
@@ -225,6 +266,7 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
         files[".gitignore"] = "# Generated: this directory contains plaintext credentials.\n*\n"
     files[resources_name] = _dump_resources(result.config, args.resources_format, args.platform)
     files["ferrum.conf"] = profile
+    files[ENV_FILE_NAME] = env_profile
     files["migration-report.json"] = json.dumps(report.to_json_obj(summary, steps), indent=2) + "\n"
     files["migration-report.md"] = report.to_markdown(summary, steps)
     # A resources file of the other format left by an earlier run would be stale and ambiguous: Ferrum's spec
