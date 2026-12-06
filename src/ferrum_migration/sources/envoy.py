@@ -23,7 +23,8 @@ from ..safe_load import load_structured
 from .common import (SourceContext, apply_first_match_order, check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_outlier_passive,
                      fault_injection_config, hash_on_value,
-                     header_value_ok, literal_value, mapping, merge_weighted_targets, replaced_prefix_backend_path,
+                     header_value_ok, is_edge_sensitive_template_header, literal_value, mapping,
+                     merge_weighted_targets, replaced_prefix_backend_path,
                      request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list)
 
 PLATFORM = "envoy"
@@ -1742,7 +1743,7 @@ def _envoy_value(value: str) -> str | None:
     if value in ("%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%", "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"):
         return "$(client_ip)"
     match = re.fullmatch(r"%REQ\(([A-Za-z0-9-]+)\)%", value)
-    if match and not any(word in match.group(1).lower() for word in ("authorization", "cookie", "token", "key")):
+    if match and not is_edge_sensitive_template_header(match.group(1)):
         return f"$(header.{match.group(1).lower()})"
     return None
 

@@ -195,6 +195,371 @@ class CredentialHandlingTest(unittest.TestCase):
         self.assertNotIn("test-only-static-query-0003", everything(result, report))
 
 
+    def test_common_credential_names_are_refused_not_copied(self):
+        # Names outside the original word list that commonly carry credentials: *-Key, *-Signature, *-Sig, auth*,
+        # and the ?key= / ?sig= / ?signature= query parameters. Every one refuses its route and is never copied.
+        cases = {"headers": ("X-Auth-Key", "X-Upstream-Signature", "X-Hub-Sig", "X-Upstream-Key",
+                             "Ocp-Apim-Subscription-Key", "X-Functions-Key", "X-AccessKey", "X-Authn",
+                             "X-Client-Pwd", "X-Pass", "X-Upstream-Jwt", "X-Hmac"),
+                 "querystring": ("key", "sig", "signature", "X-Amz-Signature", "access_key")}
+        for kind, names in cases.items():
+            for name in names:
+                with self.subTest(kind=kind, name=name):
+                    value = "test-only-LEAKME-" + name.lower()
+                    result, report, _ = migrate("kong", textwrap.dedent(f"""
+                        _format_version: "3.0"
+                        services:
+                          - name: s
+                            url: http://s.internal:8080
+                            routes: [{{name: r, paths: [/q]}}]
+                            plugins:
+                              - name: request-transformer
+                                config: {{add: {{{kind}: ["{name}:{value}"]}}}}
+                    """))
+                    self.assertEqual(status(self, result.config, "/q"), "refused")
+                    self.assertNotIn(value, everything(result, report))
+
+    def test_nginx_static_upstream_key_header_is_refused_not_copied(self):
+        result, report, _ = migrate("nginx", textwrap.dedent("""
+            server {
+                listen 80;
+                location /a { proxy_set_header X-Upstream-Key test-only-LEAKME-nginx-key-0004; proxy_pass http://a.internal:8080; }
+                location /b { proxy_set_header X-Request-Id $request_id; proxy_pass http://b.internal:8080; }
+            }
+        """), fmt="nginx")
+        self.assertEqual(status(self, result.config, "/a"), "refused")
+        self.assertEqual(status(self, result.config, "/b"), "migrated")
+        self.assertNotIn("test-only-LEAKME-nginx-key-0004", everything(result, report))
+
+    def test_nginx_runtime_header_reference_with_key_part_is_still_migrated(self):
+        # $http_* copies the client's header at request time: no value reaches the output, so only the narrower
+        # credential-word test applies, while a static value for the same name is refused.
+        result, report, _ = migrate("nginx", textwrap.dedent("""
+            server {
+                listen 80;
+                location /a { proxy_set_header Idempotency-Key $http_idempotency_key; proxy_pass http://a.internal:8080; }
+                location /b { proxy_set_header Idempotency-Key test-only-LEAKME-idem-0005; proxy_pass http://b.internal:8080; }
+                location /c { proxy_set_header X-Upstream-Auth $http_authorization; proxy_pass http://c.internal:8080; }
+            }
+        """), fmt="nginx")
+        self.assertEqual(status(self, result.config, "/a"), "migrated")
+        self.assertIn("$(header.idempotency-key)", json.dumps(result.config))
+        self.assertEqual(status(self, result.config, "/b"), "refused")
+        self.assertNotIn("test-only-LEAKME-idem-0005", everything(result, report))
+        self.assertNotEqual(status(self, result.config, "/c"), "migrated")
+
+    def test_static_credential_like_response_header_is_omitted_route_still_serves(self):
+        result, report, _ = migrate("nginx", textwrap.dedent("""
+            server {
+                listen 80;
+                location /r {
+                    add_header X-Upstream-Signature test-only-LEAKME-resp-sig-0006 always;
+                    add_header X-Frame-Options DENY always;
+                    proxy_pass http://r.internal:8080;
+                }
+            }
+        """), fmt="nginx")
+        self.assertEqual(status(self, result.config, "/r"), "migrated")
+        self.assertNotIn("test-only-LEAKME-resp-sig-0006", everything(result, report))
+        self.assertIn("nginx-add-header", codes(report, "warning"))
+        rules = [rule for plugin in plugins_of(result.config, one_proxy(self, result.config, "/r"))
+                 for rule in plugin.get("config", {}).get("rules", [])]
+        self.assertIn({"operation": "update", "target": "header", "key": "x-frame-options", "value": "DENY"}, rules)
+        self.assertNotIn("x-upstream-signature", json.dumps(rules))
+
+    def test_traefik_static_auth_key_and_signature_headers_are_refused_not_copied(self):
+        for name in ("X-Auth-Key", "X-Hub-Signature-256"):
+            with self.subTest(name=name):
+                value = "test-only-LEAKME-traefik-" + name.lower()
+                doc = yaml.safe_dump({"http": {
+                    "routers": {"r": {"rule": "PathPrefix(`/h`)", "service": "s", "middlewares": ["h"]}},
+                    "middlewares": {"h": {"headers": {"customRequestHeaders": {name: value}}}},
+                    "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:80"}]}}},
+                }})
+                result, report, plan = migrate("traefik", doc, traefik_controls_asserted=True)
+                self.assertEqual(status(self, result.config, "/h"), "refused")
+                self.assertTrue(any("credential" in reason for reason in plan.routes[0].refusals))
+                self.assertNotIn(value, everything(result, report))
+
+    def test_ordinary_names_are_still_copied(self):
+        # Name parts are matched whole: "design", "keyboard" or "keyword" are not "sig" or "key" (a part that ends
+        # with "key", such as "accesskey", is).
+        result, report, _ = migrate("kong", textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes: [{name: r, paths: [/q]}]
+                plugins:
+                  - name: request-transformer
+                    config:
+                      add:
+                        headers: ["X-Gateway:ferrum", "X-Design-Version:2", "X-Keyboard-Layout:us"]
+                        querystring: ["lang:en", "keyword:none"]
+        """))
+        self.assertEqual(status(self, result.config, "/q"), "migrated")
+        rules = [r for p in plugins_of(result.config, one_proxy(self, result.config, "/q"))
+                 for r in p["config"].get("rules", [])]
+        self.assertEqual(sorted(r["key"] for r in rules),
+                         ["keyword", "lang", "x-design-version", "x-gateway", "x-keyboard-layout"])
+
+    def test_benign_auth_prefix_and_challenge_names_are_not_flagged(self):
+        # Standard RFC 9110 WWW-Authenticate challenge header and ordinary "author"/"authority" names must not be
+        # falsely flagged as credentials.
+        nginx_result, nginx_report, _ = migrate("nginx", textwrap.dedent("""
+            server {
+                listen 80;
+                location /chal {
+                    add_header WWW-Authenticate 'Basic realm="api"' always;
+                    proxy_pass http://a.internal:8080;
+                }
+            }
+        """), fmt="nginx")
+        self.assertEqual(status(self, nginx_result.config, "/chal"), "migrated")
+        self.assertNotIn("nginx-add-header", codes(nginx_report, "warning"))
+        nginx_rules = [r for p in plugins_of(nginx_result.config, one_proxy(self, nginx_result.config, "/chal"))
+                       for r in p.get("config", {}).get("rules", [])]
+        self.assertIn({"operation": "update", "target": "header", "key": "www-authenticate",
+                       "value": 'Basic realm="api"'}, nginx_rules)
+
+        kong_result, _kong_report, _ = migrate("kong", textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes: [{name: r, paths: [/docs]}]
+                plugins:
+                  - name: request-transformer
+                    config:
+                      add:
+                        headers:
+                          - "X-Author:docs-team"
+                          - "X-Authority:docs.example.com"
+                          - "X-Request-Id:req-1"
+                          - "X-Correlation-Id:corr-1"
+                          - "X-Tenant-Id:tenant-1"
+                        querystring:
+                          - "author:docs"
+        """))
+        self.assertEqual(status(self, kong_result.config, "/docs"), "migrated")
+        kong_rules = [r for p in plugins_of(kong_result.config, one_proxy(self, kong_result.config, "/docs"))
+                      for r in p.get("config", {}).get("rules", [])]
+        self.assertEqual(sorted(r["key"] for r in kong_rules),
+                         ["author", "x-author", "x-authority", "x-correlation-id", "x-request-id", "x-tenant-id"])
+
+    def test_camel_case_digit_and_bracket_credential_names_are_refused_not_copied(self):
+        cases = {
+            "headers": (
+                "X-UpstreamSignature", "X-Signature256", "X-HmacSha256", "X-MyPassphrase", "X-Passcode",
+                "X-ClientAuth", "X-ApiSig", "X-Key2", "X-AccessKeyId", "X-ClientJwt", "X-UserPwd",
+                "X-Creds", "X-CSRF", "HTTPAuth",
+            ),
+            "querystring": ("user[key]", "sig1", "key2", "clientAuth"),
+        }
+        for kind, names in cases.items():
+            for name in names:
+                with self.subTest(kind=kind, name=name):
+                    value = "test-only-LEAKME-var-" + "".join(ch for ch in name.lower() if ch.isalnum())
+                    result, report, plan = migrate("kong", textwrap.dedent(f"""
+                        _format_version: "3.0"
+                        services:
+                          - name: s
+                            url: http://s.internal:8080
+                            routes: [{{name: r, paths: [/q]}}]
+                            plugins:
+                              - name: request-transformer
+                                config: {{add: {{{kind}: ["{name}:{value}"]}}}}
+                    """))
+                    self.assertEqual(status(self, result.config, "/q"), "refused")
+                    self.assertTrue(any("credential" in reason for reason in plan.routes[0].refusals))
+                    self.assertNotIn(value, everything(result, report))
+
+    def test_nginx_runtime_template_guard_aligns_with_ferrum_edge(self):
+        # Ferrum Edge v1.0.1 rejects sensitive $(header.<name>) sources at load time while allowing non-credential
+        # key names such as idempotency-key.
+        blocked = (
+            "$http_x_hub_signature_256",
+            "$http_x_upstream_jwt",
+            "$http_x_client_pwd",
+            "$http_x_passphrase",
+            "$http_x_bearer",
+            "$http_x_access_key",
+        )
+        locations = ["location /ok { proxy_set_header Idempotency-Key $http_idempotency_key; proxy_pass http://a.internal:8080; }"]
+        for idx, var in enumerate(blocked):
+            locations.append(f"location /b{idx} {{ proxy_set_header X-Forwarded-Copy {var}; proxy_pass http://a.internal:8080; }}")
+        conf = "server {\n    listen 80;\n    " + "\n    ".join(locations) + "\n}\n"
+        result, _report, _ = migrate("nginx", conf, fmt="nginx")
+        self.assertEqual(status(self, result.config, "/ok"), "migrated")
+        self.assertIn("$(header.idempotency-key)", json.dumps(result.config))
+        for idx, var in enumerate(blocked):
+            with self.subTest(var=var):
+                self.assertEqual(status(self, result.config, f"/b{idx}"), "refused")
+                header_name = var[len("$http_"):].replace("_", "-")
+                self.assertNotIn(f"$(header.{header_name})", json.dumps(result.config))
+
+    def _envoy_routes_doc(self, routes: list[dict]) -> str:
+        doc = {
+            "static_resources": {
+                "listeners": [{
+                    "name": "http",
+                    "address": {"socket_address": {"address": "0.0.0.0", "port_value": 8080}},
+                    "filter_chains": [{"filters": [{
+                        "name": "envoy.filters.network.http_connection_manager",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+                            "stat_prefix": "ingress",
+                            "route_config": {
+                                "name": "local_route",
+                                "virtual_hosts": [{"name": "api", "domains": ["api.example.com"], "routes": routes}],
+                            },
+                            "http_filters": [{
+                                "name": "envoy.filters.http.router",
+                                "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"},
+                            }],
+                        },
+                    }]}],
+                }],
+                "clusters": [{
+                    "name": "svc",
+                    "type": "STRICT_DNS",
+                    "connect_timeout": "2s",
+                    "lb_policy": "ROUND_ROBIN",
+                    "load_assignment": {
+                        "cluster_name": "svc",
+                        "endpoints": [{"lb_endpoints": [{"endpoint": {"address": {
+                            "socket_address": {"address": "svc.internal", "port_value": 8080},
+                        }}}]}],
+                    },
+                }],
+            }
+        }
+        return yaml.safe_dump(doc)
+
+    def test_envoy_credential_headers_and_runtime_template_guard(self):
+        req_secret = "test-only-LEAKME-envoy-req-key-0007"
+        resp_secret = "test-only-LEAKME-envoy-resp-sig-0008"
+        routes = [
+            {
+                "name": "req-cred",
+                "match": {"prefix": "/req"},
+                "route": {"cluster": "svc"},
+                "request_headers_to_add": [{
+                    "header": {"key": "X-Auth-Key", "value": req_secret},
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                }],
+            },
+            {
+                "name": "resp-cred",
+                "match": {"prefix": "/resp"},
+                "route": {"cluster": "svc"},
+                "response_headers_to_add": [
+                    {"header": {"key": "X-Upstream-Signature", "value": resp_secret},
+                     "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"},
+                    {"header": {"key": "X-Frame-Options", "value": "DENY"},
+                     "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"},
+                ],
+            },
+            {
+                "name": "req-idem-tpl",
+                "match": {"prefix": "/idem"},
+                "route": {"cluster": "svc"},
+                "request_headers_to_add": [{
+                    "header": {"key": "Idempotency-Key", "value": "%REQ(Idempotency-Key)%"},
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                }],
+            },
+            {
+                "name": "req-sig-tpl",
+                "match": {"prefix": "/sig-tpl"},
+                "route": {"cluster": "svc"},
+                "request_headers_to_add": [{
+                    "header": {"key": "X-Copy", "value": "%REQ(X-Hub-Signature-256)%"},
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                }],
+            },
+            {
+                "name": "req-jwt-tpl",
+                "match": {"prefix": "/jwt-tpl"},
+                "route": {"cluster": "svc"},
+                "request_headers_to_add": [{
+                    "header": {"key": "X-Copy", "value": "%REQ(X-Upstream-Jwt)%"},
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+                }],
+            },
+        ]
+        result, report, _ = migrate("envoy", self._envoy_routes_doc(routes))
+        self.assertEqual(status(self, result.config, "/req", "api.example.com"), "refused")
+        self.assertNotIn(req_secret, everything(result, report))
+
+        self.assertEqual(status(self, result.config, "/resp", "api.example.com"), "migrated")
+        self.assertNotIn(resp_secret, everything(result, report))
+        self.assertIn("envoy-response-header", codes(report, "warning"))
+        resp_rules = [r for p in plugins_of(result.config, one_proxy(self, result.config, "/resp", "api.example.com"))
+                      for r in p.get("config", {}).get("rules", [])]
+        self.assertIn({"operation": "update", "target": "header", "key": "x-frame-options", "value": "DENY"}, resp_rules)
+        self.assertNotIn("x-upstream-signature", json.dumps(resp_rules))
+
+        self.assertEqual(status(self, result.config, "/idem", "api.example.com"), "migrated")
+        idem_rules = [r for p in plugins_of(result.config, one_proxy(self, result.config, "/idem", "api.example.com"))
+                      for r in p.get("config", {}).get("rules", [])]
+        self.assertIn({"operation": "update", "target": "header", "key": "idempotency-key",
+                       "value": "$(header.idempotency-key)"}, idem_rules)
+
+        self.assertEqual(status(self, result.config, "/sig-tpl", "api.example.com"), "refused")
+        self.assertEqual(status(self, result.config, "/jwt-tpl", "api.example.com"), "refused")
+        self.assertNotIn("$(header.x-hub-signature-256)", json.dumps(result.config))
+        self.assertNotIn("$(header.x-upstream-jwt)", json.dumps(result.config))
+
+    def test_istio_credential_headers_request_refused_and_response_omitted(self):
+        req_secret = "test-only-LEAKME-istio-req-key-0009"
+        resp_secret = "test-only-LEAKME-istio-resp-sig-0010"
+        text = textwrap.dedent(f"""
+            apiVersion: networking.istio.io/v1
+            kind: Gateway
+            metadata: {{name: gw, namespace: default}}
+            spec:
+              selector: {{istio: ingressgateway}}
+              servers:
+                - port: {{number: 80, name: http, protocol: HTTP}}
+                  hosts: ["app.example.com"]
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {{name: app, namespace: default}}
+            spec:
+              hosts: [app.example.com]
+              gateways: [gw]
+              http:
+                - name: req-cred
+                  match: [{{uri: {{prefix: /req}}}}]
+                  headers:
+                    request:
+                      set:
+                        X-Auth-Key: {req_secret}
+                  route: [{{destination: {{host: web, port: {{number: 8080}}}}}}]
+                - name: resp-cred
+                  match: [{{uri: {{prefix: /resp}}}}]
+                  headers:
+                    response:
+                      set:
+                        X-Upstream-Signature: {resp_secret}
+                        X-Frame-Options: DENY
+                  route: [{{destination: {{host: web, port: {{number: 8080}}}}}}]
+        """)
+        result, report, _ = migrate("istio", text)
+        self.assertEqual(status(self, result.config, "/req", "app.example.com"), "refused")
+        self.assertNotIn(req_secret, everything(result, report))
+
+        self.assertEqual(status(self, result.config, "/resp", "app.example.com"), "migrated")
+        self.assertNotIn(resp_secret, everything(result, report))
+        self.assertIn("istio-response-header", codes(report, "warning"))
+        resp_rules = [r for p in plugins_of(result.config, one_proxy(self, result.config, "/resp", "app.example.com"))
+                      for r in p.get("config", {}).get("rules", [])]
+        self.assertIn({"operation": "update", "target": "header", "key": "x-frame-options", "value": "DENY"}, resp_rules)
+        self.assertNotIn("x-upstream-signature", json.dumps(resp_rules))
+
+
 class AuthNeverSilentlySkippedTest(unittest.TestCase):
     def envoy_doc(self):
         return yaml.safe_load(read_fixture("envoy", "envoy.yaml"))

@@ -31,6 +31,24 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   owner's UID. Control-plane output now tells operators to generate the data planes' settings by
   repeating the conversion with the same options in `--run-mode dp` (listeners, frontend TLS, client CA), and the README says to deploy the files of
   one successful run together.
+- **More credential-like header and query names are recognized.** Static values for names such as
+  `X-Auth-Key`, `X-Upstream-Signature`, `X-UpstreamSignature`, `*-Sig`, `X-Upstream-Key`,
+  `X-AccessKeyId`, `X-ClientAuth`, `X-Key2` and the `key=`/`sig=`/`user[key]=` query parameters
+  were copied into the resources file without `--include-secrets`. The name test now matches
+  unambiguous credential stems (`signature`, `passphrase`, `passcode`, `hmac`, `bearer`, `csrf`,
+  `xsrf`, in addition to the existing words) anywhere, and tokenizes names across non-alphanumeric
+  separators and camelCase boundaries (with trailing digits stripped) against explicit credential
+  tokens (`auth`, `authn`, `authz`, `authentication`, `authorize`, `authenticate`, `key`/`keys`/
+  `*key`, `sig`, `pwd`, `pass`, `jwt`, `cred`/`creds`, ...) while exempting standard challenge
+  headers (`WWW-Authenticate`, `Proxy-Authenticate`) and leaving ordinary names (`X-Author`,
+  `X-Authority`, `?author=`) unaffected. Static request header and query rules refuse the route,
+  and a credential-like static response header rule is omitted with a warning while the route still
+  migrates, across every source (Kong, NGINX, Traefik, Envoy and Istio). Runtime header references
+  (NGINX `$http_<name>` and Envoy `%REQ(...)%`) now share a guard aligned with Ferrum Edge v1.0.1's
+  `$(header.<name>)` template rules: non-credential key names such as `$http_idempotency_key` and
+  `%REQ(Idempotency-Key)%` still migrate, while credential-bearing sources Edge rejects on load
+  (such as `$http_x_hub_signature_256`, `$http_x_upstream_jwt`, `$http_x_client_pwd` and
+  `$http_x_bearer`) are refused instead of emitting an invalid template.
 
 ## [1.0.1] - 2026-12-06
 

@@ -266,8 +266,29 @@ rather than opening routes or downgrading security:
   you create new Ferrum credentials. Consumers with consumer-scoped plugins or consumer groups
   are quarantined (credentials withheld). Kong input with `_transform: false` declares its
   credentials as stored (pre-transformed) values, so its key-auth keys and JWT secrets are never
-  migrated. Static values for credential-like headers or query parameters (`Authorization`,
-  `X-Api-Key`, `Cookie`, `apikey=`...) are never copied: the route is refused instead.
+  migrated. Static values for credential-like request headers or query parameters are never
+  copied: the route is refused instead. Static values for credential-like response headers are not
+  copied either: that response header rule is omitted with a warning, and the route otherwise
+  migrates and serves traffic. A name is credential-like when it contains an unambiguous credential
+  stem (`authorization`, `cookie`, `token`, `secret`, `password`, `passwd`, `apikey`, `api-key`,
+  `session`, `credential`, `signature`, `passphrase`, `passcode`, `hmac`, `bearer`, `csrf` or
+  `xsrf`), or when one of its tokens — split on non-alphanumeric separators (such as `-`, `_`, `.`,
+  `[`, `]`) and camelCase boundaries, with trailing digits stripped — is a credential token
+  (`auth`, `authn`, `authz`, `authentication`, `authorize`, `authenticate`, `key`, `keys`, `sig`,
+  `pwd`, `pass`, `passkey`, `jwt`, `jws`, `jwe`, `cred`, `creds`, `pin`, `otp`, `totp`, `hotp`,
+  `sid`, `sess`), ends with `key`, or combines a key-material qualifier with `key` (for example
+  `Authorization`, `X-Api-Key`, `X-Auth-Key`, `X-Hub-Signature-256`, `X-UpstreamSignature`,
+  `X-ClientAuth`, `X-AccessKeyId`, `X-Key2`, `Cookie`, `apikey=`, `key=`, `sig=`, `user[key]=`).
+  Standard challenge headers (`WWW-Authenticate`, `Proxy-Authenticate`) are exempted, and ordinary
+  names such as `X-Author`, `X-Authority`, `?author=`, `X-Design-Version` or `X-Keyboard-Layout`
+  are unaffected. The static-value test still errs on the side of refusing: an ordinary header such
+  as `X-Cache-Key` is refused too; set it in Ferrum after migration. Runtime header references
+  (NGINX `$http_<name>` and Envoy `%REQ(<name>)%`) copy no static value into the output and align
+  with Ferrum Edge's `$(header.<name>)` source guard: non-credential key names such as
+  `$http_idempotency_key` or `%REQ(Idempotency-Key)%` still migrate to `$(header.idempotency-key)`,
+  while credential-bearing sources that Ferrum Edge rejects on load (such as
+  `$http_x_hub_signature_256`, `$http_x_upstream_jwt`, `$http_x_client_pwd`, `$http_x_bearer` or
+  `%REQ(X-Hub-Signature-256)%`) are refused instead of emitting an invalid template.
 * **Backend TLS verification is always on.** NGINX, Kong and Envoy often do not verify upstream
   certificates by default, and Traefik/Istio can skip verification. Ferrum output always verifies
   (`backend_tls_verify_server_cert: true`), and there is no opt-out. Requests to backends with
