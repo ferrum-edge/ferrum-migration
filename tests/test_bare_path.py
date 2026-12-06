@@ -5153,6 +5153,37 @@ class BarePathTest(unittest.TestCase):
         self.assertEqual(guard["headers"].get("x-h0000"), "v")
         self.assertIn("nginx-bare-path-404-headers", codes(large[3], "warning"))
 
+    def test_distinct_404_responses_are_not_serialized_with_the_headers_per_response(self):
+        # N bare paths each answered by its own short `return 404`, all inheriting 32 'add_header ... always' headers
+        # of 4,000 bytes: the header block is validated and measured once, and each response's combined size is a
+        # sum, so no response is serialized with the block once the copy budget is spent (on 5dba693 each distinct
+        # response was validated and serialized with the full block twice: 2N serializations of about 128 KB).
+        import json as json_module
+        from unittest import mock
+        value = "v" * 4000
+        headers = "".join(f"add_header X-H{i:02d} {value} always;\n" for i in range(32))
+        locations = "".join(f'location /item-{i:04d}-v1/ {{ return 410; }}\n'
+                            f'location /item-{i:04d} {{ return 404 "Retired {i:04d}"; }}\n' for i in range(300))
+        config = "http {\n server {\n listen 8080;\n" + headers + locations + " }\n}\n"
+        large = []
+        original = json_module.dumps
+
+        def counting(*args, **kwargs):
+            text = original(*args, **kwargs)
+            if len(text) > 100_000 and kwargs.get("sort_keys"):
+                large.append(len(text))  # (the copy budget's measure; each location's own route is validated once)
+            return text
+
+        with mock.patch.object(json_module, "dumps", side_effect=counting):
+            result, report, _ = nginx(config)
+        self.assertLess(len(large), 20, f"{len(large)} copy-budget serializations past 100 KB")
+        assert_structurally_valid(self, result.config)
+        # The first guards keep the headers within the budget; the rest answer Ferrum's generic 404.
+        kept = self.guard_termination(result.config, "=/item-0000-v1")
+        self.assertEqual((kept["status_code"], kept.get("body")), (404, "Retired 0000"))
+        self.assertEqual(kept["headers"].get("x-h00"), value)
+        self.assertIn("trailing-slash-bare-path-response", codes(report, "warning"))
+
     def test_shared_404_with_inherited_headers_is_serialized_once_past_the_budget(self):
         # One large `location / { return 404 ...; }` inheriting an 'add_header ... always' header answers the bare
         # paths of N `location /item-NNNN/` blocks. Only the first guard fits it in the copy budget; the combined
@@ -5778,6 +5809,19 @@ class BarePathTest(unittest.TestCase):
                        if c.code in ("trailing-slash-guard-conflict", "nginx-bare-path-redirect-lost"))
         self.assertIn("msie_refresh", message)
         self.assertNotIn("301 redirect of", message)
+        # With an error_page for 301 too, NGINX 1.31.10 answers the error_page's 418 to both clients: it applies a
+        # matching error_page before the redirect refresh, which can follow only where the error_page answers with
+        # a redirect itself (an external URL). Both diagnostics say so.
+        result, report, _ = run("msie_refresh on; error_page 301 =418 /replacement;")
+        messages = [c.message for c in report.caveats if c.code == "nginx-bare-path-error-page"]
+        self.assertTrue(any("error_page for 301" in m and "msie_refresh" not in m for m in messages), messages)
+        refresh = next(m for m in messages if "msie_refresh" in m)
+        self.assertIn("where its error_page for 301 answers with a redirect itself", refresh)
+        _, report, _ = run("msie_refresh on; error_page 301 =418 /replacement;", conflict)
+        message = next(c.message for c in report.caveats
+                       if c.code in ("trailing-slash-guard-conflict", "nginx-bare-path-redirect-lost"))
+        self.assertIn("error_page for 301", message)
+        self.assertIn("where that error_page answers with a redirect", message)
         # Controls: without msie_refresh, and with it off, the 301 is the answer for every client.
         for directives in ("", "msie_refresh off;", "msie_refresh OFF;"):
             with self.subTest(control=directives):

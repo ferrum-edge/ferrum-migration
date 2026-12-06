@@ -170,7 +170,9 @@ rather than opening routes or downgrading security:
   `grpc-status: 13` in a gRPC-Web trailer frame (the `Location` header is still sent); when another server's exact `/api`
   prevents it, error `nginx-bare-path-redirect-lost` for an exact `location = /api/` (error
   `trailing-slash-guard-conflict` when that location is `internal` or its answer is unknown), or the
-  prefix location is refused with error `trailing-slash-guard-conflict`; the message names a lost 301, or the
+  prefix location is refused with error `trailing-slash-guard-conflict` (a prefix location already refused for
+  another reason, such as an unsupported directive, keeps that refusal and gets error
+  `nginx-bare-path-redirect-lost` instead); the message names a lost 301, or the
   404 of an `internal` location, only when NGINX is proven to send it, and otherwise calls the answer unknown
   (an unread include in the node, or server directives such as a `rewrite` that run before location
   selection) or names the `error_page` for 301, 413 (over `client_max_body_size`) or 404 that can replace it; the location's static `add_header` headers are

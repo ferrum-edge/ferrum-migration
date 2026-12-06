@@ -164,7 +164,8 @@ raises.
     `error_page` for 413 on the configuration whose nonzero `client_max_body_size` is checked first, and
     `msie_refresh` on the redirecting location (NGINX answers a client whose User-Agent names MSIE with an HTML
     refresh page, status 200 without `Location`, instead of the 301; the location itself is refused, since the
-    directive is not supported).
+    directive is not supported). NGINX applies a matching `error_page` first, so beside an `error_page` for 301
+    the refresh is reported only as possible, where that `error_page` answers with a redirect itself.
 * **Unread include in an exact location.** An exact `location = /api/` with an `include` the conversion did not
   read can hold the passing directive that makes its node redirect `/api` (or `internal`), so the answer is
   unknown: unless a location named `/api` is selected instead, the exact route for `/api` is a 503 placeholder,

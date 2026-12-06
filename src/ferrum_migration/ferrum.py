@@ -5165,7 +5165,12 @@ def _redirect_error_pages(selected: RouteSpec) -> str:
     if limit and 413 in pages:
         found.append(f"the error_page for 413 of {selected.ref}, for a request whose Content-Length exceeds its "
                      f"client_max_body_size ({_format_bytes(limit)}, checked before the redirect)")
-    if selected.source_msie_refresh:
+    if selected.source_msie_refresh and 301 in pages:
+        # NGINX applies a matching error_page before its redirect refresh: the refresh can follow only where that
+        # error_page answers with a redirect itself (an external URL).
+        found.append(f"the msie_refresh of {selected.ref}, where that error_page answers with a redirect, for a client "
+                     "whose User-Agent names MSIE (an HTML page with a refresh, status 200, without Location)")
+    elif selected.source_msie_refresh:
         found.append(f"the msie_refresh of {selected.ref}, for a client whose User-Agent names MSIE (an HTML page "
                      "with a refresh, status 200, without Location)")
     return " and ".join(found)
@@ -5409,7 +5414,17 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             hit = response_sizes[id(response)] = (response, len(json.dumps(response, sort_keys=True)))
         return hit[1]
 
-    def guard_404(response: dict, header_sets: tuple, budget: int) -> tuple[dict, tuple[str, ...], int]:
+    #: The encoded size Ferrum's 1 MiB check measures (compact JSON, UTF-8), per response object.
+    encoded_sizes: dict[int, tuple[dict, int]] = {}
+
+    def encoded_size(response: dict) -> int:
+        hit = encoded_sizes.get(id(response))
+        if hit is None:
+            hit = encoded_sizes[id(response)] = (response, len(json.dumps(
+                response, separators=(",", ":"), ensure_ascii=False).encode("utf-8")))
+        return hit[1]
+
+    def guard_404(response: dict, header_sets: tuple) -> tuple[dict, tuple[str, ...], int]:
         """The guard's response with the 'always' headers, the labels of those it cannot send, and its size. The
         headers are prepared once per header set; a response that cannot take all of them as prepared (its body
         leaves no room, or it sets one of them itself) sends none of them, and all are listed."""
@@ -5419,15 +5434,29 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         hit = prepared_404_headers.get(sets_key)
         if hit is None:
             prepared, dropped = _nginx_404_guard_headers({"status_code": 404}, header_sets)
-            hit = prepared_404_headers[sets_key] = [dict(prepared.get("headers") or {}), tuple(dropped),
-                                                    len(prepared_404_headers), header_sets, None]
+            block = dict(prepared.get("headers") or {})
+            # The block is validated and measured once: whether Ferrum takes it on a 404 by itself, its size in
+            # the copy budget's JSON, and its size in Ferrum's 1 MiB check.
+            hit = prepared_404_headers[sets_key] = [
+                block, tuple(dropped), len(prepared_404_headers), header_sets, None,
+                not block or validate_termination_config({"status_code": 404, "headers": block}) is None,
+                len(json.dumps(block, sort_keys=True)),
+                len(json.dumps(block, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))]
         headers, dropped_labels, number = hit[0], hit[1], hit[2]
         if not headers:
             return response, dropped_labels, response_size(response)
         own = response.get("headers") or {}
         key = (id(response), number)
         known = combined_404.get(key)
-        if known is None:
+        if known is None and "headers" not in response:
+            # A response without headers of its own takes the block as it is exactly when each is valid alone
+            # and the two fit Ferrum's 1 MiB check together; both sizes are sums (one more key in each JSON
+            # object), so the combined response is neither validated nor serialized again per response.
+            shared = hit[5] and winner_problem(response) is None \
+                and encoded_size(response) + len(',"headers":') + hit[7] <= MAX_PLUGIN_CONFIG_BYTES
+            size = response_size(response) + len(', "headers": ') + hit[6] if shared else response_size(response)
+            known = combined_404[key] = (response, shared, size)
+        elif known is None:
             result = {**response, "headers": {**own, **headers}}
             shared = (not any(name in own for name in headers)  # (a response's own headers are few)
                       and not validate_termination_config(result))
@@ -5761,10 +5790,14 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                              f"Remove the error_page for 301 from that location, or add an explicit route for {bare} "
                              "in the source, and convert again.")
             if source.source_msie_refresh:
+                # NGINX's special-response handler applies a matching error_page first and the redirect refresh
+                # only to the redirect it then sends (ngx_http_special_response_handler).
+                reached = ("where its error_page for 301 answers with a redirect itself (an external URL), NGINX can "
+                           "send" if 301 in (source.source_error_pages or ()) else "NGINX sends")
                 report.error("nginx-bare-path-error-page", route.ref,
-                             f"{source.ref} sets msie_refresh, so NGINX answers a client whose User-Agent names MSIE "
-                             f"with an HTML page with a refresh (status 200, without Location) instead of its 301 "
-                             f"redirect for {bare}; Ferrum answers every client with the 301 redirect to {location}.",
+                             f"{source.ref} sets msie_refresh, so {reached} a client whose User-Agent names MSIE "
+                             f"an HTML page with a refresh (status 200, without Location) instead of a redirect for "
+                             f"{bare}; Ferrum answers every client with the 301 redirect to {location}.",
                              f"Remove msie_refresh from that location, or add an explicit route for {bare} in the "
                              "source, and convert again.")
             continue
@@ -5777,7 +5810,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             # request for an internal one with 404 before the location's handlers run; otherwise the location itself
             # would answer, so the bare path is refused too.
             if outcome[0] == "404":
-                response, dropped_headers, charge = guard_404(NOT_FOUND_TERMINATION, outcome[4] or (), copy_budget)
+                response, dropped_headers, charge = guard_404(NOT_FOUND_TERMINATION, outcome[4] or ())
                 if response.get("headers"):
                     if charge > copy_budget:
                         dropped_headers = [f"{safe_label(name, 40)} (this conversion's "
@@ -5845,7 +5878,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             else:
                 response = winner.termination  # copied below, once accepted within the budget
                 copied = True
-        response, dropped_headers, charge = guard_404(response, outcome[4] or (), copy_budget)
+        response, dropped_headers, charge = guard_404(response, outcome[4] or ())
         if copied or response.get("headers"):
             # Everything copied from the source (the response and the 'always' headers) counts toward the budget.
             if charge > copy_budget:

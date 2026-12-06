@@ -28,7 +28,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   instead; when another server's exact `/api` route prevents the redirect, error
   `nginx-bare-path-redirect-lost` is reported for an exact `location = /api/` (error
   `trailing-slash-guard-conflict` when it is `internal` or its answer is unknown), and a prefix
-  location is refused with error `trailing-slash-guard-conflict`. The message names the lost 301, or the
+  location is refused with error `trailing-slash-guard-conflict` (one already refused for another reason, such
+  as an unsupported directive, gets error `nginx-bare-path-redirect-lost` instead). The message names the lost 301, or the
   lost 404 of an `internal` location, only when NGINX is proven to send it: an unread include in the node,
   or server directives the conversion does not support (such as a `rewrite`) that run before location
   selection, make the lost answer unknown, and an `error_page` for 301 on the redirecting location, or for 413
