@@ -162,10 +162,13 @@ rather than opening routes or downgrading security:
   prefix location is refused with error `trailing-slash-guard-conflict`; the location's static `add_header` headers are
   sent with it, others are listed in warning `nginx-bare-path-redirect-headers`, and an
   `error_page` for 301 there is error `nginx-bare-path-error-page`), and 404 elsewhere; a refused
-  location keeps its refusal. When another source route in the same source virtual host could
+  location keeps its refusal (a refused exact `location = /api/`, which NGINX still selects for
+  `/api`, also gets its bare-path route: the 301 when it redirects, 404 when it is `internal`, else
+  a 503 placeholder with error `trailing-slash-bare-path`). When another source route in the same source virtual host could
   have served `/api` with any method (a `/` fallback, for example), the 404 is reported as error
   `trailing-slash-bare-path` (exit 4) rather than as a silent change, as is any NGINX `error_page`
-  for 404 that applies to the bare path (it can answer with another status; it does not apply to a
+  for 404 that applies to the bare path, or a candidate location with nested locations (they are not
+  migrated, and NGINX searches the selected location's nested locations next) (it can answer with another status; it does not apply to a
   `return 404 "text"`, which NGINX sends as it is; an `internal` location NGINX selects for the bare
   path answers it with NGINX's 404 whatever its own `return`, so its `error_page` for 404 counts
   too, and so does an `error_page` for 413 where NGINX's `client_max_body_size` check answers first), NGINX server-level
@@ -184,7 +187,8 @@ rather than opening routes or downgrading security:
   route are not copied, and where the translated response itself differs from the source's (NGINX's
   built-in HTML page for `return 404` without text, a `default_type` other than `text/plain`, a
   Content-Type NGINX picks from the bare path's extension, NGINX `gzip on` or `charset`,
-  Envoy `response_headers_to_add` or `body_format` on a direct response) warning `trailing-slash-bare-path-response`
+  Envoy `response_headers_to_add` or `body_format` on a direct response, Istio `headers.response` on a
+  `directResponse`) warning `trailing-slash-bare-path-response`
   says so. Ferrum answers a native
   gRPC request with HTTP 200 and `grpc-status: 12` instead. An Envoy health_check filter in
   pass-through mode that may match the bare path is reported in warning

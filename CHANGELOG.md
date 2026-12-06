@@ -24,7 +24,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   HTTP 200 and `grpc-status: 13`), unless a location named `/api` in that server is selected
   instead; when another server's exact `/api` route prevents the redirect, error
   `nginx-bare-path-redirect-lost` is reported for an exact `location = /api/`, and a prefix
-  location is refused with error `trailing-slash-guard-conflict`. The redirect carries the static `add_header`
+  location is refused with error `trailing-slash-guard-conflict`. A refused exact `location = /api/`,
+  which NGINX still selects for `/api`, gets that bare-path route too: the 301 when it redirects,
+  404 when it is `internal`, else a 503 placeholder with error `trailing-slash-bare-path`. The redirect carries the static `add_header`
   headers in effect for that location (others are listed in warning
   `nginx-bare-path-redirect-headers`), and an `error_page` for 301 there is error
   `nginx-bare-path-error-page`. When another source route (such as a `/` fallback,
@@ -40,7 +42,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
   plugins run before, or on a TLS-only route (426 for plaintext), is not a certain 404 either, nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
   location matches, an Envoy `local_reply_config`, an HCM fault filter abort when no route
-  certainly matches, an HCM health_check filter not in pass-through mode that may match it, or a
+  certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
+  NGINX candidate location with nested locations (not migrated; NGINX searches them next), or a
   fault abort applying to an Envoy direct 404 route; a pass-through health_check filter that may
   match it is warning `trailing-slash-bare-path-404`, for its 503 while Envoy's health check is
   failed). The proven
@@ -51,8 +54,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   not copied, and where its translated response differs from the source's, such as NGINX's HTML
   page for `return 404` without text, a non-`text/plain` `default_type`, a Content-Type taken from
   the bare path's extension, NGINX `gzip on` or `charset`, or Envoy
-  `response_headers_to_add` or `body_format` on a direct response, the
-  same warning says so), and a native gRPC
+  `response_headers_to_add` or `body_format` on a direct response, or Istio `headers.response` on a
+  `directResponse`, the same warning says so), and a native gRPC
   request gets HTTP 200 with `grpc-status: 12` from Ferrum instead (noted in the report). For
   NGINX, the 404 holds except for a `Content-Length` over the answering `client_max_body_size`
   (413; an `error_page` for 413 there is error `trailing-slash-bare-path`) and, when

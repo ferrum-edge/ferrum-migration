@@ -2773,6 +2773,13 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
     for other in lookup.candidates(route, bare, guard_hosts):
         if relevant(other):
             matches.append(other)
+    if plan.platform == "nginx":
+        for other in matches:
+            if "nested locations are not migrated" in other.refusals:
+                # ngx_http_core_find_location searches the selected location's nested locations next (exact,
+                # prefix, then regex); they are not migrated, so whatever location NGINX ends up in is unknown.
+                return ("route", f"NGINX may select a location nested in {other.ref} for it (nested locations are "
+                                 "not migrated), which can answer otherwise", False, None, ())
     covered = False  # some source route certainly matches the bare path (which one may be unknown)
     if plan.platform in _FIRST_MATCH_PLATFORMS and route.source_order_scope is not None \
             and all(other.source_order_scope == route.source_order_scope for other in matches):
@@ -3027,10 +3034,17 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         # exact /api/ does not match /api, so only the redirect is added for it, never a 404 guard.
         exact_redirect_only = (plan.platform == "nginx" and route.kind == "exact" and route.source_auto_redirect
                                and bool(route.path) and route.path != "/" and route.path.endswith("/"))
-        if cand.placeholder or not (exact_redirect_only or (route.kind == "prefix" and route.trailing_slash
-                                                            and route.prefix_semantics == "string")):
+        if (cand.placeholder and not exact_redirect_only) \
+                or not (exact_redirect_only or (route.kind == "prefix" and route.trailing_slash
+                                                and route.prefix_semantics == "string")):
             continue
         bare = route.path[:-1] if exact_redirect_only else (route.path or "/")
+        if cand.placeholder and (cand.listen_path != "=" + route.path
+                                 or (route.source_vhost, bare) in lookup.nginx_location_names):
+            # A refused `location = /api/` is still selected for /api (unless a location named /api exists in the
+            # server): its bare path is handled below like a migrated one's, with a refusal where NGINX's answer
+            # would come from the refused location itself.
+            continue
         exact = "=" + bare
         if len(exact.encode("utf-8")) > util.MAX_LISTEN_PATH_LENGTH:
             _fail_close(cand, f"trailing-slash prefix bare-path exact guard exceeds {util.MAX_LISTEN_PATH_LENGTH} bytes")
@@ -3163,6 +3177,44 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                              "or body can differ); Ferrum answers it with the plain 301 redirect.",
                              f"Remove the error_page for 301 from that location, or add an explicit route for {bare} "
                              "in the source, and convert again.")
+            continue
+        if exact_redirect_only and cand.placeholder:
+            # NGINX selects this refused exact location for the bare path. The find-config phase answers an external
+            # request for an internal one with 404 before the location's handlers run; otherwise the location itself
+            # would answer, so the bare path is refused too.
+            if outcome[0] == "404":
+                response, dropped_headers = _nginx_404_guard_headers(NOT_FOUND_TERMINATION, outcome[4]) \
+                    if outcome[4] else (NOT_FOUND_TERMINATION, [])
+                if response.get("headers"):
+                    charge = len(json.dumps(response, sort_keys=True))
+                    if charge > copy_budget:
+                        dropped_headers = [f"{safe_label(name, 40)} (this conversion's "
+                                           f"{_format_bytes(_BARE_PATH_COPY_BUDGET)} copy budget for bare-path "
+                                           "responses is used up)" for name in sorted(response["headers"])]
+                        response = NOT_FOUND_TERMINATION
+                    else:
+                        copy_budget -= charge
+                if dropped_headers:
+                    report.warning("nginx-bare-path-404-headers", route.ref,
+                                   f"NGINX sends 'add_header ... always' headers with its 404 for {bare}; the exact "
+                                   f"route added for it does not send: {', '.join(dropped_headers)}.",
+                                   f"If clients rely on these headers for {bare}, add an explicit location for it in "
+                                   "the source and convert again.")
+                report.info("trailing-slash-prefix", route.ref,
+                            f"NGINX selects this internal location for {bare} too and answers an external request "
+                            f"for it with 404; an exact route answering 404 was added for {bare}.")
+            else:
+                response = REFUSED_TERMINATION
+                report.error("trailing-slash-bare-path", route.ref,
+                             f"NGINX selects this location for the bare path {bare} too ({outcome[1] or 'it answers'}"
+                             f"), and the location is not migrated, so an exact route answering 503 was added for "
+                             f"{bare} as well (fail closed).",
+                             f"Resolve this location's refusal, or add an explicit location for {bare} in the source, "
+                             "and convert again.")
+            guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=response,
+                          kind_label="exact-guard")
+            candidates.append(guard)
+            exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             continue
         if exact_redirect_only:
             continue

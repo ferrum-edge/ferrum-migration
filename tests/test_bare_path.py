@@ -1270,6 +1270,92 @@ class BarePathTest(unittest.TestCase):
         _, report, _ = run("proxy_pass http://127.0.0.1:8080;")
         self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
 
+    def test_nginx_refused_exact_location_still_answers_its_bare_path(self):
+        def run(exact, extra=""):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location = /api/ {{ {exact} }}
+                    {extra}
+                    location / {{ proxy_pass http://127.0.0.1:9000; }}
+                  }}
+                }}
+            """)
+
+        # NGINX 1.31 answers an external GET /api with 404 (the node's exact location is internal); without a guard
+        # Ferrum sent it to the / fallback.
+        result, report, _ = run("internal; proxy_pass http://127.0.0.1:8080;")
+        assert_structurally_valid(self, result.config)
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 404)
+        # Its error_page for 404 can change that answer: the bare path is refused with the location.
+        result, report, _ = run("internal; error_page 404 = /x; proxy_pass http://127.0.0.1:8080;")
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 503)
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # A refused location that redirects: the 301 is kept (it leads to the refused placeholder).
+        result, report, _ = run("proxy_pass http://127.0.0.1:8080; limit_except GET { deny all; }")
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 301)
+        # Control: a location named like the bare path is selected instead and keeps its own answer.
+        for extra in ('location = /api { return 200 "bare"; }', 'location /api { return 200 "bare"; }'):
+            with self.subTest(extra=extra):
+                result, _, _ = run("internal; proxy_pass http://127.0.0.1:8080;", extra)
+                bare = [proxy for proxy in proxies(result.config) if proxy.get("listen_path") in ("=/api", "/api")]
+                self.assertEqual(len(bare), 1, bare)
+                self.assertNotIn("Not found", json.dumps(bare))
+
+    def test_nginx_nested_locations_leave_the_bare_path_answer_unknown(self):
+        def run(rest):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    location /api/ {{ return 410 "Retired"; }}
+                    location / {{ {rest} }}
+                  }}
+                }}
+            """)[1]
+
+        # NGINX 1.31 answers GET /api with 200 from the nested exact location of the / prefix it selects.
+        report = run('location = /api { return 200 "nested"; } return 404;')
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("nested", caveat.message)
+        self.assertNotIn("trailing-slash-prefix", codes(report, "info"))
+        # Control: without nested locations the 404 is the source's answer.
+        report = run("return 404;")
+        self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_istio_direct_response_headers_are_reported_when_copied(self):
+        def run(headers):
+            return migrate("istio", textwrap.dedent(f"""
+                apiVersion: networking.istio.io/v1
+                kind: Gateway
+                metadata: {{name: gw, namespace: default}}
+                spec:
+                  servers:
+                    - port: {{number: 80, name: http, protocol: HTTP}}
+                      hosts: [a.example.test]
+                ---
+                apiVersion: networking.istio.io/v1
+                kind: VirtualService
+                metadata: {{name: app, namespace: default}}
+                spec:
+                  hosts: [a.example.test]
+                  gateways: [gw]
+                  http:
+                    - match: [{{uri: {{prefix: /api/}}}}]
+                      route: [{{destination: {{host: web.default.svc.cluster.local, port: {{number: 8080}}}}}}]
+                    - directResponse: {{status: 404, body: {{string: none}}}}
+                      {headers}
+            """))[1]
+
+        # Istio sends the headers.response operations with the direct response (Content-Type included).
+        report = run('headers: {response: {set: {content-type: application/json, x-route-version: "7"}}}')
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("headers.response", caveat.message)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(run("")))
+
     def test_copied_404_responses_share_one_budget(self):
         # Every guard carries its own copy of the fallback's response: the total is bounded, past which guards answer
         # Ferrum's generic 404 with a warning.

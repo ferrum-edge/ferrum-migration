@@ -800,6 +800,11 @@ class _Istio:
             else:
                 spec.termination = {"status_code": status, "content_type": "text/plain",
                                     "body": str(body.get("string", ""))}
+            raw_headers = entry.get("headers")
+            if raw_headers and (not isinstance(raw_headers, dict) or raw_headers.get("response")):
+                spec.note_response("Istio also applies the route's headers.response operations (set, add, remove; "
+                                   "Content-Type included) to this direct response, which the translated response "
+                                   "does not apply")
             return
         if entry.get("redirect"):
             redirect = mapping(entry["redirect"])
