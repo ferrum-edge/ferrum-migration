@@ -14,8 +14,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ### Changed
 
-- First release published to PyPI via GitHub Actions OIDC Trusted Publishing (`PYPI_PUBLISH=true`),
-  delivering identical attested wheel and sdist artifacts to both GitHub Releases and PyPI.
+- First release configured to publish to PyPI via GitHub Actions OIDC Trusted Publishing
+  (`PYPI_PUBLISH=true`), targeting identical attested wheel and sdist artifacts for GitHub
+  Releases and PyPI.
 - Aligned `docs/releasing.md` and `README.md` with the zero-approval `pypi` GitHub environment
   policy (deployments restricted to `v*` tags alongside immutable tag rulesets, with no manual
   reviewer approval gate).

@@ -77,14 +77,14 @@ then, releases go to GitHub only.
 
 Why the order matters: a workflow triggered by a tag push is loaded from the tagged revision,
 so anyone who can push a `v*` tag decides which `release.yml` runs, including its `validate`
-checks. Those checks cannot authorize a release. PyPI's trusted publisher verifies the OIDC
-token's repository and `release.yml` workflow claims, plus the `environment` claim when an
-environment is configured on PyPI—nothing more. The controls that decide who can publish are
-therefore outside the workflow: the tag rulesets (who can create a `v*` tag, and that no tag
-can be moved), the `pypi` GitHub environment's `v*` deployment tag restriction (enforced by
-GitHub for jobs targeting `pypi`, and relied on by PyPI only when the PyPI trusted publisher
-is bound to `pypi`), and optionally required reviewers on the `pypi` environment (not enabled
-on this repository).
+checks. Those checks cannot authorize a release. PyPI's trusted publisher verifies GitHub OIDC
+claims for this repository and the `release.yml` workflow (plus the `environment` claim when
+an environment is configured on PyPI), not the contents of the workflow file. The controls
+that decide who can publish are therefore outside the workflow: the tag rulesets (who can
+create a `v*` tag, and that no tag can be moved), the `pypi` GitHub environment's `v*`
+deployment tag restriction (enforced by GitHub for jobs targeting `pypi`, and relied on by
+PyPI only when the PyPI trusted publisher is bound to `pypi`), and optionally required
+reviewers on the `pypi` environment (not enabled on this repository).
 
 1. **Tag ruleset "release tags: creation"** (required before the first release): target tags matching
    `v*`, enforcement *Active*, rule *Restrict creations*, with only release maintainers
@@ -110,11 +110,12 @@ on this repository).
    and Edge `main`, and are early warnings.
 4. **GitHub environment `pypi`** (required before PyPI). Settings, Environments, New
    environment `pypi`: under deployment branches and tags allow only the tag pattern `v*`.
-   Required reviewers are not enabled on this repository—authorization relies on the `v*` tag
-   creation and immutability rulesets (steps 1 and 2) together with the `v*` deployment tag
-   restriction—so `v*` tag releases publish to PyPI automatically without a manual approval pause
-   once `PYPI_PUBLISH=true` is set (teams that want a manual gate can optionally add required
-   reviewers).
+   Required reviewers are not enabled on this repository, so `v*` tag releases publish to PyPI
+   automatically without a manual approval pause once `PYPI_PUBLISH=true` is set (teams that
+   want a manual gate can optionally add required reviewers). GitHub enforces the `v*`
+   deployment tag restriction on jobs targeting `pypi`, and binding the PyPI trusted publisher
+   to `pypi` (step 5) makes PyPI require that environment claim on the OIDC token alongside
+   the `v*` tag creation and immutability rulesets (steps 1 and 2).
 5. **PyPI project and trusted publisher.** On PyPI, add a *pending* trusted publisher (Account
    settings, Publishing) for the project `ferrum-migration`: owner `ferrum-edge`, repository
    `ferrum-migration`, workflow `release.yml`, and optionally environment `pypi`. GitHub enforces
