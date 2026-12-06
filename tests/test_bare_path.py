@@ -459,6 +459,42 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("nginx-bare-path-redirect-lost", codes(report))
         message = next(c.message for c in report.caveats if c.code == "trailing-slash-guard-conflict")
         self.assertIn("404", message)
+        # A migrated prefix location /docs/ that passes requests on: NGINX redirects /docs with 301 (NGINX 1.31,
+        # in either server's role), so the conflict that refuses the prefix reports the lost 301, not a 404.
+        for default_prefix in (True, False):
+            with self.subTest(default_server_has_the_prefix=default_prefix):
+                prefix = "location /docs/ { proxy_pass http://echo-a:8080; }"
+                bare = "location = /docs { return 204; }"
+                result, report, _ = nginx(f"""
+                    http {{
+                      server {{
+                        listen 8080 default_server;
+                        {prefix if default_prefix else bare}
+                      }}
+                      server {{
+                        listen 8080;
+                        server_name named.example.test;
+                        {bare if default_prefix else prefix}
+                      }}
+                    }}
+                """)
+                assert_structurally_valid(self, result.config)
+                message = next(c.message for c in report.caveats if c.code == "trailing-slash-guard-conflict")
+                self.assertIn("301 redirect", message)
+                self.assertNotIn("404", message)
+                self.assertIn("NGINX's 301 redirect of /docs to /docs/", message)
+                self.assertEqual([status(p) for p in proxies(result.config, "/docs")], ["refused"])
+                self.assertEqual([status(p) for p in proxies(result.config, "=/docs")], ["terminated"])
+        # Control: a prefix location that does not pass requests on (return 410) gets no redirect from NGINX, so
+        # the lost guard is the 404.
+        result, report, _ = nginx("""
+            http {
+              server { listen 8080 default_server; location /docs/ { return 410; } }
+              server { listen 8080; server_name named.example.test; location = /docs { return 204; } }
+            }
+        """)
+        message = next(c.message for c in report.caveats if c.code == "trailing-slash-guard-conflict")
+        self.assertIn("catch-all 404 guard", message)
 
     def test_nginx_longest_prefix_404_is_the_sources_answer(self):
         result, report, _ = nginx("""
@@ -2861,7 +2897,6 @@ class BarePathTest(unittest.TestCase):
             teapots = [{"name": f"t{k}", "match": {"safe_regex": {
                 "regex": "^/p[0-9]+[a-z]{0,200}[a-z]{100}" + end(k) + "$"}}, "direct_response": {"status": 418}}
                 for k in range(32)]
-            ferrum._REGEX_VERDICTS.clear()
             regex_states[0] = 0
             with mock.patch.object(ferrum, "_regex_program", counting_program):
                 return self.envoy_with(head + teapots)[1]
@@ -2888,11 +2923,27 @@ class BarePathTest(unittest.TestCase):
                 for caveat in caveats:
                     self.assertIn("unknown: Ferrum's evaluation of their patterns stopped at its work bound",
                                   caveat.message)
+        # Identical conversions in one process give identical resources and caveats: proven verdicts are reused
+        # within their guard only, so a later conversion never starts from an earlier one's proofs (with one
+        # process-wide cache, the guards' budgets went further on each run until the unknown answers became proofs).
+        def converted():
+            result, report, _ = self.envoy_with(
+                [{"name": f"p{g}", "match": {"prefix": f"/p{g}" + "a" * 200 + "/"}, "direct_response": {"status": 410}}
+                 for g in range(4)]
+                + [{"name": f"t{k}", "match": {"safe_regex": {"regex": f"^/p[0-9]+[a-z]{{0,200}}[a-z]{{100}}[b-z]"
+                                                                        f"[a-z]{{{66 + k}}}$"}},
+                    "direct_response": {"status": 418}} for k in range(32)])
+            return (json.dumps(result.config, sort_keys=True),
+                    sorted((c.code, c.severity, c.ref or "", c.message) for c in report.caveats))
+        first = converted()
+        self.assertIn("trailing-slash-bare-path", [code for code, *_ in first[1]])
+        for attempt in range(7):
+            with self.subTest(repeat=attempt + 1):
+                self.assertEqual(converted(), first)
         # The verdict itself: proven within a fresh budget, unknown once the guard's budget is spent (noted on the
         # guard's scope), and a proven verdict is reused without work.
         from ferrum_migration.ferrum import _GUARD_WORK, _GuardWork, _regex_verdict
         pattern, path = "^/p[0-9]+[a-z]{0,200}[a-z]{100}[b-z][a-z]{66}$", "/p0" + "a" * 200
-        ferrum._REGEX_VERDICTS.clear()
         scope = _GuardWork(verdict_budget=[50])
         token = _GUARD_WORK.set(scope)
         try:
@@ -2901,13 +2952,22 @@ class BarePathTest(unittest.TestCase):
         finally:
             _GUARD_WORK.reset(token)
         self.assertIs(_regex_verdict(pattern, path), False)  # outside a guard: a budget of its own
-        scope = _GuardWork(verdict_budget=[-1])
+        scope = _GuardWork()
         token = _GUARD_WORK.set(scope)
         try:
-            self.assertIs(_regex_verdict(pattern, path), False)  # reused
+            self.assertIs(_regex_verdict(pattern, path), False)
+            scope.verdict_budget[0] = -1
+            self.assertIs(_regex_verdict(pattern, path), False)  # reused within the guard
             self.assertFalse(scope.unknown)
             self.assertIs(_regex_verdict("^/p[0-9]+[a-z]{0,200}Z$", path), False)  # its literals rule it out
             self.assertIs(_regex_verdict("^/p[0-9]+[a-z]{0,200}$", path), None)  # evaluation needed: budget spent
+        finally:
+            _GUARD_WORK.reset(token)
+        # Another guard starts without them: the same verdict is unknown once its own budget is spent.
+        scope = _GuardWork(verdict_budget=[-1])
+        token = _GUARD_WORK.set(scope)
+        try:
+            self.assertIsNone(_regex_verdict(pattern, path))
         finally:
             _GUARD_WORK.reset(token)
         # The literal requirements are sound: they never rule out a path Python's engine matches.

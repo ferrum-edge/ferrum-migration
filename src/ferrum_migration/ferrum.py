@@ -2518,7 +2518,8 @@ def _regex_verdict(pattern: str, path: str) -> bool | None:
     the count of each mandatory literal character) is a proven miss without evaluation. Otherwise the element tests
     are charged to the guard's work budget (:class:`_GuardWork`, one per guard, shared by every literal-path proof of
     that guard; a call outside a guard gets a budget of its own of the same size): once it is spent the verdict is
-    unknown. Proven verdicts are reused (they depend on the pattern and path alone)."""
+    unknown. Proven verdicts are reused within the guard only (:attr:`_GuardWork.verdicts`), so a conversion's
+    results never depend on what earlier conversions in the process proved."""
     if not path.isascii() or len(path) > _MAX_EVALUATED_PATH:
         return None
     needs = _regex_needs(pattern)
@@ -2527,10 +2528,11 @@ def _regex_verdict(pattern: str, path: str) -> bool | None:
     if not needs.admits(path):
         return False
     key = (pattern, path)
-    cached = _REGEX_VERDICTS.get(key)
-    if cached is not None:
-        return cached
     scope = _GUARD_WORK.get()
+    if scope is not None:
+        cached = scope.verdicts.get(key)
+        if cached is not None:
+            return cached
     meter = scope.verdict_budget if scope is not None else [_MAX_VERDICT_WORK]
     if meter[0] < 0:
         _note_unknown()
@@ -2551,15 +2553,11 @@ def _regex_verdict(pattern: str, path: str) -> bool | None:
             return None
     if verdict is None:
         verdict = accepting in current
-    if len(_REGEX_VERDICTS) >= _MAX_CACHED_VERDICTS:
-        _REGEX_VERDICTS.clear()
-    _REGEX_VERDICTS[key] = verdict
+    if scope is not None:
+        scope.verdicts[key] = verdict
     return verdict
 
 
-#: Proven regex verdicts by (pattern, path) (:func:`_regex_verdict`; cleared when full).
-_REGEX_VERDICTS: dict[tuple[str, str], bool] = {}
-_MAX_CACHED_VERDICTS = 65_536
 #: Regex element tests the literal-path proofs of one guard may run together (:func:`_regex_verdict`); past them,
 #: each verdict is unknown (conservative).
 _MAX_VERDICT_WORK = 100_000
@@ -2571,6 +2569,9 @@ class _GuardWork:
     one of them stopped at a work bound (its answer unknown, so the guard's report says so)."""
     verdict_budget: list[int] = field(default_factory=lambda: [_MAX_VERDICT_WORK])
     unknown: bool = False
+    #: Proven regex verdicts by (pattern, path) within this guard (:func:`_regex_verdict`): at most one per proof the
+    #: budget paid for.
+    verdicts: dict[tuple[str, str], bool] = field(default_factory=dict)
 
 
 #: The guard whose checks are running in this thread (or task): each conversion's guards are evaluated one at a time.
@@ -4710,6 +4711,20 @@ def _nginx_redirect_headers(source: RouteSpec, location: str) -> tuple[dict[str,
     return {"location": location, **headers}, dropped + unfit
 
 
+def _conflict_answer(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str) -> str:
+    """The guard a prefix route's bare path would have had where it cannot be added, by the source's answer (as
+    :func:`_bare_path_source_outcome` reads it): NGINX's 301 redirect to the slash path where a location node named
+    like the prefix passes requests on (and is not internal) and no location is named like the bare path in its
+    server, else a 404."""
+    if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_redirect_names \
+            and (route.source_vhost, bare) not in lookup.nginx_location_names:
+        selected = lookup.nginx_redirect_location(route.source_vhost, bare + "/")
+        if selected is None or not selected.source_internal:
+            return (f"guard for NGINX's 301 redirect of {bare} to {bare}/ (a location named {bare}/ passes requests "
+                    "on)")
+    return "404 guard"
+
+
 def _report_lost_nginx_redirect(plan: Plan, lookup: _BarePathLookup, route: RouteSpec, bare: str,
                                 report: Report) -> None:
     """An NGINX exact location ``= /api/`` whose bare-path redirect cannot be added next to another server's exact
@@ -5060,8 +5075,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 _fail_close(cand, f"a named exact route for {route.path} prevents adding a catch-all bare-path guard")
                 report.error("trailing-slash-guard-conflict", route.ref,
                              f"The source prefix ends with '/', so bare {route.path} did not match it, but an "
-                             f"existing named exact route on {route.path} prevents emitting a catch-all 404 guard "
-                             "in Ferrum. This route was refused (fail closed).",
+                             f"existing named exact route on {route.path} prevents emitting a catch-all "
+                             f"{_conflict_answer(plan, lookup, route, bare)} in Ferrum. This route was refused "
+                             "(fail closed).",
                              "Add an explicit bare-path route or separate the conflicting host scopes, then convert again.")
                 continue
             guard_hosts = []
@@ -5076,9 +5092,9 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 _fail_close(cand, f"a catch-all exact route for {route.path} prevents adding a host-scoped bare-path guard")
                 report.error("trailing-slash-guard-conflict", route.ref,
                              f"The source prefix ends with '/', so bare {route.path} did not match it, but an "
-                             f"existing catch-all exact route on {route.path} prevents emitting a host-scoped 404 "
-                             "guard in Ferrum (and Ferrum checks the named host tier before catch-all). This route "
-                             "was refused (fail closed).",
+                             f"existing catch-all exact route on {route.path} prevents emitting a host-scoped "
+                             f"{_conflict_answer(plan, lookup, route, bare)} in Ferrum (and Ferrum checks the "
+                             "named host tier before catch-all). This route was refused (fail closed).",
                              "Add an explicit host-scoped bare-path route or separate the conflicting scopes, then convert again.")
                 continue
             ex_map = idx.exact.get(port, {}) if idx is not None else {}
@@ -5134,7 +5150,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 report.error("trailing-slash-guard-conflict", route.ref,
                              f"The source prefix ends with '/', so bare {route.path} did not match it, but a "
                              f"narrower wildcard exact route on {route.path} overlaps this route's wildcard host in "
-                             "Ferrum and prevents emitting a valid bare-path 404 guard. This route was refused (fail closed).",
+                             "Ferrum and prevents emitting a valid bare-path "
+                             f"{_conflict_answer(plan, lookup, route, bare)}. This route was refused (fail closed).",
                              "Add explicit bare-path routes or separate the overlapping wildcard hosts, then convert again.")
                 continue
             if not guard_hosts:
