@@ -1500,11 +1500,14 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("trailing-slash-prefix", by_ref[budget_ref])
 
     def test_kong_termination_content_type_follows_kongs_charset(self):
-        # Kong's NGINX (`charset UTF-8`) adds '; charset=UTF-8' to a request-termination Content-Type without
-        # parameters of NGINX's default charset types, whatever its letter case (Kong 3.10: text/plain, TEXT/PLAIN,
-        # text/html, text/xml, text/vnd.wap.wml, application/javascript, application/rss+xml), and not to text/css,
-        # application/json or a value with parameters; a body without content_type has no Content-Type at all. The
-        # translated (and copied) response keeps Kong's header, and the missing one is reported.
+        # Kong's default NGINX configuration (nginx_http_charset UTF-8) adds '; charset=UTF-8' to a
+        # request-termination Content-Type without parameters of NGINX's default charset types, whatever its letter
+        # case (Kong 3.10: text/plain, TEXT/PLAIN, text/html, text/xml, text/vnd.wap.wml, application/javascript,
+        # application/rss+xml), and not to text/css, application/json or a value with parameters; with
+        # nginx_http_charset off it sends the type as configured. That runtime setting is not in the declarative
+        # file: the translated (and copied) response keeps the configured value, and a guard that copies it
+        # reports the default configuration's charset. A body without content_type has no Content-Type at all
+        # (reported too).
         def run(content_type):
             field = f"content_type: '{content_type}', " if content_type else ""
             return kong(f"""
@@ -1520,15 +1523,16 @@ class BarePathTest(unittest.TestCase):
                          plugins: [{{name: request-termination, config: {{status_code: 404, {field}body: Retired}}}}]}}
             """)
 
-        for configured, sent in (("text/plain", "text/plain; charset=UTF-8"), ("TEXT/PLAIN", "TEXT/PLAIN; charset=UTF-8"),
-                                 ("application/rss+xml", "application/rss+xml; charset=UTF-8"),
-                                 ("text/plain; charset=iso-8859-1", "text/plain; charset=iso-8859-1"),
-                                 ("text/plain; format=flowed", "text/plain; format=flowed"), ("text/css", "text/css"),
-                                 ("application/json", "application/json")):
+        for configured, charset in (("text/plain", True), ("TEXT/PLAIN", True), ("application/rss+xml", True),
+                                    ("text/plain; charset=iso-8859-1", False), ("text/plain; format=flowed", False),
+                                    ("text/css", False), ("application/json", False)):
             with self.subTest(content_type=configured):
                 result, report, _ = run(configured)
                 self.assertFalse(report.has_errors, report.caveats)
-                self.assertNotIn("trailing-slash-bare-path-response", codes(report))
+                notes = [c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"]
+                self.assertEqual(any("nginx_http_charset UTF-8" in m and f"'{configured}; charset=UTF-8'" in m
+                                     for m in notes), charset, notes)
+                sent = configured
                 guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
                 termination = next(pl["config"] for pl in plugins_of(result.config, guard)
                                    if pl["plugin_name"] == "request_termination")
@@ -1559,7 +1563,9 @@ class BarePathTest(unittest.TestCase):
 
         result, report, _ = run('paths: ["/"]')
         self.assertFalse(report.has_errors, report.caveats)
-        self.assertNotIn("trailing-slash-bare-path-response", codes(report))
+        # (Only the note on the charset Kong's default NGINX configuration adds to text/plain.)
+        self.assertEqual([c.message for c in report.caveats if c.code == "trailing-slash-bare-path-response"
+                          and "nginx_http_charset" not in c.message], [])
         guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
         termination = next(pl["config"] for pl in plugins_of(result.config, guard)
                            if pl["plugin_name"] == "request_termination")
@@ -3460,6 +3466,28 @@ class BarePathTest(unittest.TestCase):
         """)
         self.assertEqual(status(one_proxy(self, result.config, "=/api")), "exact-redirect")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
+
+    def test_nginx_unread_include_diagnostics_stay_bounded(self):
+        # Every guard's error names the http-level includes, but at most two of them (the others are counted), from
+        # one phrase per configuration: the report grows with the number of guards, not with includes times guards
+        # (on 3503da8, 192 mime.types includes and 192 slash locations made 1,650,623 bytes of report JSON).
+        def report_bytes(includes, guards):
+            text = "http { " + " ".join(f"include /etc/nginx/m{k}/mime.types;" for k in range(includes)) + \
+                " server { listen 8080; " + " ".join(f"location /api{k}/ {{ proxy_pass http://echo-a:8080; }}"
+                                                    for k in range(guards)) + " } }"
+            _, report, _ = nginx(text)
+            errors = [c for c in report.caveats if c.code == "trailing-slash-bare-path"]
+            self.assertEqual(len(errors), guards)
+            return len(json.dumps([[c.code, c.ref, c.message, c.action] for c in report.caveats]))
+        few, many = report_bytes(1, 192), report_bytes(192, 192)
+        self.assertLess(many, few * 1.2)
+        self.assertLess(report_bytes(192, 96) * 1.8, many)  # linear in the guards
+        _, report, _ = nginx("http { include a/mime.types; include b/mime.types; include proxy_params; "
+                             "server { listen 8080; location /api/ { proxy_pass http://echo-a:8080; } } }")
+        message = next(c.message for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertIn("includes a/mime.types, b/mime.types and 1 other such file(s)", message)
+        self.assertIn("replacing a proxy_params include", message)
+        self.assertIn("could replace", message)
 
     def test_nginx_unknown_scope_answer_does_not_depend_on_location_order(self):
         # Under an unread http-level include or server-level include, NGINX's answer for /api is unknown for every

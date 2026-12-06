@@ -298,8 +298,9 @@ class _Nginx:
                        default_type=parent.default_type, charset=parent.charset,
                        problems=list(parent.problems), error_pages=parent.error_pages,
                        limit_req_status=parent.limit_req_status, add_header_inherit=parent.add_header_inherit,
-                       unread_includes=parent.unread_includes)
+                       unread_includes=parent.unread_includes)  # (one tuple, shared by every level)
         level: dict[str, list[list[str]]] = {}
+        unread_includes: list[tuple[str, str]] = []
         for directive in directives:
             name, args = directive.name, directive.args
             if name in ("allow", "deny"):
@@ -325,9 +326,9 @@ class _Nginx:
                 base = target.rsplit("/", 1)[-1]
                 if base in ("mime.types", "proxy_params") and ref == "nginx http":
                     # Taken as what the file usually holds without being read (NGINX's default configuration includes
-                    # mime.types in the http block). An error_page in it, which every location inherits, would change
-                    # NGINX's answer for a bare path: those answers are unknown (source_http_unread_includes).
-                    child.unread_includes += ((safe_label(target, 120) or base, base),)
+                    # mime.types in the http block). An error_page in it, inherited where no server or location declares
+                    # its own, could change NGINX's answer for a bare path: those answers are unknown (source_http_unread_includes).
+                    unread_includes.append((safe_label(target, 120) or base, base))
                 if base == "mime.types":
                     continue
                 if base == "proxy_params":
@@ -403,6 +404,8 @@ class _Nginx:
             child.error_pages = _error_page_statuses(level["error_page"])
         if any(directive.name == "add_header_inherit" for directive in directives):
             child.add_header_inherit = True
+        if unread_includes:
+            child.unread_includes = child.unread_includes + tuple(unread_includes)  # (once per level)
         return child
 
     # ----------------------------------------------------------------- run

@@ -167,8 +167,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   or response header operations (Envoy sends it without a Content-Type), Istio `headers.response` on a
   `directResponse`, a Kong `request-termination` `message` (Kong sends only the message, with
   `application/json; charset=utf-8`) or a Kong `request-termination` body without `content_type` (Kong sends it
-  without a Content-Type), the same warning says so (a Kong `content_type` of NGINX's default charset types without
-  parameters, such as `text/plain`, is translated with the `; charset=UTF-8` Kong's NGINX adds); these response notes are reported only for
+  without a Content-Type), or a Kong `content_type` of NGINX's default charset types without parameters, such as
+  `text/plain`, to which Kong's default NGINX configuration (`nginx_http_charset UTF-8`, not in the declarative file)
+  adds `; charset=UTF-8` while the translated response keeps the configured value, the same warning says so; these response notes are reported only for
   a guard that keeps the copied response within the copy budget; for Envoy and Istio, a 404 proven to come from a
   route (copied, or Ferrum's generic 404 when the copy is refused or past the budget) is also
   warning `trailing-slash-bare-path-spelling`: Ferrum decodes percent-escapes in the request path before
@@ -225,7 +226,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   no further candidate of the guard's own or an alternate Envoy virtual host is read); index lookups read only the key lengths a table holds, and a wildcard guard host without a virtual host reads only routes whose hosts may overlap its own (indexed by domain suffix, built on the first wildcard lookup and only for the suffixes wildcard guards ask for, for routes and for an Envoy listener's virtual hosts), not routes on disjoint hosts. A
   location-level or server-level NGINX `include` is never taken as read for the bare path, `mime.types` and
   `proxy_params` included (an http-level `include mime.types` or `include proxy_params` is still taken as the types
-  map or the proxy headers, unread, but an `error_page` in it would replace NGINX's 301 or 404, so each bare path
+  map or the proxy headers, unread, but an `error_page` in it, inherited where a server or location declares
+  none of its own, could replace NGINX's 301 or 404, so each bare path
   answered from them, like each bare path of a server with an unread server-level include, gets an exact route
   answering 503 with error `trailing-slash-bare-path` naming the cause, whichever location of its node is declared
   first; no diagnostic without such a bare path), while an unread

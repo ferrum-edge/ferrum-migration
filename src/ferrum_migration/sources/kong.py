@@ -1906,8 +1906,9 @@ def _kong_response_transformer(self: _Kong, config: dict, ref: str) -> tuple:
     return ("plugin", PluginSpec("response_transformer", {"rules": rules}, ref))
 
 
-#: The response types NGINX's charset module adds the charset to by default (``charset_types``), which Kong's
-#: ``charset UTF-8`` applies to a Content-Type without parameters (compared without regard to case).
+#: The response types NGINX's charset module adds the charset to by default (``charset_types``), which Kong's stock
+#: ``charset UTF-8`` (``nginx_http_charset``) applies to a Content-Type without parameters (compared without regard
+#: to case).
 _NGINX_CHARSET_TYPES = frozenset(("text/html", "text/xml", "text/plain", "text/vnd.wap.wml", "application/javascript",
                                   "application/rss+xml"))
 
@@ -1933,10 +1934,15 @@ def _kong_request_termination(self: _Kong, config: dict, ref: str) -> tuple:
                 "Kong sends this request-termination body without a Content-Type header, while the translated "
                 "response sends Content-Type application/json")
         elif ct.lower() in _NGINX_CHARSET_TYPES:
-            # Kong's NGINX (`charset UTF-8`) adds the charset to a Content-Type of these types without parameters
-            # (Kong 3.10: text/plain -> 'text/plain; charset=UTF-8', also for 'TEXT/PLAIN'; not for text/css,
-            # application/json or a value with parameters such as 'text/plain; format=flowed'): kept.
-            termination["content_type"] = f"{ct}; charset=UTF-8"
+            # Kong's stock NGINX template (`charset UTF-8`, from nginx_http_charset) adds the charset to a
+            # Content-Type of these types without parameters (Kong 3.10: text/plain -> 'text/plain; charset=UTF-8',
+            # also for 'TEXT/PLAIN'; not for text/css, application/json or a value with parameters such as
+            # 'text/plain; format=flowed'). That runtime setting is not in the declarative file (`off` sends the
+            # type as configured), so the configured value is kept and the difference noted.
+            self.termination_notes[id(termination)] = (
+                "Kong's default NGINX configuration (nginx_http_charset UTF-8) sends this request-termination body "
+                f"with Content-Type '{ct}; charset=UTF-8', while the translated response sends {ct} as configured "
+                "(Kong's runtime charset setting is not part of the declarative configuration)")
         elif ct != ct.strip(" \t") and ";" not in ct and ct.strip(" \t").lower() in _NGINX_CHARSET_TYPES:
             self.termination_notes[id(termination)] = (
                 "Kong sends this request-termination body with its content_type as configured, surrounding "

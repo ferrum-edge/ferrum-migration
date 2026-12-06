@@ -4307,8 +4307,8 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
         # Server-level directives the conversion does not support or read (a rewrite, or an include, even one it
         # recognizes by name) run in the server rewrite phase, before location selection and its redirect: NGINX
         # 1.31.10 answers /api with 418 for an included `return 418` in the server. An unread http-level include
-        # can hold an error_page every location inherits (NGINX 1.31.10 answers /api with 418 for an
-        # `error_page 301 = /replacement;` in an included mime.types).
+        # can hold an error_page that a server or location declaring none inherits (NGINX 1.31.10 answers /api
+        # with 418 for an `error_page 301 = /replacement;` in an included mime.types).
         return "route", unread, False, None, ()
     if plan.platform == "nginx" and (route.source_vhost, bare + "/") in lookup.nginx_unread_names \
             and (route.source_vhost, bare) not in lookup.nginx_location_names \
@@ -5102,18 +5102,39 @@ def _nginx_unread_scope(route: RouteSpec) -> str:
         return ("its server has directives the conversion does not support or read (a rewrite or an include, for "
                 "example), which run before location selection and can answer it otherwise")
     includes = route.source_http_unread_includes
-    if includes:
-        assumed = {"mime.types": "the MIME types map", "proxy_params": "the Debian/Ubuntu proxy_set_header defaults"}
-        remedy = {"mime.types": "removing a mime.types include (Ferrum does not use the types map)",
-                  "proxy_params": "replacing a proxy_params include with its proxy_set_header directives"}
-        kinds = sorted({kind for _, kind in includes})
-        return (f"the http block includes {_join_words([target for target, _ in includes])}, which the conversion "
-                f"takes as {_join_words([assumed[kind] for kind in kinds])} without reading "
-                f"{'it' if len(includes) == 1 else 'them'}, and an error_page there, which every location inherits, "
-                "would replace NGINX's 301 or 404 (if the file holds only that, "
-                f"{_join_words([remedy[kind] for kind in kinds])} in the configuration you convert establishes the "
-                "answer)")
-    return ""
+    return _unread_includes_phrase(includes) if includes else ""
+
+
+#: The phrase for each http-level include list (:func:`_unread_includes_phrase`), by the identity of the tuple every
+#: route of a configuration shares (kept alive with it), so a list is formatted once whatever the number of guards.
+_UNREAD_INCLUDE_PHRASES: dict[int, tuple[tuple, str]] = {}
+#: Include targets an unread-include phrase names; the others are counted.
+_UNREAD_INCLUDES_NAMED = 2
+
+
+def _unread_includes_phrase(includes: tuple) -> str:
+    """Why an http block's unread mime.types or proxy_params includes leave a bare-path answer unknown, naming at most
+    ``_UNREAD_INCLUDES_NAMED`` of them (each guard's error repeats it: bounded whatever the number of includes)."""
+    hit = _UNREAD_INCLUDE_PHRASES.get(id(includes))
+    if hit is not None and hit[0] is includes:
+        return hit[1]
+    assumed = {"mime.types": "the MIME types map", "proxy_params": "the Debian/Ubuntu proxy_set_header defaults"}
+    remedy = {"mime.types": "removing a mime.types include (Ferrum does not use the types map)",
+              "proxy_params": "replacing a proxy_params include with its proxy_set_header directives"}
+    kinds = sorted({kind for _, kind in includes})
+    named = [target for target, _ in includes[:_UNREAD_INCLUDES_NAMED]]
+    if len(includes) > len(named):
+        named.append(f"{len(includes) - len(named)} other such file(s)")
+    phrase = (f"the http block includes {_join_words(named)}, which the conversion takes as "
+              f"{_join_words([assumed[kind] for kind in kinds])} without reading "
+              f"{'it' if len(includes) == 1 else 'them'}, and an error_page there, which a server or location that "
+              "declares no error_page of its own inherits, could replace NGINX's 301 or 404 (if the file holds only "
+              f"that, {_join_words([remedy[kind] for kind in kinds])} in the configuration you convert establishes "
+              "the answer)")
+    if len(_UNREAD_INCLUDE_PHRASES) >= 64:
+        _UNREAD_INCLUDE_PHRASES.clear()
+    _UNREAD_INCLUDE_PHRASES[id(includes)] = (includes, phrase)
+    return phrase
 
 
 def _join_words(words: list[str]) -> str:

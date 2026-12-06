@@ -170,12 +170,15 @@ raises.
   selection). A server-level one makes every bare-path answer of the server unknown. An http-level
   `include mime.types`, as in NGINX's default configuration, is taken as the types map, which Ferrum does not use,
   and an http-level `include proxy_params` as the Debian/Ubuntu `proxy_set_header` defaults, without being read;
-  since an `error_page` in either, which every location inherits, would replace NGINX's 301 or 404 for a bare path
-  (NGINX 1.31.10 answers `/api` with 418 for an included `error_page 301 = /replacement;`), every bare path the
-  conversion would answer from NGINX's own redirect or 404 is unknown too. Such a bare path gets an exact route
+  since an `error_page` in either, which a server or location that declares no `error_page` of its own inherits,
+  could replace NGINX's 301 or 404 for a bare path (NGINX 1.31.10 answers `/api` with 418 for an included
+  `error_page 301 = /replacement;`), every bare path the conversion would answer from NGINX's own redirect or 404
+  is treated as unknown too (conservatively, whatever the server or location declares). Such a bare path gets an exact route
   answering 503 (fail closed) with error `trailing-slash-bare-path` naming the cause, the same whichever location of
-  its node (`location /api/` or `location = /api/`, migrated or refused) is declared first. A configuration without
-  trailing-slash prefixes gets no diagnostic for it. Removing a mime.types include, or replacing a proxy_params
+  its node (`location /api/` or `location = /api/`, migrated or refused) is declared first. The error is attached
+  to bare-path guards only: a configuration with no bare-path guard (no trailing-slash prefix, and no exact
+  location such as `location = /api/` whose node redirects the bare path) gets no diagnostic for it. Each error
+  names at most two of the includes and counts the others. Removing a mime.types include, or replacing a proxy_params
   include with its directives, in the configuration converted, when the file holds only that, establishes the
   answers. An unread include in the other location of the node does not matter when a read
   location of the node passes requests on (so the node redirects) and the location selected for `/api` (the exact

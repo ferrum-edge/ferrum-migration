@@ -203,9 +203,9 @@ class RouteSpec:
     source_server_unsupported: bool = False
     #: NGINX only: the http block's ``include`` directives of files recognized by name (``mime.types``, taken as the
     #: types map, and ``proxy_params``, taken as the Debian/Ubuntu proxy headers) without being read, as (target as a
-    #: report label, file name) pairs: an ``error_page`` in one, which every location inherits, can replace NGINX's
-    #: answer for a bare path. Empty when there is none.
-    source_http_unread_includes: tuple[tuple[str, str], ...] = ()
+    #: report label, file name) pairs: an ``error_page`` in one, which a server or location that declares no
+    #: ``error_page`` of its own inherits, could replace NGINX's answer for a bare path. Empty when there is none.
+    source_http_unread_includes: tuple[tuple[str, str], ...] = ()  # (one tuple, shared by a configuration's routes)
     #: NGINX only: the location has an ``include`` the conversion did not read (its directives are unknown).
     source_location_unread: bool = False
     #: NGINX only: the location has an ``if`` block or a ``rewrite`` before its first ``return``, which can answer a
