@@ -189,6 +189,14 @@ def _require_tls(value: Any) -> str | None:
     return None
 
 
+def _dotted_domain(domain: str) -> str:
+    """An Envoy virtual host domain with a dot ending its host part (``a.test:8080`` -> ``a.test.:8080``)."""
+    host, colon, port = domain.rpartition(":")
+    if not (colon and port.isdigit()):
+        host, port = domain, ""
+    return (host if host.endswith(".") else host + ".") + (f":{port}" if port else "")
+
+
 def _undotted_domain(domain: str) -> str:
     """An Envoy virtual host domain without the dot ending its host part (``a.test.:8080`` -> ``a.test:8080``)."""
     host, colon, port = domain.rpartition(":")
@@ -342,7 +350,7 @@ class _Envoy:
             return
         config = mapping(hcms[0].get("typed_config"))
         start = len(self.plan.routes)
-        self._hcm(config, ref, listen_port, info["tls"])
+        self._hcm(config, ref, listen_port, info["tls"], source_port=info["port"])
         for route in self.plan.routes[start:]:
             route.client_cas = list(client_cas)
             if client_ca_problem:
@@ -403,7 +411,7 @@ class _Envoy:
 
     # -------------------------------------------------------------------- HCM
 
-    def _hcm(self, config: dict, ref: str, listen_port: int | None, tls: bool) -> None:
+    def _hcm(self, config: dict, ref: str, listen_port: int | None, tls: bool, source_port: Any = None) -> None:
         if config.get("rds") or config.get("scoped_routes"):
             self.report.error("envoy-rds", ref, "RDS/scoped routes are dynamic and not migrated.")
             return
@@ -555,6 +563,9 @@ class _Envoy:
                   # Envoy compares the authority as received, a trailing dot included, unless the connection manager
                   # removes the dot first.
                   "host_dot_stripped": config.get("strip_trailing_host_dot") is True,
+                  # The connection manager removes the authority's port when it is the listener's port.
+                  "listener_port_stripped": config.get("strip_matching_host_port") is True,
+                  "listener_port": source_port,
                   # Envoy selects the virtual host by this request header instead of the authority.
                   "vhost_header": route_config.get("vhost_header")
                                   if isinstance(route_config.get("vhost_header"), str) else None,
@@ -610,12 +621,15 @@ class _Envoy:
                     "port, and unless the route configuration sets ignore_port_in_host_matching or the connection "
                     "manager sets strip_any_host_port, a domain without a port matches only authorities without "
                     "one), while Ferrum matches the host whatever the port")
-            if not shared.get("host_dot_stripped"):
+            # A dotted authority selects this virtual host when every domain a dotless one selects is also listed with
+            # the dot (its port kept).
+            listed = {domain.lower() for domain in raw_domains or ()}
+            if not shared.get("host_dot_stripped") and any(
+                    _dotted_domain(domain) not in listed for domain in listed if _undotted_domain(domain) == domain):
                 selection.append(
                     "by the authority as received, so a host ending in a dot (such as example.com.) does not match a "
                     "domain without one unless the connection manager sets strip_trailing_host_dot")
             # A domain ending in a dot (its port kept) whose undotted spelling is not also listed.
-            listed = {domain.lower() for domain in raw_domains or ()}
             if any(_undotted_domain(domain) not in listed for domain in listed if _undotted_domain(domain) != domain):
                 selection.append(
                     "by the domains as configured, so a domain ending in a dot (such as example.com.) matches only "
@@ -623,17 +637,20 @@ class _Envoy:
                     "(strip_trailing_host_dot), while Ferrum matches the host without the dot")
         # The hosts a request authority can select this virtual host by: Envoy compares the domains as configured
         # with the authority after the connection manager and route configuration have stripped what they strip.
+        # (With a vhost_header every domain counts: the header's value is not the authority the connection manager
+        # rewrites.)
         reachable_hosts: list[str] | None = hosts
         unreachable = False
-        if hosts:
+        if hosts and not shared.get("vhost_header"):
             reachable: list[str] = []
             for domain in raw_domains or ():
                 host, colon, port_text = domain.lower().rpartition(":")
                 if not (colon and port_text.isdigit()):
                     host, port_text = domain.lower(), ""
                 if (port_text and shared.get("host_ports_ignored")) or \
+                        (port_text and shared.get("listener_port_stripped") and int(port_text) == shared.get("listener_port")) or \
                         (host.endswith(".") and shared.get("host_dot_stripped")):
-                    continue  # the request authority never carries a port (a trailing dot) here
+                    continue  # the request authority never carries that port (a trailing dot) here
                 if host not in reachable:
                     reachable.append(host)
             reachable_hosts, unreachable = reachable, not reachable

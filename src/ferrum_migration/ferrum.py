@@ -2838,6 +2838,10 @@ class _BarePathLookup:
             for key, routes in grouped.items():
                 first = routes[0][1]
                 listener = key.rsplit("|", 2)[0]
+                if first.source_vhost_unreachable:
+                    # No request authority selects this virtual host: its routes answer nothing, its guards' bare
+                    # path included (Envoy's own 404 for no route, unless another virtual host answers).
+                    self.by_vhost[key] = _EMPTY_BARE_PATH_INDEX
                 self.vhosts_by_listener.setdefault(listener, _VhostHostIndex()).add(
                     key, first.source_vhost_reachable_hosts, not first.source_vhost_unreachable)
                 by_listener.setdefault(listener, []).extend(routes)

@@ -70,8 +70,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   copied (also one with exceptions, such as a pass-through health check), and another virtual host of the
   listener that such requests may reach (one whose hosts can overlap, compared without a dot ending them, as
   Ferrum matches them, so a `require_tls` virtual host for `api.example.test.` counts, among the domains a request
-  authority can select: none with a port when request ports are stripped, none ending in a dot with
-  `strip_trailing_host_dot`; or any with `vhost_header`, looked up in one listener index; found through the
+  authority can select: none with a port when request ports are stripped (or with the listener's port with
+  `strip_matching_host_port`), none ending in a dot with `strip_trailing_host_dot`; the guard's own virtual host,
+  when no authority selects it, answers nothing from its routes; a host listed with and without the dot needs no
+  trailing-dot reason; or any with `vhost_header`, looked up in one listener index; found through the
   listener's virtual hosts indexed by host, wildcard guards included) makes the
   answer uncertain when it requires TLS on a plaintext listener (`require_tls`, by name or enum number: Envoy
   redirects before matching routes, even with none), selects its routes with a match tree (`matcher`, not read;

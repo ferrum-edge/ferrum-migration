@@ -1822,10 +1822,15 @@ class BarePathTest(unittest.TestCase):
         # `api.example.test`, `api.example.test.`, `api.example.test:8888` and `api.example.test.:8888`); with
         # `strip_trailing_host_dot: true`, a domain ending in a dot. With ports kept, the port-qualified one is selected
         # for that port: an error.
+        # With `strip_matching_host_port: true` the connection manager removes the listener's own port (8080) from
+        # the authority: a domain with that port is never selected (Envoy 1.39.1: 404 with or without `:8080`), one
+        # with another port is (301 for `api.example.test:8888`).
         for domain, route_config_fields, hcm_fields, error in (
                 ("api.example.test:8888", {"ignore_port_in_host_matching": True}, None, False),
                 ("api.example.test:8888", None, None, True),
-                ("api.example.test.", None, {"strip_trailing_host_dot": True}, False)):
+                ("api.example.test.", None, {"strip_trailing_host_dot": True}, False),
+                ("api.example.test:8080", None, {"strip_matching_host_port": True}, False),
+                ("api.example.test:8888", None, {"strip_matching_host_port": True}, True)):
             with self.subTest(unreachable=domain, route_config=route_config_fields, hcm=hcm_fields):
                 tls_only = {"name": "secure", "domains": [domain], "require_tls": "ALL", "routes": []}
                 result, report, _ = self.envoy_with(api, domains=["api.example.test"], extra_vhosts=[tls_only],
@@ -1835,6 +1840,25 @@ class BarePathTest(unittest.TestCase):
                 self.assertEqual(any("require_tls" in m and "secure" in m for m in messages), error, messages)
                 if not error:
                     self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # The guard's own virtual host when no request authority selects it (its only domain has a port, and request
+        # ports are stripped): its routes answer nothing, a later `/` 418 route included (Envoy 1.39.1 and Edge
+        # v1.0.1: 404 for `api.example.test`, `api.example.test.` and `api.example.test:8888`), so the generic guard
+        # is proven: no error.
+        fallback = [{"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}},
+                    {"name": "rest", "match": {"prefix": "/"}, "direct_response": {"status": 418}}]
+        result, report, _ = self.envoy_with(fallback, domains=["api.example.test:8888"],
+                                            route_config_fields={"ignore_port_in_host_matching": True})
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertIn("trailing-slash-prefix", codes(report, "info"))
+        # Listing both spellings of the host (`api.example.test` and `api.example.test.`) makes a dotted authority
+        # select this virtual host too (Envoy 1.39.1 and Edge v1.0.1: 404 for either spelling, with or without a
+        # port, next to a `*` virtual host's `/` 418): with ports ignored, no selection reason and no error; with one
+        # spelling, the catch-all can answer the dotted one (an error).
+        for domains, error in ((["api.example.test", "api.example.test."], False), (["api.example.test"], True)):
+            with self.subTest(dotted_alias=domains):
+                result, report, _ = self.envoy_with(api, domains=domains, extra_vhosts=[catch_all],
+                                                    route_config_fields={"ignore_port_in_host_matching": True})
+                self.assertEqual("trailing-slash-bare-path" in codes(report, "error"), error)
         # A virtual host with a match tree (`matcher`) instead of routes is not read, so it may answer: Envoy 1.39.1
         # answers 418 from its `on_no_match` route for `api.example.test.` and `api.example.test:8888`, where Edge
         # v1.0.1 answers the guard's 404. An error; one for another host is never selected.
