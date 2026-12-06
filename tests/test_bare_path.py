@@ -7,7 +7,7 @@ import time
 import unittest
 
 from ferrum_migration.ferrum import EmitOptions, emit
-from ferrum_migration.model import BackendRef, Plan, RouteSpec
+from ferrum_migration.model import BackendRef, HostScope, Plan, RouteSpec
 from ferrum_migration.report import Report
 from helpers import assert_structurally_valid, codes, migrate, one_proxy, plugin
 
@@ -433,6 +433,92 @@ class TrailingSlashBarePathTest(unittest.TestCase):
         self.assertLess(elapsed, 10.0)
         errs = [c for c in rep.caveats if c.severity == "error" and c.code == "trailing-slash-bare-path"]
         self.assertEqual(len(errs), 2000)
+
+    def test_linear_time_with_many_closed_host_scopes_and_catchall_routes(self):
+        # Exercises both previously quadratic paths: pre-merged closed host sets and skipping catch-all
+        # routes when every guard host is closed.
+        plan = Plan(platform="generic")
+        for i in range(1500):
+            host = f"s{i}.example.test"
+            plan.host_scopes.append(HostScope(ref=f"scope-{i}", hosts=[host]))
+            plan.routes.append(
+                RouteSpec(ref=f"r-{i}", name=f"r-{i}", hosts=[host], kind="prefix",
+                          path="/api/", prefix_semantics="string", protocols=frozenset({"http"}),
+                          backend=BackendRef("http", "echo-a", 8080))
+            )
+        for j in range(1000):
+            plan.routes.append(
+                RouteSpec(ref=f"ca-{j}", name=f"ca-{j}", hosts=[], kind="regex",
+                          path=f"(?:^/unused-{j}/.*)", protocols=frozenset({"http"}),
+                          backend=BackendRef("http", "echo-c", 8080))
+            )
+        rep = Report("generic", "perf-closed")
+        start = time.monotonic()
+        emit(plan, EmitOptions(), rep)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 5.0)
+        self.assertNotIn("trailing-slash-bare-path", codes(rep, "error"))
+        infos = [c for c in rep.caveats if c.severity == "info" and c.code == "trailing-slash-prefix"]
+        self.assertEqual(len(infos), 1500)
+
+    def test_nginx_bare_prefix_and_caret_locations_disable_auto_redirect(self):
+        for loc in ("location /api", "location ^~ /api"):
+            with self.subTest(loc=loc):
+                cfg = f"""
+                server {{
+                    listen 80;
+                    {loc} {{ proxy_pass http://echo-c:8080; }}
+                    location /api/ {{ proxy_pass http://echo-a:8080; }}
+                }}
+                """
+                _, report, _ = migrate("nginx", cfg, fmt="nginx")
+                self.assertNotIn("nginx-bare-path-redirect", codes(report))
+
+    def test_nginx_regex_location_does_not_suppress_auto_redirect(self):
+        cfg = """
+        server {
+            listen 80;
+            location ^~ /api/ { proxy_pass http://echo-a:8080; }
+            location ~ ^/other$ { proxy_pass http://echo-c:8080; }
+        }
+        """
+        result, report, _ = migrate("nginx", cfg, fmt="nginx")
+        assert_structurally_valid(self, result.config)
+        bare = one_proxy(self, result.config, "=/api")
+        term = plugin(self, result.config, bare, "request_termination")["config"]
+        self.assertEqual(term["status_code"], 301)
+        self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
+
+    def test_wildcard_host_and_closed_scope_interaction(self):
+        # Open-scope exact host under wildcard fallback -> error.
+        plan_open = Plan(platform="generic")
+        plan_open.routes = [
+            RouteSpec(ref="api", name="api", hosts=["a.example.test"], kind="prefix", path="/api/",
+                      prefix_semantics="string", protocols=frozenset({"http"}),
+                      backend=BackendRef("http", "echo-a", 8080)),
+            RouteSpec(ref="wc", name="wc", hosts=["*.example.test"], kind="prefix", path="/",
+                      prefix_semantics="string", protocols=frozenset({"http"}),
+                      backend=BackendRef("http", "echo-c", 8080)),
+        ]
+        rep_open = Report("generic", "wc-open")
+        emit(plan_open, EmitOptions(), rep_open)
+        self.assertIn("trailing-slash-bare-path", codes(rep_open, "error"))
+
+        # Closed-scope exact host does not fall through to wildcard fallback -> info only.
+        plan_closed = Plan(platform="generic")
+        plan_closed.host_scopes.append(HostScope(ref="scope-a", hosts=["a.example.test"]))
+        plan_closed.routes = [
+            RouteSpec(ref="api", name="api", hosts=["a.example.test"], kind="prefix", path="/api/",
+                      prefix_semantics="string", protocols=frozenset({"http"}),
+                      backend=BackendRef("http", "echo-a", 8080)),
+            RouteSpec(ref="wc", name="wc", hosts=["*.example.test"], kind="prefix", path="/",
+                      prefix_semantics="string", protocols=frozenset({"http"}),
+                      backend=BackendRef("http", "echo-c", 8080)),
+        ]
+        rep_closed = Report("generic", "wc-closed")
+        emit(plan_closed, EmitOptions(), rep_closed)
+        self.assertNotIn("trailing-slash-bare-path", codes(rep_closed, "error"))
+        self.assertIn("trailing-slash-prefix", codes(rep_closed, "info"))
 
 
 if __name__ == "__main__":

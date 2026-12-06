@@ -2431,7 +2431,7 @@ def _bare_path_host_shadowed(
     route: RouteSpec,
     guard_hosts: list[str],
     other: RouteSpec,
-    closed_hosts: set[str],
+    closed_hosts: frozenset[str],
 ) -> bool:
     """Whether an exact bare-path guard on ``guard_hosts`` can intercept a request that ``other`` would serve."""
     if route.source_server_index is not None and other.source_server_index is not None \
@@ -2467,21 +2467,33 @@ class _BarePathIndex:
 
     def __init__(self, plan: Plan) -> None:
         self._by_key: dict[tuple[str, str], list[RouteSpec]] = {}
+        self._catchall_by_key: dict[str, list[RouteSpec]] = {}
+        self._unrep_by_key: dict[str, list[RouteSpec]] = {}
         self._wild_by_key: dict[tuple[str, str], list[RouteSpec]] = {}
         self._wild_by_parent: dict[tuple[str, str], list[RouteSpec]] = {}
-        self._closed_hosts: dict[int | None, set[str]] = {}
+        self._present_lengths: set[int] = set()
+        raw_closed: dict[int | None, set[str]] = {}
         for scope in plan.host_scopes:
-            bucket = self._closed_hosts.setdefault(scope.listen_port, set())
+            bucket = raw_closed.setdefault(scope.listen_port, set())
             for raw_host in scope.hosts:
                 norm = util.normalize_host(raw_host)
                 if norm:
                     bucket.add(norm)
+        base_closed = frozenset(raw_closed.get(None, ()))
+        self._closed_hosts: dict[int | None, frozenset[str]] = {None: base_closed}
+        for port, hosts_set in raw_closed.items():
+            if port is not None:
+                self._closed_hosts[port] = base_closed | hosts_set
         for route in plan.routes:
             if route.skip or route.synthetic_marker:
                 continue
             pkey = _bare_path_index_key(route)
+            self._present_lengths.add(len(pkey))
+            if route.hosts is None:
+                self._unrep_by_key.setdefault(pkey, []).append(route)
+                continue
             if not route.hosts:
-                self._by_key.setdefault((pkey, ""), []).append(route)
+                self._catchall_by_key.setdefault(pkey, []).append(route)
                 continue
             for host in route.hosts:
                 if host.startswith("*."):
@@ -2496,25 +2508,30 @@ class _BarePathIndex:
 
     def _prefix_keys(self, bare: str) -> list[str]:
         low = bare.lower()
-        keys = [""]
+        keys: list[str] = []
+        if 0 in self._present_lengths:
+            keys.append("")
         for length in range(1, len(low) + 1):
-            keys.append(low[:length])
+            if length in self._present_lengths:
+                keys.append(low[:length])
         return keys
 
     def first_match(self, cand: _Cand, guard_hosts: list[str], bare: str, mode: str) -> RouteSpec | None:
         route = cand.route
         port = cand.listen_port
-        route_protos = _effective_protocols(route)
         opened = FRONTEND_MODES[mode]
-        closed = set(self._closed_hosts.get(port, ()))
-        if port is not None:
-            closed |= self._closed_hosts.get(None, set())
+        closed = self._closed_hosts.get(port, self._closed_hosts[None])
+        all_closed = bool(guard_hosts) and all(h in closed for h in guard_hosts)
         seen: set[int] = {id(route)}
         for pkey in self._prefix_keys(bare):
             buckets: list[list[RouteSpec]] = []
-            catchall = self._by_key.get((pkey, ""))
-            if catchall:
-                buckets.append(catchall)
+            unrep = self._unrep_by_key.get(pkey)
+            if unrep:
+                buckets.append(unrep)
+            if not all_closed:
+                catchall = self._catchall_by_key.get(pkey)
+                if catchall:
+                    buckets.append(catchall)
             for host in guard_hosts:
                 if host.startswith("*."):
                     suffix = host[1:]
@@ -2549,9 +2566,8 @@ class _BarePathIndex:
                     if not matching.ports_compatible(port, other.listen_port):
                         continue
                     other_protos = _effective_protocols(other)
-                    if route_protos is not None and other_protos is not None:
-                        if not (route_protos & other_protos & opened):
-                            continue
+                    if other_protos is not None and not (other_protos & opened):
+                        continue
                     if not _bare_path_host_shadowed(route, guard_hosts, other, closed):
                         continue
                     if _route_may_match_bare_path(other, bare):
@@ -2653,6 +2669,16 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: 
                                "query strings and location-level response headers or error_page rules are not "
                                "carried onto the redirect.")
                 continue
+            guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
+                          termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
+            candidates.append(guard)
+            exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
+            report.error("trailing-slash-bare-path", route.ref,
+                         f"The source prefix ends with '/', so NGINX redirects bare {bare} to {target} (HTTP 301), "
+                         f"but the redirect Location header could not be represented; added a fail-closed 404 guard "
+                         f"on {bare} instead.",
+                         f"Add an explicit bare-path route for {bare} or adjust the path before converting again.")
+            continue
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                       termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
         candidates.append(guard)
