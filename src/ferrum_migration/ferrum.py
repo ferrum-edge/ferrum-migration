@@ -78,7 +78,7 @@ import json
 import operator
 import re
 from dataclasses import dataclass, field
-from typing import Any, Iterator
+from typing import Any, Iterator, cast
 
 from . import matching, util
 from .model import BackendRef, Plan, PluginSpec, RouteSpec, TlsSpec, UpstreamSpec
@@ -2844,12 +2844,9 @@ class _BarePathIndex:
         self.by_prefix_folded: dict[str, list[tuple[int, RouteSpec]]] = {}
         self.by_suffix: dict[str, list[tuple[int, RouteSpec]]] = {}
         self.by_suffix_folded: dict[str, list[tuple[int, RouteSpec]]] = {}
-        #: The ``by_suffix`` (and ``by_suffix_folded``) routes again, in a trie of their reversed suffixes: each node
-        #: is a dict from the next character (read from the end) to a node, and holds under the key ``""`` the routes
-        #: whose suffix ends there, in source order. :meth:`spelling_buckets` walks it with the percent-encoded
-        #: spellings of a path, read backwards.
-        self.suffix_trie: dict = {}
-        self.suffix_trie_folded: dict = {}
+        #: The ``by_suffix`` and ``by_suffix_folded`` routes again, in radix tries of their reversed suffixes
+        #: (:func:`_suffix_radix_trie`), built on the first spelling lookup (:meth:`spelling_buckets`) only.
+        self._spelling_tries: tuple[dict, dict] | None = None
         #: Regex routes are kept apart (the ``by_suffix`` indexes hold only regex routes), so that a lookup of the
         #: other routes alone (``regex=False``) does not traverse them.
         self.regex: _BarePathIndex | None = None
@@ -2873,15 +2870,10 @@ class _BarePathIndex:
                     self.percent.append((order, other))
                     continue
                 if suffix:
-                    folded = other.case_insensitive or other.path.startswith("(?i)")
-                    if folded:
-                        suffix = suffix.lower()
-                    (self.by_suffix_folded if folded else self.by_suffix).setdefault(suffix, []).append(
-                        (order, other))
-                    node = self.suffix_trie_folded if folded else self.suffix_trie
-                    for char in reversed(suffix):
-                        node = node.setdefault(char, {})
-                    node.setdefault("", []).append((order, other))
+                    if other.case_insensitive or other.path.startswith("(?i)"):
+                        self.by_suffix_folded.setdefault(suffix.lower(), []).append((order, other))
+                    else:
+                        self.by_suffix.setdefault(suffix, []).append((order, other))
                     continue
             else:
                 key = other.path + ("/" if other.trailing_slash else "")
@@ -2924,14 +2916,18 @@ class _BarePathIndex:
         starts with the same literal characters up to its first escape, and a suffix-indexed regex route is a
         candidate only when its whole literal suffix ends some spelling (:func:`_spelled_suffix_buckets`)."""
         buckets = self._buckets(bare)
-        if self.regex is not None and bare:
-            if self.regex.suffix_trie:
-                buckets.extend(_spelled_suffix_buckets(self.regex.suffix_trie, bare, folded=False))
-            if self.regex.suffix_trie_folded:
+        regex = self.regex
+        if regex is not None and bare and (regex.by_suffix or regex.by_suffix_folded):
+            if regex._spelling_tries is None:
+                regex._spelling_tries = (_suffix_radix_trie(regex.by_suffix), _suffix_radix_trie(regex.by_suffix_folded))
+            exact, folded = regex._spelling_tries
+            if regex.by_suffix:
+                buckets.extend(_spelled_suffix_buckets(exact, bare, folded=False))
+            if regex.by_suffix_folded:
                 if bare.isascii():
-                    buckets.extend(_spelled_suffix_buckets(self.regex.suffix_trie_folded, bare.lower(), folded=True))
+                    buckets.extend(_spelled_suffix_buckets(folded, bare, folded=True))
                 else:
-                    buckets.extend(self.regex.by_suffix_folded.values())  # see _buckets
+                    buckets.extend(regex.by_suffix_folded.values())  # see _buckets
         return buckets
 
     def ordered_spellings(self, bare: str) -> Iterator[tuple[int, RouteSpec]]:
@@ -2964,44 +2960,85 @@ class _BarePathIndex:
         return buckets
 
 
+def _suffix_radix_trie(by_suffix: dict[str, list[tuple[int, RouteSpec]]]) -> dict:
+    """A radix trie of the reversed keys of ``by_suffix``: a node is a dict from the first character of an edge to
+    ``(label, child)``, where ``label`` is the edge's text (read from the end of a path) and ``child`` the node it
+    leads to; a node where a key ends holds that key's routes (the ``by_suffix`` list itself, in source order) under
+    ``""``. Edges are split only where keys diverge, so the nodes stay within twice the number of keys whatever their
+    length."""
+    root: dict = {}
+    for suffix, routes in by_suffix.items():
+        key, node, index = suffix[::-1], root, 0
+        while index < len(key):
+            edge = node.get(key[index])
+            if edge is None:
+                node[key[index]] = (key[index:], {"": routes})
+                break
+            label, child = edge
+            common = 1
+            while common < len(label) and index + common < len(key) and label[common] == key[index + common]:
+                common += 1
+            if common < len(label):
+                middle = {label[common]: (label[common:], child)}
+                node[key[index]] = (label[:common], middle)
+                child = middle
+            node, index = child, index + common
+        else:
+            node[""] = routes
+    return root
+
+
 def _spelled_suffix_buckets(trie: dict, bare: str, folded: bool) -> list[list[tuple[int, RouteSpec]]]:
-    """The route lists of the nodes of a reversed-suffix trie (``_BarePathIndex.suffix_trie``) that some
+    """The route lists of a reversed-suffix radix trie (:func:`_suffix_radix_trie`) whose key ends some
     percent-encoded spelling of ``bare`` (:func:`_guard_spelling_matches`: any character but '/' encoded, in either
-    hex case) reaches when read backwards from its end: the routes whose whole literal suffix ends such a spelling
-    (one ending inside an escape included). With ``folded``, ``bare`` is already lowercase and the trie holds
-    lowercase suffixes, so an escape's hex digits are read in lowercase. The walk visits only nodes on a spelling,
-    so its work is bounded by the size of the trie's part that matches, not by the number of routes."""
+    hex case), read backwards from its end: the routes whose whole literal suffix ends such a spelling (one ending
+    inside an escape included). With ``folded`` the trie holds lowercase keys: a spelling's literal characters are
+    compared in lowercase, and the hex digits of an escape, which encode the character as written (``J`` is
+    ``%4A``), in lowercase too. The walk visits only trie positions on a spelling, so its work is bounded by the part
+    of the trie that matches, not by the number of routes."""
     found: dict[int, list[tuple[int, RouteSpec]]] = {}
-    pending: list[tuple[dict, int]] = [(trie, len(bare))]
-    while pending:
-        node, remaining = pending.pop()
-        routes = node.get("")
-        if routes:
+
+    def advance(position: tuple, char: str) -> tuple | None:
+        # A position: (node, None) at a node, or (label, offset, child) inside an edge.
+        if position[1] is None:
+            edge = position[0].get(char)
+            if edge is None:
+                return None
+            label, offset, child = edge[0], 0, edge[1]
+        else:
+            label, offset, child = position
+        if label[offset] != char:
+            return None
+        return (child, None) if offset + 1 == len(label) else (label, offset + 1, child)
+
+    def collect(position: tuple) -> None:
+        if position[1] is None and (routes := position[0].get("")):
             found.setdefault(id(routes), routes)
+
+    pending: list[tuple[tuple, int]] = [((trie, None), len(bare))]
+    while pending:
+        position, remaining = pending.pop()
+        collect(position)
         if not remaining:
             continue
         char = bare[remaining - 1]
-        child = node.get(char)
-        if child is not None:
-            pending.append((child, remaining - 1))
+        literal = advance(position, char.lower() if folded else char)
+        if literal is not None:
+            pending.append((literal, remaining - 1))
         if char == "/":
             continue  # Ferrum answers an encoded '/' with 400
         high, low = f"{ord(char):02x}"
         for second in (low,) if folded else dict.fromkeys((low.upper(), low)):
-            after_second = node.get(second)
+            after_second = advance(position, second)
             if after_second is None:
                 continue
-            routes = after_second.get("")
-            if routes:
-                found.setdefault(id(routes), routes)
+            collect(after_second)
             for first in (high,) if folded else dict.fromkeys((high.upper(), high)):
-                after_first = after_second.get(first)
+                after_first = advance(after_second, first)
                 if after_first is None:
                     continue
-                routes = after_first.get("")
-                if routes:
-                    found.setdefault(id(routes), routes)
-                after_percent = after_first.get("%")
+                collect(after_first)
+                after_percent = advance(after_first, "%")
                 if after_percent is not None:
                     pending.append((after_percent, remaining - 1))
     return list(found.values())
@@ -3776,12 +3813,17 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
         # decides, which each candidate's own 404 check covers; the filter-level abort applies only with no route.
         return ("route", "the HCM fault filter can abort it with another status before the 404 (Envoy applies its "
                          "filter-level abort to a request that matches no route)", False, None, ())
+    spelling_scan: tuple[str | None, bool] | None = None
     if plan.platform == "envoy" and route.source_fault_abort and bare.strip("/") \
+            and _spellings_reach_routing(route, bare) \
             and not (covered and _source_surely_matches_bare_spellings(matches[-1], bare)):
-        # The guard also receives the percent-encoded spellings of the bare path, which Envoy matches as received:
-        # unless the route that certainly matches the bare path matches every spelling too, a spelling it does not
-        # match can match no route, and the filter-level abort applies to it.
-        reaches, example = _spelling_witness(None, bare, matches[-1] if covered else None)
+        # The guard also receives the percent-encoded spellings of the bare path, which Envoy matches as received
+        # (unless its path normalization decodes them): unless the routes prove that every spelling matches some
+        # route (the one that certainly matches the bare path, or a later one that certainly matches every
+        # spelling), a spelling can match no route, and the filter-level abort applies to it.
+        spelling_scan = _envoy_spelling_scan(lookup, route, bare, guard_hosts, in_scope, need_routed_all=True)
+        reaches, example = (False, None) if spelling_scan[1] \
+            else _spelling_witness(None, bare, matches[-1] if covered else None)
         if reaches is not False:
             return ("route", f"the HCM fault filter can abort a request that writes {bare} with percent-escapes"
                              f"{f' (such as {example!r})' if example else ''} with another status before the 404: "
@@ -3793,10 +3835,11 @@ def _bare_path_vhost_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteSp
         return ("route", "Envoy's HCM local_reply_config can rewrite the 404 it sends for it (status, body or "
                          "headers)", False, None, ())
     exceptions: list[str] = []
-    if plan.platform in ("envoy", "istio") and winner is None:
+    if plan.platform in ("envoy", "istio") and winner is None and _spellings_reach_routing(route, bare):
         # (With a proven winner, the spellings are reported where the guard is added: warning
         # trailing-slash-bare-path-spelling.)
-        spelled = _envoy_spelling_exception(lookup, route, bare, guard_hosts, in_scope)
+        spelled = (spelling_scan if spelling_scan is not None
+                   else _envoy_spelling_scan(lookup, route, bare, guard_hosts, in_scope))[0]
         if spelled is not None:
             exceptions.append(spelled)
     if health_checks:
@@ -3884,7 +3927,7 @@ def _other_route_answer(other: RouteSpec, bare: str) -> str | None:
     of it, which Envoy matches as received), described for the report; ``None`` when it matches neither."""
     if _source_may_match_bare(other, bare):
         return f"{other.ref} can match it"
-    if _source_may_match_spelling(other, bare):
+    if _spellings_reach_routing(other, bare) and _source_may_match_spelling(other, bare):
         reaches, example = _spelling_witness(other, bare)
         if reaches is False:
             return None
@@ -3892,19 +3935,49 @@ def _other_route_answer(other: RouteSpec, bare: str) -> str | None:
     return None
 
 
-def _envoy_spelling_exception(lookup: _BarePathLookup, route: RouteSpec, bare: str, guard_hosts: list[str],
-                              in_scope: Any) -> str | None:
-    """Envoy: how a request the exact route added for ``bare`` receives, written with percent-escapes
-    (:func:`_guard_spelling_matches`), can get another answer from the source than ``bare``, described for the
-    report; ``None`` when it cannot. Envoy matches its routes against the path as received, so such a request can
-    match a route in scope for the guard (its virtual host, hosts, port and methods: ``in_scope``) that does not match
-    ``bare`` itself (:func:`_source_may_match_spelling`), and is not matched by every route that matches ``bare``.
-    The routes are read in source order, lazily, up to the first one that certainly matches ``bare`` (in one ordered
-    list, later routes never answer ``bare``): when that one certainly matches every spelling too (a host-only route,
-    a '/' prefix), the later routes never answer them; when not, a spelling it does not match can reach a later route
-    that may match a spelling (reported), or none (Envoy's own 404 for no route, which the guard's generic 404
-    stands for). At most ``_MAX_SPELLED_SCAN`` later entries are read per guard; past them, a later route is assumed
-    (reported, conservative)."""
+#: Characters RFC 3986 calls unreserved (ASCII letters, digits and ``-._~``): Envoy's ``normalize_path`` decodes their
+#: percent-escapes before routing.
+_UNRESERVED_PATH_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+
+def _spellings_reach_routing(route: RouteSpec, bare: str) -> bool:
+    """Envoy: whether a percent-encoded spelling of ``bare`` (:func:`_guard_spelling_matches`, '/' never encoded)
+    can reach route matching as written. Not when the route's HTTP connection manager sets ``normalize_path``
+    (``source_path_normalized``) and every other character of ``bare`` is unreserved: Envoy decodes those escapes
+    before routing, so every spelling is routed as ``bare`` itself (Envoy 1.39.1: ``/ap%69`` and ``/%61pi`` answered
+    as ``/api``)."""
+    return not (route.source_path_normalized
+                and all(char in _UNRESERVED_PATH_CHARS for char in bare if char != "/"))
+
+
+def _answers_like_no_route(other: RouteSpec) -> bool:
+    """Envoy: whether ``other`` answers every request it matches as the guard's generic 404 answers it: a 404 that
+    nothing can preempt (no effective fault abort, for one), without a body, headers or a message of its own, and
+    without a source response the translation lacks."""
+    termination = other.termination or {}
+    return _answers_404(other) and not (termination.get("body") or termination.get("headers")
+                                         or termination.get("message") or other.source_response_note)
+
+
+def _envoy_spelling_scan(lookup: _BarePathLookup, route: RouteSpec, bare: str, guard_hosts: list[str],
+                         in_scope: Any, need_routed_all: bool = False) -> tuple[str | None, bool]:
+    """Envoy: ``(exception, routed_all)`` for the requests the exact route added for ``bare`` receives written with
+    percent-escapes (:func:`_guard_spelling_matches`). ``exception`` describes how such a request can get another
+    answer from the source than ``bare``, for the report (``None`` when it cannot); ``routed_all`` is whether every
+    such request is proven to match some route (so the HCM filter-level fault abort, which applies to a request that
+    matches no route, never applies to one).
+
+    Envoy matches its routes against the path as received, so such a request can match a route in scope for the
+    guard (its virtual host, hosts, port and methods: ``in_scope``) that does not match ``bare`` itself
+    (:func:`_source_may_match_spelling`), and is not matched by every route that matches ``bare``. The routes are read
+    in source order, lazily, up to the first one that certainly matches ``bare`` (in one ordered list, later routes
+    never answer ``bare``): when that one certainly matches every spelling too (a host-only route, a '/' prefix, or
+    as :func:`_spelling_witness` proves), the later routes never answer them; when not, a spelling it does not match
+    can reach a later route that may match a spelling (reported), or none (Envoy's own 404 for no route, which the
+    guard's generic 404 stands for), until a later route that certainly matches every spelling. A route that answers
+    as no route does (:func:`_answers_like_no_route`) is read past. At most ``_MAX_SPELLED_SCAN`` later entries are
+    read per guard; past them, a later route is assumed (reported, conservative). With ``need_routed_all`` the scan
+    goes on after an exception, to decide ``routed_all``."""
     ordered = route.source_vhost is not None and route.source_order_scope is not None \
         and lookup.vhost_order_scope.get(route.source_vhost) == route.source_order_scope
     if route.source_vhost is not None:
@@ -3914,6 +3987,7 @@ def _envoy_spelling_exception(lookup: _BarePathLookup, route: RouteSpec, bare: s
     entries = heapq.merge(*(index.ordered_spellings(bare) for index in indexes), key=operator.itemgetter(0))
     why = ("because Envoy matches its routes against the path as received (or as its own path normalization settings "
            f"leave it), while Ferrum decodes the path to {bare} before routing and answers it as it answers {bare}")
+    exception: str | None = None
     last = -1
     covering: RouteSpec | None = None  # the first route that certainly matches bare (ordered list only)
     read_after = 0
@@ -3921,41 +3995,51 @@ def _envoy_spelling_exception(lookup: _BarePathLookup, route: RouteSpec, bare: s
         if order == last:
             continue  # the same route from another bucket
         last = order
+        if exception is not None and not need_routed_all:
+            break
         if covering is not None:
             read_after += 1
             if read_after > _MAX_SPELLED_SCAN:
-                example = _spelling_witness(None, bare, covering)[1]
-                return (f"a request that writes {bare} with percent-escapes"
-                        f"{f' (such as {example!r})' if example else ''} is not matched by {covering.ref}, which "
-                        f"matches {bare} itself, and may reach one of the later routes (more than "
-                        f"{_MAX_SPELLED_SCAN} of them, not all checked) and get another answer there, {why}")
-            if in_scope(other) and _source_may_match_spelling(other, bare):
+                if exception is None:
+                    example = _spelling_witness(None, bare, covering)[1]
+                    exception = (f"a request that writes {bare} with percent-escapes"
+                                 f"{f' (such as {example!r})' if example else ''} is not matched by {covering.ref}, "
+                                 f"which matches {bare} itself, and may reach one of the later routes (more than "
+                                 f"{_MAX_SPELLED_SCAN} of them, not all checked) and get another answer there, {why}")
+                return exception, False
+            if not in_scope(other):
+                continue
+            if exception is None and not _answers_like_no_route(other) and _source_may_match_spelling(other, bare):
                 # Only a spelling the covering route does not match reaches a later route.
                 reaches, example = _spelling_witness(other, bare, covering)
-                if reaches is False:
-                    continue
-                return (f"a request that writes {bare} with percent-escapes"
-                        f"{f' (such as {example!r})' if example else ''} is not matched by {covering.ref}, which "
-                        f"matches {bare} itself, and can match {other.ref} and get that route's answer, {why}")
+                if reaches is not False:
+                    exception = (f"a request that writes {bare} with percent-escapes"
+                                 f"{f' (such as {example!r})' if example else ''} is not matched by {covering.ref}, "
+                                 f"which matches {bare} itself, and can match {other.ref} and get that route's "
+                                 f"answer, {why}")
+            if _source_surely_matches_bare(other, bare) and _spelling_witness(None, bare, other)[0] is False:
+                # Every spelling the earlier routes do not match matches this one: no later route answers one.
+                return exception, True
             continue
         if not in_scope(other):
             continue
         if ordered and _source_surely_matches_bare(other, bare):
-            if _source_surely_matches_bare_spellings(other, bare):
-                return None
+            if _source_surely_matches_bare_spellings(other, bare) or _spelling_witness(None, bare, other)[0] is False:
+                return exception, True
             covering = other
             continue
-        if not _source_may_match_bare(other, bare) and _source_may_match_spelling(other, bare):
+        if exception is None and not _answers_like_no_route(other) and not _source_may_match_bare(other, bare) \
+                and _source_may_match_spelling(other, bare):
             reaches, example = _spelling_witness(other, bare)
-            if reaches is False:
-                continue
-            return (f"a request that writes {bare} with percent-escapes{f' (such as {example!r})' if example else ''} "
-                    f"can match {other.ref}, which does not match {bare} itself, and get that route's answer, {why}")
-    return None
+            if reaches is not False:
+                exception = (f"a request that writes {bare} with percent-escapes"
+                             f"{f' (such as {example!r})' if example else ''} can match {other.ref}, which does not "
+                             f"match {bare} itself, and get that route's answer, {why}")
+    return exception, False
 
 
 #: Entries read after the first route that certainly matches a bare path, looking for a later route a percent-encoded
-#: spelling of it can reach (:func:`_envoy_spelling_exception`).
+#: spelling of it can reach (:func:`_envoy_spelling_scan`).
 _MAX_SPELLED_SCAN = 64
 
 
@@ -4361,9 +4445,23 @@ def _bare_path_admission_problem(plan: Plan, route: RouteSpec, mode: str) -> str
     return None
 
 
+class _LazyBarePathLookup:
+    """A :class:`_BarePathLookup` built on the first attribute read, so a conversion that adds no bare-path guard
+    never builds its indexes."""
+
+    def __init__(self, plan: Plan) -> None:
+        self._plan = plan
+        self._lookup: _BarePathLookup | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        if self._lookup is None:
+            self._lookup = _BarePathLookup(self._plan)
+        return getattr(self._lookup, name)
+
+
 def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report: Report,
                                      mode: str = "both", failed_scopes: list | None = None) -> None:
-    lookup = _BarePathLookup(plan)
+    lookup = cast(_BarePathLookup, _LazyBarePathLookup(plan))  # built on first use: no cost without a guard
     # Host scopes that could not be closed: their unmatched requests reach a catch-all exact route on their port (or
     # any port, for a scope without one), and a wildcard one covering a parent of their hosts, as they reach the
     # routes refused for them. By port: (the first such scope's ref, the parent suffixes of their hosts).
@@ -4856,7 +4954,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             # The proof covers the path as written; Ferrum's exact route also matches other spellings of it (without
             # a proven winner, the bare-path decision reads the routes such spellings can reach instead).
             sent = f"{winner.ref}'s 404 response" if copied else "Ferrum's generic 404"
-            if plan.platform in ("envoy", "istio"):
+            if plan.platform in ("envoy", "istio") and _spellings_reach_routing(route, bare):
                 spelling = _percent_encoded_spelling(route.path)
                 report.warning("trailing-slash-bare-path-spelling", route.ref,
                                f"The exact route added for {route.path} sends {sent} to every "

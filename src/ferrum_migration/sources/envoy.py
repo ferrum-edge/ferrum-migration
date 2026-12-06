@@ -625,6 +625,9 @@ class _Envoy:
                   "has_local_reply": has_local_reply,
                   "pre_route_answer": pre_route_answer,
                   "hcm_fault_abort": hcm_fault_abort,
+                  # RFC 3986 normalization before routing, which decodes percent-encoded unreserved characters
+                  # (unset is off; a runtime override is not read, so it stays off here: conservative).
+                  "path_normalized": config.get("normalize_path") is True,
                   "health_checks": health_checks,
                   # Envoy matches the request authority's port against the domains unless the route configuration
                   # or the connection manager drops it first.
@@ -813,6 +816,7 @@ class _Envoy:
             spec.source_local_reply = bool(shared.get("has_local_reply"))
             spec.source_hcm_pre_route = shared.get("pre_route_answer")
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
+            spec.source_path_normalized = bool(shared.get("path_normalized"))
             spec.source_grpc_web = shared.get("grpc_web_index") is not None
             spec.source_health_checks = shared.get("health_checks") or None
             if filter_refusal:

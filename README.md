@@ -219,7 +219,8 @@ rather than opening routes or downgrading security:
   abort when no route certainly matches (otherwise the matching route's effective fault
   configuration decides, whether or not which route matches is proven; the abort still applies to a percent-encoded
   spelling of the bare path that the matching route may not match, which can match no route, unless that route
-  matches every spelling, as an unconditional `/` route does), an HCM health_check filter not in pass-through mode whose header
+  or a later one matches every spelling, as an unconditional `/` route or a later `^/.*$` does, or the connection
+  manager's `normalize_path` decodes every escape the spelling can hold: those of unreserved characters), an HCM health_check filter not in pass-through mode whose header
   matchers do not exclude it (a `:path` matcher is read against the bare path with any characters but `/`
   percent-encoded, such as `/ap%69`, which Ferrum decodes to it, and with a query; Ferrum answers an encoded `/`
   with 400), an Envoy fault abort that applies to a direct 404 route, or a Kong 404

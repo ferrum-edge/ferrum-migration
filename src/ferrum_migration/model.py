@@ -221,6 +221,9 @@ class RouteSpec:
     #: Envoy only: the HTTP connection manager's fault filter has an abort (or a configuration this tool cannot
     #: read), which Envoy also applies to a request that matches no route.
     source_fault_abort: bool = False
+    #: Envoy only: the HTTP connection manager sets ``normalize_path: true``, so Envoy decodes percent-encoded
+    #: unreserved characters (letters, digits, '-', '.', '_' and '~') before routing; other escapes stay encoded.
+    source_path_normalized: bool = False
     #: Envoy only: the HTTP connection manager runs the grpc_web filter (for every route of it, forwarding or not), so
     #: Envoy answers a gRPC-Web request's local 404 with grpc-status in the HTTP 404 response headers.
     source_grpc_web: bool = False

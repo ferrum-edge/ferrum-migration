@@ -2536,6 +2536,14 @@ class BarePathTest(unittest.TestCase):
                                             route_config_fields={"vhost_header": "x-tenant-host"})
         caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path" and c.severity == "error")
         self.assertIn("can match a percent-encoded spelling of it ('/ap%69')", caveat.message)
+        # normalize_path decodes the escapes of unreserved characters before routing: no spelling reaches it.
+        result, report, _ = self.envoy_with([api], domains=["api.example.test"], extra_vhosts=[other],
+                                            route_config_fields={"vhost_header": "x-tenant-host"},
+                                            hcm_fields={"normalize_path": True})
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        result, report, _ = self.envoy_with([api, teapot({"safe_regex": {"regex": "^/ap[^i]69$"}})],
+                                            hcm_fields={"normalize_path": True})
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
 
     def test_envoy_hcm_fault_abort_applies_to_a_spelling_no_route_matches(self):
         # One catch-all virtual host (normalize_path false), an HCM fault filter aborting with 503 at 100%, and routes
@@ -2572,6 +2580,108 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
         report = self.envoy_with([api, either, rest], fault)[1]
         self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        # normalize_path: true decodes the unreserved escapes before routing, so `^/api$` matches /ap%69 and /%61pi
+        # too (Envoy 1.39.1: 404 for all three): no error, and no spelling warning for the proven winner.
+        report = self.envoy_with([api, exact], fault, hcm_fields={"normalize_path": True})[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertNotIn("trailing-slash-bare-path-spelling", codes(report))
+        report = self.envoy_with([api, exact], fault)[1]
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # (A reserved character stays encoded under normalize_path: its spellings still reach routing.)
+        colon = route("colon", {"prefix": "/a:b/"}, 410)
+        report = self.envoy_with([colon, route("colon-exact", {"safe_regex": {"regex": "^/a:b$"}}, 404)], fault,
+                                 hcm_fields={"normalize_path": True})[1]
+        self.assertIn("trailing-slash-bare-path", codes(report, "error"))
+        # normalize_path false, then a later bodyless `^/.*$` 404 (empty override) that matches every spelling the
+        # earlier routes miss (Envoy 1.39.1: 404 for all three): no error. Without it (above): the error.
+        everything = route("everything", {"safe_regex": {"regex": "^/.*$"}}, 404)
+        report = self.envoy_with([api, exact, everything], fault)[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+        # A later catch-all with its own answer still answers those spellings otherwise (reported, not an error).
+        teapot = route("teapot", {"safe_regex": {"regex": "^/.*$"}}, 418)
+        report = self.envoy_with([api, exact, teapot], fault)[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertIn("trailing-slash-bare-path-spelling", codes(report, "warning"))
+        report = self.envoy_with([api, either, exact, teapot], fault)[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("can match envoy route 'teapot'", caveat.message)
+        # Without a winner, a later bodyless `^/.*$` 404 answers as no route does: nothing to report.
+        report = self.envoy_with([api, either, exact, everything], fault)[1]
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+        self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+
+    def test_envoy_spelling_scan_cap_honors_a_later_route_that_matches_every_spelling(self):
+        # `/api/` (410), bodyless 404s `^/ap(i|x)$` and `^/.*$`, then N 418 routes `^/ap[0...0i]$`. Envoy 1.39.1
+        # answers /api, /ap%69 and /%61pi with 404 (`^/.*$` matches every spelling `^/ap(i|x)$` misses), so the later
+        # routes are never reached, on either side of the scan cap (64 entries).
+        def route(name, regex, status):
+            return {"name": name, "match": {"safe_regex": {"regex": regex}}, "direct_response": {"status": status}}
+
+        api = {"name": "api", "match": {"prefix": "/api/"}, "direct_response": {"status": 410}}
+        for count in (64, 65):
+            later = [route(f"t{i}", "^/ap[" + "0" * i + "i]$", 418) for i in range(1, count + 1)]
+            with self.subTest(count=count):
+                report = self.envoy_with([api, route("either", "^/ap(i|x)$", 404), route("everything", "^/.*$", 404)]
+                                         + later)[1]
+                self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+                self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+                # Control: after `^/ap(i|x)$` and `^/api$`, N routes `^/ap[0...0]$` that match no spelling of /api:
+                # 64 are proven; past the cap, one is assumed to (reported).
+                later = [route(f"t{i}", "^/ap[" + "0" * i + "]$", 418) for i in range(1, count + 1)]
+                report = self.envoy_with([api, route("either", "^/ap(i|x)$", 404), route("exact", "^/api$", 404)]
+                                         + later)[1]
+                if count == 64:
+                    self.assertNotIn("trailing-slash-bare-path-404", codes(report))
+                else:
+                    caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+                    self.assertIn("more than 64 of them, not all checked", caveat.message)
+
+    def test_envoy_folded_suffix_regex_matches_escapes_of_uppercase_characters(self):
+        # `prefix: /apJ/` (410) and `(?i)^.*[^J]4A$` (418): Envoy 1.39.1 answers /apJ with 404 and both /ap%4A and
+        # /ap%4a with 418 (the escape of 'J' is %4A, whatever the pattern's case folding); Edge v1.0.1 decodes both
+        # to /apJ (404 from the guard). Reported.
+        report = self.envoy_with([
+            {"name": "apj", "match": {"prefix": "/apJ/"}, "direct_response": {"status": 410}},
+            {"name": "teapot", "match": {"safe_regex": {"regex": "(?i)^.*[^J]4A$"}},
+             "direct_response": {"status": 418}}])[1]
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-404")
+        self.assertIn("can match envoy route 'teapot'", caveat.message)
+        from ferrum_migration.ferrum import _BarePathIndex
+        index = _BarePathIndex([(0, spec("upper", "(?i)^.*4A$", kind="regex")),
+                                (1, spec("lower", "(?i)^.*4a$", kind="regex")),
+                                (2, spec("letter", "(?i)^.*J$", kind="regex")),
+                                (3, spec("other", "(?i)^.*6A$", kind="regex"))])
+        found = {route.name for bucket in index.spelling_buckets("/apJ") for _, route in bucket}
+        self.assertEqual(found, {"upper", "lower", "letter"})
+
+    def test_bare_path_indexes_are_built_only_for_a_guard(self):
+        # NGINX regex locations `~ <long suffix>$` and no trailing-slash location: no guard, so no bare-path index
+        # (nor spelling trie) is built. Each index used to allocate a dict per suffix character.
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+        locations = "".join(f"    location ~ {'download-' * 48}asset-{i:06d}$ {{ return 418; }}\n" for i in range(200))
+        config = f"events {{}}\nhttp {{\n  server {{\n    listen 8080;\n{locations}  }}\n}}\n"
+        built = [0]
+        real = ferrum_module._BarePathLookup.__init__
+
+        def counting(self, plan):
+            built[0] += 1
+            real(self, plan)
+
+        with mock.patch.object(ferrum_module._BarePathLookup, "__init__", counting):
+            result, report, _ = migrate("nginx", config, fmt="nginx")
+        self.assertEqual(len([p for p in result.config["proxies"] if "asset-" in str(p)]), 200)
+        self.assertEqual(built[0], 0)
+        # A spelling trie holds at most twice as many nodes as suffixes, whatever their length.
+        from ferrum_migration.ferrum import _suffix_radix_trie
+
+        def nodes(trie):
+            return 1 + sum(nodes(child) for key, (_, child) in ((k, v) for k, v in trie.items() if k))
+
+        suffixes = {f"{'download-' * 48}asset-{i:06d}": [] for i in range(200)}
+        self.assertLessEqual(nodes(_suffix_radix_trie(suffixes)), 2 * len(suffixes) + 1)
 
     def test_envoy_later_route_is_reported_only_for_a_spelling_the_covering_route_misses(self):
         # `prefix: /api/` (410), `^/ap(i|x)$` and `^/api$` (404), then a 418 route. Envoy 1.39.1 answers /api, /ap%69
