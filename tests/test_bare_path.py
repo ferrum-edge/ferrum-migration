@@ -1391,14 +1391,14 @@ class BarePathTest(unittest.TestCase):
         return next(p["config"] for p in config["plugin_configs"]
                     if p["id"] in ids and p["plugin_name"] == "request_termination")
 
-    def envoy_with(self, routes, http_filter=None):
+    def envoy_with(self, routes, http_filter=None, domains=("*",), extra_vhosts=()):
         import yaml
         from helpers import read_fixture
         doc = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
         hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
         hcm["route_config"]["virtual_hosts"][0]["routes"] = routes
-        hcm["route_config"]["virtual_hosts"] = hcm["route_config"]["virtual_hosts"][:1]
-        hcm["route_config"]["virtual_hosts"][0]["domains"] = ["*"]
+        hcm["route_config"]["virtual_hosts"] = hcm["route_config"]["virtual_hosts"][:1] + list(extra_vhosts)
+        hcm["route_config"]["virtual_hosts"][0]["domains"] = list(domains)
         for entry in reversed(http_filter if isinstance(http_filter, list) else [http_filter]):
             if entry is not None:
                 hcm["http_filters"].insert(0, entry)
@@ -1493,6 +1493,67 @@ class BarePathTest(unittest.TestCase):
 
         self.assertLess(run(100), 1000)
         self.assertLess(run(400), 4000)
+
+    def test_envoy_routes_after_a_certain_regex_match_are_not_fetched(self):
+        # The same shape with the common 404 as a regex route (`/api/item-[0-9]+`, which certainly matches every
+        # bare path): the candidates after it are neither evaluated nor fetched (the index is read in source order,
+        # lazily), so the entries read per guard stay bounded (quadratic before: 640,000 at 800 guards).
+        from unittest import mock
+        import ferrum_migration.ferrum as ferrum_module
+
+        def run(n):
+            routes = [{"name": f"item-{i:04d}", "match": {"prefix": f"/api/item-{i:04d}/"},
+                       "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}} for i in range(n)]
+            routes.append({"name": "api", "match": {"safe_regex": {"regex": "/api/item-[0-9]+"}},
+                           "direct_response": {"status": 404, "body": {"inline_string": "Retired API"}}})
+            routes += [{"name": f"feature-{i:04d}", "match": {"safe_regex": {"regex": f"/.*feature-{i:04d}.*"}},
+                        "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}} for i in range(n)]
+            real = ferrum_module._BarePathIndex.ordered
+            read = [0]
+
+            def counting(index, bare):
+                for entry in real(index, bare):
+                    read[0] += 1
+                    yield entry
+
+            with mock.patch.object(ferrum_module._BarePathIndex, "ordered", counting):
+                result, report, _ = self.envoy_with(routes)
+            self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
+            for i in (0, n - 1):
+                self.assertIn("Retired API", json.dumps(self.guard_termination(result.config,
+                                                                               f"=/api/item-{i:04d}")))
+            self.assertTrue(any(proxy.get("listen_path") == "~/.*feature-0000.*" for proxy in proxies(result.config)))
+            return read[0]
+
+        self.assertLess(run(100), 1000)
+        self.assertLess(run(400), 4000)
+        self.assertLess(run(800), 8000)
+
+    def test_envoy_port_qualified_virtual_host_404_is_not_copied(self):
+        # Envoy matches the Host's port against the domains: a virtual host for `api.example.test:8080` answers only
+        # requests carrying that port (Envoy 1.39.1: Host `api.example.test` and `api.example.test:8090` reach the
+        # `*` virtual host's 418), while Ferrum's guard matches the host whatever the port. Its 404 body is not copied:
+        # the guard answers Ferrum's generic 404 and the difference is an error.
+        routes = [{"name": "api", "match": {"prefix": "/api/"},
+                   "direct_response": {"status": 410, "body": {"inline_string": "Gone"}}},
+                  {"name": "bare", "match": {"safe_regex": {"regex": "^/api$"}},
+                   "direct_response": {"status": 404, "body": {"inline_string": "Retired API on port 8080"}}}]
+        teapot = {"name": "rest", "domains": ["*"], "routes": [
+            {"name": "rest", "match": {"prefix": "/"},
+             "direct_response": {"status": 418, "body": {"inline_string": "Teapot"}}}]}
+        for domains in (["api.example.test:8080"], ["api.example.test", "api.example.test:8080"]):
+            with self.subTest(domains=domains):
+                result, report, _ = self.envoy_with(routes, domains=domains, extra_vhosts=[teapot])
+                termination = self.guard_termination(result.config)
+                self.assertEqual(termination["status_code"], 404)
+                self.assertNotIn("Retired API", json.dumps(termination))
+                messages = [c.message for c in report.caveats
+                            if c.code == "trailing-slash-bare-path" and c.severity == "error"]
+                self.assertTrue(any("domains name a port" in m for m in messages), messages)
+        # Control: without a port in the domains the proven 404 is copied, without an error.
+        result, report, _ = self.envoy_with(routes, domains=["api.example.test"], extra_vhosts=[teapot])
+        self.assertIn("Retired API on port 8080", json.dumps(self.guard_termination(result.config)))
+        self.assertNotIn("trailing-slash-bare-path", codes(report, "error"))
 
     def test_refused_404_response_is_not_copied_to_the_guard(self):
         big = "x" * (1024 * 1024)

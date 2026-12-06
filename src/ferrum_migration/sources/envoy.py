@@ -557,6 +557,9 @@ class _Envoy:
         if host_problem:
             self.report.error("envoy-domains", ref, f"Domains not representable ({host_problem}).")
             hosts = None
+        # Envoy matches the port of the request's Host against the domains (unless the route configuration ignores
+        # ports): a domain with a port is selected only for that port, while the converted host drops it.
+        port_scoped = hosts is not None and any(":" in domain for domain in raw_domains or ())
         requires_tls = tls or str(vhost.get("require_tls", "NONE")).upper() == "ALL"
         if not tls and str(vhost.get("require_tls", "NONE")).upper() == "EXTERNAL_ONLY":
             requires_tls = True
@@ -569,6 +572,7 @@ class _Envoy:
                                vhost, shared)
             # Envoy picks one virtual host per request (by domain) and evaluates only its routes, in order.
             spec.source_vhost = spec.source_order_scope = f"{listener_ref}|{index}|{id(vhost)}"
+            spec.source_vhost_port_scoped = port_scoped
             spec.source_local_reply = bool(shared.get("has_local_reply"))
             spec.source_fault_abort = bool(shared.get("hcm_fault_abort"))
             spec.source_grpc_web = shared.get("grpc_web_index") is not None

@@ -72,8 +72,10 @@ from __future__ import annotations
 
 import bisect
 import copy
+import heapq
 import itertools
 import json
+import operator
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterator
@@ -2657,29 +2659,37 @@ class _BarePathIndex:
         for _, other in self._entries(bare):
             yield other
 
-    def _entries(self, bare: str, regex: bool = True, before: int | None = None) -> Iterator[tuple[int, RouteSpec]]:
-        def cut(entries):
-            return entries if before is None else itertools.takewhile(lambda entry: entry[0] < before, entries)
+    def ordered(self, bare: str) -> Iterator[tuple[int, RouteSpec]]:
+        """The entries of ``candidates`` in source order, produced lazily: every bucket is in source order, so the
+        merge reads each one only as far as the caller consumes the result (a route in several buckets is repeated,
+        in consecutive entries)."""
+        return heapq.merge(*self._buckets(bare), key=operator.itemgetter(0))
 
+    def _entries(self, bare: str, regex: bool = True, before: int | None = None) -> Iterator[tuple[int, RouteSpec]]:
+        for entries in self._buckets(bare, regex):
+            if before is None:
+                yield from entries
+            else:
+                yield from itertools.takewhile(lambda entry: entry[0] < before, entries)
+
+    def _buckets(self, bare: str, regex: bool = True) -> list[list[tuple[int, RouteSpec]]]:
+        """The non-empty index buckets that may hold routes matching ``bare``, each in source order."""
+        buckets = [self.always] if self.always else []
         if regex and self.regex is not None:
-            yield from self.regex._entries(bare, before=before)
-        yield from cut(self.always)
-        for index in range(len(bare) + 1):
-            yield from cut(self.by_prefix.get(bare[:index], ()))
+            buckets.extend(self.regex._buckets(bare))
+        keys = [(self.by_prefix, bare[:index]) for index in range(len(bare) + 1)]
         folded = bare.lower()
-        for index in range(len(folded) + 1):
-            yield from cut(self.by_prefix_folded.get(folded[:index], ()))
+        keys += [(self.by_prefix_folded, folded[:index]) for index in range(len(folded) + 1)]
         if self.by_suffix:
-            for index in range(len(bare) + 1):
-                yield from cut(self.by_suffix.get(bare[index:], ()))
+            keys += [(self.by_suffix, bare[index:]) for index in range(len(bare) + 1)]
         if self.by_suffix_folded:
             if not bare.isascii():
                 # Case folding of non-ASCII text differs between engines: every case-insensitive one may match.
-                for entries in self.by_suffix_folded.values():
-                    yield from cut(entries)
+                buckets.extend(self.by_suffix_folded.values())
             else:
-                for index in range(len(folded) + 1):
-                    yield from cut(self.by_suffix_folded.get(folded[index:], ()))
+                keys += [(self.by_suffix_folded, folded[index:]) for index in range(len(folded) + 1)]
+        buckets.extend(found for table, key in keys if (found := table.get(key)))
+        return buckets
 
 
 _EMPTY_BARE_PATH_INDEX = _BarePathIndex([])
@@ -2787,21 +2797,16 @@ class _BarePathLookup:
     def ordered_candidates(self, route: RouteSpec, bare: str, guard_hosts: list[str],
                            relevant: Any) -> list[RouteSpec] | None:
         """For a route whose source virtual host is one ordered list (Envoy): the relevant candidates in source order
-        up to and including the first one that certainly matches ``bare`` (later routes never answer it, so they are
-        neither fetched nor evaluated); ``None`` when the virtual host is not one ordered list."""
+        up to and including the first one that certainly matches ``bare``, a regex route included (later routes never
+        answer it, so they are neither fetched nor evaluated: the candidates are merged in source order lazily);
+        ``None`` when the virtual host is not one ordered list."""
         if route.source_vhost is None or route.source_order_scope is None \
                 or self.vhost_order_scope.get(route.source_vhost) != route.source_order_scope:
             return None
         index = self.by_vhost.get(route.source_vhost, _EMPTY_BARE_PATH_INDEX)
-        # The first certain match among the routes that are not regex routes bounds the regex routes to fetch.
-        cutoff = None
-        for order, other in sorted(index.candidates(bare, regex=False), key=lambda item: item[0]):
-            if relevant(other) and _source_surely_matches_bare(other, bare):
-                cutoff = order + 1
-                break
         matches: list[RouteSpec] = []
         last = -1
-        for order, other in sorted(index.candidates(bare, before=cutoff), key=lambda item: item[0]):
+        for order, other in index.ordered(bare):
             if order == last:
                 continue
             last = order
@@ -3015,6 +3020,14 @@ def _bare_path_source_outcome(plan: Plan, lookup: _BarePathLookup, route: RouteS
             return ("404", "", True, None, (header_set,) if header_set else ())
         return ("redirect", f"NGINX redirects {bare} to {bare}/ (301) for a location named {bare}/ that passes "
                             "requests on", True, None, ())
+
+    if plan.platform == "envoy" and route.source_vhost_port_scoped:
+        # Envoy selects the virtual host by the Host's port too: requests for these hosts without that port, or with
+        # another one, reach another virtual host (or none), whose answer this conversion does not prove.
+        return ("route", "its Envoy virtual host's domains name a port, so Envoy selects that virtual host only for "
+                         "requests whose Host header carries that port, while Ferrum matches the host whatever the "
+                         "port; requests without it, or with another port, reach another virtual host (or none), "
+                         "which can answer otherwise", False, None, ())
 
     def relevant(other: RouteSpec) -> bool:
         if other is route or any(other is skipped for skipped in exclude) or other.source_never_selected \

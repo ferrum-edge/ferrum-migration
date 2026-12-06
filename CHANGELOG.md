@@ -55,7 +55,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `internal` location;
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
   plugins run before (translated or refused ones), one with a `condition` (Kong skips it when false), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either (nor is one on a Kong route without `protocols`: Kong 3.10 defaults them to `http` and `https`, Kong 3.16 to `https` alone, which answers plaintext with 426; a Kong route whose service has `enabled: false` and a verified HTTP-subsystem protocol is not a candidate; with another or an unreadable protocol it stays one), nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
-  location matches, an Envoy `local_reply_config`, an HCM fault filter abort when no route
+  location matches, an Envoy virtual host whose `domains` name a port (Envoy selects it only for
+  requests whose Host carries that port, while the converted hosts drop it, so other requests for those
+  hosts reach another virtual host), an Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
   tried before one that certainly matches) with nested locations (not migrated; NGINX searches them
@@ -113,7 +115,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   bare path that an exact or `^~` location certainly wins, so for these shapes the bare-path pass grows
   linearly with the number of guards (its work per guard still grows with the routes that may match
   that one bare path); in an Envoy or Istio ordered route list, the routes after the first one that
-  certainly matches the bare path are not evaluated for it. An `error_page` code with more
+  certainly matches the bare path (a regex route included) are neither fetched from the index nor evaluated for
+  it (the index is read in source order, lazily). An `error_page` code with more
   than three significant digits, which NGINX rejects, is an input error; such a `limit_req_status`
   is unreadable (its status is not known). A bare-path answer taken from an NGINX location's server (its
   301, or the 404 for a refused exact location) is replaced by a 503 placeholder with error
