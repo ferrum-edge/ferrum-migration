@@ -1067,6 +1067,7 @@ class BarePathTest(unittest.TestCase):
                     routes:
                       - name: web
                         paths: ["/"]
+                        protocols: [http, https]
                         plugins: {plugins}
                 consumers: [{{username: alice}}]
             """)
@@ -1098,6 +1099,33 @@ class BarePathTest(unittest.TestCase):
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
 
+    def test_kong_fallback_message_404_difference_is_reported(self):
+        # Kong 3.10 answers GET /api from a fallback with `message: Retired` with {"message":"Retired"} and
+        # Content-Type application/json; charset=utf-8. The guard (Edge v1.0.1) sends the translated message
+        # response, {"message":"Retired","status_code":404} with application/json: copied, and the difference reported.
+        result, report, _ = kong("""
+            _format_version: "3.0"
+            services:
+              - name: api
+                url: http://echo-a:8080
+                routes: [{name: api, paths: ["/api/"], strip_path: false}]
+              - name: web
+                url: http://echo-c:8080
+                routes:
+                  - name: web
+                    paths: ["/"]
+                    protocols: [http, https]
+                    plugins: [{name: request-termination, config: {status_code: 404, message: Retired}}]
+        """)
+        self.assertFalse(report.has_errors, report.caveats)
+        guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
+        termination = next(pl["config"] for pl in plugins_of(result.config, guard)
+                           if pl["plugin_name"] == "request_termination")
+        self.assertEqual((termination["status_code"], termination.get("message")), (404, "Retired"))
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path-response")
+        self.assertIn("status_code field", caveat.message)
+        self.assertIn("charset=utf-8", caveat.message)
+
     def test_kong_fallback_404_response_is_kept(self):
         # The only route that can match /api is an unconditional fallback answering its own 404: Kong 3.10 sends its
         # configured body at GET /api, and the bare-path route sends the same translated response.
@@ -1113,12 +1141,14 @@ class BarePathTest(unittest.TestCase):
                     routes:
                       - name: web
                         {match}
+                        protocols: [http, https]
                         plugins: [{{name: request-termination, config: {{status_code: 404, content_type: text/plain,
                                    body: Retired endpoint}}}}]
             """)
 
         result, report, _ = run('paths: ["/"]')
         self.assertFalse(report.has_errors, report.caveats)
+        self.assertNotIn("trailing-slash-bare-path-response", codes(report))
         guard = next(p for p in result.config["proxies"] if p.get("listen_path") == "=/api")
         termination = next(pl["config"] for pl in plugins_of(result.config, guard)
                            if pl["plugin_name"] == "request_termination")
@@ -1476,8 +1506,14 @@ class BarePathTest(unittest.TestCase):
                 caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
                 self.assertEqual(caveat.severity, "error")
                 self.assertIn("kong route 'web'", caveat.message)
-        # Control: the same fallback on both protocols is Kong's 404.
+        # Omitted protocols: Kong 3.10 defaults them to http and https (404 for GET /api), Kong 3.16 to https alone
+        # (426 for plaintext GET /api, 404 over HTTPS); the version is not in the file, so not a certain 404.
         _, report, _ = run("")
+        caveat = next(c for c in report.caveats if c.code == "trailing-slash-bare-path")
+        self.assertEqual(caveat.severity, "error")
+        self.assertIn("kong route 'web'", caveat.message)
+        # Control: the same fallback with explicit http and https is Kong's 404 in every version.
+        _, report, _ = run("protocols: [http, https]")
         self.assertNotIn("trailing-slash-bare-path", codes(report))
         self.assertIn("trailing-slash-prefix", codes(report, "info"))
 
@@ -1516,6 +1552,21 @@ class BarePathTest(unittest.TestCase):
         self.assertIn("without a Content-Type", caveat.message)
         self.assertNotIn("trailing-slash-bare-path-response", codes(run(
             {"direct_response": {"status": 404, "body": {"inline_string": "Gone"}}})))
+        # Envoy 1.39 sends {"reason":"Gone"} with Content-Type application/json for an empty inline body with a
+        # body_format: the format is reported, and the bodyless claim is not made.
+        for direct in ({"status": 404, "body": {"inline_string": ""}, "body_format": {"json_format": {"reason": "Gone"}}},
+                       {"status": 404, "body_format": {"json_format": {"reason": "Gone"}}}):
+            with self.subTest(direct=direct):
+                messages = [c.message for c in run({"direct_response": direct}).caveats
+                            if c.code == "trailing-slash-bare-path-response"]
+                self.assertTrue(any("body_format" in m for m in messages), messages)
+                self.assertFalse(any("without a Content-Type" in m for m in messages), messages)
+        # Response header operations (which can set the Content-Type) leave the bodyless claim out too.
+        messages = [c.message for c in run({"response_headers_to_add": [
+            {"header": {"key": "content-type", "value": "application/problem+json"}}]}).caveats
+            if c.code == "trailing-slash-bare-path-response"]
+        self.assertTrue(any("response_headers_to_add" in m for m in messages), messages)
+        self.assertFalse(any("without a Content-Type" in m for m in messages), messages)
 
     def test_envoy_direct_response_body_format_is_reported_when_copied(self):
         def run(direct):
@@ -2270,6 +2321,40 @@ class BarePathTest(unittest.TestCase):
                     self.assertIn("the same", caveat.message)
                 self.assertTrue(all("a" * 120 not in c.message for c in caveats))
                 self.assertLess(sum(len(c.message) for c in caveats), 100 * 400)
+
+    def test_nginx_refused_prefix_location_still_redirects_its_bare_path(self):
+        # NGINX 1.31 answers GET /api with 301 Location: /api/ for a prefix location that passes requests on, in the
+        # find-config phase, before its limit_except (which the conversion refuses) runs: the 301 is kept for /api
+        # and the slash path keeps its refused placeholder.
+        def run(extra="", server=""):
+            return nginx(f"""
+                http {{
+                  server {{
+                    listen 8080;
+                    client_max_body_size 0;
+                    absolute_redirect off;
+                    {server}
+                    location /api/ {{ limit_except GET {{ deny all; }} proxy_pass http://127.0.0.1:1; }}
+                    {extra}
+                    location / {{ proxy_pass http://127.0.0.1:9000; }}
+                  }}
+                }}
+            """)
+        result, report, _ = run()
+        assert_structurally_valid(self, result.config)
+        guard = self.guard_termination(result.config)
+        self.assertEqual((guard["status_code"], guard["headers"]["location"]), (301, "/api/"))
+        self.assertIn("nginx-bare-path-redirect", codes(report, "warning"))
+        self.assertEqual(self.guard_termination(result.config, "/api")["status_code"], 503)  # the placeholder
+        # A server-level rewrite runs before location selection: the answer for /api is not certain (503).
+        result, report, _ = run(server="rewrite ^/api$ /replacement last; location = /replacement { return 204; }")
+        self.assertEqual(self.guard_termination(result.config)["status_code"], 503)
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        # Control: a location named like the bare path is selected instead; no redirect is added for it.
+        result, report, _ = run(extra='location = /api { return 200 "bare"; }')
+        self.assertNotIn("nginx-bare-path-redirect", codes(report))
+        bare = [proxy for proxy in proxies(result.config) if proxy.get("listen_path") == "=/api"]
+        self.assertEqual(len(bare), 1, bare)
 
     def test_nginx_server_rewrite_before_a_refused_exact_location_is_uncertain(self):
         # NGINX 1.31 answers GET /api with 204: the server-level rewrite runs before location selection, so the

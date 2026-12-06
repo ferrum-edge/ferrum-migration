@@ -807,7 +807,13 @@ class _Envoy:
                 spec.note_response("Envoy also sends the response_headers_to_add headers of the route, virtual host "
                                    "or route configuration with this direct response, which the translated response "
                                    "does not send")
-            if mapping(raw.get("direct_response")).get("body_format") is not None:
+            body_format = mapping(raw.get("direct_response")).get("body_format")
+            if spec.termination is not None and not spec.termination.get("body") and body_format is None \
+                    and spec.termination.get("status_code") not in (204, 205, 304) \
+                    and not (seq(raw.get("response_headers_to_add")) or seq(mapping(vhost).get("response_headers_to_add"))
+                             or shared.get("response_add")):
+                spec.source_bodyless = True
+            if body_format is not None:
                 spec.note_response("Envoy formats this direct response's body with its body_format (which can "
                                    "include request values) and derives the Content-Type from that format, while "
                                    "the translated response sends the inline text as text/plain")

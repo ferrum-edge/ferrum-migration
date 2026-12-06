@@ -1373,6 +1373,10 @@ class _Kong:
             protocols = []
         elif not protocols:
             protocols = ["http", "https"]
+        # Kong 3.10 defaults a route's protocols to http and https; Kong 3.16 to https alone (a plaintext request
+        # the route matches gets 426): the version is not in the file, so a termination on such a route is not a
+        # certain answer for plaintext requests.
+        protocols_defaulted = raw_protocols is None
         if not protocol_invalid and not all(protocol in HTTP_PROTOCOLS for protocol in protocols):
             skipped = RouteSpec(ref=ref, name=name, skip=True, skip_reason="stream route")
             self.plan.routes.append(skipped)
@@ -1486,6 +1490,11 @@ class _Kong:
                 spec.refuse(auth_composition)
             if termination is not None:
                 spec.termination = termination
+                if "message" in termination:
+                    spec.note_response("Kong sends a request-termination message as a JSON object with only the "
+                                       "message, with Content-Type application/json; charset=utf-8, while the "
+                                       "translated response adds a status_code field and sends Content-Type "
+                                       "application/json")
                 # Kong runs request-termination (priority 2) after nearly every other plugin, any of which can
                 # answer first (401 from key-auth, 429 from rate limiting...); a TLS-only route answers a plaintext
                 # request it matches with its https_redirect_status_code (426 by default) instead.
@@ -1495,7 +1504,7 @@ class _Kong:
                 # for every request they match.
                 spec.termination_preemptible = bool(plugins) or bool(self.plan.global_plugins) or requires_tls \
                     or bool(plugin_refusals) or any(protocol not in ("http", "https") for protocol in protocols) \
-                    or disabled is None or index in self.conditional_termination_routes
+                    or disabled is None or index in self.conditional_termination_routes or protocols_defaulted
                 if any(p.name == "cors" for p in plugins):
                     spec.refuse("route combines cors with request-termination; Kong runs cors on preflight and "
                                 "terminated responses, which this converter does not combine with a static "

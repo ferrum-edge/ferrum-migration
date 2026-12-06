@@ -3446,12 +3446,19 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                and route.path != "/" and route.path.endswith("/")
                                and (route.source_auto_redirect
                                     or (route.source_vhost, route.path) in lookup.nginx_redirect_names))
-        if (cand.placeholder and not exact_redirect_only) \
+        # A refused NGINX `location /api/` that passes requests on still has NGINX redirect /api in the find-config
+        # phase, before the location's own handlers (limit_except, for example) run: only its redirect is added (the
+        # slash path keeps its refusal), unless the server's processing or admission is not preserved (checked below).
+        prefix_redirect_only = (plan.platform == "nginx" and cand.placeholder and route.kind == "prefix"
+                                and route.trailing_slash and route.prefix_semantics == "string"
+                                and bool(route.path) and route.path != "/" and route.source_auto_redirect)
+        redirect_only = exact_redirect_only or prefix_redirect_only
+        if (cand.placeholder and not redirect_only) \
                 or not (exact_redirect_only or (route.kind == "prefix" and route.trailing_slash
                                                 and route.prefix_semantics == "string")):
             continue
         bare = route.path[:-1] if exact_redirect_only else (route.path or "/")
-        if cand.placeholder and (cand.listen_path != "=" + route.path
+        if cand.placeholder and exact_redirect_only and (cand.listen_path != "=" + route.path
                                  or (route.source_vhost, bare) in lookup.nginx_location_names):
             # A refused `location = /api/` is still selected for /api (unless a location named /api exists in the
             # server): its bare path is handled below like a migrated one's, with a refusal where NGINX's answer
@@ -3469,7 +3476,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                 _check_method_limited_cover(plan, lookup, route, bare, [], port, idx.catchall[port], report)
                 continue
             if idx is not None and idx.all_by_port.get(port):
-                if exact_redirect_only:
+                if redirect_only:
                     _report_lost_nginx_redirect(plan, lookup, route, bare, report)
                     continue
                 _fail_close(cand, f"a named exact route for {route.path} prevents adding a catch-all bare-path guard")
@@ -3482,7 +3489,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
             guard_hosts = []
         else:
             if idx is not None and idx.catchall.get(port):
-                if exact_redirect_only:
+                if redirect_only:
                     _report_lost_nginx_redirect(plan, lookup, route, bare, report)
                     continue
                 _fail_close(cand, f"a catch-all exact route for {route.path} prevents adding a host-scoped bare-path guard")
@@ -3534,7 +3541,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                     for host in cand.hosts:
                         if host.startswith("*."):
                             _check_inner_host_covers(plan, lookup, route, bare, port, idx, host[1:], own, report)
-            if blocked and exact_redirect_only:
+            if blocked and redirect_only:
                 _report_lost_nginx_redirect(plan, lookup, route, bare, report)
                 continue
             if blocked:
@@ -3551,7 +3558,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-bare", hosts=list(guard_hosts), kind="exact",
                               path=bare)
         outcome = _bare_path_source_outcome(plan, lookup, route, bare, guard_hosts, port)
-        if exact_redirect_only and cand.placeholder and route.source_server_unsupported:
+        if redirect_only and cand.placeholder and route.source_server_unsupported:
             # Server-level processing the conversion does not support (a rewrite, for example) runs before location
             # selection and can answer the bare path itself: neither the redirect nor NGINX's 404 is certain.
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
@@ -3566,7 +3573,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                          "Resolve the server's refusal and convert again.")
             continue
         admission = _bare_path_admission_problem(plan, route, mode)
-        if admission and (outcome[0] == "redirect" or (exact_redirect_only and cand.placeholder)):
+        if admission and (outcome[0] == "redirect" or (redirect_only and cand.placeholder)):
             # The answer comes from this location's server (its 301, or the 404 for its internal location, with that
             # server's headers), but Ferrum would send it to requests that server never admitted.
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port, termination=REFUSED_TERMINATION,
@@ -3635,6 +3642,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                              f"Remove the error_page for 301 from that location, or add an explicit route for {bare} "
                              "in the source, and convert again.")
             continue
+        if prefix_redirect_only:
+            continue  # NGINX does not redirect the bare path here: the refused placeholder keeps answering it
         if exact_redirect_only and cand.placeholder:
             # NGINX selects this refused exact location for the bare path. The find-config phase answers an external
             # request for an internal one with 404 before the location's handlers run; otherwise the location itself
@@ -3701,8 +3710,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], report
                                    "does not read; the exact route added for it sends the translated Content-Type.",
                                    f"If clients depend on the Content-Type for {route.path}, add an explicit route for "
                                    "it in the source and convert again.")
-                if plan.platform in ("envoy", "istio") and not (winner.termination or {}).get("body") \
-                        and winner.termination.get("status_code") not in (204, 205, 304):
+                if winner.source_bodyless:
                     report.warning("trailing-slash-bare-path-response", route.ref,
                                    f"The source answered the bare path {route.path} with the 404 response of "
                                    f"{winner.ref}, which Envoy sends without a body and without a Content-Type "

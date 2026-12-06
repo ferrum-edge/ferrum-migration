@@ -801,7 +801,11 @@ class _Istio:
                 spec.termination = {"status_code": status, "content_type": "text/plain",
                                     "body": str(body.get("string", ""))}
             raw_headers = entry.get("headers")
-            if raw_headers and (not isinstance(raw_headers, dict) or raw_headers.get("response")):
+            response_ops = bool(raw_headers) and (not isinstance(raw_headers, dict) or bool(raw_headers.get("response")))
+            if spec.termination is not None and not spec.termination.get("body") and not response_ops \
+                    and spec.termination.get("status_code") not in (204, 205, 304):
+                spec.source_bodyless = True
+            if response_ops:
                 spec.note_response("Istio also applies the route's headers.response operations (set, add, remove; "
                                    "Content-Type included) to this direct response, which the translated response "
                                    "does not apply")

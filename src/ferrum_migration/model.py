@@ -201,6 +201,10 @@ class RouteSpec:
     #: The source never selects this route for a request (Kong leaves out the routes of a disabled service), so it
     #: neither answers nor shadows a bare path in the source.
     source_never_selected: bool = False
+    #: Envoy and Istio only: the source sends the route's direct response without a body and without a Content-Type
+    #: header (no inline body, no body_format, no response header operations; not 204, 205 or 304), while the
+    #: translated termination sends an empty body with Content-Type: text/plain.
+    source_bodyless: bool = False
     #: How the source's own response for the route differs from its translated termination (for example NGINX's
     #: generated error page, or Envoy response headers the termination does not send), or ``None``.
     source_response_note: str | None = None

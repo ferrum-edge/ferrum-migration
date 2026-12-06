@@ -29,6 +29,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `trailing-slash-guard-conflict`, naming the lost 404, when it is `internal`), and a prefix
   location is refused with error `trailing-slash-guard-conflict`. A refused exact `location = /api/`,
   which NGINX still selects for `/api`, gets that bare-path route too: the 301 when it redirects,
+  as does a refused prefix `location /api/` that passes requests on (NGINX redirects `/api` before the
+  location's own handlers run; the slash path keeps its refusal),
   404 when it is `internal` (with error `trailing-slash-bare-path` when its `error_page` for 404
   can change that answer, whichever location of the node is declared first; a 503 with that error when the server has
   directives the conversion does not support, such as a `rewrite`, which run before location selection). The redirect carries the static `add_header`
@@ -45,7 +47,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `return`), unless an NGINX `error_page` for 404 applies to it (a `return 404` without text, or an
   `internal` location;
   error `trailing-slash-bare-path`: it can change the status; a Kong 404 termination that other
-  plugins run before (translated or refused ones), one with a `condition` (Kong skips it when false), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either (a Kong route whose service has `enabled: false` and a verified HTTP-subsystem protocol is not a candidate; with another or an unreadable protocol it stays one), nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
+  plugins run before (translated or refused ones), one with a `condition` (Kong skips it when false), or on a TLS-only route (426 for plaintext) or a route whose protocols are not only `http` and `https` (a gRPC route answers a request that is not gRPC with 415), is not a certain 404 either (nor is one on a Kong route without `protocols`: Kong 3.10 defaults them to `http` and `https`, Kong 3.16 to `https` alone, which answers plaintext with 426; a Kong route whose service has `enabled: false` and a verified HTTP-subsystem protocol is not a candidate; with another or an unreadable protocol it stays one), nor are NGINX server-level access rules that can deny (allow-only rules cannot) when no
   location matches, an Envoy `local_reply_config`, an HCM fault filter abort when no route
   certainly matches, an HCM health_check filter not in pass-through mode that may match it, an
   NGINX location that may be selected for it (the longest matching prefix, or a regex location
@@ -68,8 +70,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   not copied, and where its translated response differs from the source's, such as NGINX's HTML
   page for `return 404` without text, a non-`text/plain` `default_type`, a Content-Type taken from
   the bare path's extension, NGINX `gzip on` or `charset`, or Envoy
-  `response_headers_to_add` or `body_format` on a direct response, a direct response without a body (Envoy sends it without a Content-Type), or Istio `headers.response` on a
-  `directResponse`, the same warning says so), and a native gRPC
+  `response_headers_to_add` or `body_format` on a direct response, a direct response without a body, body format
+  or response header operations (Envoy sends it without a Content-Type), Istio `headers.response` on a
+  `directResponse`, or a Kong `request-termination` `message` (Kong sends only the message, with
+  `application/json; charset=utf-8`), the same warning says so), and a native gRPC
   request gets HTTP 200 with `grpc-status: 12` from Ferrum, as from Envoy and Istio's proxies but
   unlike a source that sends the HTTP 404 (noted in the report, with
   NGINX's built-in HTML 404 page versus Ferrum's JSON body where nothing is copied). For
