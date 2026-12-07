@@ -34,6 +34,9 @@ from .common import (SourceContext, apply_first_match_order, apply_termination_r
 
 PLATFORM = "istio"
 ROOT_NAMESPACE = "istio-system"
+# Sentinel representing any namespace not explicitly listed in a DestinationRule's exportTo (for example
+# Helm's istio-ingress). Angle brackets guarantee it can never collide with a valid Kubernetes namespace.
+_UNLISTED_GATEWAY_POD_NS = "<unlisted-gateway-pod-namespace>"
 ISTIO_GROUPS = ("networking.istio.io/", "security.istio.io/", "extensions.istio.io/", "telemetry.istio.io/")
 POLICY_KINDS = ("AuthorizationPolicy", "RequestAuthentication", "EnvoyFilter", "WasmPlugin")
 DEFAULT_RETRY_ON = "connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes"
@@ -1378,7 +1381,23 @@ class _Istio:
             return (2, 0), None
         if host.startswith("*.") and "*" not in host[2:]:
             return ((1, -len(host)), None) if matching.host_cover(host, fqdn) else (None, None)
-        return None, f"DestinationRule host pattern {safe_label(host, 64)} uses unsupported wildcard syntax"
+        # Unsupported wildcard syntax (e.g. *bar.example or foo*.example): only flag when the wildcard pattern
+        # can glob-match fqdn so an unrelated DestinationRule never poisons unrelated routes.
+        parts = host.split("*")
+        start = len(parts[0])
+        end = len(fqdn) - len(parts[-1])
+        if start <= end and fqdn.startswith(parts[0]) and fqdn.endswith(parts[-1]):
+            pos = start
+            matched = True
+            for part in parts[1:-1]:
+                idx = fqdn.find(part, pos, end)
+                if idx == -1:
+                    matched = False
+                    break
+                pos = idx + len(part)
+            if matched:
+                return None, f"DestinationRule host pattern {safe_label(host, 64)} uses unsupported wildcard syntax"
+        return None, None
 
     def _select_dr_in_namespace(
         self,
@@ -1511,6 +1530,7 @@ class _Istio:
             if not is_public and targets:
                 for target_ns in sorted(targets):
                     add_ns(target_ns)
+        add_ns(_UNLISTED_GATEWAY_POD_NS)
         return namespaces, None
 
     def _destination_rule(self, fqdn: str, gw_ns: str, svc_ns: str | None) -> tuple[dict | None, str | None]:
@@ -1518,9 +1538,9 @@ class _Istio:
 
         Static Istio CRDs do not declare which namespace the gateway *pods* run in (commonly
         ``istio-system``, ``istio-ingress``, or ``gw_ns``). Evaluate the lookup across ``gw_ns``,
-        ``ROOT_NAMESPACE``, every namespace holding a DestinationRule matching ``fqdn``, and every
-        namespace explicitly named in such a rule's ``exportTo``, and fail closed whenever any two
-        candidate pod namespaces resolve to different DestinationRules.
+        ``ROOT_NAMESPACE``, every namespace holding a DestinationRule matching ``fqdn``, every
+        namespace explicitly named in such a rule's ``exportTo``, and a sentinel unlisted namespace,
+        and fail closed whenever any two candidate pod namespaces resolve to different DestinationRules.
         """
         candidates, problem = self._candidate_pod_namespaces(fqdn, gw_ns)
         if problem:
@@ -1534,9 +1554,14 @@ class _Istio:
             if first_ns is None:
                 first_rule, first_ns = rule, proxy_ns
             elif rule is not first_rule:
+                other_desc = (
+                    "an unlisted gateway pod namespace"
+                    if proxy_ns == _UNLISTED_GATEWAY_POD_NS
+                    else f"namespace '{safe_label(proxy_ns, 48)}'"
+                )
                 return None, (f"DestinationRule resolution for {safe_label(fqdn, 64)} differs depending on whether "
-                              f"the gateway pods run in namespace '{safe_label(first_ns, 48)}' or "
-                              f"'{safe_label(proxy_ns, 48)}'; policy resolution is ambiguous")
+                              f"the gateway pods run in namespace '{safe_label(first_ns, 48)}' or {other_desc}; "
+                              "policy resolution is ambiguous")
         return first_rule, None
 
     @staticmethod

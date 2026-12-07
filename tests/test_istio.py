@@ -1615,6 +1615,61 @@ class IstioAuditFixesTest(unittest.TestCase):
         self.assertFalse(rep_ws_same.has_errors)
         self.assertEqual(one_proxy(self, r_ws_same.config, "=/pay", "pay.example.test")["backend_scheme"], "https")
 
+        # Round 3 #1: an unrelated DR with an unsupported wildcard host (*bar.unrelated.example or *.unrelated*)
+        # in another namespace must NOT poison or refuse unrelated routes like /pay, while a matching unsupported
+        # wildcard (*payments.prod.svc.cluster.local) in another namespace still fails closed.
+        dr_unrelated_wild = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: unrelated-wild, namespace: team-z}
+            spec:
+              host: "*bar.unrelated.example"
+              trafficPolicy: {tls: {mode: SIMPLE}}
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: unrelated-double-wild, namespace: team-z}
+            spec:
+              host: "*.unrelated*"
+              trafficPolicy: {tls: {mode: SIMPLE}}
+        """)
+        r_unrel, rep_unrel, _ = migrate("istio", base_gw_vs + dr_prod_exact_simple + dr_unrelated_wild)
+        self.assertFalse(rep_unrel.has_errors)
+        self.assertEqual(one_proxy(self, r_unrel.config, "=/pay", "pay.example.test")["backend_scheme"], "https")
+
+        dr_matching_wild = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: matching-wild, namespace: team-z}
+            spec:
+              host: "*payments.prod.svc.cluster.local"
+              trafficPolicy: {tls: {mode: DISABLE}}
+        """)
+        r_mwild, rep_mwild, _ = migrate("istio", base_gw_vs + dr_prod_exact_simple + dr_matching_wild)
+        self.assertTrue(rep_mwild.has_errors)
+        self.assertEqual(one_proxy(self, r_mwild.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # Round 3 #2: Gateway in istio-system + DR in prod exported only to [".", "istio-system"] must fail
+        # closed because gateway pods could run in an unlisted namespace (such as istio-ingress) that does not
+        # see the DR.
+        dr_prod_limited = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: prod-limited, namespace: prod}
+            spec:
+              host: payments.prod.svc.cluster.local
+              exportTo: [".", "istio-system"]
+              trafficPolicy: {tls: {mode: SIMPLE, caCertificates: /etc/certs/ca.pem}}
+        """)
+        r_lim, rep_lim, _ = migrate("istio", base_gw_vs + dr_prod_limited)
+        self.assertTrue(rep_lim.has_errors)
+        self.assertEqual(one_proxy(self, r_lim.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
     def test_local_response_headers_and_redirect_query_preservation(self):
         # Issue #21: Istio directResponse/redirect preserve supported response headers, refuse unrepresentable
         # ones, and refuse redirects without a fixed query string in uri (Envoy preserves incoming query).
