@@ -24,7 +24,8 @@ from ..errors import InputError
 from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (SourceContext, apply_first_match_order, check_route_budget, choose_main_port, cors_config,
+from .common import (SourceContext, apply_first_match_order, apply_termination_response_headers,
+                     check_route_budget, choose_main_port, cors_config,
                      cors_origin_star_probe, envoy_cookie_hash, fault_injection_config, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
                      literal_value, mapping,
@@ -58,6 +59,8 @@ class _Istio:
         self.no_dr_warned = False
         # internal.istio.io/route-semantics of the VirtualService being translated ("ingress", "gateway" or None).
         self.route_semantics: str | None = None
+        # Workload selector of the Gateway currently being bound (for DestinationRule workloadSelector checks).
+        self.current_gw_selector: dict = {}
         self.resilience_cache: dict[tuple, tuple[dict | None, dict]] = {}
         # --kubernetes-service-discovery: Kubernetes Service objects from the input, by (namespace, name).
         self.services: dict[tuple[str, str], dict] = {}
@@ -288,6 +291,7 @@ class _Istio:
     def _bind(self, vs: dict, spec: dict, namespace: str, name: str, ref: str, vs_hosts: list[str],
               gateway: dict, gw_ns: str, gateway_ref: str) -> None:
         settings = self.plan.settings
+        self.current_gw_selector = mapping(mapping(gateway.get("spec")).get("selector"))
         # One group per Ferrum projection: (listen_port, requires_tls, client CA, TLS refusal). HTTPS servers with
         # different client trust stay apart, so one server's trust requirement never covers another's hosts.
         groups: dict[tuple, dict] = {}
@@ -797,19 +801,29 @@ class _Istio:
             else:
                 spec.termination = {"status_code": status, "content_type": "text/plain",
                                     "body": str(body.get("string", ""))}
+            if entry.get("fault"):
+                spec.refuse("Istio VirtualService cannot combine fault with directResponse")
+            self._apply_local_response_headers(spec, entry.get("headers"))
             return
         if entry.get("redirect"):
             redirect = mapping(entry["redirect"])
             scheme = redirect.get("scheme") or ("https" if requires_tls else None)
             authority, uri = redirect.get("authority"), redirect.get("uri")
             code = util.as_int(redirect.get("redirectCode")) or 301
-            location = f"{scheme}://{authority}{uri}" if (scheme and authority and uri) else ""
-            if not (scheme and authority and uri) or redirect.get("derivePort") or redirect.get("port") \
-                    or not 200 <= code <= 599 or not header_value_ok(location, nonempty=True, strict_ws=True):
+            location = f"{scheme}://{authority}{uri}" if (scheme and authority and isinstance(uri, str) and uri) else ""
+            if not (scheme and authority and isinstance(uri, str) and uri) or redirect.get("derivePort") \
+                    or redirect.get("port") or not 200 <= code <= 599 \
+                    or not header_value_ok(location, nonempty=True, strict_ws=True):
                 spec.refuse("only fully static redirects (scheme, authority and uri without custom port) are migrated")
+            elif "?" not in uri:
+                spec.refuse("Istio redirect preserves incoming query strings unless uri sets a fixed query, "
+                            "which Ferrum request_termination cannot reproduce dynamically")
             else:
                 spec.termination = {"status_code": code, "headers": {"location": location},
                                     "body": ""}
+            if entry.get("fault"):
+                spec.refuse("Istio VirtualService cannot combine fault with redirect")
+            self._apply_local_response_headers(spec, entry.get("headers"))
             return
         destinations = [mapping(d) for d in seq(entry.get("route"))]
         if not destinations:
@@ -1049,6 +1063,39 @@ class _Istio:
         if response_rules:
             spec.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, spec.ref))
 
+    def _apply_local_response_headers(self, spec: RouteSpec, raw_headers: Any) -> None:
+        """Apply Istio ``headers.response`` operations onto a ``directResponse`` or ``redirect`` termination."""
+        if raw_headers is None:
+            return
+        if not isinstance(raw_headers, dict):
+            spec.refuse("route headers section is not a mapping")
+            return
+        raw_resp = raw_headers.get("response")
+        if raw_resp is None:
+            return
+        if not isinstance(raw_resp, dict):
+            spec.refuse("response headers section is not a mapping")
+            return
+        ops: list[tuple[str, Any, Any]] = []
+        for action, section in (("overwrite_or_add", "set"), ("append_or_add", "add")):
+            raw_section = raw_resp.get(section)
+            if raw_section is None:
+                continue
+            if not isinstance(raw_section, dict):
+                spec.refuse(f"response header '{section}' section is not a mapping")
+                return
+            for key, value in raw_section.items():
+                ops.append((action, key, str(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else value))
+        raw_remove = raw_resp.get("remove")
+        if raw_remove is not None:
+            remove_list = str_list(raw_remove)
+            if remove_list is None:
+                spec.refuse("response header 'remove' list has unexpected types")
+                return
+            for key in remove_list:
+                ops.append(("remove", key, None))
+        apply_termination_response_headers(spec, ops)
+
     # ------------------------------------------------------------ destinations
 
     def _destinations(self, spec: RouteSpec, destinations: list[dict], namespace: str, gw_ns: str) -> None:
@@ -1128,7 +1175,7 @@ class _Istio:
             ports = [mapping(p) for p in seq(mapping((service or {}).get("spec")).get("ports"))]
             if len(ports) == 1:
                 port = util.parse_port(ports[0].get("port"))
-        targets, port, se_sans, problem = self._service_entry_targets(fqdn, port)
+        targets, port, se_sans, se_ns, problem = self._service_entry_targets(fqdn, port)
         if problem:
             return {"problem": problem}
         discovery = None
@@ -1144,7 +1191,14 @@ class _Istio:
                                     "A weighted split over several destinations is served from one merged Ferrum "
                                     "upstream, which cannot combine service-discovery providers; "
                                     f"{safe_label(fqdn)} keeps its Service DNS name for this route.")
-        rule = self._destination_rule(fqdn, gw_ns)
+        svc_ns = se_ns
+        if svc_ns is None and fqdn.endswith(".svc.cluster.local"):
+            labels = fqdn.split(".")
+            if len(labels) == 5:
+                svc_ns = labels[1]
+        rule, dr_problem = self._destination_rule(fqdn, gw_ns, svc_ns)
+        if dr_problem:
+            return {"problem": dr_problem}
         tls, scheme, algorithm, hash_policy, problem = self._traffic_policy(rule, port, ref, se_sans)
         if problem:
             return {"problem": problem}
@@ -1244,53 +1298,120 @@ class _Istio:
 
     def _service_entry_targets(
         self, fqdn: str, port: int | None
-    ) -> tuple[list[Target], int | None, list[str] | None, str | None]:
+    ) -> tuple[list[Target], int | None, list[str] | None, str | None, str | None]:
         for entry in self.service_entries:
             spec = mapping(entry.get("spec"))
             hosts = [h.lower() for h in (str_list(spec.get("hosts")) or [])]
             if not any(matching.host_cover(h, fqdn) for h in hosts):
                 continue
+            se_ns, _se_name = _meta(entry)
             raw_se_sans = spec.get("subjectAltNames")
             se_sans: list[str] | None = [] if raw_se_sans is None else str_list(raw_se_sans)
             ports = [mapping(p) for p in seq(spec.get("ports"))]
             if port is None and len(ports) == 1:
                 port = util.parse_port(ports[0].get("number"))
             if port is None:
-                return [], None, se_sans, "destination port is required (ServiceEntry has several ports)"
+                return [], None, se_sans, se_ns, "destination port is required (ServiceEntry has several ports)"
             port_entry = next((p for p in ports if util.parse_port(p.get("number")) == port), {})
             resolution = str(spec.get("resolution", "NONE")).upper()
             if resolution == "NONE":
-                return [], port, se_sans, "ServiceEntry with resolution NONE (passthrough) is not migrated"
+                return [], port, se_sans, se_ns, "ServiceEntry with resolution NONE (passthrough) is not migrated"
             endpoints = [mapping(e) for e in seq(spec.get("endpoints"))]
             if not endpoints:
-                return [Target(fqdn, util.parse_port(port_entry.get("targetPort")) or port, 1)], port, se_sans, None
+                return [Target(fqdn, util.parse_port(port_entry.get("targetPort")) or port, 1)], port, se_sans, se_ns, None
             targets = []
             for endpoint in endpoints:
                 address = endpoint.get("address")
                 if not isinstance(address, str) or address.startswith("unix://"):
-                    return [], port, se_sans, "ServiceEntry endpoint address is not representable"
+                    return [], port, se_sans, se_ns, "ServiceEntry endpoint address is not representable"
                 endpoint_port = util.parse_port(mapping(endpoint.get("ports")).get(str(port_entry.get("name", "")))) \
                     or util.parse_port(port_entry.get("targetPort")) or port
                 targets.append(Target(address, endpoint_port, util.as_int(endpoint.get("weight")) or 1))
-            return targets, port, se_sans, None
+            return targets, port, se_sans, se_ns, None
         if port is None:
-            return [], None, [], "destination port is required (no ServiceEntry describes the service ports)"
-        return [Target(fqdn, port, 1)], port, [], None
+            return [], None, [], None, "destination port is required (no ServiceEntry describes the service ports)"
+        return [Target(fqdn, port, 1)], port, [], None, None
 
-    def _destination_rule(self, fqdn: str, gw_ns: str) -> dict | None:
-        best = None
-        best_rank = None
-        for rule in self.destination_rules:
-            ns, _name = _meta(rule)
-            host = str(mapping(rule.get("spec")).get("host", "")).lower()
-            host = _fqdn(host, ns) if host and "*" not in host else host
-            if not host or not matching.host_cover(host, fqdn):
-                continue
-            namespace_rank = 0 if ns == gw_ns else (1 if fqdn.split(".")[1:2] == [ns] else 2)
-            rank = (0 if host == fqdn else 1, namespace_rank)
-            if best_rank is None or rank < best_rank:
-                best, best_rank = rule, rank
-        return best
+    @staticmethod
+    def _dr_visible(spec: dict, rule_ns: str, consumer_ns: str) -> tuple[bool, str | None]:
+        raw = spec.get("exportTo")
+        if raw is None:
+            return True, None
+        exports = str_list(raw)
+        if exports is None:
+            return False, "DestinationRule spec.exportTo has unexpected types"
+        if not exports:
+            return True, None
+        visible = ("*" in exports) or (consumer_ns in exports) or ("." in exports and rule_ns == consumer_ns)
+        return visible, None
+
+    @staticmethod
+    def _dr_host_specificity(raw_host: Any, rule_ns: str, fqdn: str) -> tuple[tuple[int, int] | None, str | None]:
+        if not isinstance(raw_host, str) or not raw_host.strip():
+            return None, None
+        host = raw_host.strip().lower()
+        if "*" not in host:
+            expanded = _fqdn(host, rule_ns)
+            return ((0, 0), None) if expanded == fqdn else (None, None)
+        if host == "*":
+            return (2, 0), None
+        if host.startswith("*.") and "*" not in host[2:]:
+            return ((1, -len(host)), None) if matching.host_cover(host, fqdn) else (None, None)
+        return None, f"DestinationRule host pattern {safe_label(host, 64)} uses unsupported wildcard syntax"
+
+    def _destination_rule(self, fqdn: str, gw_ns: str, svc_ns: str | None) -> tuple[dict | None, str | None]:
+        """Select the effective Istio DestinationRule following Istio's push_context lookup rules.
+
+        Search order: (1) gateway namespace ``gw_ns``, (2) service namespace ``svc_ns``, (3) mesh root
+        namespace ``istio-system``. Rules outside these namespaces or not visible to ``gw_ns`` via
+        ``spec.exportTo`` are excluded. Within the first scope containing a visible match, the most
+        specific host wins (exact > longest wildcard suffix > ``*``). Malformed ``exportTo``,
+        ambiguous ties at the winning specificity, unsupported wildcard patterns, or non-disjoint
+        ``workloadSelector`` rules fail closed.
+        """
+        scopes: list[str] = []
+        for candidate_ns in (gw_ns, svc_ns, ROOT_NAMESPACE):
+            if candidate_ns and candidate_ns not in scopes:
+                scopes.append(candidate_ns)
+        for scope_ns in scopes:
+            matches: list[tuple[tuple[int, int], dict]] = []
+            for rule in self.destination_rules:
+                ns, _name = _meta(rule)
+                if ns != scope_ns:
+                    continue
+                spec = mapping(rule.get("spec"))
+                specificity, host_problem = self._dr_host_specificity(spec.get("host"), ns, fqdn)
+                if host_problem is not None:
+                    visible, vis_problem = self._dr_visible(spec, ns, gw_ns)
+                    if vis_problem:
+                        return None, vis_problem
+                    if visible:
+                        return None, host_problem
+                    continue
+                if specificity is None:
+                    continue
+                visible, vis_problem = self._dr_visible(spec, ns, gw_ns)
+                if vis_problem is not None:
+                    return None, vis_problem
+                if not visible:
+                    continue
+                if spec.get("workloadSelector") is not None:
+                    ws_labels = mapping(mapping(spec.get("workloadSelector")).get("matchLabels"))
+                    if not isinstance(spec.get("workloadSelector"), dict) or not ws_labels \
+                            or not _selectors_disjoint(self.current_gw_selector, ws_labels):
+                        return None, ("DestinationRule workloadSelector may apply to this gateway's workloads; "
+                                      "TLS/traffic policy resolution is ambiguous")
+                    continue
+                matches.append((specificity, rule))
+            if matches:
+                best_spec = min(item[0] for item in matches)
+                winners = [item[1] for item in matches if item[0] == best_spec]
+                if len(winners) > 1:
+                    return None, (f"multiple visible DestinationRules in namespace {safe_label(scope_ns, 48)} match "
+                                  f"{safe_label(fqdn, 64)} with equal specificity; TLS/traffic policy resolution is "
+                                  "ambiguous")
+                return winners[0], None
+        return None, None
 
     @staticmethod
     def _effective_policy(rule: dict, port: int | None) -> dict:

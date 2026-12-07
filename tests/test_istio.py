@@ -1297,5 +1297,248 @@ class IstioCaseAndNamesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+class IstioAuditFixesTest(unittest.TestCase):
+    def test_destination_rule_export_to_scope_and_wildcard_specificity(self):
+        # GHSA-5q4p-62jq-x2rm live repro: narrower wildcard (*.prod.svc.cluster.local) beats broader wildcard
+        # (*.svc.cluster.local) regardless of YAML order.
+        base_gw_vs = textwrap.dedent("""
+            apiVersion: networking.istio.io/v1
+            kind: Gateway
+            metadata: {name: gw, namespace: istio-system}
+            spec:
+              selector: {istio: ingressgateway}
+              servers:
+                - port: {number: 80, name: http, protocol: HTTP}
+                  hosts: [pay.example.test]
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {name: vs, namespace: prod}
+            spec:
+              hosts: [pay.example.test]
+              gateways: [istio-system/gw]
+              http:
+                - match: [{uri: {exact: /pay}}]
+                  route: [{destination: {host: payments.prod.svc.cluster.local, port: {number: 443}}}]
+        """)
+        dr_broad_disable = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: broad, namespace: istio-system}
+            spec:
+              host: "*.svc.cluster.local"
+              trafficPolicy: {tls: {mode: DISABLE}}
+        """)
+        dr_narrow_mtls = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: narrow, namespace: istio-system}
+            spec:
+              host: "*.prod.svc.cluster.local"
+              trafficPolicy: {tls: {mode: ISTIO_MUTUAL}}
+        """)
+        dr_narrow_simple = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: narrow, namespace: istio-system}
+            spec:
+              host: "*.prod.svc.cluster.local"
+              trafficPolicy: {tls: {mode: SIMPLE, caCertificates: /etc/certs/ca.pem}}
+        """)
+        # Narrower ISTIO_MUTUAL wins even when declared after broader DISABLE -> refused!
+        r_mtls, rep_mtls, _ = migrate("istio", base_gw_vs + dr_broad_disable + dr_narrow_mtls)
+        self.assertTrue(rep_mtls.has_errors)
+        self.assertEqual(one_proxy(self, r_mtls.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        # Narrower SIMPLE wins even when declared after broader DISABLE -> HTTPS!
+        r_simple, rep_simple, _ = migrate("istio", base_gw_vs + dr_broad_disable + dr_narrow_simple)
+        self.assertFalse(rep_simple.has_errors)
+        p_simple = one_proxy(self, r_simple.config, "=/pay", "pay.example.test")
+        self.assertEqual(p_simple["backend_scheme"], "https")
+
+        # Private exportTo: ["."] in another namespace (or service namespace) is NOT visible to istio-system gw!
+        dr_private_other = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: priv-other, namespace: other}
+            spec:
+              host: payments.prod.svc.cluster.local
+              exportTo: ["."]
+              trafficPolicy: {tls: {mode: DISABLE}}
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: priv-prod, namespace: prod}
+            spec:
+              host: payments.prod.svc.cluster.local
+              exportTo: ["."]
+              trafficPolicy: {tls: {mode: DISABLE}}
+        """)
+        r_priv, rep_priv, _ = migrate("istio", base_gw_vs + dr_private_other + dr_narrow_simple)
+        self.assertFalse(rep_priv.has_errors)
+        self.assertEqual(one_proxy(self, r_priv.config, "=/pay", "pay.example.test")["backend_scheme"], "https")
+
+        # Scope precedence: gw_ns (edge) > svc_ns (prod) > mesh root (istio-system).
+        edge_gw_vs = base_gw_vs.replace("namespace: istio-system", "namespace: edge").replace(
+            "gateways: [istio-system/gw]", "gateways: [edge/gw]"
+        )
+        dr_root_disable = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: root-disable, namespace: istio-system}
+            spec:
+              host: payments.prod.svc.cluster.local
+              trafficPolicy: {tls: {mode: DISABLE}}
+        """)
+        dr_svc_simple = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: svc-simple, namespace: prod}
+            spec:
+              host: "*.prod.svc.cluster.local"
+              exportTo: ["*"]
+              trafficPolicy: {tls: {mode: SIMPLE, caCertificates: /etc/certs/ca.pem}}
+        """)
+        r_scope, rep_scope, _ = migrate("istio", edge_gw_vs + dr_root_disable + dr_svc_simple)
+        self.assertFalse(rep_scope.has_errors)
+        self.assertEqual(one_proxy(self, r_scope.config, "=/pay", "pay.example.test")["backend_scheme"], "https")
+
+        # Universal wildcard host: "*" in mesh root applies when no more-specific rule exists.
+        dr_star_mtls = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: mesh-default, namespace: istio-system}
+            spec:
+              host: "*"
+              trafficPolicy: {tls: {mode: ISTIO_MUTUAL}}
+        """)
+        r_star, rep_star, _ = migrate("istio", base_gw_vs + dr_star_mtls)
+        self.assertTrue(rep_star.has_errors)
+        self.assertEqual(one_proxy(self, r_star.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # Equal-specificity tie, malformed exportTo, and matching workloadSelector all fail closed.
+        dr_tie = dr_narrow_simple + dr_narrow_mtls.replace("name: narrow", "name: narrow-2")
+        r_tie, rep_tie, _ = migrate("istio", base_gw_vs + dr_tie)
+        self.assertTrue(rep_tie.has_errors)
+        self.assertEqual(one_proxy(self, r_tie.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        dr_bad_export = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: bad-exp, namespace: istio-system}
+            spec:
+              host: payments.prod.svc.cluster.local
+              exportTo: 123
+              trafficPolicy: {tls: {mode: DISABLE}}
+        """)
+        r_bad_exp, _, _ = migrate("istio", base_gw_vs + dr_bad_export)
+        self.assertEqual(one_proxy(self, r_bad_exp.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+    def test_local_response_headers_and_redirect_query_preservation(self):
+        # Issue #21: Istio directResponse/redirect preserve supported response headers, refuse unrepresentable
+        # ones, and refuse redirects without a fixed query string in uri (Envoy preserves incoming query).
+        doc = textwrap.dedent("""
+            apiVersion: networking.istio.io/v1
+            kind: Gateway
+            metadata: {name: gw, namespace: default}
+            spec:
+              servers:
+                - port: {number: 80, name: http, protocol: HTTP}
+                  hosts: [api.example.test]
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {name: vs, namespace: default}
+            spec:
+              hosts: [api.example.test]
+              gateways: [gw]
+              http:
+                - name: dr-with-headers
+                  match: [{uri: {exact: /healthz}}]
+                  directResponse: {status: 200, body: {string: '{"ok":true}'}}
+                  headers:
+                    response:
+                      set:
+                        Content-Type: application/json
+                        X-Frame-Options: DENY
+                      add:
+                        Cache-Control: no-store
+                      remove: [X-Unused]
+                - name: redir-drops-query
+                  match: [{uri: {exact: /old}}]
+                  redirect:
+                    scheme: https
+                    authority: new.example.test
+                    uri: /new
+                - name: redir-fixed-query-with-headers
+                  match: [{uri: {exact: /fixed}}]
+                  redirect:
+                    scheme: https
+                    authority: new.example.test
+                    uri: /new?src=legacy
+                    redirectCode: 302
+                  headers:
+                    response:
+                      set:
+                        Cache-Control: no-store
+                        X-Frame-Options: SAMEORIGIN
+                - name: dr-reserved-header
+                  match: [{uri: {exact: /bad-hdr}}]
+                  directResponse: {status: 200, body: {string: ok}}
+                  headers:
+                    response:
+                      set:
+                        Set-Cookie: sid=123
+                - name: dr-dynamic-header
+                  match: [{uri: {exact: /dyn-hdr}}]
+                  directResponse: {status: 200, body: {string: ok}}
+                  headers:
+                    response:
+                      set:
+                        X-Req: "%REQ(X-Request-Id)%"
+        """)
+        res, rep, _ = migrate("istio", doc)
+        assert_structurally_valid(self, res.config)
+        self.assertTrue(rep.has_errors)
+
+        dr_ok = one_proxy(self, res.config, "=/healthz", "api.example.test")
+        self.assertEqual(dr_ok["labels"]["ferrum-migration/status"], "terminated")
+        dr_term = plugin(self, res.config, dr_ok, "request_termination")["config"]
+        self.assertEqual(dr_term["content_type"], "application/json")
+        self.assertEqual(dr_term["headers"], {"x-frame-options": "DENY", "cache-control": "no-store"})
+
+        # Redirect without fixed '?' query must refuse (dynamic query preservation).
+        self.assertEqual(one_proxy(self, res.config, "=/old", "api.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # Redirect with fixed '?' query preserves Location + response headers.
+        redir_ok = one_proxy(self, res.config, "=/fixed", "api.example.test")
+        self.assertEqual(redir_ok["labels"]["ferrum-migration/status"], "terminated")
+        redir_term = plugin(self, res.config, redir_ok, "request_termination")["config"]
+        self.assertEqual(redir_term["status_code"], 302)
+        self.assertEqual(redir_term["headers"], {
+            "location": "https://new.example.test/new?src=legacy",
+            "cache-control": "no-store",
+            "x-frame-options": "SAMEORIGIN",
+        })
+
+        # Unrepresentable response headers on directResponse refuse fail-closed.
+        self.assertEqual(one_proxy(self, res.config, "=/bad-hdr", "api.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, res.config, "=/dyn-hdr", "api.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+
 if __name__ == "__main__":
     unittest.main()

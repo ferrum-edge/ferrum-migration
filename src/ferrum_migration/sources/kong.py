@@ -27,6 +27,7 @@ from .common import (SourceContext, check_route_budget, cookie_path_ok, correlat
 
 PLATFORM = "kong"
 HTTP_PROTOCOLS = {"http", "https", "grpc", "grpcs", "ws", "wss"}
+STREAM_PROTOCOLS = {"tcp", "tls", "udp", "tls_passthrough"}
 TLS_PROTOCOLS = {"https", "grpcs", "wss"}
 SERVICE_SCHEMES = {"http": "http", "grpc": "http", "ws": "http", "https": "https", "grpcs": "https", "wss": "https"}
 OBSERVABILITY_PLUGINS = {
@@ -48,6 +49,13 @@ _REGEX_HINT = re.compile(r"[\\^$*+?()\[\]{}|]")
 _KEY_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 # Ferrum authentication plugins this translator can emit (from key-auth, basic-auth and jwt).
 AUTH_PLUGINS = frozenset({"key_auth", "basic_auth", "jwt_auth"})
+# Ferrum control plugins whose Kong equivalents execute BEFORE request-termination / redirect in Kong
+# (ip-restriction, cors, jwt, key-auth, basic-auth, acl, rate-limiting, request-size-limiting), whereas
+# Ferrum's priority-125 request_termination executes before all of them (and discards scoped plugins).
+TERMINATION_PRECEDING_PLUGINS = frozenset({
+    "ip_restriction", "cors", "jwt_auth", "key_auth", "basic_auth",
+    "access_control", "rate_limiting", "request_size_limiting",
+})
 
 
 def translate(text: str, fmt: str, ctx: SourceContext) -> Plan:
@@ -151,6 +159,9 @@ class _Kong:
         self.global_cors: PluginSpec | None = None
         self.global_cors_refusal: str | None = None
         self.has_global_termination: bool = False
+        self.stream_only_plugins_reported: set[int] = set()
+        # Per regex RouteSpec (by id): (route_index, (match_weight, plain_host_only, regex_priority)).
+        self.regex_meta: dict[int, tuple[int, tuple[int, bool, int]]] = {}
         self.filter_chain_services: set[str] = set()
         self.service_inline_filter_chains: set[str] = set()
         self.filter_chain_routes: set[int] = set()
@@ -976,11 +987,26 @@ class _Kong:
 
     # -------------------------------------------------------------- plugins
 
+    def _report_stream_only_plugin(self, plugin: _Plugin, ref: str) -> None:
+        if id(plugin) in self.stream_only_plugins_reported:
+            return
+        self.stream_only_plugins_reported.add(id(plugin))
+        self.report.info(
+            "kong-plugin-stream-only",
+            ref,
+            "Plugin protocols list only stream-subsystem protocols (tcp/tls/udp/tls_passthrough); Kong's HTTP "
+            "subsystem iterator never runs it on HTTP/HTTPS routes, so it was skipped.",
+        )
+
     def _translate_globals(self) -> None:
+        global_term: tuple[str, dict, str] | None = None
         for plugin in self.plugins:
             if plugin.level != "global" or plugin.raw.get("enabled") is False:
                 continue
             ref = f"kong global plugin {safe_label(plugin.name, 40)}"
+            if _plugin_http_eligibility(plugin.raw) == "stream_only":
+                self._report_stream_only_plugin(plugin, ref)
+                continue
             outcome = self._translate_plugin(plugin, ref)
             if outcome[0] == "plugin":
                 if plugin.name == "correlation-id":
@@ -998,7 +1024,9 @@ class _Kong:
                     self.plan.global_plugins.append(outcome[1])
             elif outcome[0] == "termination":
                 self.has_global_termination = True
-                self.plan.global_plugins.append(PluginSpec("request_termination", outcome[1], ref))
+                # Kong executes redirect (priority 9) before request-termination (priority 2).
+                if global_term is None or plugin.name == "redirect":
+                    global_term = (plugin.name, outcome[1], ref)
             elif outcome[0] == "refuse":
                 if plugin.name == "cors":
                     self.global_cors_refusal = outcome[1]
@@ -1008,6 +1036,23 @@ class _Kong:
                     self.plan.global_refusals.append(f"{plugin.name}: {outcome[1]}")
                     self.report.error("kong-plugin-refused", ref, f"Not translatable: {outcome[1]}. Every route is "
                                       "refused because this plugin applied globally.")
+        if global_term is not None:
+            term_name, term_cfg, term_ref = global_term
+            global_controls = sorted({p.name for p in self.plan.global_plugins} & TERMINATION_PRECEDING_PLUGINS)
+            if global_controls:
+                # Ferrum's priority-125 global request_termination would answer before these global controls.
+                # Omit the global termination plugin and refuse globally so protected local responses cannot leak.
+                reason = (f"global {term_name} combined with global control plugin(s) ({', '.join(global_controls)}) "
+                          "runs after those controls in Kong, whereas Ferrum request_termination (priority 125) "
+                          "executes before them (fail closed)")
+                self.plan.global_refusals.append(reason)
+                self.report.error("kong-termination-order", term_ref,
+                                  f"Global {term_name} cannot be combined with global {', '.join(global_controls)}: "
+                                  "Kong evaluates access controls before local responses, whereas Ferrum "
+                                  "request_termination runs at priority 125 before them. Every route was refused "
+                                  "(fail closed).")
+            else:
+                self.plan.global_plugins.append(PluginSpec("request_termination", term_cfg, term_ref))
 
     @staticmethod
     def _ref_shape_valid(ref: Any) -> bool:
@@ -1052,6 +1097,8 @@ class _Kong:
             self.report.error("kong-plugin-ordering", ref, "Dynamic plugin ordering is not migrated; Ferrum uses "
                               "its fixed priority order, so routes using this plugin are refused (fail closed).")
             return ("refuse", "dynamic plugin ordering is not migrated; Ferrum uses its fixed priority order")
+        if name != "correlation-id" and _plugin_http_eligibility(raw) == "invalid":
+            return ("refuse", "plugin protocols field is malformed or lists unrecognized protocols")
         config = raw.get("config") or {}
         if not isinstance(config, dict):
             return ("refuse", "plugin config is not a mapping")
@@ -1076,26 +1123,23 @@ class _Kong:
             for plugin in self.plugins_by_owner.get(("service", service_key), []):
                 if plugin.raw.get("enabled") is False:
                     continue
-                if plugin.name == "correlation-id":
-                    pp = _plugin_protocols(plugin.raw)
-                    if pp is not None and not pp:
-                        continue
+                if _plugin_http_eligibility(plugin.raw) == "stream_only":
+                    self._report_stream_only_plugin(plugin, f"kong service plugin {safe_label(plugin.name, 40)}")
+                    continue
                 by_name.setdefault(plugin.name, (plugin, "service"))
         for plugin in self.plugins_by_owner.get(("route", str(route_index)), []):
             if plugin.raw.get("enabled") is False:
                 continue
-            if plugin.name == "correlation-id":
-                pp = _plugin_protocols(plugin.raw)
-                if pp is not None and not pp:
-                    continue
+            if _plugin_http_eligibility(plugin.raw) == "stream_only":
+                self._report_stream_only_plugin(plugin, f"kong route plugin {safe_label(plugin.name, 40)}")
+                continue
             by_name[plugin.name] = (plugin, "route")
         for plugin in self.plugins_by_owner.get(("route_service", str(route_index)), []):
             if plugin.raw.get("enabled") is False:
                 continue
-            if plugin.name == "correlation-id":
-                pp = _plugin_protocols(plugin.raw)
-                if pp is not None and not pp:
-                    continue
+            if _plugin_http_eligibility(plugin.raw) == "stream_only":
+                self._report_stream_only_plugin(plugin, f"kong route+service plugin {safe_label(plugin.name, 40)}")
+                continue
             by_name[plugin.name] = (plugin, "route+service")
         plugins: list[PluginSpec] = []
         refusals: list[str] = []
@@ -1126,7 +1170,8 @@ class _Kong:
                     spec.shared_key = f"service-{service_key}"
                 plugins.append(spec)
             elif outcome[0] == "termination":
-                termination = outcome[1]
+                if termination is None or name == "redirect":
+                    termination = outcome[1]
             elif outcome[0] == "refuse":
                 refusals.append(f"{level} plugin {safe_label(name, 40)}: {outcome[1]}")
         if not cors_suppressed:
@@ -1404,6 +1449,14 @@ class _Kong:
         if hosts is None or methods is None or paths is None:
             extra.append("hosts/methods/paths with unexpected types")
             hosts, methods, paths = hosts or [], methods or [], paths or []
+        raw_rp = route.get("regex_priority")
+        regex_priority = 0
+        if raw_rp is not None:
+            parsed_rp = util.as_int(raw_rp)
+            if parsed_rp is None:
+                extra.append("invalid regex_priority")
+            else:
+                regex_priority = parsed_rp
         plugins, termination, plugin_refusals = self._effective_plugins(index, service_key, frozenset(protocols))
         if service_key is not None and service_key in self.invalid_enabled_services:
             plugin_refusals.append("service has a non-boolean enabled field")
@@ -1427,11 +1480,12 @@ class _Kong:
                 self.report.error("kong-filter-chain-unsupported", f"kong service '{safe_label(service_key)}'",
                                   "Kong Wasm filter_chains are not supported; routes on this service are refused "
                                   "(fail closed).")
-        auth_composition = None if termination is not None else self._auth_composition(plugins, ref)
+        auth_composition = self._auth_composition(plugins, ref)
         effective_names = {p.name for p in plugins} | {p.name for p in self.plan.global_plugins}
-        if termination is None and (effective_names & AUTH_PLUGINS) and self.unresolved_consumer_groups:
+        preceding_controls = sorted(effective_names & TERMINATION_PRECEDING_PLUGINS)
+        if (effective_names & AUTH_PLUGINS) and self.unresolved_consumer_groups:
             plugin_refusals.append("consumer-group membership or policy could not be resolved safely")
-        if termination is None and "access_control" in effective_names and self.unresolved_acls:
+        if "access_control" in effective_names and self.unresolved_acls:
             plugin_refusals.append("top-level ACL membership could not be resolved safely")
         backend_info: dict[str, Any] = {"problems": []}
         if termination is None:
@@ -1485,6 +1539,10 @@ class _Kong:
                 # prefixes (/api also matches /apix); `expression` routes are refused above. Ferrum matches by
                 # path segment, so the emitter reports siblings it cannot route equivalently.
                 spec.report_prefix_siblings = True
+            if spec.kind == "regex":
+                match_weight = 1 + (1 if spec.hosts else 0) + (1 if spec.methods else 0)
+                plain_host_only = bool(spec.hosts) and all("*" not in h for h in spec.hosts)
+                self.regex_meta[id(spec)] = (index, (match_weight, plain_host_only, regex_priority))
             for condition in extra:
                 spec.refuse(f"matches on {condition}, which Ferrum cannot express")
                 spec.extra_conditions = True
@@ -1494,19 +1552,25 @@ class _Kong:
                 spec.refuse(auth_composition)
             if termination is not None:
                 spec.termination = termination
-                if any(p.name == "cors" for p in plugins):
-                    spec.refuse("route combines cors with request-termination; Kong runs cors on preflight and "
-                                "terminated responses, which this converter does not combine with a static "
-                                "termination route")
+                if preceding_controls:
+                    spec.refuse(
+                        "route combines request-termination/redirect with effective control plugin(s) ("
+                        + ", ".join(preceding_controls)
+                        + ") that execute before it in Kong, whereas Ferrum request_termination (priority 125) "
+                        "answers before those controls (fail closed)"
+                    )
                 elif plugins:
                     self.report.warning("kong-termination-order", spec.ref,
-                                        "Ferrum's request_termination runs before authentication, so callers get the "
-                                        "termination response without authenticating first.")
+                                        "Scoped non-control plugins on a terminated route do not run on Ferrum's "
+                                        "request_termination response.")
             else:
-                if self.has_global_termination and any(p.name == "cors" for p in plugins):
-                    spec.refuse("route combines cors with global request-termination; Kong runs cors on preflight "
-                                "and terminated responses, which this converter does not combine with global "
-                                "request_termination")
+                if self.has_global_termination and preceding_controls:
+                    spec.refuse(
+                        "route combines global request-termination/redirect with effective control plugin(s) ("
+                        + ", ".join(preceding_controls)
+                        + ") that execute before it in Kong, whereas Ferrum request_termination (priority 125) "
+                        "answers before those controls (fail closed)"
+                    )
                 for problem in backend_info["problems"]:
                     spec.refuse(problem)
                 spec.backend = backend_info.get("backend")
@@ -1565,16 +1629,73 @@ class _Kong:
                 )
 
     def _check_regex_overlaps(self) -> None:
-        """Kong and Ferrum order regex vs prefix paths differently: refuse overlapping pairs."""
+        """Preserve Kong traditional-router regex precedence where representable and refuse conflicting overlaps."""
         from .. import matching
+
+        # Reorder active regex routes into Kong's traditional-router precedence order
+        # (match_weight desc, plain_host_only desc, regex_priority desc, stable on input position)
+        # so Ferrum Edge's config-order regex evaluation preserves representable Kong priority.
+        regex_positions = [i for i, r in enumerate(self.plan.routes) if r.kind == "regex" and not r.skip]
+        if len(regex_positions) > self.ctx.limits.max_precedence_routes:
+            raise InputError(f"more than {self.ctx.limits.max_precedence_routes} Kong regex routes for precedence analysis")
+        if len(regex_positions) > 1:
+            ordered = sorted(
+                ((pos, self.plan.routes[pos]) for pos in regex_positions),
+                key=lambda item: (
+                    tuple(-int(v) for v in self.regex_meta.get(id(item[1]), (0, (0, False, 0)))[1]),
+                    item[0],
+                ),
+            )
+            for target_pos, (_, route) in zip(regex_positions, ordered):
+                self.plan.routes[target_pos] = route
+
         regexes = [r for r in self.plan.routes if r.kind == "regex" and not r.skip]
         prefixes = [r for r in self.plan.routes if r.kind in ("prefix", "exact", "hostonly") and not r.skip]
         for regex in regexes:
             for other in prefixes:
+                if regex.protocols and other.protocols and not (regex.protocols & other.protocols):
+                    continue
                 if matching.route_overlaps(regex, other):
                     reason = f"regex path overlaps {other.ref}; Kong and Ferrum order regex and prefix paths differently"
                     regex.refuse(reason)
                     regex.extra_conditions = True
+
+        # Check regex-vs-regex overlaps against Kong's traditional-router precedence and Ferrum's router order.
+        for idx, a in enumerate(regexes):
+            route_idx_a, key_a = self.regex_meta.get(id(a), (-1, (0, False, 0)))
+            for b in regexes[idx + 1:]:
+                route_idx_b, key_b = self.regex_meta.get(id(b), (-2, (0, False, 0)))
+                if route_idx_a == route_idx_b:
+                    continue
+                if a.protocols and b.protocols and not (a.protocols & b.protocols):
+                    continue
+                if not matching.route_overlaps(a, b):
+                    continue
+                if key_a == key_b:
+                    a.refuse(f"regex path overlaps {b.ref} with equal Kong regex precedence; order cannot be proven "
+                             "equivalent in Ferrum")
+                    b.refuse(f"regex path overlaps {a.ref} with equal Kong regex precedence; order cannot be proven "
+                             "equivalent in Ferrum")
+                    continue
+                # Because regexes were sorted descending by key, key_a > key_b (Kong prefers a over b, and a
+                # sits before b in config order). Verify Ferrum picks a over b on every overlapping request.
+                if not matching.methods_cover(a.methods, b.methods):
+                    reason = (f"regex path overlaps {b.ref} with different method restrictions; Ferrum evaluates "
+                              "allowed_methods after route matching and cannot fall through on non-matching methods")
+                    a.refuse(reason)
+                    b.refuse(f"regex path overlaps {a.ref} with different method restrictions; Ferrum evaluates "
+                             "allowed_methods after route matching and cannot fall through on non-matching methods")
+                    continue
+                witness_pairs = matching._overlapping_witness_tiers(a.hosts, b.hosts)
+                ferrum_agrees = bool(witness_pairs) and all(
+                    (tier_a < tier_b) or (tier_a == tier_b and (tier_a != 1 or wc_a >= wc_b))
+                    for (tier_a, wc_a), (tier_b, wc_b) in witness_pairs
+                )
+                if not ferrum_agrees:
+                    a.refuse(f"regex path overlaps {b.ref}, but Kong's regex precedence disagrees with Ferrum's "
+                             "host-tier/wildcard specificity")
+                    b.refuse(f"regex path overlaps {a.ref}, but Kong's regex precedence disagrees with Ferrum's "
+                             "host-tier/wildcard specificity")
 
     def _note_certificates(self) -> None:
         certificates = seq(self.root.get("certificates"))
@@ -1955,6 +2076,26 @@ def _kong_redirect(self: _Kong, config: dict, ref: str) -> tuple:
 
 
 _CORRELATION_ID_HTTP_PROTOCOLS = frozenset({"http", "https", "grpc", "grpcs"})
+
+
+def _plugin_http_eligibility(raw_plugin: dict) -> str:
+    """Classify Kong ``plugin.protocols`` for HTTP-subsystem execution: ``http``, ``stream_only``, or ``invalid``.
+
+    Kong's plugin iterator (``kong/runloop/plugins_iterator.lua`` + ``kong/constants.lua``) enables a plugin
+    in the HTTP subsystem whenever ``protocols`` is omitted or lists at least one HTTP-subsystem protocol
+    (``http``, ``https``, ``grpc``, ``grpcs``, ``ws``, ``wss``), and skips it on HTTP/HTTPS routes when
+    ``protocols`` lists only stream-subsystem protocols (``tcp``, ``tls``, ``udp``, ``tls_passthrough``).
+    """
+    raw_protos = raw_plugin.get("protocols")
+    if raw_protos is None:
+        return "http"
+    protos = str_list(raw_protos)
+    if protos is None or not protos:
+        return "invalid"
+    proto_set = set(protos)
+    if not (proto_set <= (HTTP_PROTOCOLS | STREAM_PROTOCOLS)):
+        return "invalid"
+    return "http" if (proto_set & HTTP_PROTOCOLS) else "stream_only"
 
 
 def _plugin_protocols(raw_plugin: dict) -> frozenset[str] | None:
