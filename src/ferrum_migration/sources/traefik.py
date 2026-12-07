@@ -514,6 +514,7 @@ class _Traefik:
         # Per route spec (by id): the sorted entryPoint names its router lists, or None when it lists none (Traefik
         # then attaches it to its default entryPoints, which only the static configuration defines).
         self.entrypoints_of: dict[int, tuple[str, ...] | None] = {}
+        self.invalid_entrypoints: set[int] = set()
         self.controls_asserted = ctx.traefik_controls_asserted
 
     def run(self) -> Plan:
@@ -763,6 +764,7 @@ class _Traefik:
             spec.refuse(f"rule cannot be parsed ({exc})")
             if entrypoints_problem:
                 spec.refuse(entrypoints_problem)
+                self.invalid_entrypoints.add(id(spec))
             self.entrypoints_of[id(spec)] = entrypoints
             self.plan.routes.append(spec)
             return
@@ -814,6 +816,7 @@ class _Traefik:
             spec.protocols = frontends
             if entrypoints_problem:
                 spec.refuse(entrypoints_problem)
+                self.invalid_entrypoints.add(id(spec))
             self.entrypoints_of[id(spec)] = entrypoints
             for condition in extra:
                 spec.refuse(f"rule uses {condition}, which Ferrum cannot express")
@@ -1255,7 +1258,13 @@ class _Traefik:
                              "retryable_status_codes": []}
         elif mw_type == "contentType":
             self.report.info("traefik-middleware-omitted", ref, f"{mw_type} is not migrated (no security impact).")
-        elif mw_type in ("circuitBreaker", "errors", "passTLSClientCert"):
+        elif mw_type == "passTLSClientCert":
+            acc.refusals.append(
+                "passTLSClientCert strips incoming X-Forwarded-Tls-Client-Cert* headers and populates them "
+                "from the verified TLS client certificate, which Ferrum does not sanitize or regenerate "
+                "(fail closed)"
+            )
+        elif mw_type in ("circuitBreaker", "errors"):
             self.report.warning("traefik-middleware-omitted", ref, f"{mw_type} is not migrated.")
         else:
             acc.refusals.append(f"middleware type {safe_label(mw_type, 40)} has no safe Ferrum equivalent")
@@ -1979,6 +1988,17 @@ class _Traefik:
             for b, priority_b, router_b in items[index + 1:]:
                 if router_a == router_b or a.skip or b.skip or a.extra_conditions or b.extra_conditions:
                     continue
+                # Traefik evaluates TLS routers and plaintext routers in separate router tables; a router on one
+                # protocol never shadows or competes with a router on the other.
+                if a.requires_tls != b.requires_tls:
+                    continue
+                ep_a = self.entrypoints_of.get(id(a))
+                ep_b = self.entrypoints_of.get(id(b))
+                bad_a = id(a) in self.invalid_entrypoints
+                bad_b = id(b) in self.invalid_entrypoints
+                # Routers attached to disjoint explicit entryPoints never compete in Traefik.
+                if not bad_a and not bad_b and ep_a is not None and ep_b is not None and not (set(ep_a) & set(ep_b)):
+                    continue
                 if not matching.route_overlaps(a, b):
                     continue
                 prefers = matching.ferrum_prefers(a, b)
@@ -1992,7 +2012,17 @@ class _Traefik:
                 if ferrum_winner is traefik_winner:
                     continue
                 loser = b if traefik_winner is a else a
-                if matching.route_covers(traefik_winner, loser):
+                winner_ep = self.entrypoints_of.get(id(traefik_winner))
+                loser_ep = self.entrypoints_of.get(id(loser))
+                ep_covers = (
+                    id(traefik_winner) not in self.invalid_entrypoints
+                    and id(loser) not in self.invalid_entrypoints
+                    and (
+                        (winner_ep is None and loser_ep is None)
+                        or (winner_ep is not None and loser_ep is not None and set(loser_ep) <= set(winner_ep))
+                    )
+                )
+                if ep_covers and matching.route_covers(traefik_winner, loser):
                     loser.skip = True
                     loser.skip_reason = f"shadowed by higher-priority {traefik_winner.ref}"
                     self.report.warning("route-shadowed", loser.ref,

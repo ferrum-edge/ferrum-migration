@@ -1564,5 +1564,297 @@ class EnvoyHardeningTest(unittest.TestCase):
                 )
 
 
+class EnvoyAuditFixesTest(unittest.TestCase):
+    def test_listener_filters_allowlist_and_legacy_per_filter_config_refusal(self):
+        # GHSA-j928-ggr3-52fc: unknown listener filters (like local_ratelimit) fail closed; verified read-only
+        # inspectors (tls_inspector, http_inspector) stay allowed; legacy per_filter_config is refused.
+        for label, lfilter in (
+            ("local-ratelimit-by-name", {"name": "envoy.filters.listener.local_ratelimit"}),
+            ("local-ratelimit-by-type", {
+                "name": "envoy.filters.listener.tls_inspector",  # spoofed name with different @type
+                "typed_config": {
+                    "@type": "type.googleapis.com/envoy.extensions.filters.listener.local_ratelimit.v3.LocalRateLimit",
+                    "stat_prefix": "rl",
+                },
+            }),
+            ("proxy-protocol-filter-disabled", {
+                "name": "envoy.filters.listener.proxy_protocol",
+                "filter_disabled": {"not_match": {"any_match": True}},
+            }),
+            ("listener-config-discovery", {
+                "name": "envoy.filters.listener.tls_inspector",
+                "config_discovery": {"config_source": {"ads": {}}, "type_urls": []},
+            }),
+        ):
+            with self.subTest(listener_filter=label):
+                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+                doc["static_resources"]["listeners"][0]["listener_filters"] = [lfilter]
+                res, rep, _ = migrate("envoy", yaml.safe_dump(doc))
+                self.assertIn("envoy-listener-filter-unsupported", codes(rep, "error"))
+                self.assertEqual(res.config["proxies"], [])
+
+        # Verified read-only inspectors migrate cleanly.
+        insp_doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        insp_doc["static_resources"]["listeners"][0]["listener_filters"] = [
+            {"name": "envoy.filters.listener.tls_inspector"},
+            {"name": "envoy.filters.listener.http_inspector"},
+        ]
+        insp_res, insp_rep, _ = migrate("envoy", yaml.safe_dump(insp_doc))
+        assert_structurally_valid(self, insp_res.config)
+        self.assertFalse(insp_rep.has_errors)
+        self.assertEqual(one_proxy(self, insp_res.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
+
+        # Legacy per_filter_config on route_config, virtual_host, route, or weighted_clusters refuses fail-closed.
+        for level in ("route_config", "vhost", "route", "weighted"):
+            with self.subTest(per_filter_config=level):
+                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+                hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+                pfc = {"envoy.filters.http.jwt_authn": {"disabled": False}}
+                if level == "route_config":
+                    hcm["route_config"]["per_filter_config"] = pfc
+                elif level == "vhost":
+                    hcm["route_config"]["virtual_hosts"][0]["per_filter_config"] = pfc
+                elif level == "route":
+                    hcm["route_config"]["virtual_hosts"][0]["routes"][0]["per_filter_config"] = pfc
+                else:
+                    hcm["route_config"]["virtual_hosts"][0]["routes"][0]["route"] = {
+                        "weighted_clusters": {
+                            "clusters": [{"name": "c", "weight": 100, "per_filter_config": pfc}],
+                        }
+                    }
+                res, rep, _ = migrate("envoy", yaml.safe_dump(doc))
+                self.assertTrue(rep.has_errors)
+                self.assertEqual(one_proxy(self, res.config, "/api")["labels"]["ferrum-migration/status"], "refused")
+
+    def test_proto_uint32_wrappers_across_weights_retries_and_health_checks(self):
+        # Issue #20: UInt32Value {value: N} wrappers are accepted across weighted clusters, endpoints,
+        # retry_policy.num_retries, and health_checks thresholds, distinguishing missing, zero, and invalid.
+        doc = minimal_bootstrap({"path_separated_prefix": "/split"})
+        doc["static_resources"]["clusters"].append({
+            "name": "c2",
+            "type": "STATIC",
+            "load_assignment": {
+                "cluster_name": "c2",
+                "endpoints": [{"lb_endpoints": [{
+                    "endpoint": {"address": {"socket_address": {"address": "10.0.0.2", "port_value": 8080}}},
+                    "load_balancing_weight": {"value": 5},
+                }]}],
+            },
+            "health_checks": [{
+                "interval": "10s",
+                "timeout": "2s",
+                "healthy_threshold": {"value": 3},
+                "unhealthy_threshold": {"value": 4},
+                "http_health_check": {"path": "/healthz"},
+            }],
+        })
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["route_config"]["virtual_hosts"][0]["routes"] = [
+            {
+                "name": "split",
+                "match": {"path_separated_prefix": "/split"},
+                "route": {
+                    "weighted_clusters": {
+                        "clusters": [
+                            {"name": "c", "weight": 10},
+                            {"name": "c2", "weight": {"value": 90}},
+                        ]
+                    },
+                    "retry_policy": {"retry_on": "5xx", "num_retries": {"value": 4}},
+                },
+            },
+            {
+                "name": "c2-direct",
+                "match": {"path_separated_prefix": "/c2"},
+                "route": {
+                    "cluster": "c2",
+                    "retry_policy": {"retry_on": "5xx", "num_retries": {"value": 0}},
+                },
+            },
+        ]
+        res, rep, _ = migrate("envoy", yaml.safe_dump(doc))
+        assert_structurally_valid(self, res.config)
+        self.assertFalse(rep.has_errors)
+
+        split_p = one_proxy(self, res.config, "/split")
+        self.assertEqual(split_p["retry"]["max_retries"], 4)
+        split_up = next(u for u in res.config["upstreams"] if u["id"] == split_p["upstream_id"])
+        weights_by_host = {t["host"]: t["weight"] for t in split_up["targets"]}
+        self.assertEqual(weights_by_host, {"10.0.0.2": 1000, "c.internal": 111})
+
+        c2_p = one_proxy(self, res.config, "/c2")
+        self.assertNotIn("retry", c2_p)  # explicit num_retries: {value: 0} disables retries
+        c2_up = next(u for u in res.config["upstreams"] if u["id"] == c2_p["upstream_id"])
+        self.assertEqual(c2_up["targets"][0]["weight"], 5)
+        self.assertEqual(c2_up["health_checks"]["active"]["healthy_threshold"], 3)
+        self.assertEqual(c2_up["health_checks"]["active"]["unhealthy_threshold"], 4)
+
+        # Zero/invalid UInt32Value wrappers fail cleanly (do not silently fall back to 1).
+        bad_ep = minimal_bootstrap({"path_separated_prefix": "/api"})
+        bad_ep["static_resources"]["clusters"][0]["load_assignment"]["endpoints"][0]["lb_endpoints"][0][
+            "load_balancing_weight"] = {"value": 0}
+        bad_ep_res, _, _ = migrate("envoy", yaml.safe_dump(bad_ep))
+        self.assertEqual(one_proxy(self, bad_ep_res.config, "/api")["labels"]["ferrum-migration/status"], "refused")
+
+        bad_wt = minimal_bootstrap({"path_separated_prefix": "/api"})
+        bad_wt["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]["routes"][0]["route"] = {
+            "weighted_clusters": {"clusters": [{"name": "c", "weight": {"bad": 50}}]}
+        }
+        bad_wt_res, _, _ = migrate("envoy", yaml.safe_dump(bad_wt))
+        self.assertEqual(one_proxy(self, bad_wt_res.config, "/api")["labels"]["ferrum-migration/status"], "refused")
+
+        bad_hc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        bad_hc["static_resources"]["clusters"][0]["health_checks"] = [{
+            "interval": "10s", "timeout": "2s",
+            "healthy_threshold": {"value": 0}, "unhealthy_threshold": {"value": 2},
+            "http_health_check": {"path": "/healthz"},
+        }]
+        bad_hc_res, bad_hc_rep, _ = migrate("envoy", yaml.safe_dump(bad_hc))
+        self.assertIn("envoy-health", codes(bad_hc_rep, "warning"))
+        self.assertNotIn("health_checks", bad_hc_res.config["upstreams"][0])
+
+    def test_local_response_headers_on_direct_response_and_redirect(self):
+        # Issue #21: direct_response and redirect apply response_headers_to_add/remove across route, vhost, and
+        # route_config (Envoy order: route -> vhost -> route_config) and refuse unrepresentable operations.
+        doc = minimal_bootstrap({"path": "/healthz"})
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["route_config"]["response_headers_to_add"] = [
+            {"header": {"key": "X-Global", "value": "from-rc"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"},
+            {"header": {"key": "X-Override", "value": "rc-wins"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"},
+        ]
+        vhost = hcm["route_config"]["virtual_hosts"][0]
+        vhost["response_headers_to_add"] = [
+            {"header": {"key": "X-Frame-Options", "value": "DENY"}, "append": {"value": False}},
+            # Empty value without keep_empty_value is skipped in Envoy; with keep_empty_value: true is emitted.
+            {"header": {"key": "X-Skipped-Empty", "value": ""}},
+            {"header": {"key": "X-Kept-Empty", "value": ""}, "keep_empty_value": True},
+        ]
+        # Remove runs BEFORE add at each level: removing X-Frame-Options at vhost still leaves vhost's
+        # X-Frame-Options: DENY intact, while removing X-Route-Temp strips the header added at route level.
+        vhost["response_headers_to_remove"] = ["X-Frame-Options", "X-Route-Temp", "X-Absent-Upstream-Header"]
+        vhost["routes"] = [
+            {
+                "name": "dr-ok",
+                "match": {"path": "/healthz"},
+                "direct_response": {"status": 200, "body": {"inline_string": '{"status":"ok"}'}},
+                "response_headers_to_add": [
+                    {"header": {"key": "Content-Type", "value": "application/json"}, "append_action": "ADD_IF_ABSENT"},
+                    {"header": {"key": "X-Override", "value": "route-first"}, "append": False},
+                    {"header": {"key": "X-Route-Temp", "value": "temp"}, "append": False},
+                    {"header": {"key": "Cache-Control", "value": "no-store"}},
+                ],
+                "response_headers_to_remove": ["Content-Type"],
+            },
+            {
+                "name": "dr-ct-overwrite-if-exists",
+                "match": {"path": "/ct-keep-default"},
+                "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+                "response_headers_to_add": [
+                    {"header": {"key": "Content-Type", "value": "application/json"},
+                     "append_action": "OVERWRITE_IF_EXISTS"},
+                ],
+            },
+            {
+                "name": "redir-ok",
+                "match": {"path": "/old"},
+                "redirect": {
+                    "scheme_redirect": "https",
+                    "host_redirect": "new.example.test",
+                    "path_redirect": "/new",
+                    "strip_query": True,
+                    "response_code": "FOUND",
+                },
+                "response_headers_to_add": [
+                    {"header": {"key": "Cache-Control", "value": "max-age=60"}, "append": False},
+                ],
+            },
+            {
+                "name": "dr-dynamic",
+                "match": {"path": "/dyn"},
+                "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+                "response_headers_to_add": [
+                    {"header": {"key": "X-Req-Id", "value": "%REQ(X-Request-Id)%"}},
+                ],
+            },
+            {
+                "name": "dr-raw-value",
+                "match": {"path": "/raw"},
+                "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+                "response_headers_to_add": [
+                    {"header": {"key": "X-Bin", "raw_value": "YWJj"}},
+                ],
+            },
+            {
+                "name": "dr-reserved",
+                "match": {"path": "/cookie"},
+                "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+                "response_headers_to_add": [
+                    {"header": {"key": "Set-Cookie", "value": "a=1"}, "append": False},
+                ],
+            },
+            {
+                "name": "dr-remove-ct",
+                "match": {"path": "/noct"},
+                "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+                "response_headers_to_remove": ["Content-Type"],
+            },
+        ]
+        res, rep, _ = migrate("envoy", yaml.safe_dump(doc))
+        assert_structurally_valid(self, res.config)
+        self.assertTrue(rep.has_errors)
+
+        dr_p = one_proxy(self, res.config, "=/healthz")
+        self.assertEqual(dr_p["labels"]["ferrum-migration/status"], "terminated")
+        dr_term = plugin(self, res.config, dr_p, "request_termination")["config"]
+        self.assertEqual(dr_term["content_type"], "application/json")
+        self.assertEqual(dr_term["headers"], {
+            "x-global": "from-rc",
+            "x-override": "rc-wins",
+            "x-frame-options": "DENY",
+            "x-kept-empty": "",
+            "cache-control": "no-store",
+        })
+
+        # OVERWRITE_IF_EXISTS on Content-Type does NOT trigger before fallback text/plain is applied.
+        ct_def_p = one_proxy(self, res.config, "=/ct-keep-default")
+        self.assertEqual(ct_def_p["labels"]["ferrum-migration/status"], "terminated")
+        self.assertEqual(plugin(self, res.config, ct_def_p, "request_termination")["config"]["content_type"],
+                         "text/plain")
+
+        redir_p = one_proxy(self, res.config, "=/old")
+        self.assertEqual(redir_p["labels"]["ferrum-migration/status"], "terminated")
+        redir_term = plugin(self, res.config, redir_p, "request_termination")["config"]
+        self.assertEqual(redir_term["status_code"], 302)
+        self.assertEqual(redir_term["headers"]["location"], "https://new.example.test/new")
+        self.assertEqual(redir_term["headers"]["cache-control"], "max-age=60")
+        self.assertEqual(redir_term["headers"]["x-frame-options"], "DENY")
+
+        for refused_path in ("=/dyn", "=/raw", "=/cookie", "=/noct"):
+            self.assertEqual(one_proxy(self, res.config, refused_path)["labels"]["ferrum-migration/status"],
+                             "refused", refused_path)
+
+        # most_specific_header_mutations_wins: true reverses level order so Route overwrites RouteConfiguration.
+        msw_doc = minimal_bootstrap({"path": "/msw"})
+        msw_hcm = msw_doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        msw_hcm["route_config"]["most_specific_header_mutations_wins"] = True
+        msw_hcm["route_config"]["response_headers_to_add"] = [
+            {"header": {"key": "X-Override", "value": "from-rc"}, "append": False},
+        ]
+        msw_hcm["route_config"]["virtual_hosts"][0]["routes"] = [{
+            "name": "msw-dr",
+            "match": {"path": "/msw"},
+            "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+            "response_headers_to_add": [
+                {"header": {"key": "X-Override", "value": "route-wins"}, "append": False},
+            ],
+        }]
+        msw_res, msw_rep, _ = migrate("envoy", yaml.safe_dump(msw_doc))
+        self.assertFalse(msw_rep.has_errors)
+        msw_p = one_proxy(self, msw_res.config, "=/msw")
+        self.assertEqual(plugin(self, msw_res.config, msw_p, "request_termination")["config"]["headers"],
+                         {"x-override": "route-wins"})
+
+
 if __name__ == "__main__":
     unittest.main()

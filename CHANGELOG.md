@@ -55,6 +55,32 @@ Targets **Ferrum Edge `v1.1.0`** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`), r
   sources Edge rejects on load
   (such as `$http_x_hub_signature_256`, `$http_x_upstream_jwt`, `$http_x_client_pwd` and
   `$http_x_bearer`) are refused instead of emitting an invalid template.
+- **Kong `regex_priority` and regex-vs-regex overlap enforcement (`GHSA-758v-c4f9-2hhx`).** Reads
+  and validates `regex_priority`, reorders regex routes by Kong traditional-router precedence
+  (`match_weight`, plain-host-only, `regex_priority` descending) where Ferrum's config-order regex
+  matching can preserve it, and fails closed on ambiguous equal-precedence, conflicting
+  host-tier/wildcard specificity, or non-covering method overlaps between regex routes.
+- **Kong `request-termination`/`redirect` vs access-control ordering (`GHSA-pvhw-w355-wmrc`).**
+  Evaluates effective global, service, and route control plugins together (preserving
+  higher-priority global `redirect` over scoped `request-termination`) and fails closed whenever
+  Kong's control-before-response order cannot be preserved by Ferrum's priority-125
+  `request_termination`.
+- **Traefik cross-protocol and `entryPoints` precedence isolation (`GHSA-j6g9-4v6g-g939`).**
+  Evaluates router precedence per source protocol (TLS vs plaintext) and `entryPoints`, deleting a
+  route as shadowed only when higher-priority coverage holds across every frontend it serves.
+- **Traefik `passTLSClientCert` fail-closed refusal (`GHSA-xqm6-qfqr-w56c`).** Refuses routes
+  using `passTLSClientCert` instead of omitting it with a warning, since Ferrum does not strip and
+  repopulate incoming `X-Forwarded-Tls-Client-Cert*` headers from verified client certificates.
+- **Istio `DestinationRule` lookup precedence and `exportTo` visibility (`GHSA-5q4p-62jq-x2rm`).**
+  Reproduces Istio's gateway-namespace → service-namespace → mesh-root lookup with `exportTo`
+  visibility filtering, longest-suffix wildcard specificity, and `workloadSelector` specificity
+  ranking; fails closed on malformed `exportTo`, matching unsupported wildcards, ambiguous ties,
+  non-disjoint `workloadSelector`s, or candidate gateway pod-namespace ambiguity.
+- **Envoy `listener_filters` allowlist and legacy `per_filter_config` refusal
+  (`GHSA-j928-ggr3-52fc`).** Allows only verified read-only inspectors (`tls_inspector`,
+  `http_inspector`) alongside `proxy_protocol` and `original_dst`, fails closed on unknown listener
+  filters, `filter_disabled` predicates, and `config_discovery` (ECDS), and refuses legacy
+  `per_filter_config` maps.
 
 ### Added
 
@@ -104,6 +130,18 @@ Targets **Ferrum Edge `v1.1.0`** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`), r
     `trailing-slash-bare-path` (exit `4`) naming the shadowed source route whenever any other
     source route could match the bare path; informational `trailing-slash-prefix` (exit `0`) is
     emitted only when no other source route could match it.
+- **Envoy `UInt32Value` wrapper parsing (`#20`)**: Parses protobuf `UInt32Value` wrappers
+  consistently across weighted clusters, endpoints, `retry_policy.num_retries`, and `health_checks`
+  thresholds.
+- **Envoy and Istio local-response headers and Istio redirect query preservation (`#21`)**:
+  Applies supported response-header mutations (`remove` before `add`, honoring
+  `most_specific_header_mutations_wins`, `keep_empty_value`, and post-mutation
+  `Content-Type: text/plain` fallback) onto `request_termination` while refusing unrepresentable
+  operations or `raw_value` bytes; refuses Istio redirects without a fixed `?query` in `uri` where
+  Envoy preserves incoming query strings dynamically.
+- **Kong `plugin.protocols` HTTP-vs-stream subsystem filtering (`#22`)**: Skips stream-only plugins
+  (`tcp`, `tls`, `udp`, `tls_passthrough`) on HTTP/HTTPS routes (`kong-plugin-stream-only`) and
+  fails closed on malformed or unrecognized `protocols` lists.
 
 ## [1.0.1] - 2026-12-06
 

@@ -20,7 +20,8 @@ from ..errors import InputError
 from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (SourceContext, apply_first_match_order, check_route_budget, choose_main_port, compression_config,
+from .common import (SourceContext, apply_first_match_order, apply_termination_response_headers,
+                     check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_outlier_passive,
                      fault_injection_config, hash_on_value,
                      header_value_ok, is_edge_sensitive_template_header, literal_value, mapping,
@@ -285,13 +286,39 @@ class _Envoy:
             self.report.error("envoy-bind-address", ref, "Listener binds a specific address while others differ; "
                               "Ferrum binds one address and would expose it more widely. Skipped.")
             return
+        proxy_protocol_configs: list[dict] = []
         for listener_filter in seq(listener.get("listener_filters")):
+            if not isinstance(listener_filter, dict):
+                self.report.error("envoy-listener-filter-unsupported", ref,
+                                  "Listener filter entry is malformed; listener skipped (fail closed).")
+                return
+            if listener_filter.get("config_discovery") is not None:
+                self.report.error("envoy-listener-filter-unsupported", ref,
+                                  "Listener filter uses dynamic config_discovery (ECDS), which is not migrated; "
+                                  "listener skipped (fail closed).")
+                return
             kind = _kind(listener_filter)
             if kind == "proxy_protocol":
-                self._proxy_protocol(mapping(mapping(listener_filter).get("typed_config")), ref)
+                if listener_filter.get("filter_disabled") is not None:
+                    self.report.error("envoy-listener-filter-unsupported", ref,
+                                      "proxy_protocol listener filter with filter_disabled predicate is not migrated; "
+                                      "listener skipped (fail closed).")
+                    return
+                proxy_protocol_configs.append(mapping(listener_filter.get("typed_config")))
             elif kind == "original_dst":
                 self.report.error("envoy-original-dst", ref, "original_dst listeners are not migrated.")
                 return
+            elif kind in ("tls_inspector", "http_inspector"):
+                # Verified read-only inspectors used only for Envoy filter_chain_match (multi-chain and
+                # filter_chain_match listeners are rejected below).
+                continue
+            else:
+                self.report.error("envoy-listener-filter-unsupported", ref,
+                                  f"Listener filter {safe_label(kind, 80)} is not migrated; listener skipped "
+                                  "(fail closed).")
+                return
+        for pp_config in proxy_protocol_configs:
+            self._proxy_protocol(pp_config, ref)
         if len(info["chains"]) != 1:
             self.report.error("envoy-filter-chains", ref, "Only listeners with exactly one filter chain are migrated.")
             return
@@ -502,6 +529,8 @@ class _Envoy:
                   "response_add": seq(route_config.get("response_headers_to_add")),
                   "response_remove": seq(route_config.get("response_headers_to_remove")),
                   "typed_per_filter_config": mapping(route_config.get("typed_per_filter_config")),
+                  "per_filter_config": route_config.get("per_filter_config"),
+                  "most_specific_header_mutations_wins": route_config.get("most_specific_header_mutations_wins"),
                   "request_mirror_policies": seq(route_config.get("request_mirror_policies")),
                   "hcm_filter_kinds": hcm_filter_kinds,
                   "hcm_plugins": hcm_plugins,
@@ -689,6 +718,9 @@ class _Envoy:
             else ("hcm_plugin", shared.get("hcm_fault"))
         )
         for source, label in ((shared, "route configuration"), (vhost, "virtual host"), (raw, "route")):
+            raw_legacy_pfc = source.get("per_filter_config")
+            if raw_legacy_pfc is not None and raw_legacy_pfc != {}:
+                spec.refuse(f"{label} uses legacy per_filter_config overrides, which are not migrated (fail closed)")
             per_filter = mapping(source.get("typed_per_filter_config"))
             others = []
             for key, raw_override in per_filter.items():
@@ -770,6 +802,8 @@ class _Envoy:
                         "can enable or change a filter for this route, which is not migrated")
         if raw.get("direct_response") is not None:
             self._direct_response(spec, mapping(raw.get("direct_response")))
+            default_ct = None if (spec.termination is None or spec.termination.get("status_code") in (204, 205, 304)) else "text/plain"
+            self._apply_local_response_headers(spec, raw, vhost, shared, default_content_type=default_ct)
             if shared.get("has_local_reply"):
                 spec.refuse("direct_response under HCM local_reply_config cannot be proven equivalent "
                             "(local_reply_config can rewrite status, body, or content type)")
@@ -779,6 +813,7 @@ class _Envoy:
             return spec
         if raw.get("redirect") is not None:
             self._redirect(spec, mapping(raw.get("redirect")), tls)
+            self._apply_local_response_headers(spec, raw, vhost, shared, default_content_type=None)
             if shared.get("has_local_reply"):
                 spec.refuse("redirect under HCM local_reply_config cannot be proven equivalent "
                             "(local_reply_config can rewrite status, body, or content type)")
@@ -940,10 +975,15 @@ class _Envoy:
         spec.read_timeout_ms = timeout_ms
         retry = action.get("retry_policy") or vhost.get("retry_policy")
         if isinstance(retry, dict):
-            config, notes = retry_from_policy(retry.get("retry_on"), retry.get("num_retries", 1))
-            spec.retry = config
-            for note in notes:
-                self.report.warning("envoy-retry", ref, note)
+            raw_retries = retry.get("num_retries")
+            num_retries = 1 if raw_retries is None else _proto_uint32(raw_retries)
+            if num_retries is None:
+                self.report.warning("envoy-retry", ref, "retry_policy.num_retries is invalid; retry policy omitted.")
+            else:
+                config, notes = retry_from_policy(retry.get("retry_on"), num_retries)
+                spec.retry = config
+                for note in notes:
+                    self.report.warning("envoy-retry", ref, note)
         # Envoy resolves request_mirror_policies by most-specific non-empty list across route, vhost, route_config.
         raw_mirrors = (seq(action.get("request_mirror_policies"))
                        or seq(vhost.get("request_mirror_policies"))
@@ -1006,6 +1046,80 @@ class _Envoy:
             spec.plugins.append(PluginSpec("request_transformer", {"rules": request_rules}, ref))
         if response_rules:
             spec.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, ref))
+
+    def _apply_local_response_headers(
+        self, spec: RouteSpec, raw: dict, vhost: dict, shared: dict, *, default_content_type: str | None = None
+    ) -> None:
+        """Apply Envoy response header operations onto a ``direct_response`` or ``redirect`` termination.
+
+        By default Envoy evaluates response headers in order Route -> VirtualHost -> RouteConfiguration
+        (reversed when ``route_config.most_specific_header_mutations_wins`` is true), and at each level
+        ``HeaderParser::evaluateHeaders`` runs ``response_headers_to_remove`` before ``response_headers_to_add``.
+        """
+        raw_msw = shared.get("most_specific_header_mutations_wins")
+        if raw_msw is not None and not isinstance(raw_msw, bool):
+            spec.refuse("route_config most_specific_header_mutations_wins must be a boolean")
+            return
+        route_level = (raw.get("response_headers_to_add"), raw.get("response_headers_to_remove"))
+        vhost_level = (vhost.get("response_headers_to_add"), vhost.get("response_headers_to_remove"))
+        shared_level = (shared.get("response_add"), shared.get("response_remove"))
+        levels = (shared_level, vhost_level, route_level) if raw_msw is True else (route_level, vhost_level, shared_level)
+        action_map = {
+            "OVERWRITE_IF_EXISTS_OR_ADD": "overwrite_or_add",
+            "ADD_IF_ABSENT": "add_if_absent",
+            "APPEND_IF_EXISTS_OR_ADD": "append_or_add",
+            "OVERWRITE_IF_EXISTS": "overwrite_if_exists",
+        }
+        ops: list[tuple[str, Any, Any]] = []
+        has_any = False
+        for raw_add, raw_remove in levels:
+            for name in seq(raw_remove):
+                has_any = True
+                ops.append(("remove", name, None))
+            for entry in seq(raw_add):
+                if not isinstance(entry, dict):
+                    spec.refuse("response_headers_to_add entry is malformed on local response")
+                    return
+                header = entry.get("header")
+                if not isinstance(header, dict):
+                    spec.refuse("response_headers_to_add header is malformed on local response")
+                    return
+                if header.get("raw_value") is not None and header.get("raw_value") != "":
+                    spec.refuse("response_headers_to_add raw_value (raw bytes) is not supported on local responses")
+                    return
+                raw_keep = entry.get("keep_empty_value")
+                if raw_keep is not None and not isinstance(raw_keep, bool):
+                    spec.refuse("response_headers_to_add keep_empty_value must be a boolean")
+                    return
+                key = header.get("key")
+                if not isinstance(key, str) or not key:
+                    spec.refuse("invalid response header name on local response")
+                    return
+                value = header.get("value", "")
+                if value == "" and raw_keep is not True:
+                    continue
+                has_any = True
+                raw_action = entry.get("append_action")
+                if raw_action is None:
+                    raw_append = entry.get("append")
+                    if raw_append is None:
+                        action = "append_or_add"
+                    else:
+                        parsed_append = _proto_bool(raw_append)
+                        if parsed_append is None:
+                            spec.refuse("response_headers_to_add append has an invalid non-boolean value")
+                            return
+                        action = "append_or_add" if parsed_append else "overwrite_or_add"
+                else:
+                    action = action_map.get(str(raw_action), str(raw_action))
+                ops.append((action, key, value))
+        if not has_any:
+            return
+        if getattr(spec, "https_redirect", False):
+            spec.refuse("HTTP-to-HTTPS redirect configures response header operations that Ferrum's built-in "
+                        "redirect cannot apply")
+            return
+        apply_termination_response_headers(spec, ops, default_content_type=default_content_type)
 
     def _header_entry(self, entry: Any, request: bool) -> tuple[dict | None, str | None]:
         entry = mapping(entry)
@@ -1337,7 +1451,15 @@ class _Envoy:
                 if not isinstance(socket.get("address"), str) or port is None:
                     problems.append("an endpoint has no socket address/port")
                     continue
-                weight = util.as_int(endpoint.get("load_balancing_weight")) or 1
+                raw_weight = endpoint.get("load_balancing_weight")
+                if raw_weight is None:
+                    weight = 1
+                else:
+                    parsed_weight = _proto_uint32(raw_weight)
+                    if parsed_weight is None or parsed_weight == 0:
+                        problems.append("an endpoint has an invalid load_balancing_weight")
+                        continue
+                    weight = parsed_weight
                 targets.append(Target(socket["address"], port, weight))
         if not targets and not problems:
             problems.append("cluster has no endpoints")
@@ -1473,11 +1595,20 @@ class _Envoy:
                     or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
                 self.report.warning("envoy-health", ref, "Active health check path is not representable; omitted.")
                 continue
+            raw_healthy = check.get("healthy_threshold")
+            raw_unhealthy = check.get("unhealthy_threshold")
+            healthy_thr = 1 if raw_healthy is None else _proto_uint32(raw_healthy)
+            unhealthy_thr = 1 if raw_unhealthy is None else _proto_uint32(raw_unhealthy)
+            if not healthy_thr or not unhealthy_thr:
+                self.report.warning("envoy-health", ref,
+                                    "Active health check healthy_threshold/unhealthy_threshold is zero or invalid; "
+                                    "omitted.")
+                continue
             entry = {"http_path": path,
                      "interval_seconds": max(1, min((util.proto_duration_ms(check.get("interval")) or 10_000) // 1000, 3600)),
                      "timeout_ms": max(1, min(util.proto_duration_ms(check.get("timeout")) or 5_000, util.MAX_TIMEOUT_MS)),
-                     "healthy_threshold": max(1, min(util.as_int(check.get("healthy_threshold")) or 1, 10_000)),
-                     "unhealthy_threshold": max(1, min(util.as_int(check.get("unhealthy_threshold")) or 1, 10_000))}
+                     "healthy_threshold": max(1, min(healthy_thr, 10_000)),
+                     "unhealthy_threshold": max(1, min(unhealthy_thr, 10_000))}
             self.report.warning("envoy-health", ref, "Active health checks mapped approximately.")
             return {"active": entry}
         return None
@@ -1493,7 +1624,7 @@ class _Envoy:
             child = mapping(child)
             if any(child.get(k) for k in ("request_headers_to_add", "request_headers_to_remove",
                                           "response_headers_to_add", "response_headers_to_remove",
-                                          "typed_per_filter_config", "host_rewrite_literal")):
+                                          "typed_per_filter_config", "per_filter_config", "host_rewrite_literal")):
                 problems.append("per-cluster header, host-rewrite or filter overrides in weighted clusters")
             result = self._cluster(str(child.get("name")), hash_on)
             problems += result["problems"]
@@ -1502,7 +1633,15 @@ class _Envoy:
             first = first or result
             keys.add(result["tls_key"])
             connects.add(result.get("connect"))
-            weight = util.as_int(child.get("weight")) or 0
+            raw_weight = child.get("weight")
+            if raw_weight is None:
+                weight = 0
+            else:
+                parsed_weight = _proto_uint32(raw_weight)
+                if parsed_weight is None:
+                    problems.append("weighted cluster has an invalid weight")
+                    continue
+                weight = parsed_weight
             parts.append((weight, result["targets"]))
             if weight > 0:
                 live.append(result)
