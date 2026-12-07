@@ -118,7 +118,7 @@ def _detect_format(path: str, platform: str, requested: str) -> str:
     return "yaml"
 
 
-#: Ferrum Edge v1.0.1 file-loader hard limits (`stable_file.rs::MAX_CONFIG_FILE_BYTES`,
+#: Ferrum Edge v1.1.0 file-loader hard limits (`stable_file.rs::MAX_CONFIG_FILE_BYTES`,
 #: `yaml_alias_budget.rs::MAX_YAML_EVENTS_PER_PASS`).
 MAX_FERRUM_RESOURCES_BYTES = 64 * 1024 * 1024
 MAX_FERRUM_YAML_EVENTS = 1_000_000

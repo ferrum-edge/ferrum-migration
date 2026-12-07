@@ -10,6 +10,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-07
+
+Targets **Ferrum Edge `v1.1.0`** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`), replacing
+`v1.0.1`. Use this release's output with Ferrum Edge `v1.1.0`.
+
 ### Security
 
 - Kong services with `enabled: false` are no longer migrated as live forwarding routes. Their
@@ -20,17 +25,6 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   (`kong-route-service-unresolved`), remaining regex routes alongside omitted disabled routes
   (`kong-disabled-service-regex`), and mixed disabled `expression` routes
   (`kong-router-flavor-mixed`).
-
-### Added
-
-- **`ferrum.env`**: `convert` also writes the profile's settings as an env file for
-  `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`, with exactly the active
-  settings of `ferrum.conf`. A value that these loaders do not all read literally (whitespace,
-  quotes, `$`, `\`, `#`, backticks), or a line over 4096 bytes, cannot be written to an env file and
-  rejects the input (exit 3).
-
-### Fixed
-
 - **Listener settings could be overridden by the container environment.** Ferrum Edge reads
   `ferrum.conf` only for settings the environment does not set, and the official image sets
   `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443`. Run in
@@ -55,11 +49,52 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `X-Authority`, `?author=`) unaffected. Static request header and query rules refuse the route,
   and a credential-like static response header rule is omitted with a warning while the route still
   migrates, across every source (Kong, NGINX, Traefik, Envoy and Istio). Runtime header references
-  (NGINX `$http_<name>` and Envoy `%REQ(...)%`) now share a guard aligned with Ferrum Edge v1.0.1's
-  `$(header.<name>)` template rules: non-credential key names such as `$http_idempotency_key` and
-  `%REQ(Idempotency-Key)%` still migrate, while credential-bearing sources Edge rejects on load
+  (NGINX `$http_<name>` and Envoy `%REQ(...)%`) now share a guard aligned with Ferrum Edge's
+  `$(header.<name>)` template rules (unchanged in v1.1.0): non-credential key names such as
+  `$http_idempotency_key` and `%REQ(Idempotency-Key)%` still migrate, while credential-bearing
+  sources Edge rejects on load
   (such as `$http_x_hub_signature_256`, `$http_x_upstream_jwt`, `$http_x_client_pwd` and
   `$http_x_bearer`) are refused instead of emitting an invalid template.
+
+### Added
+
+- **`ferrum.env`**: `convert` also writes the profile's settings as an env file for
+  `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`, with exactly the active
+  settings of `ferrum.conf`. A value that these loaders do not all read literally (whitespace,
+  quotes, `$`, `\`, `#`, backticks), or a line over 4096 bytes, cannot be written to an env file and
+  rejects the input (exit 3).
+
+### Changed
+
+- **Ferrum Edge `v1.1.0` is the target release.** `FERRUM_EDGE_REFERENCE_COMMIT` (printed by
+  `ferrum-migrate --version` and recorded as `ferrum_edge_reference_commit` in both reports), the
+  CI schema checks and pinned release binary, the runtime acceptance harness's expected
+  `ferrum-edge version` (`1.1.0`), and the `docker.io/ferrumedge/ferrum-edge:v1.1.0` image named
+  in the next steps and the README now point at Ferrum Edge `v1.1.0`. Config structs, plugin
+  validators and the settings inventory the mappings rely on are unchanged from `v1.0.1`; the
+  forwarded-path join below is the one behavior change that affects converted output.
+- **Forwarded path composition follows Ferrum Edge `v1.1.0`.** Edge now joins `backend_path` and
+  the forwarded path with exactly one `/` (`/v1/` + `/x` is `/v1/x`; `v1.0.1` forwarded `/v1//x`).
+  - NGINX `proxy_pass`, Envoy `prefix_rewrite` and Istio `rewrite.uri` values ending in `/` on a
+    prefix that does not end in `/` (for example `location /dbl { proxy_pass http://b/deep/; }`)
+    keep both slashes in the source (`/deep//x`) but one in Ferrum (`/deep/x`). This can no
+    longer be reproduced and is now reported as a warning (`nginx-slash-mismatch`,
+    `envoy-rewrite-slash`, `istio-rewrite-slash`); the bare prefix still forwards the URI as
+    before.
+  - Where the whole request path follows the value (an Envoy `prefix_rewrite` on an empty
+    `prefix: ""`, or a Traefik `addPrefix` without `stripPrefix`), a value ending in `/` is
+    emitted with one more `/` (`backend_path: /v1//`), so Ferrum keeps forwarding `/v1//x`
+    exactly as the source does.
+  - A Traefik `stripPrefix` followed by an `addPrefix` ending in `/` (`/v1//x` in Traefik) is
+    now reported as `traefik-path-composition`.
+  - Re-run the conversion for Ferrum Edge `v1.1.0` rather than reusing output generated for
+    `v1.0.1`.
+- Ferrum Edge `v1.1.0` refuses, with `401`, a request that repeats a configured query credential
+  name (for example a `key_auth` `query:<name>` location migrated from Kong `key-auth` with
+  `key_in_query`); converted routes inherit that stricter behavior.
+
+### Fixed
+
 - **Trailing-slash prefix routes (`/api/`)** no longer emit an unconditional bare-path `404` with
   exit `0` when another source route or NGINX's automatic redirect would have served `/api`:
   - NGINX prefix locations ending in `/` with `proxy_pass`/`grpc_pass` (and no explicit

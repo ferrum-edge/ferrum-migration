@@ -1,7 +1,7 @@
 # Runtime acceptance harness
 
 Standalone, Python-stdlib-only acceptance tests for `ferrum-migration` output
-against **Ferrum Edge v1.0.1** (reference commit `a2974b9f`). For each
+against **Ferrum Edge v1.1.0** (reference commit `2835498f`). For each
 synthetic fixture the harness:
 
 1. starts two loopback echo backends (`127.0.0.1`, OS-assigned ports, held
@@ -71,7 +71,7 @@ content.
 
 Ferrum can be a binary (`--ferrum-bin`, or `$FERRUM_EDGE_BIN`) or any argv
 prefix (`--ferrum-argv '["/opt/ferrum/bin/ferrum-edge"]'`). `version --json`
-must report `1.0.1` unless `--allow-version-mismatch` is given.
+must report `1.1.0` unless `--allow-version-mismatch` is given.
 
 Exit code: `0` when no case is `FAIL`/`ERROR` (with `--strict`, also no
 `BLOCKED`/`SKIPPED`/`STATIC_ONLY`; with `--require-behavioral`, every selected

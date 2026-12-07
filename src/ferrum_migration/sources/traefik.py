@@ -439,11 +439,17 @@ def _traefik_forward(request: str, strip: str | None, force_slash: bool, add: st
 
 
 def _ferrum_forward(request: str, listen: str, backend: str | None, strip: bool, exact: bool) -> str:
-    """The path Ferrum forwards (Edge ``with_backend_path_parts`` / ``backend_path_layout``)."""
+    """The path Ferrum forwards (Edge ``with_backend_path_parts`` / ``backend_path_layout``).
+
+    Since Ferrum Edge v1.1.0 the backend path and the remainder are joined with exactly one ``/``: one
+    is inserted when neither side has it, and the remainder's leading ``/`` is dropped when both do.
+    """
     remaining = ("" if exact else request[len(listen):]) if strip else request
     backend = backend or ""
     if not backend and not remaining:
         return "/"
+    if backend.endswith("/") and remaining.startswith("/"):
+        remaining = remaining[1:]
     joined = backend + ("/" if backend and remaining and not backend.endswith("/")
                         and not remaining.startswith("/") else "") + remaining
     return joined if joined.startswith("/") else "/" + joined
@@ -454,7 +460,9 @@ def _traefik_backend_path(kind: str, path: str | None, strip: str | None, force_
     """The ``backend_path`` that reproduces Traefik's forwarding for this route (see the composition table)."""
     added = add or ""
     if strip is None:
-        return added or None
+        # The whole request path (always starting with '/') follows addPrefix. Traefik keeps both slashes
+        # (/v1/ + /x = /v1//x) while Ferrum joins with one, so a value ending in '/' gains one more.
+        return (added + "/" if added.endswith("/") else added) or None
     remainder = (path or "")[len(strip):]
     if kind == "exact":
         # Ferrum forwards backend_path alone; Traefik forwards add + the stripped route path.

@@ -20,7 +20,7 @@ from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec,
 from ..redact import safe_label
 from .common import (SourceContext, check_route_budget, choose_main_port, compression_config, header_name_ok,
                      header_value_ok, is_edge_sensitive_template_header, literal_value, replaced_prefix_backend_path,
-                     request_header_rule, response_header_rule)
+                     replaced_prefix_keeps_double_slash, request_header_rule, response_header_rule)
 
 PLATFORM = "nginx"
 
@@ -2172,7 +2172,11 @@ class _Nginx:
             else:
                 route.strip = True
                 route.backend_path, exact = replaced_prefix_backend_path("prefix", route.path, uri)
-                if not exact:
+                if not exact and replaced_prefix_keeps_double_slash("prefix", route.path, uri):
+                    self.report.warning("nginx-slash-mismatch", ref, "The proxy_pass URI ends with '/' but the "
+                                        "location does not: NGINX keeps both slashes (/v1/ + /x = /v1//x), "
+                                        "whereas Ferrum joins them with one (/v1/x).")
+                elif not exact:
                     self.report.warning("nginx-slash-mismatch", ref, "The location ends with '/' but the proxy_pass "
                                         "URI does not: NGINX joins the rest of the path without a slash "
                                         "(/v1 + x = /v1x), whereas Ferrum inserts one (/v1/x).")

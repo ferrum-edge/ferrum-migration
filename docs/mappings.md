@@ -1,7 +1,7 @@
 # Mappings
 
-All Ferrum facts below were checked against Ferrum Edge `v1.0.1` at
-`a2974b9f1594de32fec3722612f899946486a8ab`: `src/config/types.rs` (`Proxy`, `Upstream`,
+All Ferrum facts below were checked against Ferrum Edge `v1.1.0` at
+`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`: `src/config/types.rs` (`Proxy`, `Upstream`,
 `Consumer`, `PluginConfig`, `GatewayConfig`, all `deny_unknown_fields`), the plugin
 constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 `src/router_cache.rs`, `docs/routing.md`, `docs/request_path_canonicalization.md`,
@@ -29,7 +29,7 @@ constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 | A top-level `resource_counts` seal is accepted and stripped by the file loader. | `file_loader.rs` |
 | The plaintext proxy listener is open (default 8000) unless `FERRUM_PROXY_HTTP_PORT=0`. The HTTPS proxy listener opens on its default port (8443) whenever frontend TLS material is configured, and `FERRUM_PROXY_HTTPS_PORT=0` disables it even then. Port-agnostic routes serve every open listener, so the profile opens only protocols every live route was served on in the source (`frontend-https-disabled`, `frontend-protocol-scope`). | `ferrum.conf` template, `docs/configuration.md` |
 | `ferrum-edge validate -m file -c <spec>` runs the real admission pipeline. | `docs/cli.md` |
-| `backend_read_timeout_ms` (v1.0.1) is one setting applied separately to three phases: waiting for response headers, idle time between streamed response frames, and the total deadline for collecting a buffered client request body before dispatch (`backend_write_timeout_ms` separately bounds idle time while writing the request body to the backend). No source read timeout means exactly that, so every projected timeout is an **approximation** (report warning `timeout-approximate`): the number in milliseconds carries over, the semantics do not. | Ferrum Edge v1.0.1 |
+| `backend_read_timeout_ms` (v1.1.0) is one setting applied separately to three phases: waiting for response headers, idle time between streamed response frames, and the total deadline for collecting a buffered client request body before dispatch (`backend_write_timeout_ms` separately bounds idle time while writing the request body to the backend). No source read timeout means exactly that, so every projected timeout is an **approximation** (report warning `timeout-approximate`): the number in milliseconds carries over, the semantics do not. | Ferrum Edge v1.1.0 |
 
 ## Kong Gateway (DB-less / decK)
 
@@ -252,9 +252,11 @@ its own sticky cookie (`Max-Age=<ttl_seconds>`, or none for `session_cookie`) to
 
 ## Forwarded path composition
 
-Ferrum forwards `backend_path` followed by the request path after the listen path, inserting `/`
-only when neither side has one, and `/` when both are empty (`with_backend_path_parts` and
-`backend_path_layout` in Edge `src/proxy/mod.rs`). A source prefix ending in `/` becomes a listen
+Ferrum forwards `backend_path` followed by the request path after the listen path, joined with
+exactly one `/`: it inserts one when neither side has one, drops the request path's leading `/` when
+`backend_path` ends in `/` (`/v1/` + `/x` = `/v1/x`; Ferrum Edge `v1.0.1` forwarded `/v1//x`), and
+forwards `/` when both are empty (`with_backend_path_parts`, `backend_path_layout` and
+`push_backend_path` in Edge `src/proxy/mod.rs`). A source prefix ending in `/` becomes a listen
 path without it (plus an exact bare-path route: `301` for NGINX `proxy_pass`/`grpc_pass`
 locations, or `404` otherwise — with error `trailing-slash-bare-path` when another source route
 could match the bare path), so its remainder keeps that slash. Each
@@ -262,13 +264,13 @@ source sets the `backend_path` that reproduces its own composition:
 
 | Source | Composition | `backend_path` |
 |---|---|---|
-| NGINX `proxy_pass` with a URI, Envoy `prefix_rewrite`, Istio `rewrite.uri` | the URI replaces the matched prefix, joined without adding or removing a slash (`/v1/` + `/x` = `/v1//x`) | the URI, minus one trailing `/` when the prefix ends in `/`. An empty Envoy `prefix_rewrite` or Istio `uri` is no rewrite (Envoy treats it as unset; Istio builds no rewrite), and an explicit empty Envoy `prefix: ""` prepends the rewrite to the whole path (no stripping). A prefix ending in `/` (or the root prefix) rewritten to a value without one is joined with no slash by the source (`/v1x`) but with one by Ferrum (`/v1/x`): `nginx-slash-mismatch`, `envoy-rewrite-slash`, `istio-rewrite-slash`. An exact match forwards exactly the URI. |
-| Traefik `stripPrefix` / `addPrefix` | `stripPrefix` removes the prefix and adds a leading `/` to a nonempty rest (an empty rest stays empty unless `forceSlash: true`, which makes it `/`); `addPrefix` prepends its value; an empty final path is sent as `/` (Traefik v3.8 `pkg/middlewares`) | the rest of the route path after the stripped prefix (minus one trailing `/` after a route path ending in `/`), prefixed with the `addPrefix` value as written; on an exact route, the stripped route path itself. Both forwardings are compared for the route path and a child path, and any difference is reported (`traefik-path-composition`), for example `forceSlash` with `addPrefix` on a bare route path. |
+| NGINX `proxy_pass` with a URI, Envoy `prefix_rewrite`, Istio `rewrite.uri` | the URI replaces the matched prefix, joined without adding or removing a slash (`/v1/` + `/x` = `/v1//x`) | the URI, minus one trailing `/` when the prefix ends in `/`. An empty Envoy `prefix_rewrite` or Istio `uri` is no rewrite (Envoy treats it as unset; Istio builds no rewrite), and an explicit empty Envoy `prefix: ""` prepends the rewrite to the whole path (no stripping; a rewrite ending in `/` gains one more `/`, so `/v1/` + `/x` stays `/v1//x`). Two joins cannot be reproduced and are reported (`nginx-slash-mismatch`, `envoy-rewrite-slash`, `istio-rewrite-slash`): a prefix ending in `/` (or the root prefix) rewritten to a value without one is joined with no slash by the source (`/v1x`) but with one by Ferrum (`/v1/x`); a prefix not ending in `/` rewritten to a value ending in `/` keeps both slashes in the source (`/v1//x`) but one in Ferrum (`/v1/x`), while the bare prefix still forwards the URI in both. An exact match forwards exactly the URI. |
+| Traefik `stripPrefix` / `addPrefix` | `stripPrefix` removes the prefix and adds a leading `/` to a nonempty rest (an empty rest stays empty unless `forceSlash: true`, which makes it `/`); `addPrefix` prepends its value; an empty final path is sent as `/` (Traefik v3.8 `pkg/middlewares`) | the rest of the route path after the stripped prefix (minus one trailing `/` after a route path ending in `/`), prefixed with the `addPrefix` value as written; on an exact route, the stripped route path itself. Without `stripPrefix`, an `addPrefix` value ending in `/` gains one more `/` (`/v1/` + `/x` stays `/v1//x`). Both forwardings are compared for the route path and a child path, and any difference is reported (`traefik-path-composition`), for example `forceSlash` with `addPrefix` on a bare route path, or `stripPrefix` with an `addPrefix` value ending in `/` (`/v1//x` in Traefik, `/v1/x` in Ferrum). |
 | Kong `path_handling` v0 (default) | service path + stripped path, dropping a doubled `/`, keeping a trailing `/` only when the request had one (`get_upstream_uri_v0`) | the service path minus its trailing `/`. With `strip_path: false`, a request for `/` gets the bare service path in Kong but a trailing `/` in Ferrum (`kong-path-composition`). |
 
 ## Resolved from Ferrum Edge source
 
-Checked at Ferrum Edge `v1.0.1` (`a2974b9f1594de32fec3722612f899946486a8ab`):
+Checked at Ferrum Edge `v1.1.0` (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`):
 
 * `request_termination`'s `trigger.path_prefix` is a plain string prefix of the canonical request path
   (`Trigger::PathPrefix(prefix) => ctx.path.starts_with(prefix.as_str())` in `src/plugins/request_termination.rs`),

@@ -1,9 +1,10 @@
 """Forwarded-path composition and client-IP settings, as resolved from Ferrum Edge source.
 
-Ferrum forwards ``backend_path`` followed by the request path after the proxy's listen path, inserting
-``/`` only when neither side has one (``with_backend_path_parts`` / ``backend_path_layout`` in Edge
-``src/proxy/mod.rs``). The emitter forms the listen path from a source prefix minus one trailing ``/``.
-Each source derives the ``backend_path`` that reproduces its own composition.
+Ferrum forwards ``backend_path`` followed by the request path after the proxy's listen path, joined with
+exactly one ``/`` (inserted when neither side has one, the remainder's dropped when both do; Ferrum Edge
+v1.1.0 ``with_backend_path_parts`` / ``backend_path_layout`` in ``src/proxy/mod.rs``). The emitter forms
+the listen path from a source prefix minus one trailing ``/``. Each source derives the ``backend_path`` that
+reproduces its own composition, and reports a composition it cannot reproduce.
 """
 
 import textwrap
@@ -14,19 +15,25 @@ import yaml
 from helpers import codes, migrate, one_proxy
 
 from ferrum_migration.envprofile import render
-from ferrum_migration.sources.common import replaced_prefix_backend_path
+from ferrum_migration.sources.common import replaced_prefix_backend_path, replaced_prefix_keeps_double_slash
 from test_envoy import bootstrap_with_routes
 
 
-def compose(listen_path: str, backend_path: str | None, request: str) -> str:
-    """Edge's forwarded path for a strip_listen_path prefix proxy (mirror of backend_path_layout)."""
-    remaining = request[len(listen_path):]
+def join(backend_path: str | None, remaining: str) -> str:
+    """Edge's join of a backend path and the forwarded remainder (mirror of backend_path_layout)."""
     backend = backend_path or ""
     if not backend and not remaining:
         return "/"
+    if backend.endswith("/") and remaining.startswith("/"):
+        remaining = remaining[1:]  # exactly one '/' between them (Ferrum Edge v1.1.0, issue #7567)
     combined = backend + ("/" if backend and remaining and not backend.endswith("/")
                           and not remaining.startswith("/") else "") + remaining
     return combined if combined.startswith("/") else "/" + combined
+
+
+def compose(listen_path: str, backend_path: str | None, request: str) -> str:
+    """Edge's forwarded path for a strip_listen_path prefix proxy."""
+    return join(backend_path, request[len(listen_path):])
 
 
 def nginx(text):
@@ -39,9 +46,7 @@ class ReplacedPrefixTest(unittest.TestCase):
     CASES = [
         # (source prefix, rewrite, requests)
         ("/api/", "/v1/", ["/api/x", "/api/"]),
-        ("/api", "/v1/", ["/api/x", "/api"]),
         ("/api", "/v1", ["/api/x", "/api"]),
-        ("/api", "/", ["/api/x", "/api"]),
         ("/api/", "/", ["/api/x", "/api/"]),
         ("/", "/v1/", ["/x", "/"]),
     ]
@@ -60,6 +65,19 @@ class ReplacedPrefixTest(unittest.TestCase):
         self.assertEqual(replaced_prefix_backend_path("prefix", "/api/", "/v1"), ("/v1", False))
         self.assertEqual(replaced_prefix_backend_path("prefix", "/", "/v1"), ("/v1", False))
         self.assertEqual(replaced_prefix_backend_path("exact", "/e", "/x/"), ("/x/", True))
+        for prefix, rewrite in (("/api/", "/v1"), ("/", "/v1")):
+            self.assertFalse(replaced_prefix_keeps_double_slash("prefix", prefix, rewrite), (prefix, rewrite))
+
+    def test_kept_double_slash_is_reported_as_inexact(self):
+        # The source keeps both slashes (/v1/ + /x = /v1//x); Ferrum Edge v1.1.0 joins them with one.
+        for prefix, rewrite in (("/api", "/v1/"), ("/api", "/")):
+            with self.subTest(prefix=prefix, rewrite=rewrite):
+                backend, exact = replaced_prefix_backend_path("prefix", prefix, rewrite)
+                self.assertEqual((backend, exact), (rewrite, False))
+                self.assertTrue(replaced_prefix_keeps_double_slash("prefix", prefix, rewrite))
+                self.assertNotEqual(compose(prefix, backend, prefix + "/x"), rewrite + "/x")
+                self.assertEqual(compose(prefix, backend, prefix), rewrite)  # the bare prefix still matches
+        self.assertFalse(replaced_prefix_keeps_double_slash("exact", "/e", "/x/"))
 
 
 class NginxPathTest(unittest.TestCase):
@@ -85,6 +103,20 @@ class NginxPathTest(unittest.TestCase):
             """)
         self.assertIn("nginx-slash-mismatch", codes(report))
 
+    def test_kept_double_slash_in_uri_is_reported(self):
+        # NGINX forwards /dbl/x as /deep//x; Ferrum Edge v1.1.0 forwards /deep/x.
+        result, report, _plan = nginx("""
+            server { listen 80; server_name app.example.test;
+              location /dbl { proxy_pass http://a.internal:8080/deep/; } }
+            """)
+        proxy = one_proxy(self, result.config, "/dbl")
+        self.assertEqual(proxy["backend_path"], "/deep/")
+        self.assertEqual(compose("/dbl", proxy["backend_path"], "/dbl"), "/deep/")
+        self.assertEqual(compose("/dbl", proxy["backend_path"], "/dbl/x"), "/deep/x")
+        mismatches = [c for c in report.caveats if c.code == "nginx-slash-mismatch"]
+        self.assertEqual(len(mismatches), 1)
+        self.assertIn("/v1//x", mismatches[0].message)
+
 
 class EnvoyPathTest(unittest.TestCase):
     def test_prefix_rewrite(self):
@@ -96,7 +128,9 @@ class EnvoyPathTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/api", "app.example.test")["backend_path"], "/v1")
         raw = one_proxy(self, result.config, "/raw", "app.example.test")
         self.assertEqual(raw["backend_path"], "/")
-        self.assertEqual(compose("/raw", raw["backend_path"], "/raw/x"), "//x")  # Envoy: "/" + "/x"
+        # Envoy: "/" + "/x" = "//x"; Ferrum Edge v1.1.0 joins with one slash, which is reported.
+        self.assertEqual(compose("/raw", raw["backend_path"], "/raw/x"), "/x")
+        self.assertIn("envoy-rewrite-slash", codes(report))
         self.assertNotIn("envoy-exact-rewrite", codes(report))
 
     def test_empty_rewrite_is_unset_and_empty_prefix_prepends(self):
@@ -104,15 +138,18 @@ class EnvoyPathTest(unittest.TestCase):
             {"name": "keep", "match": {"prefix": "/keep"}, "route": {"cluster": "c", "prefix_rewrite": ""}},
             {"name": "all", "match": {"prefix": ""}, "route": {"cluster": "c", "prefix_rewrite": "/v1/"}},
         ])
-        result, _report, _plan = migrate("envoy", yaml.safe_dump(doc))
+        result, report, _plan = migrate("envoy", yaml.safe_dump(doc))
         keep = one_proxy(self, result.config, "/keep", "app.example.test")
         self.assertFalse(keep["strip_listen_path"])  # Envoy: an empty prefix_rewrite is unset
         self.assertNotIn("backend_path", keep)
         catch_all = one_proxy(self, result.config, "/", "app.example.test")
         self.assertFalse(catch_all["strip_listen_path"])  # the empty matched prefix is replaced: no stripping
-        self.assertEqual(catch_all["backend_path"], "/v1/")
-        # Envoy: "/v1/" + "/x" = "/v1//x"; Ferrum appends the unstripped path to the backend path.
-        self.assertEqual(catch_all["backend_path"] + "/x", "/v1//x")
+        # Envoy: "/v1/" + "/x" = "/v1//x". Ferrum joins the backend path and the unstripped path (which always
+        # starts with '/') with one slash, so the backend path carries the extra one.
+        self.assertEqual(catch_all["backend_path"], "/v1//")
+        self.assertEqual(join(catch_all["backend_path"], "/x"), "/v1//x")
+        self.assertEqual(join(catch_all["backend_path"], "/"), "/v1//")
+        self.assertNotIn("envoy-rewrite-slash", codes(report))
 
     def test_proxy_protocol_options(self):
         def listener_with(config):
@@ -150,9 +187,21 @@ class TraefikPathTest(unittest.TestCase):
         self.assertEqual(compose("/api/v1", proxy["backend_path"], "/api/v1/x"), "/v1/x")  # Traefik: "/v1/x"
 
     def test_add_prefix_keeps_its_trailing_slash(self):
-        result, _report, _plan = self.convert({"add": {"addPrefix": {"prefix": "/v1/"}}}, "PathPrefix(`/api`)")
+        result, report, _plan = self.convert({"add": {"addPrefix": {"prefix": "/v1/"}}}, "PathPrefix(`/api`)")
         proxy = one_proxy(self, result.config, "/api")
-        self.assertEqual(proxy["backend_path"], "/v1/")  # Traefik: "/v1/" + "/api/x" = "/v1//api/x"
+        # Traefik: "/v1/" + "/api/x" = "/v1//api/x". Ferrum joins the backend path and the unstripped path with
+        # one slash, so the backend path carries the extra one.
+        self.assertEqual(proxy["backend_path"], "/v1//")
+        self.assertEqual(join(proxy["backend_path"], "/api/x"), "/v1//api/x")
+        self.assertNotIn("traefik-path-composition", codes(report))
+
+    def test_strip_and_add_with_a_trailing_slash_is_reported(self):
+        # Traefik: /api/x -> strip /api -> /x -> add /v1/ -> /v1//x; Ferrum Edge v1.1.0 forwards /v1/x.
+        result, report, _plan = self.convert({"strip": {"stripPrefix": {"prefixes": ["/api"]}},
+                                              "add": {"addPrefix": {"prefix": "/v1/"}}}, "PathPrefix(`/api`)")
+        proxy = one_proxy(self, result.config, "/api")
+        self.assertEqual(compose("/api", proxy["backend_path"], "/api/x"), "/v1/x")
+        self.assertIn("traefik-path-composition", codes(report))
 
     def test_strip_and_add_with_a_doubled_slash_is_representable(self):
         # Traefik: /api/orders/x -> strip /api -> /orders/x -> add /v1/ -> /v1//orders/x. Edge appends the

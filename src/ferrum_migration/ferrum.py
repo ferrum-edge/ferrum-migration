@@ -407,8 +407,8 @@ def _validate_route(route: RouteSpec, plan: Plan, options: EmitOptions, report: 
         _validate_termination(route)
     if route.backend_path:
         # Kept as the source computed it, trailing slash included: Ferrum forwards backend_path followed by the
-        # request path after the listen path, adding '/' only when neither side has one (each source derives
-        # the value that reproduces its own path composition).
+        # request path after the listen path, joined with exactly one '/' (each source derives the value that
+        # reproduces its own path composition, and reports a composition it cannot reproduce).
         problem = util.backend_path_problem(route.backend_path)
         if problem:
             route.refuse(f"backend path is not representable ({problem})")
@@ -808,7 +808,7 @@ def _resolve_frontend_client_ca(plan: Plan, routes: list[RouteSpec], report: Rep
 
 
 def _hosts_merge_in_slot(a: list[str], b: list[str], *, host_only: bool) -> bool:
-    """Whether Ferrum Edge v1.0.1 rejects two proxies sharing the same slot.
+    """Whether Ferrum Edge v1.1.0 rejects two proxies sharing the same slot.
 
     Mirrors ``hosts_overlap`` (host-only slots) and ``ambiguous_path_host_overlap`` (path slots) in
     ``src/config/types.rs``: empty ``hosts`` (catch-all) conflicts with every host list on both slot kinds;
@@ -1870,7 +1870,7 @@ def _components(members: list[_Cand], *, host_only: bool = True) -> list[list[_C
         if ra != rb:
             parent[ra] = rb
 
-    # Ferrum Edge v1.0.1 rejects any catch-all + named or catch-all + catch-all pair on the same slot
+    # Ferrum Edge v1.1.0 rejects any catch-all + named or catch-all + catch-all pair on the same slot
     # (both hosts_overlap and ambiguous_path_host_overlap return true when either host list is empty).
     first_catchall = next((i for i, m in enumerate(members) if not m.hosts), None)
     if first_catchall is not None:
@@ -2025,7 +2025,7 @@ def _refuse_nested_wildcard_scopes(plan: Plan, candidates: list[_Cand], report: 
 
 
 class _PortHostIndex:
-    """Per-port hash index for O(|hosts| * labels) slot-conflict queries mirroring Ferrum Edge v1.0.1."""
+    """Per-port hash index for O(|hosts| * labels) slot-conflict queries mirroring Ferrum Edge v1.1.0."""
 
     def __init__(self) -> None:
         self.all_by_port: dict[int | None, list[_Cand]] = {}
@@ -2184,7 +2184,7 @@ class _PortHostIndex:
 
     def query(self, port: int | None, scope_hosts: list[str], *, path_slot: bool = False) -> list[_Cand]:
         if not scope_hosts:
-            # Empty hosts (catch-all) conflicts with every proxy on the same slot in Ferrum Edge v1.0.1.
+            # Empty hosts (catch-all) conflicts with every proxy on the same slot in Ferrum Edge v1.1.0.
             return list(self.all_by_port.get(port, ()))
         found: list[_Cand] = []
         seen_ids: set[int] = set()
@@ -3524,7 +3524,7 @@ _SOURCE_READ_TIMEOUT = {
     "istio": "the VirtualService http timeout bounds the complete upstream response; Ferrum's value is not a total "
              "deadline, so a response that keeps streaming can outlive it",
 }
-_EDGE_READ_TIMEOUT = ("In Ferrum Edge v1.0.1, backend_read_timeout_ms is one setting applied separately to three "
+_EDGE_READ_TIMEOUT = ("In Ferrum Edge v1.1.0, backend_read_timeout_ms is one setting applied separately to three "
                       "phases: waiting for response headers, idle time between streamed response frames, and the "
                       "total deadline for collecting a buffered client request body before dispatch "
                       "(backend_write_timeout_ms separately bounds idle time while writing the request body to the "

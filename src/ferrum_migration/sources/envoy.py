@@ -24,7 +24,7 @@ from .common import (SourceContext, apply_first_match_order, check_route_budget,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_outlier_passive,
                      fault_injection_config, hash_on_value,
                      header_value_ok, is_edge_sensitive_template_header, literal_value, mapping,
-                     merge_weighted_targets, replaced_prefix_backend_path,
+                     merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list)
 
 PLATFORM = "envoy"
@@ -488,7 +488,7 @@ class _Envoy:
             hcm_plugins.append(PluginSpec("compression", hcm_compressors[0], ref))
             self.report.warning("envoy-compressor", ref,
                                 "Envoy compresses responses without a Content-Type header and strips strong ETag "
-                                "validators when compressing, whereas Ferrum Edge v1.0.1 requires a matching Content-Type "
+                                "validators when compressing, whereas Ferrum Edge v1.1.0 requires a matching Content-Type "
                                 "and skips strong-ETag responses by default.")
         route_config = mapping(config.get("route_config"))
         has_local_reply = bool(config.get("local_reply_config"))
@@ -907,11 +907,17 @@ class _Envoy:
             elif spec.empty_source_prefix:
                 # An empty matched prefix is replaced by the rewrite: rewrite + the whole path, no stripping.
                 spec.strip = False
-                spec.backend_path = rewrite
+                # Every request path starts with '/'. Envoy keeps both slashes (/v1/ + /x = /v1//x) while Ferrum
+                # joins with one, so a rewrite ending in '/' gains one more to keep the source's empty segment.
+                spec.backend_path = rewrite + "/" if rewrite.endswith("/") else rewrite
             else:
                 spec.strip = True
                 spec.backend_path, exact = replaced_prefix_backend_path(spec.kind, spec.path, rewrite)
-                if not exact:
+                if not exact and replaced_prefix_keeps_double_slash(spec.kind, spec.path, rewrite):
+                    self.report.warning("envoy-rewrite-slash", ref, "prefix_rewrite ends with '/' but the prefix does "
+                                        "not: Envoy keeps both slashes (/v1/ + /x = /v1//x), whereas Ferrum joins "
+                                        "them with one (/v1/x).")
+                elif not exact:
                     self.report.warning("envoy-rewrite-slash", ref, "The prefix ends with '/' but prefix_rewrite does "
                                         "not: Envoy joins the rest of the path without a slash (/v1 + x = /v1x), "
                                         "whereas Ferrum inserts one (/v1/x).")

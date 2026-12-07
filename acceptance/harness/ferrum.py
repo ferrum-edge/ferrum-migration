@@ -1,6 +1,6 @@
-"""Drive the Ferrum Edge v1.0.1 CLI: ``version``, ``validate`` and file-mode ``run``.
+"""Drive the Ferrum Edge v1.1.0 CLI: ``version``, ``validate`` and file-mode ``run``.
 
-Runtime contract (verified by reading ferrum-edge @ a2974b9f, Cargo version 1.0.1):
+Runtime contract (verified by reading ferrum-edge @ 2835498f, Cargo version 1.1.0):
 
 * ``ferrum-edge version --json`` prints ``{"version":"…","target":"…"}``
   (src/cli.rs ``execute_version``).
@@ -32,7 +32,7 @@ from . import probe
 from .procs import ManagedProcess, PortHold, minimal_env, run_bounded
 from .util import mint_hs256_jwt, scrub, tail
 
-EXPECTED_FERRUM_VERSION = "1.0.1"
+EXPECTED_FERRUM_VERSION = "1.1.0"
 _ADDR_IN_USE_MARKERS = ("address already in use", "addrinuse", "address in use", "os error 48", "os error 98")
 
 

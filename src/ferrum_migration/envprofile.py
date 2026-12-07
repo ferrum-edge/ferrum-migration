@@ -382,7 +382,7 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
         steps.append(f"Try it: `ferrum-edge run --mode file --settings ferrum.conf --spec {resources_name}` in a shell "
                      "where no FERRUM_* variable other than secret *_FILE settings is set, or in a container: "
                      f"`docker run --user \"$(id -u):$(id -g)\" --env-file {ENV_FILE_NAME} -v \"$PWD\":/cfg:ro "
-                     f"docker.io/ferrumedge/ferrum-edge:v1.0.1 run --mode file --settings /cfg/ferrum.conf --spec /cfg/{resources_name}`. "
+                     f"docker.io/ferrumedge/ferrum-edge:v1.1.0 run --mode file --settings /cfg/ferrum.conf --spec /cfg/{resources_name}`. "
                      "The output files are private to you (mode 0600), so the container runs as your user to read "
                      "them; also mount the certificate files at the paths the profile names (readable by that user), "
                      "pass secret *_FILE variables with -e and mount their files, and publish the ports the profile "

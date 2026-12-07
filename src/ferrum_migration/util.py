@@ -206,8 +206,10 @@ def backend_path_problem(path: object) -> str | None:
     """Return why ``path`` cannot be a Ferrum ``backend_path`` as the tool emits it, or None.
 
     The same alphabet and safety checks as a listen path, except that empty segments are allowed: a source
-    can forward ``/v1//orders`` (Traefik ``addPrefix: /v1/`` after ``stripPrefix``, NGINX ``proxy_pass`` with a
-    URI ending in ``/`` on a prefix without one), and Ferrum appends the backend path verbatim.
+    can forward ``/v1//orders`` (Traefik ``addPrefix: /v1/`` after ``stripPrefix``), and Ferrum forwards the
+    backend path verbatim. A backend path can also end in ``//`` (Envoy ``prefix_rewrite: /v1/`` on an empty
+    prefix, Traefik ``addPrefix: /v1/`` without ``stripPrefix``): Ferrum joins it to the unstripped path,
+    which always starts with ``/``, with one slash, so the source's ``/v1//x`` is kept.
     """
     if not isinstance(path, str) or not path.startswith("/"):
         return "must start with '/'"

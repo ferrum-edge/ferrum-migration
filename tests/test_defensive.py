@@ -375,7 +375,7 @@ class CredentialHandlingTest(unittest.TestCase):
                     self.assertNotIn(value, everything(result, report))
 
     def test_nginx_runtime_template_guard_aligns_with_ferrum_edge(self):
-        # Ferrum Edge v1.0.1 rejects sensitive $(header.<name>) sources at load time while allowing non-credential
+        # Ferrum Edge v1.1.0 rejects sensitive $(header.<name>) sources at load time while allowing non-credential
         # key names such as idempotency-key.
         blocked = (
             "$http_x_hub_signature_256",

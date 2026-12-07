@@ -12,7 +12,7 @@
   <a href="https://github.com/ferrum-edge/ferrum-migration/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue?logo=python&logoColor=white" alt="Python 3.11, 3.12, 3.13" />
   <img src="https://img.shields.io/badge/migrates%20from-Kong%20%7C%20NGINX%20%7C%20Traefik%20%7C%20Envoy%20%7C%20Istio-orange" alt="Migrates from Kong, NGINX, Traefik, Envoy, Istio" />
-  <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/Ferrum%20Edge-v1.0.1-brightgreen" alt="Mappings verified against Ferrum Edge v1.0.1" /></a>
+  <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Ferrum%20Edge-v1.1.0-brightgreen" alt="Mappings verified against Ferrum Edge v1.1.0" /></a>
 </p>
 
 Offline, best-effort, **fail-closed** migration of existing gateway, reverse-proxy and
@@ -54,8 +54,8 @@ It writes, into a private output directory:
 * `migration-report.md` and `migration-report.json`: every caveat, refusal and safe omission,
   plus next steps. These never contain credential values.
 
-Mappings were verified against Ferrum Edge `v1.0.1` at
-`a2974b9f1594de32fec3722612f899946486a8ab` (config structs, plugin validators, and the settings
+Mappings were verified against Ferrum Edge `v1.1.0` at
+`2835498fa6b0f270ea3e1110553fed55e2fc3c0c` (config structs, plugin validators, and the settings
 inventory). See [docs/mappings.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/mappings.md).
 
 ## Install
@@ -135,7 +135,7 @@ privately readable by the user the container actually runs as:
 
 ```bash
 docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \
-    -v "$PWD/ferrum-out":/cfg:ro docker.io/ferrumedge/ferrum-edge:v1.0.1 \
+    -v "$PWD/ferrum-out":/cfg:ro docker.io/ferrumedge/ferrum-edge:v1.1.0 \
     run --mode file --settings /cfg/ferrum.conf --spec /cfg/resources.yaml
 ```
 
@@ -407,7 +407,7 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
 * This is a starting point for trying Ferrum, not a production-readiness check. **Review every
   error in the report** before serving real traffic.
 * Behavior has been checked only with original synthetic fixtures: unit tests, `ferrum-edge
-  validate` admission, and loopback runtime acceptance against Ferrum Edge v1.0.1. It has not
+  validate` admission, and loopback runtime acceptance against Ferrum Edge v1.1.0. It has not
   been validated against real deployments, so equivalence with your source configuration is not
   established.
 * Only HTTP(S) reverse proxying is migrated. TCP/UDP/TLS-passthrough, mail, static file serving,
@@ -442,13 +442,13 @@ python -m unittest discover -s acceptance/tests -v      # runtime harness self-t
 # optional, against Ferrum itself:
 FERRUM_EDGE_SRC=../refs/ferrum-edge python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
 FERRUM_EDGE_BIN=/path/to/ferrum-edge python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
-# runtime acceptance on loopback against a checksum-verified ferrum-edge v1.0.1:
+# runtime acceptance on loopback against a checksum-verified ferrum-edge v1.1.0:
 python acceptance/run.py --ferrum-bin /path/to/ferrum-edge --converter-env PYTHONPATH="$PWD/src"
 ```
 
 The binary admission test generates a throwaway synthetic CA with `openssl` for fixtures that
 name operator-supplied backend CA files. See [acceptance/README.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/acceptance/README.md) for
-the runtime harness. CI runs it on Linux against the pinned published v1.0.1 binary.
+the runtime harness. CI runs it on Linux against the pinned published v1.1.0 binary.
 
 Test fixtures under `tests/fixtures/` are original synthetic configurations; every credential
 in them is a fake test string. See [CONTRIBUTING.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/CONTRIBUTING.md).
@@ -469,7 +469,7 @@ Limitations).
   [changelog](https://github.com/ferrum-edge/ferrum-migration/blob/main/CHANGELOG.md). Fail-closed
   safety fixes are never considered breaking changes.
 * **One target Edge release per version.** The output of this version targets Ferrum Edge
-  **v1.0.1** (`a2974b9f1594de32fec3722612f899946486a8ab`). CI validates it against that
+  **v1.1.0** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`). CI validates it against that
   exact release binary, verified against the release's checksum and a digest pinned in CI:
   every fixture's output must pass `ferrum-edge validate`, and the loopback runtime acceptance
   suite serves it with that binary. Other Edge versions are not validated; output may use
