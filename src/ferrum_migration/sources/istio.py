@@ -1400,7 +1400,7 @@ class _Istio:
           (never falling back to a broader wildcard in the same namespace when a narrower shared rule is
           not exported to ``proxy_ns``).
         """
-        candidates: list[tuple[tuple[int, int], dict, bool]] = []
+        candidates: list[tuple[tuple[int, int], dict, bool, str]] = []
         for rule in self.destination_rules:
             ns, _name = _meta(rule)
             if ns != scope_ns:
@@ -1427,33 +1427,47 @@ class _Istio:
                 continue
             if specificity is None:
                 continue
-            if spec.get("workloadSelector") is not None:
-                ws_labels = mapping(mapping(spec.get("workloadSelector")).get("matchLabels"))
-                if visible:
-                    if not isinstance(spec.get("workloadSelector"), dict) or not ws_labels \
-                            or not _selectors_disjoint(self.current_gw_selector, ws_labels):
-                        return None, ("DestinationRule workloadSelector may apply to this gateway's workloads; "
-                                      "TLS/traffic policy resolution is ambiguous")
-                continue
-            candidates.append((specificity, rule, visible))
+            raw_ws = spec.get("workloadSelector")
+            if raw_ws is None:
+                ws_state = "none"
+            else:
+                ws_labels = mapping(mapping(raw_ws).get("matchLabels"))
+                if isinstance(raw_ws, dict) and ws_labels and _selectors_disjoint(self.current_gw_selector, ws_labels):
+                    ws_state = "disjoint"
+                else:
+                    ws_state = "may_match"
+            candidates.append((specificity, rule, visible, ws_state))
         if not candidates:
             return None, None
         best_spec = min(item[0] for item in candidates)
         winners = [item for item in candidates if item[0] == best_spec]
+        if mode == "shared" and not any(item[2] for item in winners):
+            return None, None
+        if any(item[3] == "may_match" and item[2] for item in winners):
+            return None, ("DestinationRule workloadSelector may apply to this gateway's workloads; "
+                          "TLS/traffic policy resolution is ambiguous")
+        selectorless = [item for item in winners if item[3] == "none"]
+        if not selectorless:
+            # The most-specific host match in this namespace carries a disjoint workloadSelector and no
+            # selectorless rule exists at that same specificity: Istio does not fall back to a broader
+            # wildcard in this namespace, so fail closed rather than picking a broader wildcard or guessing.
+            return None, (f"most-specific DestinationRule in namespace {safe_label(scope_ns, 48)} for "
+                          f"{safe_label(fqdn, 64)} uses a workloadSelector that does not match this gateway; "
+                          "cannot fall back to broader wildcard rules (fail closed)")
         if mode == "shared":
-            visible_winners = [item for item in winners if item[2]]
+            visible_winners = [item for item in selectorless if item[2]]
             if not visible_winners:
                 return None, None
-            if len(winners) > 1:
+            if len(selectorless) > 1:
                 return None, (f"multiple shared DestinationRules in namespace {safe_label(scope_ns, 48)} match "
                               f"{safe_label(fqdn, 64)} with equal specificity; TLS/traffic policy resolution is "
                               "ambiguous")
             return visible_winners[0][1], None
-        if len(winners) > 1:
+        if len(selectorless) > 1:
             return None, (f"multiple visible DestinationRules in namespace {safe_label(scope_ns, 48)} match "
                           f"{safe_label(fqdn, 64)} with equal specificity; TLS/traffic policy resolution is "
                           "ambiguous")
-        return winners[0][1], None
+        return selectorless[0][1], None
 
     def _destination_rule_for_proxy_ns(
         self, fqdn: str, proxy_ns: str, svc_ns: str | None
@@ -1474,27 +1488,56 @@ class _Istio:
         # Step 3: mesh root namespace (shared rules, specificity checked before visibility).
         return self._select_dr_in_namespace(fqdn, ROOT_NAMESPACE, proxy_ns, mode="shared")
 
+    def _candidate_pod_namespaces(self, fqdn: str, gw_ns: str) -> tuple[list[str], str | None]:
+        """All namespaces where gateway pods could reside that might change DestinationRule resolution."""
+        namespaces: list[str] = []
+
+        def add_ns(ns: str) -> None:
+            if ns and ns not in namespaces:
+                namespaces.append(ns)
+
+        add_ns(gw_ns)
+        add_ns(ROOT_NAMESPACE)
+        for rule in self.destination_rules:
+            ns, _name = _meta(rule)
+            spec = mapping(rule.get("spec"))
+            specificity, host_problem = self._dr_host_specificity(spec.get("host"), ns, fqdn)
+            if specificity is None and host_problem is None:
+                continue
+            is_public, _is_private, _is_shared, targets, exp_problem = self._parse_dr_export_to(spec, ns)
+            if exp_problem is not None:
+                return [], exp_problem
+            add_ns(ns)
+            if not is_public and targets:
+                for target_ns in sorted(targets):
+                    add_ns(target_ns)
+        return namespaces, None
+
     def _destination_rule(self, fqdn: str, gw_ns: str, svc_ns: str | None) -> tuple[dict | None, str | None]:
         """Select the effective Istio DestinationRule for a Gateway in ``gw_ns``.
 
         Static Istio CRDs do not declare which namespace the gateway *pods* run in (commonly
-        ``istio-system`` even when the ``Gateway`` CRD lives in an application namespace). When
-        ``gw_ns != ROOT_NAMESPACE``, evaluate both ``proxy_ns = gw_ns`` and ``proxy_ns = ROOT_NAMESPACE``
-        and fail closed whenever they select different DestinationRules.
+        ``istio-system``, ``istio-ingress``, or ``gw_ns``). Evaluate the lookup across ``gw_ns``,
+        ``ROOT_NAMESPACE``, every namespace holding a DestinationRule matching ``fqdn``, and every
+        namespace explicitly named in such a rule's ``exportTo``, and fail closed whenever any two
+        candidate pod namespaces resolve to different DestinationRules.
         """
-        rule_gw, prob_gw = self._destination_rule_for_proxy_ns(fqdn, gw_ns, svc_ns)
-        if prob_gw:
-            return None, prob_gw
-        if gw_ns == ROOT_NAMESPACE:
-            return rule_gw, None
-        rule_root, prob_root = self._destination_rule_for_proxy_ns(fqdn, ROOT_NAMESPACE, svc_ns)
-        if prob_root:
-            return None, prob_root
-        if rule_gw is not rule_root:
-            return None, (f"DestinationRule resolution for {safe_label(fqdn, 64)} differs depending on whether "
-                          f"the gateway pods run in Gateway namespace '{safe_label(gw_ns, 48)}' or mesh root "
-                          f"namespace '{ROOT_NAMESPACE}'; policy resolution is ambiguous")
-        return rule_gw, None
+        candidates, problem = self._candidate_pod_namespaces(fqdn, gw_ns)
+        if problem:
+            return None, problem
+        first_rule: dict | None = None
+        first_ns: str | None = None
+        for proxy_ns in candidates:
+            rule, lookup_problem = self._destination_rule_for_proxy_ns(fqdn, proxy_ns, svc_ns)
+            if lookup_problem:
+                return None, lookup_problem
+            if first_ns is None:
+                first_rule, first_ns = rule, proxy_ns
+            elif rule is not first_rule:
+                return None, (f"DestinationRule resolution for {safe_label(fqdn, 64)} differs depending on whether "
+                              f"the gateway pods run in namespace '{safe_label(first_ns, 48)}' or "
+                              f"'{safe_label(proxy_ns, 48)}'; policy resolution is ambiguous")
+        return first_rule, None
 
     @staticmethod
     def _effective_policy(rule: dict, port: int | None) -> dict:
