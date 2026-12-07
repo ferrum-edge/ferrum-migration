@@ -124,7 +124,7 @@ jobs:
       FERRUM_EDGE_ASSET: ferrum-edge-linux-x86_64
       # SHA-256 of ferrum-edge-linux-x86_64 in the v1.1.0 release, cross-checked against the
       # GitHub release asset metadata and the release's published checksum file.
-      FERRUM_EDGE_SHA256: __EDGE_LINUX_X86_64_SHA256__
+      FERRUM_EDGE_SHA256: 2a152bd2e1efc40a50246a32239237a5659a69d963c1a58aec39b0466d02de27
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
