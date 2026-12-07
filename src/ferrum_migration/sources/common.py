@@ -100,7 +100,7 @@ _SENSITIVE_WORDS = (
     "csrf",
     "xsrf",
 )
-#: Additional stems Ferrum Edge v1.0.1 rejects in ``$(header.<name>)`` templates
+#: Additional stems Ferrum Edge v1.1.0 rejects in ``$(header.<name>)`` templates
 #: (``request_transformer::template_source_name_is_sensitive`` / ``metadata_redaction::is_sensitive_header_name``).
 _EDGE_TEMPLATE_EXTRA_STEMS = (
     "passw",
@@ -212,14 +212,21 @@ def replaced_prefix_backend_path(kind: str, source_path: str | None, rewrite: st
     source prefix, joined without adding or removing a slash (``/v1/`` + ``/x`` is ``/v1//x``).
 
     Ferrum forwards ``backend_path`` followed by the request path after the proxy's listen path,
-    inserting ``/`` only when neither side has one, and ``/`` when both are empty
-    (``with_backend_path_parts`` / ``backend_path_layout`` in Edge ``src/proxy/mod.rs``). The emitter
-    drops one trailing ``/`` from a source prefix to form the listen path, so after a prefix ending
-    in ``/`` the remainder keeps that slash: ``rewrite`` then loses one trailing slash to compensate.
+    joined with exactly one ``/``: it inserts one when neither side has one, drops the remainder's
+    leading ``/`` when both have one (``/v1/`` + ``/x`` is ``/v1/x``), and forwards ``/`` when both
+    are empty (``backend_path_layout`` / ``push_backend_path`` in Edge ``src/proxy/mod.rs``, since
+    Ferrum Edge v1.1.0). The emitter drops one trailing ``/`` from a source prefix to form the
+    listen path, so after a prefix ending in ``/`` the remainder keeps that slash: ``rewrite`` then
+    loses one trailing slash to compensate.
 
-    Returns ``(backend_path, exact)``. ``exact`` is False only when the source joins without a slash
-    where Ferrum inserts one (a prefix ending in ``/``, or the root prefix, rewritten to a value not
-    ending in ``/``: ``/v1`` + ``x`` is ``/v1x`` in the source, ``/v1/x`` in Ferrum).
+    Returns ``(backend_path, exact)``. ``exact`` is False when the source and Ferrum join the two
+    parts differently:
+
+    * the source joins without a slash where Ferrum inserts one (a prefix ending in ``/``, or the
+      root prefix, rewritten to a value not ending in ``/``: ``/v1`` + ``x`` is ``/v1x`` in the
+      source, ``/v1/x`` in Ferrum; see :func:`replaced_prefix_keeps_double_slash` for the other case);
+    * the source keeps both slashes where Ferrum keeps one (a prefix not ending in ``/`` rewritten
+      to a value ending in ``/``: ``/v1/`` + ``/x`` is ``/v1//x`` in the source, ``/v1/x`` in Ferrum).
     """
     if kind != "prefix":
         return (rewrite or None), True
@@ -230,7 +237,20 @@ def replaced_prefix_backend_path(kind: str, source_path: str | None, rewrite: st
         if rewrite.endswith("/"):
             return (rewrite[:-1] or None), True
         return (rewrite or None), rewrite == ""
-    return (rewrite or None), True
+    return (rewrite or None), not rewrite.endswith("/")
+
+
+def replaced_prefix_keeps_double_slash(kind: str, source_path: str | None, rewrite: str) -> bool:
+    """Whether :func:`replaced_prefix_backend_path` is inexact because the source keeps ``//``.
+
+    True for a prefix not ending in ``/`` (and not the root prefix) rewritten to a value ending in
+    ``/``: the source forwards ``/v1/`` + ``/x`` as ``/v1//x``, Ferrum as ``/v1/x``. False for the
+    other inexact case (the source joins without a slash) and for every exact result.
+    """
+    if kind != "prefix":
+        return False
+    path = source_path or "/"
+    return path != "/" and not path.endswith("/") and rewrite.endswith("/")
 
 
 def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tuple[str | None, dict | None]:
@@ -333,7 +353,7 @@ def _has_edge_key_material(tokens: list[str]) -> bool:
 
 
 def is_edge_sensitive_template_header(name: str) -> bool:
-    """Whether Ferrum Edge v1.0.1 rejects ``$(header.<name>)`` for this header name.
+    """Whether Ferrum Edge v1.1.0 rejects ``$(header.<name>)`` for this header name.
 
     Mirrors ``request_transformer::template_source_name_is_sensitive`` (built-in credential headers plus
     ``metadata_redaction::is_sensitive_header_name``): blocks credential stems, credential-class tokens,
@@ -673,7 +693,7 @@ _CORS_MAX_COMPILED_COST = 512
 
 
 def _cors_regex_problem(pattern: str) -> str | None:
-    """Validate that a CORS origin regex stays within Ferrum Edge v1.0.1's Rust regex limits.
+    """Validate that a CORS origin regex stays within Ferrum Edge v1.1.0's Rust regex limits.
 
     Ferrum wraps each origin regex as ``^(?:<pattern>)$`` and compiles it with
     ``nest_limit(24)``, ``size_limit(64 KiB)``, and ``dfa_size_limit(64 KiB)``.
@@ -1402,7 +1422,7 @@ def is_loopback_ip_literal(host: str) -> bool:
 
 
 def correlation_id_header_ok(name: Any) -> bool:
-    """Whether ``name`` is accepted by Ferrum Edge v1.0.1 ``correlation_id.header_name``."""
+    """Whether ``name`` is accepted by Ferrum Edge v1.1.0 ``correlation_id.header_name``."""
     if not isinstance(name, str):
         return False
     trimmed = name.strip()
@@ -1428,7 +1448,7 @@ def compression_config(
     remove_accept_encoding: bool | None = None,
     weaken_strong_etag: bool | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.0.1 ``compression`` plugin config, rejecting unsupported values."""
+    """Build a Ferrum Edge v1.1.0 ``compression`` plugin config, rejecting unsupported values."""
     config: dict[str, Any] = {}
     if algorithms is not None:
         if not isinstance(algorithms, list) or not algorithms:
@@ -1512,7 +1532,7 @@ def fault_injection_config(
     delay: dict[str, Any] | None = None,
     match_headers: dict[str, str] | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.0.1 ``fault_injection`` config."""
+    """Build a Ferrum Edge v1.1.0 ``fault_injection`` config."""
     config: dict[str, Any] = {}
     if abort is not None:
         status = util.as_int(abort.get("status_code"))
@@ -1566,7 +1586,7 @@ def fault_injection_config(
 
 
 def _is_valid_mirror_host(norm_host: str) -> bool:
-    """Mirror Ferrum Edge v1.0.1 ``request_mirror::parse_mirror_host`` host rules.
+    """Mirror Ferrum Edge v1.1.0 ``request_mirror::parse_mirror_host`` host rules.
 
     Accepts canonical IPv4/IPv6 literals (without IPv6 ``%`` zone identifiers) and plain ASCII DNS
     domain names whose labels avoid IDNA/Punycode (``xn--``) UTS #46 edge cases and whose final
@@ -1604,7 +1624,7 @@ def request_mirror_config(
     mirror_request_body: bool | None = None,
     max_body_bytes: int | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.0.1 ``request_mirror`` config."""
+    """Build a Ferrum Edge v1.1.0 ``request_mirror`` config."""
     norm_host = util.normalize_backend_host(host)
     if norm_host is None or not _is_valid_mirror_host(norm_host):
         return None, "mirror_host is not a valid hostname or IP address"

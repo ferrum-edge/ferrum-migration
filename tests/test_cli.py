@@ -622,7 +622,7 @@ class CliTest(unittest.TestCase):
         # command can be pasted as written.
         self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE", steps)
         self.assertIn("Compose `environment:`", steps)
-        self.assertIn("docker.io/ferrumedge/ferrum-edge:v1.0.1 run --mode file", steps)
+        self.assertIn("docker.io/ferrumedge/ferrum-edge:v1.1.0 run --mode file", steps)
         self.assertIn("change it in ferrum.env too", self.read(out, "ferrum.conf"))
         self.assertIn("FERRUM_*_SOURCE", self.read(out, "ferrum.env"))
 

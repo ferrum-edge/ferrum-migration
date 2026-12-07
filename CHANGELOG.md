@@ -10,6 +10,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-07
+
+Targets **Ferrum Edge `v1.1.0`** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`), replacing
+`v1.0.1`. Use this release's output with Ferrum Edge `v1.1.0`.
+
 ### Security
 
 - Kong services with `enabled: false` are no longer migrated as live forwarding routes. Their
@@ -20,17 +25,6 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   (`kong-route-service-unresolved`), remaining regex routes alongside omitted disabled routes
   (`kong-disabled-service-regex`), and mixed disabled `expression` routes
   (`kong-router-flavor-mixed`).
-
-### Added
-
-- **`ferrum.env`**: `convert` also writes the profile's settings as an env file for
-  `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`, with exactly the active
-  settings of `ferrum.conf`. A value that these loaders do not all read literally (whitespace,
-  quotes, `$`, `\`, `#`, backticks), or a line over 4096 bytes, cannot be written to an env file and
-  rejects the input (exit 3).
-
-### Fixed
-
 - **Listener settings could be overridden by the container environment.** Ferrum Edge reads
   `ferrum.conf` only for settings the environment does not set, and the official image sets
   `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443`. Run in
@@ -55,11 +49,78 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `X-Authority`, `?author=`) unaffected. Static request header and query rules refuse the route,
   and a credential-like static response header rule is omitted with a warning while the route still
   migrates, across every source (Kong, NGINX, Traefik, Envoy and Istio). Runtime header references
-  (NGINX `$http_<name>` and Envoy `%REQ(...)%`) now share a guard aligned with Ferrum Edge v1.0.1's
-  `$(header.<name>)` template rules: non-credential key names such as `$http_idempotency_key` and
-  `%REQ(Idempotency-Key)%` still migrate, while credential-bearing sources Edge rejects on load
+  (NGINX `$http_<name>` and Envoy `%REQ(...)%`) now share a guard aligned with Ferrum Edge's
+  `$(header.<name>)` template rules (unchanged in v1.1.0): non-credential key names such as
+  `$http_idempotency_key` and `%REQ(Idempotency-Key)%` still migrate, while credential-bearing
+  sources Edge rejects on load
   (such as `$http_x_hub_signature_256`, `$http_x_upstream_jwt`, `$http_x_client_pwd` and
   `$http_x_bearer`) are refused instead of emitting an invalid template.
+- **Kong `regex_priority` and regex-vs-regex overlap enforcement (`GHSA-758v-c4f9-2hhx`).** Reads
+  and validates `regex_priority`, reorders regex routes by Kong traditional-router precedence
+  (`match_weight`, plain-host-only, `regex_priority` descending) where Ferrum's config-order regex
+  matching can preserve it, and fails closed on ambiguous equal-precedence, conflicting
+  host-tier/wildcard specificity, or non-covering method overlaps between regex routes.
+- **Kong `request-termination`/`redirect` vs access-control ordering (`GHSA-pvhw-w355-wmrc`).**
+  Evaluates effective global, service, and route control plugins together (preserving
+  higher-priority global `redirect` over scoped `request-termination`) and fails closed whenever
+  Kong's control-before-response order cannot be preserved by Ferrum's priority-125
+  `request_termination`.
+- **Traefik cross-protocol and `entryPoints` precedence isolation (`GHSA-j6g9-4v6g-g939`).**
+  Evaluates router precedence per source protocol (TLS vs plaintext) and `entryPoints`, deleting a
+  route as shadowed only when higher-priority coverage holds across every frontend it serves.
+- **Traefik `passTLSClientCert` fail-closed refusal (`GHSA-xqm6-qfqr-w56c`).** Refuses routes
+  using `passTLSClientCert` instead of omitting it with a warning, since Ferrum does not strip and
+  repopulate incoming `X-Forwarded-Tls-Client-Cert*` headers from verified client certificates.
+- **Istio `DestinationRule` lookup precedence and `exportTo` visibility (`GHSA-5q4p-62jq-x2rm`).**
+  Reproduces Istio's gateway-namespace → service-namespace → mesh-root lookup with `exportTo`
+  visibility filtering, longest-suffix wildcard specificity, and `workloadSelector` specificity
+  ranking; fails closed on malformed `exportTo`, matching unsupported wildcards, ambiguous ties,
+  non-disjoint `workloadSelector`s, or candidate gateway pod-namespace ambiguity.
+- **Envoy `listener_filters` allowlist and legacy `per_filter_config` refusal
+  (`GHSA-j928-ggr3-52fc`).** Allows only verified read-only inspectors (`tls_inspector`,
+  `http_inspector`) alongside `proxy_protocol` and `original_dst`, fails closed on unknown listener
+  filters, `filter_disabled` predicates, and `config_discovery` (ECDS), and refuses legacy
+  `per_filter_config` maps.
+
+### Added
+
+- **`ferrum.env`**: `convert` also writes the profile's settings as an env file for
+  `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`, with exactly the active
+  settings of `ferrum.conf`. A value that these loaders do not all read literally (whitespace,
+  quotes, `$`, `\`, `#`, backticks), or a line over 4096 bytes, cannot be written to an env file and
+  rejects the input (exit 3).
+
+### Changed
+
+- **Ferrum Edge `v1.1.0` is the target release.** `FERRUM_EDGE_REFERENCE_COMMIT` (printed by
+  `ferrum-migrate --version` and recorded as `ferrum_edge_reference_commit` in both reports), the
+  CI schema checks and pinned release binary, the runtime acceptance harness's expected
+  `ferrum-edge version` (`1.1.0`), and the `docker.io/ferrumedge/ferrum-edge:v1.1.0` image named
+  in the next steps and the README now point at Ferrum Edge `v1.1.0`. Config structs, plugin
+  validators and the settings inventory the mappings rely on are unchanged from `v1.0.1`; the
+  forwarded-path join below is the one behavior change that affects converted output.
+- **Forwarded path composition follows Ferrum Edge `v1.1.0`.** Edge now joins `backend_path` and
+  the forwarded path with exactly one `/` (`/v1/` + `/x` is `/v1/x`; `v1.0.1` forwarded `/v1//x`).
+  - NGINX `proxy_pass`, Envoy `prefix_rewrite` and Istio `rewrite.uri` values ending in `/` on a
+    prefix that does not end in `/` (for example `location /dbl { proxy_pass http://b/deep/; }`)
+    keep both slashes in the source (`/deep//x`) but one in Ferrum (`/deep/x`). This can no
+    longer be reproduced and is now reported as a warning (`nginx-slash-mismatch`,
+    `envoy-rewrite-slash`, `istio-rewrite-slash`); the bare prefix still forwards the URI as
+    before.
+  - Where the whole request path follows the value (an Envoy `prefix_rewrite` on an empty
+    `prefix: ""`, or a Traefik `addPrefix` without `stripPrefix`), a value ending in `/` is
+    emitted with one more `/` (`backend_path: /v1//`), so Ferrum keeps forwarding `/v1//x`
+    exactly as the source does.
+  - A Traefik `stripPrefix` followed by an `addPrefix` ending in `/` (`/v1//x` in Traefik) is
+    now reported as `traefik-path-composition`.
+  - Re-run the conversion for Ferrum Edge `v1.1.0` rather than reusing output generated for
+    `v1.0.1`.
+- Ferrum Edge `v1.1.0` refuses, with `401`, a request that repeats a configured query credential
+  name (for example a `key_auth` `query:<name>` location migrated from Kong `key-auth` with
+  `key_in_query`); converted routes inherit that stricter behavior.
+
+### Fixed
+
 - **Trailing-slash prefix routes (`/api/`)** no longer emit an unconditional bare-path `404` with
   exit `0` when another source route or NGINX's automatic redirect would have served `/api`:
   - NGINX prefix locations ending in `/` with `proxy_pass`/`grpc_pass` (and no explicit
@@ -69,6 +130,18 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     `trailing-slash-bare-path` (exit `4`) naming the shadowed source route whenever any other
     source route could match the bare path; informational `trailing-slash-prefix` (exit `0`) is
     emitted only when no other source route could match it.
+- **Envoy `UInt32Value` wrapper parsing (`#20`)**: Parses protobuf `UInt32Value` wrappers
+  consistently across weighted clusters, endpoints, `retry_policy.num_retries`, and `health_checks`
+  thresholds.
+- **Envoy and Istio local-response headers and Istio redirect query preservation (`#21`)**:
+  Applies supported response-header mutations (`remove` before `add`, honoring
+  `most_specific_header_mutations_wins`, `keep_empty_value`, and post-mutation
+  `Content-Type: text/plain` fallback) onto `request_termination` while refusing unrepresentable
+  operations or `raw_value` bytes; refuses Istio redirects without a fixed `?query` in `uri` where
+  Envoy preserves incoming query strings dynamically.
+- **Kong `plugin.protocols` HTTP-vs-stream subsystem filtering (`#22`)**: Skips stream-only plugins
+  (`tcp`, `tls`, `udp`, `tls_passthrough`) on HTTP/HTTPS routes (`kong-plugin-stream-only`) and
+  fails closed on malformed or unrecognized `protocols` lists.
 
 ## [1.0.1] - 2026-12-06
 

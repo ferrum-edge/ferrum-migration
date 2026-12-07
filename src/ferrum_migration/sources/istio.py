@@ -29,8 +29,9 @@ from .common import (SourceContext, apply_first_match_order, apply_termination_r
                      cors_origin_star_probe, envoy_cookie_hash, fault_injection_config, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
                      literal_value, mapping,
-                     merge_weighted_targets, parse_percentage, replaced_prefix_backend_path, request_header_rule,
-                     response_header_rule, retry_from_policy, seq, str_list)
+                     merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
+                     replaced_prefix_keeps_double_slash, request_header_rule, response_header_rule,
+                     retry_from_policy, seq, str_list)
 
 PLATFORM = "istio"
 ROOT_NAMESPACE = "istio-system"
@@ -849,7 +850,11 @@ class _Istio:
                     spec.backend_path = None
                 else:
                     spec.backend_path, exact = replaced_prefix_backend_path(spec.kind, spec.path, rewrite["uri"])
-                    if not exact:
+                    if not exact and replaced_prefix_keeps_double_slash(spec.kind, spec.path, rewrite["uri"]):
+                        self.report.warning("istio-rewrite-slash", ref, "The uri rewrite ends with '/': Envoy "
+                                            "keeps both slashes between it and the rest of the path "
+                                            "(/v1/ + /x = /v1//x), whereas Ferrum joins them with one (/v1/x).")
+                    elif not exact:
                         self.report.warning("istio-rewrite-slash", ref, "The uri prefix ends with '/' but the "
                                             "rewrite does not: Envoy joins the rest of the path without a slash "
                                             "(/v1 + x = /v1x), whereas Ferrum inserts one (/v1/x).")
