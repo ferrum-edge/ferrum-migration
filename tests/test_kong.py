@@ -1742,6 +1742,37 @@ class KongAuditFixesTest(unittest.TestCase):
         self.assertFalse(pt_rep.has_errors)
         self.assertEqual(one_proxy(self, pt_res.config, "/maint")["labels"]["ferrum-migration/status"], "terminated")
 
+        # Global redirect (priority 779) beats route-level request-termination (priority 2) in Kong; route
+        # request-termination must NOT override global redirect, whereas route redirect DOES override it.
+        glob_redir_doc = {
+            "_format_version": "3.0",
+            "plugins": [{"name": "redirect", "config": {"status_code": 301, "location": "https://global.example.test/"}}],
+            "services": [{
+                "name": "s", "url": "http://s.internal:8080",
+                "routes": [
+                    {
+                        "name": "with-rt", "paths": ["/rt/"],
+                        "plugins": [{"name": "request-termination", "config": {"status_code": 410, "message": "gone"}}],
+                    },
+                    {
+                        "name": "with-redir", "paths": ["/rd/"],
+                        "plugins": [{"name": "redirect", "config": {"status_code": 302, "location": "https://route.example.test/"}}],
+                    },
+                ],
+            }],
+        }
+        gr_res, gr_rep, _ = migrate("kong", yaml.safe_dump(glob_redir_doc))
+        assert_structurally_valid(self, gr_res.config)
+        self.assertFalse(gr_rep.has_errors)
+        rt_p = one_proxy(self, gr_res.config, "/rt")
+        rt_term = plugin(self, gr_res.config, rt_p, "request_termination")["config"]
+        self.assertEqual(rt_term["status_code"], 301)
+        self.assertEqual(rt_term["headers"]["location"], "https://global.example.test/")
+        rd_p = one_proxy(self, gr_res.config, "/rd")
+        rd_term = plugin(self, gr_res.config, rd_p, "request_termination")["config"]
+        self.assertEqual(rd_term["status_code"], 302)
+        self.assertEqual(rd_term["headers"]["location"], "https://route.example.test/")
+
     def test_plugin_protocols_filter_stream_only_plugins_on_http_routes(self):
         # Issue #22: stream-only plugins (tcp/tls) never run in Kong's HTTP subsystem and must not be imported
         # onto HTTP routes (global or scoped), while HTTP-eligible protocols apply and malformed ones refuse.

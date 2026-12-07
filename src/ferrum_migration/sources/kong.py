@@ -159,6 +159,7 @@ class _Kong:
         self.global_cors: PluginSpec | None = None
         self.global_cors_refusal: str | None = None
         self.has_global_termination: bool = False
+        self.global_termination: tuple[str, dict] | None = None
         self.stream_only_plugins_reported: set[int] = set()
         # Per regex RouteSpec (by id): (route_index, (match_weight, plain_host_only, regex_priority)).
         self.regex_meta: dict[int, tuple[int, tuple[int, bool, int]]] = {}
@@ -1024,7 +1025,7 @@ class _Kong:
                     self.plan.global_plugins.append(outcome[1])
             elif outcome[0] == "termination":
                 self.has_global_termination = True
-                # Kong executes redirect (priority 9) before request-termination (priority 2).
+                # Kong executes redirect (priority 779) before request-termination (priority 2).
                 if global_term is None or plugin.name == "redirect":
                     global_term = (plugin.name, outcome[1], ref)
             elif outcome[0] == "refuse":
@@ -1052,6 +1053,7 @@ class _Kong:
                                   "request_termination runs at priority 125 before them. Every route was refused "
                                   "(fail closed).")
             else:
+                self.global_termination = (term_name, term_cfg)
                 self.plan.global_plugins.append(PluginSpec("request_termination", term_cfg, term_ref))
 
     @staticmethod
@@ -1144,6 +1146,7 @@ class _Kong:
         plugins: list[PluginSpec] = []
         refusals: list[str] = []
         termination = None
+        termination_source: str | None = None
         cid_suppressed = False
         cors_suppressed = False
         for name, (plugin, level) in by_name.items():
@@ -1170,8 +1173,10 @@ class _Kong:
                     spec.shared_key = f"service-{service_key}"
                 plugins.append(spec)
             elif outcome[0] == "termination":
+                # Kong executes redirect (priority 779) before request-termination (priority 2).
                 if termination is None or name == "redirect":
                     termination = outcome[1]
+                    termination_source = name
             elif outcome[0] == "refuse":
                 refusals.append(f"{level} plugin {safe_label(name, 40)}: {outcome[1]}")
         if not cors_suppressed:
@@ -1193,6 +1198,15 @@ class _Kong:
             else:
                 plugins.append(PluginSpec(gspec.name, dict(gspec.config), gspec.ref,
                                           shared_key="global-correlation-id"))
+        if (
+            self.global_termination is not None
+            and self.global_termination[0] == "redirect"
+            and termination is not None
+            and termination_source != "redirect"
+        ):
+            # In Kong, redirect (priority 779) and request-termination (priority 2) are distinct plugins, so a
+            # route/service request-termination does not override a global redirect: global redirect executes first.
+            termination = dict(self.global_termination[1])
         return plugins, termination, refusals
 
     def _auth_composition(self, plugins: list[PluginSpec], ref: str) -> str | None:

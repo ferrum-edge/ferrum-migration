@@ -292,6 +292,11 @@ class _Envoy:
                 self.report.error("envoy-listener-filter-unsupported", ref,
                                   "Listener filter entry is malformed; listener skipped (fail closed).")
                 return
+            if listener_filter.get("config_discovery") is not None:
+                self.report.error("envoy-listener-filter-unsupported", ref,
+                                  "Listener filter uses dynamic config_discovery (ECDS), which is not migrated; "
+                                  "listener skipped (fail closed).")
+                return
             kind = _kind(listener_filter)
             if kind == "proxy_protocol":
                 if listener_filter.get("filter_disabled") is not None:
@@ -525,6 +530,7 @@ class _Envoy:
                   "response_remove": seq(route_config.get("response_headers_to_remove")),
                   "typed_per_filter_config": mapping(route_config.get("typed_per_filter_config")),
                   "per_filter_config": route_config.get("per_filter_config"),
+                  "most_specific_header_mutations_wins": route_config.get("most_specific_header_mutations_wins"),
                   "request_mirror_policies": seq(route_config.get("request_mirror_policies")),
                   "hcm_filter_kinds": hcm_filter_kinds,
                   "hcm_plugins": hcm_plugins,
@@ -796,7 +802,8 @@ class _Envoy:
                         "can enable or change a filter for this route, which is not migrated")
         if raw.get("direct_response") is not None:
             self._direct_response(spec, mapping(raw.get("direct_response")))
-            self._apply_local_response_headers(spec, raw, vhost, shared)
+            default_ct = None if (spec.termination is None or spec.termination.get("status_code") in (204, 205, 304)) else "text/plain"
+            self._apply_local_response_headers(spec, raw, vhost, shared, default_content_type=default_ct)
             if shared.get("has_local_reply"):
                 spec.refuse("direct_response under HCM local_reply_config cannot be proven equivalent "
                             "(local_reply_config can rewrite status, body, or content type)")
@@ -806,7 +813,7 @@ class _Envoy:
             return spec
         if raw.get("redirect") is not None:
             self._redirect(spec, mapping(raw.get("redirect")), tls)
-            self._apply_local_response_headers(spec, raw, vhost, shared)
+            self._apply_local_response_headers(spec, raw, vhost, shared, default_content_type=None)
             if shared.get("has_local_reply"):
                 spec.refuse("redirect under HCM local_reply_config cannot be proven equivalent "
                             "(local_reply_config can rewrite status, body, or content type)")
@@ -1034,17 +1041,23 @@ class _Envoy:
         if response_rules:
             spec.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, ref))
 
-    def _apply_local_response_headers(self, spec: RouteSpec, raw: dict, vhost: dict, shared: dict) -> None:
+    def _apply_local_response_headers(
+        self, spec: RouteSpec, raw: dict, vhost: dict, shared: dict, *, default_content_type: str | None = None
+    ) -> None:
         """Apply Envoy response header operations onto a ``direct_response`` or ``redirect`` termination.
 
-        Envoy evaluates response headers in order: Route -> VirtualHost -> RouteConfiguration, applying
-        ``response_headers_to_add`` then ``response_headers_to_remove`` at each level.
+        By default Envoy evaluates response headers in order Route -> VirtualHost -> RouteConfiguration
+        (reversed when ``route_config.most_specific_header_mutations_wins`` is true), and at each level
+        ``HeaderParser::evaluateHeaders`` runs ``response_headers_to_remove`` before ``response_headers_to_add``.
         """
-        levels = (
-            (raw.get("response_headers_to_add"), raw.get("response_headers_to_remove")),
-            (vhost.get("response_headers_to_add"), vhost.get("response_headers_to_remove")),
-            (shared.get("response_add"), shared.get("response_remove")),
-        )
+        raw_msw = shared.get("most_specific_header_mutations_wins")
+        if raw_msw is not None and not isinstance(raw_msw, bool):
+            spec.refuse("route_config most_specific_header_mutations_wins must be a boolean")
+            return
+        route_level = (raw.get("response_headers_to_add"), raw.get("response_headers_to_remove"))
+        vhost_level = (vhost.get("response_headers_to_add"), vhost.get("response_headers_to_remove"))
+        shared_level = (shared.get("response_add"), shared.get("response_remove"))
+        levels = (shared_level, vhost_level, route_level) if raw_msw is True else (route_level, vhost_level, shared_level)
         action_map = {
             "OVERWRITE_IF_EXISTS_OR_ADD": "overwrite_or_add",
             "ADD_IF_ABSENT": "add_if_absent",
@@ -1054,8 +1067,10 @@ class _Envoy:
         ops: list[tuple[str, Any, Any]] = []
         has_any = False
         for raw_add, raw_remove in levels:
-            for entry in seq(raw_add):
+            for name in seq(raw_remove):
                 has_any = True
+                ops.append(("remove", name, None))
+            for entry in seq(raw_add):
                 if not isinstance(entry, dict):
                     spec.refuse("response_headers_to_add entry is malformed on local response")
                     return
@@ -1063,8 +1078,21 @@ class _Envoy:
                 if not isinstance(header, dict):
                     spec.refuse("response_headers_to_add header is malformed on local response")
                     return
+                if header.get("raw_value") is not None and header.get("raw_value") != "":
+                    spec.refuse("response_headers_to_add raw_value (raw bytes) is not supported on local responses")
+                    return
+                raw_keep = entry.get("keep_empty_value")
+                if raw_keep is not None and not isinstance(raw_keep, bool):
+                    spec.refuse("response_headers_to_add keep_empty_value must be a boolean")
+                    return
                 key = header.get("key")
+                if not isinstance(key, str) or not key:
+                    spec.refuse("invalid response header name on local response")
+                    return
                 value = header.get("value", "")
+                if value == "" and raw_keep is not True:
+                    continue
+                has_any = True
                 raw_action = entry.get("append_action")
                 if raw_action is None:
                     raw_append = entry.get("append")
@@ -1079,16 +1107,13 @@ class _Envoy:
                 else:
                     action = action_map.get(str(raw_action), str(raw_action))
                 ops.append((action, key, value))
-            for name in seq(raw_remove):
-                has_any = True
-                ops.append(("remove", name, None))
         if not has_any:
             return
         if getattr(spec, "https_redirect", False):
             spec.refuse("HTTP-to-HTTPS redirect configures response header operations that Ferrum's built-in "
                         "redirect cannot apply")
             return
-        apply_termination_response_headers(spec, ops)
+        apply_termination_response_headers(spec, ops, default_content_type=default_content_type)
 
     def _header_entry(self, entry: Any, request: bool) -> tuple[dict | None, str | None]:
         entry = mapping(entry)

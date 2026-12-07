@@ -1581,6 +1581,10 @@ class EnvoyAuditFixesTest(unittest.TestCase):
                 "name": "envoy.filters.listener.proxy_protocol",
                 "filter_disabled": {"not_match": {"any_match": True}},
             }),
+            ("listener-config-discovery", {
+                "name": "envoy.filters.listener.tls_inspector",
+                "config_discovery": {"config_source": {"ads": {}}, "type_urls": []},
+            }),
         ):
             with self.subTest(listener_filter=label):
                 doc = minimal_bootstrap({"path_separated_prefix": "/api"})
@@ -1722,18 +1726,33 @@ class EnvoyAuditFixesTest(unittest.TestCase):
         vhost = hcm["route_config"]["virtual_hosts"][0]
         vhost["response_headers_to_add"] = [
             {"header": {"key": "X-Frame-Options", "value": "DENY"}, "append": {"value": False}},
-            {"header": {"key": "X-Removed", "value": "temp"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"},
+            # Empty value without keep_empty_value is skipped in Envoy; with keep_empty_value: true is emitted.
+            {"header": {"key": "X-Skipped-Empty", "value": ""}},
+            {"header": {"key": "X-Kept-Empty", "value": ""}, "keep_empty_value": True},
         ]
-        vhost["response_headers_to_remove"] = ["X-Removed", "X-Absent-Upstream-Header"]
+        # Remove runs BEFORE add at each level: removing X-Frame-Options at vhost still leaves vhost's
+        # X-Frame-Options: DENY intact, while removing X-Route-Temp strips the header added at route level.
+        vhost["response_headers_to_remove"] = ["X-Frame-Options", "X-Route-Temp", "X-Absent-Upstream-Header"]
         vhost["routes"] = [
             {
                 "name": "dr-ok",
                 "match": {"path": "/healthz"},
                 "direct_response": {"status": 200, "body": {"inline_string": '{"status":"ok"}'}},
                 "response_headers_to_add": [
-                    {"header": {"key": "Content-Type", "value": "application/json"}, "append": False},
+                    {"header": {"key": "Content-Type", "value": "application/json"}, "append_action": "ADD_IF_ABSENT"},
                     {"header": {"key": "X-Override", "value": "route-first"}, "append": False},
+                    {"header": {"key": "X-Route-Temp", "value": "temp"}, "append": False},
                     {"header": {"key": "Cache-Control", "value": "no-store"}},
+                ],
+                "response_headers_to_remove": ["Content-Type"],
+            },
+            {
+                "name": "dr-ct-overwrite-if-exists",
+                "match": {"path": "/ct-keep-default"},
+                "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+                "response_headers_to_add": [
+                    {"header": {"key": "Content-Type", "value": "application/json"},
+                     "append_action": "OVERWRITE_IF_EXISTS"},
                 ],
             },
             {
@@ -1756,6 +1775,14 @@ class EnvoyAuditFixesTest(unittest.TestCase):
                 "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
                 "response_headers_to_add": [
                     {"header": {"key": "X-Req-Id", "value": "%REQ(X-Request-Id)%"}},
+                ],
+            },
+            {
+                "name": "dr-raw-value",
+                "match": {"path": "/raw"},
+                "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+                "response_headers_to_add": [
+                    {"header": {"key": "X-Bin", "raw_value": "YWJj"}},
                 ],
             },
             {
@@ -1785,8 +1812,15 @@ class EnvoyAuditFixesTest(unittest.TestCase):
             "x-global": "from-rc",
             "x-override": "rc-wins",
             "x-frame-options": "DENY",
+            "x-kept-empty": "",
             "cache-control": "no-store",
         })
+
+        # OVERWRITE_IF_EXISTS on Content-Type does NOT trigger before fallback text/plain is applied.
+        ct_def_p = one_proxy(self, res.config, "=/ct-keep-default")
+        self.assertEqual(ct_def_p["labels"]["ferrum-migration/status"], "terminated")
+        self.assertEqual(plugin(self, res.config, ct_def_p, "request_termination")["config"]["content_type"],
+                         "text/plain")
 
         redir_p = one_proxy(self, res.config, "=/old")
         self.assertEqual(redir_p["labels"]["ferrum-migration/status"], "terminated")
@@ -1796,9 +1830,30 @@ class EnvoyAuditFixesTest(unittest.TestCase):
         self.assertEqual(redir_term["headers"]["cache-control"], "max-age=60")
         self.assertEqual(redir_term["headers"]["x-frame-options"], "DENY")
 
-        for refused_path in ("=/dyn", "=/cookie", "=/noct"):
+        for refused_path in ("=/dyn", "=/raw", "=/cookie", "=/noct"):
             self.assertEqual(one_proxy(self, res.config, refused_path)["labels"]["ferrum-migration/status"],
                              "refused", refused_path)
+
+        # most_specific_header_mutations_wins: true reverses level order so Route overwrites RouteConfiguration.
+        msw_doc = minimal_bootstrap({"path": "/msw"})
+        msw_hcm = msw_doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        msw_hcm["route_config"]["most_specific_header_mutations_wins"] = True
+        msw_hcm["route_config"]["response_headers_to_add"] = [
+            {"header": {"key": "X-Override", "value": "from-rc"}, "append": False},
+        ]
+        msw_hcm["route_config"]["virtual_hosts"][0]["routes"] = [{
+            "name": "msw-dr",
+            "match": {"path": "/msw"},
+            "direct_response": {"status": 200, "body": {"inline_string": "ok"}},
+            "response_headers_to_add": [
+                {"header": {"key": "X-Override", "value": "route-wins"}, "append": False},
+            ],
+        }]
+        msw_res, msw_rep, _ = migrate("envoy", yaml.safe_dump(msw_doc))
+        self.assertFalse(msw_rep.has_errors)
+        msw_p = one_proxy(self, msw_res.config, "=/msw")
+        self.assertEqual(plugin(self, msw_res.config, msw_p, "request_termination")["config"]["headers"],
+                         {"x-override": "route-wins"})
 
 
 if __name__ == "__main__":

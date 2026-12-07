@@ -1445,6 +1445,103 @@ class IstioAuditFixesTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, r_bad_exp.config, "=/pay", "pay.example.test")["labels"][
             "ferrum-migration/status"], "refused")
 
+        # Item 1 (gw_ns == ROOT_NAMESPACE): shared root rules are checked AFTER svc_ns (Step 3), so a
+        # mesh-wide LB-only rule in istio-system must NOT override prod's tls: SIMPLE rule; meanwhile a
+        # private root rule (exportTo: ["."]) IS checked in Step 1 and takes precedence over prod.
+        dr_root_shared_lb = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: root-lb, namespace: istio-system}
+            spec:
+              host: "*.svc.cluster.local"
+              trafficPolicy:
+                loadBalancer: {simple: LEAST_REQUEST}
+        """)
+        dr_prod_exact_simple = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: prod-tls, namespace: prod}
+            spec:
+              host: payments.prod.svc.cluster.local
+              trafficPolicy:
+                tls: {mode: SIMPLE, caCertificates: /etc/certs/ca.pem}
+        """)
+        r_root_svc, rep_root_svc, _ = migrate("istio", base_gw_vs + dr_root_shared_lb + dr_prod_exact_simple)
+        self.assertFalse(rep_root_svc.has_errors)
+        self.assertEqual(one_proxy(self, r_root_svc.config, "=/pay", "pay.example.test")["backend_scheme"], "https")
+
+        dr_root_private_mtls = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: root-priv-mtls, namespace: istio-system}
+            spec:
+              host: "*.svc.cluster.local"
+              exportTo: ["."]
+              trafficPolicy: {tls: {mode: ISTIO_MUTUAL}}
+        """)
+        r_root_priv, rep_root_priv, _ = migrate("istio", base_gw_vs + dr_root_private_mtls + dr_prod_exact_simple)
+        self.assertTrue(rep_root_priv.has_errors)
+        self.assertEqual(one_proxy(self, r_root_priv.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # Item 2 (specificity before visibility in shared scopes): Gateway in edge, prod has exact-host SIMPLE
+        # exported only to [prod, team-x] AND wildcard DISABLE exported to [*], plus root SIMPLE. Must select
+        # exact-host first in prod, see it is not visible to edge, advance to root, and pick root SIMPLE (NOT DISABLE).
+        dr_prod_exact_teamx = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: prod-exact, namespace: prod}
+            spec:
+              host: payments.prod.svc.cluster.local
+              exportTo: [prod, team-x]
+              trafficPolicy: {tls: {mode: SIMPLE, caCertificates: /etc/certs/ca.pem}}
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: prod-wc-disable, namespace: prod}
+            spec:
+              host: "*.prod.svc.cluster.local"
+              exportTo: ["*"]
+              trafficPolicy: {tls: {mode: DISABLE}}
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: root-simple, namespace: istio-system}
+            spec:
+              host: "*.svc.cluster.local"
+              trafficPolicy: {tls: {mode: SIMPLE, caCertificates: /etc/certs/ca.pem}}
+        """)
+        r_spec_vis, rep_spec_vis, _ = migrate("istio", edge_gw_vs + dr_prod_exact_teamx)
+        self.assertFalse(rep_spec_vis.has_errors)
+        self.assertEqual(one_proxy(self, r_spec_vis.config, "=/pay", "pay.example.test")["backend_scheme"], "https")
+
+        # Item 3 (Gateway resource ns vs gateway pod ns ambiguity): Gateway in edge; a rule in edge (or a
+        # private rule in istio-system) makes resolution depend on whether gateway pods run in edge or
+        # istio-system -> must fail closed.
+        dr_edge_disable = textwrap.dedent("""
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: edge-disable, namespace: edge}
+            spec:
+              host: payments.prod.svc.cluster.local
+              exportTo: ["."]
+              trafficPolicy: {tls: {mode: DISABLE}}
+        """)
+        r_div_edge, rep_div_edge, _ = migrate("istio", edge_gw_vs + dr_edge_disable + dr_prod_exact_simple)
+        self.assertTrue(rep_div_edge.has_errors)
+        self.assertEqual(one_proxy(self, r_div_edge.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        r_div_root, rep_div_root, _ = migrate("istio", edge_gw_vs + dr_root_private_mtls + dr_prod_exact_simple)
+        self.assertTrue(rep_div_root.has_errors)
+        self.assertEqual(one_proxy(self, r_div_root.config, "=/pay", "pay.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+
     def test_local_response_headers_and_redirect_query_preservation(self):
         # Issue #21: Istio directResponse/redirect preserve supported response headers, refuse unrepresentable
         # ones, and refuse redirects without a fixed query string in uri (Envoy preserves incoming query).
@@ -1474,7 +1571,7 @@ class IstioAuditFixesTest(unittest.TestCase):
                         X-Frame-Options: DENY
                       add:
                         Cache-Control: no-store
-                      remove: [X-Unused]
+                      remove: [X-Frame-Options, X-Unused]
                 - name: redir-drops-query
                   match: [{uri: {exact: /old}}]
                   redirect:

@@ -803,7 +803,8 @@ class _Istio:
                                     "body": str(body.get("string", ""))}
             if entry.get("fault"):
                 spec.refuse("Istio VirtualService cannot combine fault with directResponse")
-            self._apply_local_response_headers(spec, entry.get("headers"))
+            default_ct = None if (spec.termination is None or spec.termination.get("status_code") in (204, 205, 304)) else "text/plain"
+            self._apply_local_response_headers(spec, entry.get("headers"), default_content_type=default_ct)
             return
         if entry.get("redirect"):
             redirect = mapping(entry["redirect"])
@@ -823,7 +824,7 @@ class _Istio:
                                     "body": ""}
             if entry.get("fault"):
                 spec.refuse("Istio VirtualService cannot combine fault with redirect")
-            self._apply_local_response_headers(spec, entry.get("headers"))
+            self._apply_local_response_headers(spec, entry.get("headers"), default_content_type=None)
             return
         destinations = [mapping(d) for d in seq(entry.get("route"))]
         if not destinations:
@@ -1063,8 +1064,13 @@ class _Istio:
         if response_rules:
             spec.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, spec.ref))
 
-    def _apply_local_response_headers(self, spec: RouteSpec, raw_headers: Any) -> None:
-        """Apply Istio ``headers.response`` operations onto a ``directResponse`` or ``redirect`` termination."""
+    def _apply_local_response_headers(
+        self, spec: RouteSpec, raw_headers: Any, *, default_content_type: str | None = None
+    ) -> None:
+        """Apply Istio ``headers.response`` operations onto a ``directResponse`` or ``redirect`` termination.
+
+        Envoy's ``HeaderParser::evaluateHeaders`` runs ``remove`` before ``add`` (``set`` then ``add``).
+        """
         if raw_headers is None:
             return
         if not isinstance(raw_headers, dict):
@@ -1077,6 +1083,14 @@ class _Istio:
             spec.refuse("response headers section is not a mapping")
             return
         ops: list[tuple[str, Any, Any]] = []
+        raw_remove = raw_resp.get("remove")
+        if raw_remove is not None:
+            remove_list = str_list(raw_remove)
+            if remove_list is None:
+                spec.refuse("response header 'remove' list has unexpected types")
+                return
+            for key in remove_list:
+                ops.append(("remove", key, None))
         for action, section in (("overwrite_or_add", "set"), ("append_or_add", "add")):
             raw_section = raw_resp.get(section)
             if raw_section is None:
@@ -1086,15 +1100,7 @@ class _Istio:
                 return
             for key, value in raw_section.items():
                 ops.append((action, key, str(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else value))
-        raw_remove = raw_resp.get("remove")
-        if raw_remove is not None:
-            remove_list = str_list(raw_remove)
-            if remove_list is None:
-                spec.refuse("response header 'remove' list has unexpected types")
-                return
-            for key in remove_list:
-                ops.append(("remove", key, None))
-        apply_termination_response_headers(spec, ops)
+        apply_termination_response_headers(spec, ops, default_content_type=default_content_type)
 
     # ------------------------------------------------------------ destinations
 
@@ -1333,17 +1339,32 @@ class _Istio:
         return [Target(fqdn, port, 1)], port, [], None, None
 
     @staticmethod
-    def _dr_visible(spec: dict, rule_ns: str, consumer_ns: str) -> tuple[bool, str | None]:
+    def _parse_dr_export_to(spec: dict, rule_ns: str) -> tuple[bool, bool, bool, set[str] | None, str | None]:
+        """Classify ``spec.exportTo`` as ``(is_public, is_private, is_shared, targets, problem)``.
+
+        - ``is_public``: omitted, empty, or contains ``"*"`` (visible to every namespace; shared).
+        - ``is_private``: non-empty targets consisting solely of ``rule_ns`` (``"."`` or ``rule_ns``).
+        - ``is_shared``: ``is_public`` or exported to at least one namespace outside ``rule_ns``.
+        - ``targets``: resolved target namespace set when not ``is_public`` (excluding ``"~"``), else ``None``.
+        """
         raw = spec.get("exportTo")
         if raw is None:
-            return True, None
+            return True, False, True, None, None
         exports = str_list(raw)
         if exports is None:
-            return False, "DestinationRule spec.exportTo has unexpected types"
-        if not exports:
-            return True, None
-        visible = ("*" in exports) or (consumer_ns in exports) or ("." in exports and rule_ns == consumer_ns)
-        return visible, None
+            return False, False, False, None, "DestinationRule spec.exportTo has unexpected types"
+        if not exports or "*" in exports:
+            return True, False, True, None, None
+        targets = {rule_ns if entry == "." else entry for entry in exports if entry != "~"}
+        if not targets:
+            return False, False, False, set(), None
+        if targets == {rule_ns}:
+            return False, True, False, targets, None
+        return False, False, True, targets, None
+
+    @staticmethod
+    def _dr_is_visible(is_public: bool, targets: set[str] | None, consumer_ns: str) -> bool:
+        return is_public or (targets is not None and consumer_ns in targets)
 
     @staticmethod
     def _dr_host_specificity(raw_host: Any, rule_ns: str, fqdn: str) -> tuple[tuple[int, int] | None, str | None]:
@@ -1359,59 +1380,121 @@ class _Istio:
             return ((1, -len(host)), None) if matching.host_cover(host, fqdn) else (None, None)
         return None, f"DestinationRule host pattern {safe_label(host, 64)} uses unsupported wildcard syntax"
 
-    def _destination_rule(self, fqdn: str, gw_ns: str, svc_ns: str | None) -> tuple[dict | None, str | None]:
-        """Select the effective Istio DestinationRule following Istio's push_context lookup rules.
+    def _select_dr_in_namespace(
+        self,
+        fqdn: str,
+        scope_ns: str,
+        proxy_ns: str,
+        *,
+        mode: str,
+    ) -> tuple[dict | None, str | None]:
+        """Select a matching DestinationRule inside ``scope_ns`` following Istio ``push_context.go`` semantics.
 
-        Search order: (1) gateway namespace ``gw_ns``, (2) service namespace ``svc_ns``, (3) mesh root
-        namespace ``istio-system``. Rules outside these namespaces or not visible to ``gw_ns`` via
-        ``spec.exportTo`` are excluded. Within the first scope containing a visible match, the most
-        specific host wins (exact > longest wildcard suffix > ``*``). Malformed ``exportTo``,
-        ambiguous ties at the winning specificity, unsupported wildcard patterns, or non-disjoint
-        ``workloadSelector`` rules fail closed.
+        ``mode``:
+        - ``"local"``: Step 1 for ``proxy_ns != ROOT_NAMESPACE`` — all rules in ``proxy_ns`` visible to
+          ``proxy_ns`` (both private and shared).
+        - ``"root_private"``: Step 1 for ``proxy_ns == ROOT_NAMESPACE`` — only private rules in
+          ``ROOT_NAMESPACE`` (``exportTo`` restricted solely to ``"."`` / ``ROOT_NAMESPACE``).
+        - ``"shared"``: Step 2 (``svc_ns``) and Step 3 (``ROOT_NAMESPACE``) — rules shared outside
+          ``scope_ns``; select the most specific host match FIRST, then check visibility to ``proxy_ns``
+          (never falling back to a broader wildcard in the same namespace when a narrower shared rule is
+          not exported to ``proxy_ns``).
         """
-        scopes: list[str] = []
-        for candidate_ns in (gw_ns, svc_ns, ROOT_NAMESPACE):
-            if candidate_ns and candidate_ns not in scopes:
-                scopes.append(candidate_ns)
-        for scope_ns in scopes:
-            matches: list[tuple[tuple[int, int], dict]] = []
-            for rule in self.destination_rules:
-                ns, _name = _meta(rule)
-                if ns != scope_ns:
-                    continue
-                spec = mapping(rule.get("spec"))
-                specificity, host_problem = self._dr_host_specificity(spec.get("host"), ns, fqdn)
-                if host_problem is not None:
-                    visible, vis_problem = self._dr_visible(spec, ns, gw_ns)
-                    if vis_problem:
-                        return None, vis_problem
-                    if visible:
-                        return None, host_problem
-                    continue
-                if specificity is None:
-                    continue
-                visible, vis_problem = self._dr_visible(spec, ns, gw_ns)
-                if vis_problem is not None:
-                    return None, vis_problem
-                if not visible:
-                    continue
-                if spec.get("workloadSelector") is not None:
-                    ws_labels = mapping(mapping(spec.get("workloadSelector")).get("matchLabels"))
+        candidates: list[tuple[tuple[int, int], dict, bool]] = []
+        for rule in self.destination_rules:
+            ns, _name = _meta(rule)
+            if ns != scope_ns:
+                continue
+            spec = mapping(rule.get("spec"))
+            is_public, is_private, is_shared, targets, exp_problem = self._parse_dr_export_to(spec, ns)
+            specificity, host_problem = self._dr_host_specificity(spec.get("host"), ns, fqdn)
+            if exp_problem is not None:
+                if specificity is not None or host_problem is not None:
+                    return None, exp_problem
+                continue
+            visible = self._dr_is_visible(is_public, targets, proxy_ns)
+            if mode == "root_private":
+                in_bucket = is_private
+            elif mode == "local":
+                in_bucket = visible
+            else:
+                in_bucket = is_shared
+            if not in_bucket:
+                continue
+            if host_problem is not None:
+                if visible or mode == "shared":
+                    return None, host_problem
+                continue
+            if specificity is None:
+                continue
+            if spec.get("workloadSelector") is not None:
+                ws_labels = mapping(mapping(spec.get("workloadSelector")).get("matchLabels"))
+                if visible:
                     if not isinstance(spec.get("workloadSelector"), dict) or not ws_labels \
                             or not _selectors_disjoint(self.current_gw_selector, ws_labels):
                         return None, ("DestinationRule workloadSelector may apply to this gateway's workloads; "
                                       "TLS/traffic policy resolution is ambiguous")
-                    continue
-                matches.append((specificity, rule))
-            if matches:
-                best_spec = min(item[0] for item in matches)
-                winners = [item[1] for item in matches if item[0] == best_spec]
-                if len(winners) > 1:
-                    return None, (f"multiple visible DestinationRules in namespace {safe_label(scope_ns, 48)} match "
-                                  f"{safe_label(fqdn, 64)} with equal specificity; TLS/traffic policy resolution is "
-                                  "ambiguous")
-                return winners[0], None
-        return None, None
+                continue
+            candidates.append((specificity, rule, visible))
+        if not candidates:
+            return None, None
+        best_spec = min(item[0] for item in candidates)
+        winners = [item for item in candidates if item[0] == best_spec]
+        if mode == "shared":
+            visible_winners = [item for item in winners if item[2]]
+            if not visible_winners:
+                return None, None
+            if len(winners) > 1:
+                return None, (f"multiple shared DestinationRules in namespace {safe_label(scope_ns, 48)} match "
+                              f"{safe_label(fqdn, 64)} with equal specificity; TLS/traffic policy resolution is "
+                              "ambiguous")
+            return visible_winners[0][1], None
+        if len(winners) > 1:
+            return None, (f"multiple visible DestinationRules in namespace {safe_label(scope_ns, 48)} match "
+                          f"{safe_label(fqdn, 64)} with equal specificity; TLS/traffic policy resolution is "
+                          "ambiguous")
+        return winners[0][1], None
+
+    def _destination_rule_for_proxy_ns(
+        self, fqdn: str, proxy_ns: str, svc_ns: str | None
+    ) -> tuple[dict | None, str | None]:
+        """Istio ``push_context.destinationRule(proxy_ns, svc_ns, fqdn)`` 3-step lookup."""
+        # Step 1: proxy namespace (private-only when proxy_ns == ROOT_NAMESPACE).
+        rule, problem = self._select_dr_in_namespace(
+            fqdn, proxy_ns, proxy_ns,
+            mode="root_private" if proxy_ns == ROOT_NAMESPACE else "local",
+        )
+        if problem or rule is not None:
+            return rule, problem
+        # Step 2: service namespace (shared rules, specificity checked before visibility).
+        if svc_ns and svc_ns != proxy_ns and svc_ns != ROOT_NAMESPACE:
+            rule, problem = self._select_dr_in_namespace(fqdn, svc_ns, proxy_ns, mode="shared")
+            if problem or rule is not None:
+                return rule, problem
+        # Step 3: mesh root namespace (shared rules, specificity checked before visibility).
+        return self._select_dr_in_namespace(fqdn, ROOT_NAMESPACE, proxy_ns, mode="shared")
+
+    def _destination_rule(self, fqdn: str, gw_ns: str, svc_ns: str | None) -> tuple[dict | None, str | None]:
+        """Select the effective Istio DestinationRule for a Gateway in ``gw_ns``.
+
+        Static Istio CRDs do not declare which namespace the gateway *pods* run in (commonly
+        ``istio-system`` even when the ``Gateway`` CRD lives in an application namespace). When
+        ``gw_ns != ROOT_NAMESPACE``, evaluate both ``proxy_ns = gw_ns`` and ``proxy_ns = ROOT_NAMESPACE``
+        and fail closed whenever they select different DestinationRules.
+        """
+        rule_gw, prob_gw = self._destination_rule_for_proxy_ns(fqdn, gw_ns, svc_ns)
+        if prob_gw:
+            return None, prob_gw
+        if gw_ns == ROOT_NAMESPACE:
+            return rule_gw, None
+        rule_root, prob_root = self._destination_rule_for_proxy_ns(fqdn, ROOT_NAMESPACE, svc_ns)
+        if prob_root:
+            return None, prob_root
+        if rule_gw is not rule_root:
+            return None, (f"DestinationRule resolution for {safe_label(fqdn, 64)} differs depending on whether "
+                          f"the gateway pods run in Gateway namespace '{safe_label(gw_ns, 48)}' or mesh root "
+                          f"namespace '{ROOT_NAMESPACE}'; policy resolution is ambiguous")
+        return rule_gw, None
 
     @staticmethod
     def _effective_policy(rule: dict, port: int | None) -> dict:
