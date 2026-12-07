@@ -487,6 +487,153 @@ def response_header_rule(op: str, key: Any, value: Any = None, new_key: Any = No
     return None, f"unsupported header operation {op}"
 
 
+# Headers Ferrum Edge request_termination forbids in its `headers` map (matches ferrum._RESERVED_TERM_HEADERS
+# and src/plugins/request_termination.rs; content-type maps to the dedicated `content_type` field).
+_TERMINATION_RESERVED_HEADERS = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer",
+    "transfer-encoding", "upgrade", "content-length", "content-type",
+    "authentication-info", "authorization", "proxy-authentication-info", "proxy-authorization",
+    "set-cookie", "set-cookie2", "www-authenticate",
+    "x-gateway-error", "x-gateway-upstream-status",
+})
+_TERMINATION_UNREMOVABLE_HEADERS = frozenset({"content-type", "server", "date"})
+_TERMINATION_NO_BODY_STATUSES = frozenset({204, 205, 304})
+_TERMINATION_MAX_HEADERS = 32
+_TERMINATION_MAX_HEADER_VALUE_BYTES = 4096
+
+
+def decode_static_envoy_header_value(value: Any) -> tuple[str | None, str | None]:
+    """Decode a static Envoy/Istio header value (unescaping ``%%``), refusing dynamic ``%...%`` operators."""
+    if not isinstance(value, str):
+        return None, "response header value is not a string"
+    if "%" in value:
+        if "%" in value.replace("%%", ""):
+            return None, ("response header uses dynamic Envoy format specifiers that Ferrum "
+                          "request_termination cannot evaluate")
+        return value.replace("%%", "%"), None
+    return value, None
+
+
+def apply_termination_response_headers(
+    spec: RouteSpec,
+    operations: list[tuple[str, Any, Any]],
+    *,
+    default_content_type: str | None = None,
+) -> None:
+    """Apply response-header operations onto ``spec.termination`` or refuse ``spec`` fail-closed.
+
+    Supported actions: ``"overwrite_or_add"``, ``"add_if_absent"``, ``"append_or_add"``,
+    ``"overwrite_if_exists"``, and ``"remove"``.
+
+    ``default_content_type`` carries the implicit fallback media type (for example Envoy's
+    ``text/plain`` on ``direct_response``) that is only applied AFTER response-header mutations
+    complete if ``Content-Type`` was not explicitly set.
+    """
+    if spec.termination is None or not operations:
+        return
+    term = dict(spec.termination)
+    headers: dict[str, str] = {k.lower(): v for k, v in (term.get("headers") or {}).items()}
+    status = term.get("status_code")
+    explicit_ct: str | None = None
+    ct_removed = False
+    for action, key, raw_value in operations:
+        if action == "remove":
+            if not header_name_ok(key):
+                spec.refuse("invalid response header name in remove list on local response")
+                return
+            lower = key.lower()
+            if lower == "content-type":
+                explicit_ct = None
+                ct_removed = True
+                continue
+            if lower in _TERMINATION_UNREMOVABLE_HEADERS or lower.startswith(("x-ferrum-", "grpc-")):
+                spec.refuse(f"removing response header {lower} on local response cannot be reproduced by "
+                            "Ferrum request_termination")
+                return
+            headers.pop(lower, None)
+            continue
+        if not header_name_ok(key):
+            spec.refuse("invalid response header name on local response")
+            return
+        lower = key.lower()
+        decoded, decode_problem = decode_static_envoy_header_value(raw_value)
+        if decode_problem is not None or decoded is None:
+            spec.refuse(decode_problem or "response header value is not representable on local response")
+            return
+        cred_problem = static_credential_problem("response header", key, decoded)
+        if cred_problem:
+            spec.refuse(cred_problem)
+            return
+        if lower == "content-type":
+            has_ct = explicit_ct is not None
+            if action == "add_if_absent" and has_ct:
+                continue
+            if action == "overwrite_if_exists" and not has_ct:
+                continue
+            if action == "append_or_add" and has_ct:
+                spec.refuse("appending a second Content-Type header on a local response cannot be represented "
+                            "by Ferrum request_termination")
+                return
+            if action not in ("overwrite_or_add", "add_if_absent", "append_or_add", "overwrite_if_exists"):
+                spec.refuse(f"response header action {safe_label(action, 40)} is not supported on local responses")
+                return
+            if status in _TERMINATION_NO_BODY_STATUSES:
+                spec.refuse(f"setting Content-Type on a bodyless {status} local response is not supported")
+                return
+            trimmed = decoded.strip(" \t")
+            if not trimmed or not header_value_ok(decoded) \
+                    or len(decoded.encode("utf-8")) > _TERMINATION_MAX_HEADER_VALUE_BYTES:
+                spec.refuse("response Content-Type header value on local response is not representable")
+                return
+            explicit_ct = trimmed
+            ct_removed = False
+            continue
+        if lower in _TERMINATION_RESERVED_HEADERS or lower.startswith(("x-ferrum-", "grpc-")):
+            spec.refuse(f"response header {lower} cannot be set on Ferrum request_termination")
+            return
+        if not header_value_ok(decoded, strict_ws=True) \
+                or len(decoded.encode("utf-8")) > _TERMINATION_MAX_HEADER_VALUE_BYTES:
+            spec.refuse(f"response header {lower} value on local response cannot be represented by Ferrum "
+                        "request_termination")
+            return
+        if action == "overwrite_or_add":
+            headers[lower] = decoded
+        elif action == "add_if_absent":
+            if lower not in headers:
+                headers[lower] = decoded
+        elif action == "overwrite_if_exists":
+            if lower in headers:
+                headers[lower] = decoded
+        elif action == "append_or_add":
+            if lower in headers:
+                spec.refuse(f"appending to existing response header {lower} on local response cannot be "
+                            "represented as a single Ferrum request_termination header")
+                return
+            headers[lower] = decoded
+        else:
+            spec.refuse(f"response header action {safe_label(action, 40)} is not supported on local responses")
+            return
+        if len(headers) > _TERMINATION_MAX_HEADERS:
+            spec.refuse(f"local response configures more than {_TERMINATION_MAX_HEADERS} response headers, "
+                        "exceeding Ferrum request_termination's limit")
+            return
+    if ct_removed:
+        spec.refuse("removing response header content-type on local response cannot be reproduced by "
+                    "Ferrum request_termination")
+        return
+    if explicit_ct is not None:
+        term["content_type"] = explicit_ct
+    elif default_content_type is not None:
+        term["content_type"] = default_content_type
+    else:
+        term.pop("content_type", None)
+    if headers:
+        term["headers"] = headers
+    else:
+        term.pop("headers", None)
+    spec.termination = term
+
+
 # ----------------------------------------------------------------- CORS
 
 def _cors_prefix_is_effectively_universal(prefix: str) -> bool:

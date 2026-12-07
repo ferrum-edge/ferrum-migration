@@ -2086,5 +2086,156 @@ class TraefikHardeningTest(unittest.TestCase):
                 asserted(yaml.safe_dump(bad_case))
 
 
+class TraefikAuditFixesTest(unittest.TestCase):
+    def test_cross_protocol_and_entrypoint_precedence_never_shadows(self):
+        # GHSA-j6g9-4v6g-g939 live repro: a higher-priority HTTPS router must NEVER shadow/delete a protected
+        # HTTP router and expose its path to an unauthenticated HTTP catch-all.
+        repro = yaml.safe_dump({
+            "http": {
+                "routers": {
+                    "https-root": {
+                        "rule": "Host(`api.example.com`) && PathPrefix(`/`)",
+                        "priority": 100,
+                        "service": "app-svc",
+                        "tls": {},
+                    },
+                    "http-admin": {
+                        "rule": "Host(`api.example.com`) && PathPrefix(`/admin/`)",
+                        "priority": 50,
+                        "middlewares": ["admin-auth"],
+                        "service": "admin-svc",
+                    },
+                    "http-public": {
+                        "rule": "PathPrefix(`/`)",
+                        "priority": 10,
+                        "service": "public-svc",
+                    },
+                },
+                "middlewares": {"admin-auth": {"basicAuth": {"users": ["admin:$apr1$xyz"]}}},
+                "services": {
+                    "app-svc": {"loadBalancer": {"servers": [{"url": "http://app.internal:8080"}]}},
+                    "admin-svc": {"loadBalancer": {"servers": [{"url": "http://admin.internal:8080"}]}},
+                    "public-svc": {"loadBalancer": {"servers": [{"url": "http://public.internal:8080"}]}},
+                },
+            }
+        })
+        res, rep, _ = asserted(repro)
+        assert_structurally_valid(self, res.config)
+        self.assertNotIn("route-shadowed", codes(rep, "warning"))
+        admin_p = one_proxy(self, res.config, "/admin", "api.example.com")
+        self.assertEqual(admin_p["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual([p["plugin_name"] for p in plugins_of(res.config, admin_p)], ["basic_auth"])
+
+        # Symmetrically under --tls-only, a higher-priority plaintext router must NEVER shadow/delete an HTTPS router.
+        sym = yaml.safe_dump({
+            "http": {
+                "routers": {
+                    "http-root": {
+                        "rule": "Host(`api.example.com`) && PathPrefix(`/`)",
+                        "priority": 100,
+                        "service": "public-svc",
+                    },
+                    "https-admin": {
+                        "rule": "Host(`api.example.com`) && PathPrefix(`/admin/`)",
+                        "priority": 50,
+                        "service": "admin-svc",
+                        "tls": {},
+                    },
+                },
+                "services": {
+                    "admin-svc": {"loadBalancer": {"servers": [{"url": "http://admin.internal:8080"}]}},
+                    "public-svc": {"loadBalancer": {"servers": [{"url": "http://public.internal:8080"}]}},
+                },
+            }
+        })
+        tls_res, tls_rep, _ = asserted(sym, tls_only=True)
+        assert_structurally_valid(self, tls_res.config)
+        self.assertNotIn("route-shadowed", codes(tls_rep, "warning"))
+        tls_admin = one_proxy(self, tls_res.config, "/admin", "api.example.com")
+        self.assertEqual(tls_admin["labels"]["ferrum-migration/status"], "migrated")
+
+        # Partial entrypoint overlap: higher-priority router on [web] does NOT cover lower-priority router on
+        # [web, web2], so the lower-priority router must NOT be deleted as route-shadowed (refused instead).
+        partial_ep = yaml.safe_dump({
+            "http": {
+                "routers": {
+                    "broad": {
+                        "rule": "Host(`api.example.com`) && PathPrefix(`/`)",
+                        "priority": 100,
+                        "entryPoints": ["web"],
+                        "service": "s",
+                    },
+                    "narrow": {
+                        "rule": "Host(`api.example.com`) && PathPrefix(`/admin/`)",
+                        "priority": 50,
+                        "entryPoints": ["web", "web2"],
+                        "service": "s",
+                    },
+                },
+                "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}},
+            }
+        })
+        pe_res, pe_rep, _ = asserted(partial_ep)
+        self.assertNotIn("route-shadowed", codes(pe_rep, "warning"))
+        self.assertEqual(one_proxy(self, pe_res.config, "/admin", "api.example.com")["labels"][
+            "ferrum-migration/status"], "refused")
+
+        # Disjoint entryPoints on same protocol do not shadow each other.
+        disjoint_ep = yaml.safe_dump({
+            "http": {
+                "routers": {
+                    "broad": {
+                        "rule": "Host(`api.example.com`) && PathPrefix(`/`)",
+                        "priority": 100,
+                        "entryPoints": ["web"],
+                        "service": "s",
+                    },
+                    "other-ep": {
+                        "rule": "Host(`api.example.com`) && PathPrefix(`/admin/`)",
+                        "priority": 50,
+                        "entryPoints": ["internal"],
+                        "service": "s",
+                    },
+                },
+                "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}},
+            }
+        })
+        de_res, de_rep, _ = asserted(disjoint_ep)
+        self.assertNotIn("route-shadowed", codes(de_rep, "warning"))
+        self.assertIn("traefik-entrypoint-scope", codes(de_rep, "error"))
+
+    def test_pass_tls_client_cert_refuses_fail_closed(self):
+        # GHSA-xqm6-qfqr-w56c: passTLSClientCert strips and populates X-Forwarded-Tls-Client-Cert* headers;
+        # dropping it would let clients spoof identity headers to the backend -> must refuse fail-closed.
+        for label, middlewares, router_mws in (
+            ("direct", {"mtls-hdr": {"passTLSClientCert": {"pem": True}}}, ["mtls-hdr"]),
+            ("chained", {
+                "mtls-hdr": {"passTLSClientCert": {"pem": True}},
+                "ch": {"chain": {"middlewares": ["mtls-hdr"]}},
+            }, ["ch"]),
+        ):
+            with self.subTest(case=label):
+                doc = yaml.safe_dump({
+                    "http": {
+                        "routers": {
+                            "r": {
+                                "rule": "Host(`api.example.com`) && PathPrefix(`/secure/`)",
+                                "middlewares": router_mws,
+                                "service": "s",
+                                "tls": {},
+                            }
+                        },
+                        "middlewares": middlewares,
+                        "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}},
+                    }
+                })
+                res, rep, _ = asserted(doc, tls_only=True)
+                assert_structurally_valid(self, res.config)
+                self.assertTrue(rep.has_errors)
+                self.assertEqual(one_proxy(self, res.config, "/secure", "api.example.com")["labels"][
+                    "ferrum-migration/status"], "refused")
+                self.assertNotIn("traefik-middleware-omitted", codes(rep, "warning"))
+
+
 if __name__ == "__main__":
     unittest.main()

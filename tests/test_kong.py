@@ -1533,5 +1533,308 @@ class KongV3HardeningTest(unittest.TestCase):
         self.assertIsNone(_Kong._unique_ref_match("missing", {"other": [1]}, {}))
 
 
+class KongAuditFixesTest(unittest.TestCase):
+    def test_regex_priority_reorders_and_refuses_conflicting_overlaps(self):
+        # GHSA-758v-c4f9-2hhx live repro: broad-regex (priority 0) declared before admin-regex (priority 100,
+        # key-auth). Ferrum evaluates regexes in config array order, so admin-regex must be emitted first.
+        repro = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: public-svc
+                url: http://public.internal:8080
+                routes:
+                  - { name: broad-regex, paths: ["~^/api/.*"], strip_path: false, regex_priority: 0 }
+              - name: admin-svc
+                url: http://admin.internal:8080
+                routes:
+                  - name: admin-regex
+                    paths: ["~^/api/admin/.*"]
+                    strip_path: false
+                    regex_priority: 100
+                    plugins: [{ name: key-auth }]
+        """)
+        res, rep, _ = migrate("kong", repro)
+        assert_structurally_valid(self, res.config)
+        self.assertFalse(rep.has_errors)
+        ids = [p["id"] for p in res.config["proxies"]]
+        self.assertEqual(ids, ["kong-admin-regex", "kong-broad-regex"])
+        admin_p = res.config["proxies"][0]
+        broad_p = res.config["proxies"][1]
+        self.assertEqual(admin_p["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(broad_p["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual([p["plugin_name"] for p in plugins_of(res.config, admin_p)], ["key_auth"])
+
+        # Equal regex_priority on overlapping regex routes cannot be proven equivalent -> both refused.
+        tied = repro.replace("regex_priority: 100", "regex_priority: 0")
+        tied_res, tied_rep, _ = migrate("kong", tied)
+        assert_structurally_valid(self, tied_res.config)
+        self.assertTrue(tied_rep.has_errors)
+        for p in tied_res.config["proxies"]:
+            self.assertEqual(p["labels"]["ferrum-migration/status"], "refused")
+
+        # Disjoint regex routes with equal regex_priority migrate cleanly.
+        disjoint = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - { name: r1, paths: ["~^/v1/.*"], strip_path: false, regex_priority: 0 }
+                  - { name: r2, paths: ["~^/v2/.*"], strip_path: false, regex_priority: 0 }
+        """)
+        disj_res, disj_rep, _ = migrate("kong", disjoint)
+        assert_structurally_valid(self, disj_res.config)
+        self.assertFalse(disj_rep.has_errors)
+        self.assertEqual(len(disj_res.config["proxies"]), 2)
+
+        # Wildcard host specificity conflict: broader wildcard with higher regex_priority beats narrower wildcard
+        # in Kong, whereas Ferrum always prefers longer wildcard suffix -> both refused.
+        wc_conflict = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - name: broad-wc
+                    hosts: ["*.example.test"]
+                    paths: ["~^/api/.*"]
+                    strip_path: false
+                    regex_priority: 100
+                  - name: narrow-wc
+                    hosts: ["*.sub.example.test"]
+                    paths: ["~^/api/admin/.*"]
+                    strip_path: false
+                    regex_priority: 0
+        """)
+        wc_res, wc_rep, _ = migrate("kong", wc_conflict)
+        assert_structurally_valid(self, wc_res.config)
+        self.assertTrue(wc_rep.has_errors)
+        for p in wc_res.config["proxies"]:
+            self.assertEqual(p["labels"]["ferrum-migration/status"], "refused")
+
+        # Method-restricted higher-priority regex overlapping a method-less regex: Ferrum checks allowed_methods
+        # after routing and cannot fall through on non-matching methods -> both refused.
+        method_conflict = textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: s
+                url: http://s.internal:8080
+                routes:
+                  - name: get-only
+                    paths: ["~^/api/.*"]
+                    methods: [GET]
+                    strip_path: false
+                    regex_priority: 100
+                  - name: any-method
+                    paths: ["~^/api/items/.*"]
+                    strip_path: false
+                    regex_priority: 0
+        """)
+        mc_res, mc_rep, _ = migrate("kong", method_conflict)
+        assert_structurally_valid(self, mc_res.config)
+        self.assertTrue(mc_rep.has_errors)
+        for p in mc_res.config["proxies"]:
+            self.assertEqual(p["labels"]["ferrum-migration/status"], "refused")
+
+        # Non-integer regex_priority refuses fail-closed.
+        bad_rp = repro.replace("regex_priority: 100", "regex_priority: high")
+        bad_res, bad_rep, _ = migrate("kong", bad_rp)
+        self.assertTrue(bad_rep.has_errors)
+        bad_admin = next(p for p in bad_res.config["proxies"] if p["id"].startswith("kong-admin-regex"))
+        self.assertEqual(bad_admin["labels"]["ferrum-migration/status"], "refused")
+
+    def test_termination_and_redirect_refuse_preceding_global_and_scoped_controls(self):
+        # GHSA-pvhw-w355-wmrc: scoped termination/redirect with global or scoped access controls must refuse
+        # (never emit a live termination response that bypasses IP restriction, auth, ACL, or rate limits).
+        for label, doc in (
+            ("scoped-term-with-scoped-key-auth", {
+                "_format_version": "3.0",
+                "services": [{
+                    "name": "s", "url": "http://s.internal:8080",
+                    "routes": [{
+                        "name": "r", "paths": ["/secret/"],
+                        "plugins": [
+                            {"name": "key-auth"},
+                            {"name": "request-termination", "config": {"status_code": 200, "body": "secret"}},
+                        ],
+                    }],
+                }],
+            }),
+            ("scoped-term-with-global-key-auth", {
+                "_format_version": "3.0",
+                "plugins": [{"name": "key-auth"}],
+                "services": [{
+                    "name": "s", "url": "http://s.internal:8080",
+                    "routes": [{
+                        "name": "r", "paths": ["/secret/"],
+                        "plugins": [{"name": "request-termination", "config": {"status_code": 200, "body": "secret"}}],
+                    }],
+                }],
+            }),
+            ("scoped-redirect-with-global-ip-restriction", {
+                "_format_version": "3.0",
+                "plugins": [{"name": "ip-restriction", "config": {"allow": ["10.0.0.0/8"]}}],
+                "services": [{
+                    "name": "s", "url": "http://s.internal:8080",
+                    "routes": [{
+                        "name": "r", "paths": ["/secret/"],
+                        "plugins": [{"name": "redirect", "config": {"status_code": 302, "location": "https://int.example.test/p"}}],
+                    }],
+                }],
+            }),
+            ("global-term-with-global-ip-restriction", {
+                "_format_version": "3.0",
+                "plugins": [
+                    {"name": "ip-restriction", "config": {"allow": ["10.0.0.0/8"]}},
+                    {"name": "request-termination", "config": {"status_code": 200, "body": "secret"}},
+                ],
+                "services": [{
+                    "name": "s", "url": "http://s.internal:8080",
+                    "routes": [{"name": "r", "paths": ["/secret/"]}],
+                }],
+            }),
+        ):
+            with self.subTest(case=label):
+                res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+                assert_structurally_valid(self, res.config)
+                self.assertTrue(rep.has_errors)
+                proxy = one_proxy(self, res.config, "/secret")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                term = plugin(self, res.config, proxy, "request_termination")["config"]
+                self.assertEqual(term["status_code"], 503)
+                # Global termination must not leak its protected body into global plugin_configs either.
+                self.assertFalse(any(
+                    p["plugin_name"] == "request_termination" and p["scope"] == "global"
+                    for p in res.config["plugin_configs"]
+                ))
+
+        # Global request-termination with route-scoped ip-restriction refuses only the protected route.
+        mixed_glob = {
+            "_format_version": "3.0",
+            "plugins": [{"name": "request-termination", "config": {"status_code": 410, "message": "gone"}}],
+            "services": [{
+                "name": "s", "url": "http://s.internal:8080",
+                "routes": [
+                    {"name": "protected", "paths": ["/priv/"],
+                     "plugins": [{"name": "ip-restriction", "config": {"allow": ["10.0.0.0/8"]}}]},
+                    {"name": "open", "paths": ["/pub/"]},
+                ],
+            }],
+        }
+        mg_res, mg_rep, _ = migrate("kong", yaml.safe_dump(mixed_glob))
+        assert_structurally_valid(self, mg_res.config)
+        self.assertTrue(mg_rep.has_errors)
+        self.assertEqual(one_proxy(self, mg_res.config, "/priv")["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, mg_res.config, "/pub")["labels"]["ferrum-migration/status"], "migrated")
+
+        # Standalone request-termination (no controls) still migrates live as terminated.
+        plain_term = {
+            "_format_version": "3.0",
+            "services": [{
+                "name": "s", "url": "http://s.internal:8080",
+                "routes": [{
+                    "name": "maint", "paths": ["/maint/"],
+                    "plugins": [{"name": "request-termination", "config": {"status_code": 503, "message": "down"}}],
+                }],
+            }],
+        }
+        pt_res, pt_rep, _ = migrate("kong", yaml.safe_dump(plain_term))
+        self.assertFalse(pt_rep.has_errors)
+        self.assertEqual(one_proxy(self, pt_res.config, "/maint")["labels"]["ferrum-migration/status"], "terminated")
+
+        # Global redirect (priority 779) beats route-level request-termination (priority 2) in Kong; route
+        # request-termination must NOT override global redirect, whereas route redirect DOES override it.
+        glob_redir_doc = {
+            "_format_version": "3.0",
+            "plugins": [{"name": "redirect", "config": {"status_code": 301, "location": "https://global.example.test/"}}],
+            "services": [{
+                "name": "s", "url": "http://s.internal:8080",
+                "routes": [
+                    {
+                        "name": "with-rt", "paths": ["/rt/"],
+                        "plugins": [{"name": "request-termination", "config": {"status_code": 410, "message": "gone"}}],
+                    },
+                    {
+                        "name": "with-redir", "paths": ["/rd/"],
+                        "plugins": [{"name": "redirect", "config": {"status_code": 302, "location": "https://route.example.test/"}}],
+                    },
+                ],
+            }],
+        }
+        gr_res, gr_rep, _ = migrate("kong", yaml.safe_dump(glob_redir_doc))
+        assert_structurally_valid(self, gr_res.config)
+        self.assertFalse(gr_rep.has_errors)
+        rt_p = one_proxy(self, gr_res.config, "/rt")
+        rt_term = plugin(self, gr_res.config, rt_p, "request_termination")["config"]
+        self.assertEqual(rt_term["status_code"], 301)
+        self.assertEqual(rt_term["headers"]["location"], "https://global.example.test/")
+        rd_p = one_proxy(self, gr_res.config, "/rd")
+        rd_term = plugin(self, gr_res.config, rd_p, "request_termination")["config"]
+        self.assertEqual(rd_term["status_code"], 302)
+        self.assertEqual(rd_term["headers"]["location"], "https://route.example.test/")
+
+    def test_plugin_protocols_filter_stream_only_plugins_on_http_routes(self):
+        # Issue #22: stream-only plugins (tcp/tls) never run in Kong's HTTP subsystem and must not be imported
+        # onto HTTP routes (global or scoped), while HTTP-eligible protocols apply and malformed ones refuse.
+        stream_doc = {
+            "_format_version": "3.0",
+            "plugins": [
+                {"name": "ip-restriction", "protocols": ["tcp", "tls"], "config": {"allow": ["10.0.0.0/8"]}},
+                {"name": "rate-limiting", "protocols": ["http", "tcp"], "config": {"minute": 60, "limit_by": "ip"}},
+            ],
+            "services": [{
+                "name": "s", "url": "http://s.internal:8080",
+                "routes": [
+                    {
+                        "name": "r-stream-override",
+                        "paths": ["/a/"],
+                        "plugins": [
+                            {"name": "ip-restriction", "protocols": ["tcp"], "config": {"deny": ["192.0.2.1"]}},
+                            {"name": "rate-limiting", "protocols": ["tls"], "config": {"minute": 5, "limit_by": "ip"}},
+                        ],
+                    },
+                    {
+                        "name": "r-http-proto",
+                        "paths": ["/b/"],
+                        "plugins": [
+                            {"name": "ip-restriction", "protocols": ["http"], "config": {"allow": ["192.0.2.0/24"]}},
+                        ],
+                    },
+                ],
+            }],
+        }
+        res, rep, _ = migrate("kong", yaml.safe_dump(stream_doc))
+        assert_structurally_valid(self, res.config)
+        self.assertFalse(rep.has_errors)
+        self.assertIn("kong-plugin-stream-only", codes(rep, "info"))
+        # Global stream-only ip-restriction was NOT emitted; global http+tcp rate-limiting WAS emitted.
+        global_names = [p["plugin_name"] for p in res.config["plugin_configs"] if p["scope"] == "global"]
+        self.assertEqual(global_names, ["rate_limiting"])
+        # Route /a skipped its stream-only ip-restriction and rate-limiting (leaving no route plugins).
+        pa = one_proxy(self, res.config, "/a")
+        self.assertEqual(pa["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugins_of(res.config, pa), [])
+        # Route /b kept its HTTP-eligible ip-restriction.
+        pb = one_proxy(self, res.config, "/b")
+        self.assertEqual([p["plugin_name"] for p in plugins_of(res.config, pb)], ["ip_restriction"])
+
+        # Malformed or unrecognized plugin.protocols fails closed.
+        for bad_protos in ([], ["bogus"], 42):
+            with self.subTest(protocols=bad_protos):
+                bad_doc = {
+                    "_format_version": "3.0",
+                    "services": [{
+                        "name": "s", "url": "http://s.internal:8080",
+                        "routes": [{
+                            "name": "r", "paths": ["/r/"],
+                            "plugins": [{"name": "ip-restriction", "protocols": bad_protos, "config": {"allow": ["10.0.0.0/8"]}}],
+                        }],
+                    }],
+                }
+                bres, brep, _ = migrate("kong", yaml.safe_dump(bad_doc))
+                self.assertTrue(brep.has_errors)
+                self.assertEqual(one_proxy(self, bres.config, "/r")["labels"]["ferrum-migration/status"], "refused")
+
+
 if __name__ == "__main__":
     unittest.main()
