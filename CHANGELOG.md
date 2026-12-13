@@ -10,6 +10,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- Upstream target weights above Ferrum's 65535 limit are no longer clipped one by one, which
+  flattened a 900000/100000 split to 65535/65535 (50/50, plain round robin) without a report.
+  The whole upstream is now divided by its common divisor when that is exact (900000/100000 becomes
+  9/1, info `upstream-weights-reduced`), and otherwise scaled proportionally with a warning
+  (`upstream-weights-scaled`). Applies to every source.
+
 ## [1.1.0] - 2026-12-07
 
 Targets **Ferrum Edge `v1.1.0`** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`), replacing

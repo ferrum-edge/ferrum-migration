@@ -1001,6 +1001,26 @@ def canonical_cidr(text: object) -> str | None:
 
 # -------------------------------------------------------------------- weights
 
+def fit_target_weights(weights: list[int]) -> tuple[list[int], str]:
+    """Fit one upstream's target weights into Ferrum's 1..MAX_TARGET_WEIGHT range as a whole.
+
+    Clipping each weight on its own would flatten the split (900000/100000 -> 65535/65535). Instead the whole set is
+    divided by its greatest common divisor (exact) and, if still too large, scaled proportionally so the largest weight
+    becomes the limit (approximate). Every positive target keeps at least weight 1. Returns the weights and
+    ``"unchanged"``, ``"reduced"`` (same ratios) or ``"scaled"`` (ratios rounded).
+    """
+    fitted = [max(1, int(weight)) for weight in weights]
+    if not fitted or max(fitted) <= MAX_TARGET_WEIGHT:
+        return fitted, "unchanged"
+    divisor = math.gcd(*fitted)
+    fitted = [weight // divisor for weight in fitted]
+    top = max(fitted)
+    if top <= MAX_TARGET_WEIGHT:
+        return fitted, "reduced"
+    # Integer arithmetic: source weights can be arbitrarily large, beyond float precision.
+    return [max(1, (weight * MAX_TARGET_WEIGHT + top // 2) // top) for weight in fitted], "scaled"
+
+
 def scale_shares(shares: list[float]) -> tuple[list[int], bool]:
     """Integer target weights (1..1000) for traffic shares; flags lossy rounding."""
     top = max(shares)
