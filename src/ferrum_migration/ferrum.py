@@ -2975,6 +2975,11 @@ _PROXY_POOL_KEYS = frozenset({"backend_connect_timeout_ms", "pool_idle_timeout_s
 _COOKIE_KEYS = {"path", "ttl_seconds", "session_cookie", "domain", "http_only", "secure", "same_site"}
 
 
+#: Ferrum Edge algorithms whose selection never reads target weights (``src/load_balancer.rs``: only weighted round
+#: robin and locality distribution use them).
+WEIGHT_BLIND_ALGORITHMS = frozenset({"random", "least_connections", "least_latency", "consistent_hashing"})
+
+
 def _admissible_hash_policy(spec: UpstreamSpec, report: Report) -> tuple[str | None, dict | None]:
     """The upstream's ``hash_on`` and ``hash_on_cookie_config`` exactly as Ferrum admits them.
 
@@ -3203,6 +3208,12 @@ class _Builder:
         weights = {t.weight for t in spec.targets}
         if algorithm == "round_robin" and len(weights) > 1:
             algorithm = "weighted_round_robin"
+        if algorithm in WEIGHT_BLIND_ALGORITHMS and len(weights) > 1:
+            self.report.warning("upstream-weights-ignored", spec.ref,
+                                f"The targets have unequal weights, but Ferrum's {algorithm} selection does not use "
+                                "target weights: traffic is not split by weight as it was in the source.",
+                                "If the weighted split matters more than the selection strategy, set the upstream "
+                                "algorithm to weighted_round_robin.")
         entry: dict[str, Any] = {
             "id": uid,
             "name": self.upstream_names.take(spec.name, uid),

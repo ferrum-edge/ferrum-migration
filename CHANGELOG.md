@@ -10,6 +10,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,
+  `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
+  (warning `upstream-weights-ignored`). An NGINX `random` or `least_conn` upstream with `weight=9`
+  and `weight=1` previously converted with no report, although Ferrum splits its traffic without
+  regard to the weights. Applies to every source.
+
 ## [1.1.0] - 2026-12-07
 
 Targets **Ferrum Edge `v1.1.0`** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`), replacing

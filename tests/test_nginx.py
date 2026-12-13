@@ -45,6 +45,8 @@ class NginxFixtureTest(unittest.TestCase):
         upstream = upstream_of(self.config, proxy)
         self.assertEqual(upstream["algorithm"], "least_connections")
         self.assertEqual([(t["host"], t["weight"]) for t in upstream["targets"]], [("10.0.0.11", 2), ("10.0.0.12", 1)])
+        # least_conn weighs servers in NGINX; Ferrum's least_connections does not, which is reported.
+        self.assertIn("upstream-weights-ignored", codes(self.report, "warning"))
         rate = plugin(self, self.config, proxy, "rate_limiting")
         self.assertEqual(rate["scope"], "proxy_group")
         self.assertEqual(rate["config"]["limits"], [{"scope": "default", "requests_per_second": 20}])
@@ -3957,6 +3959,58 @@ class NginxFrontendScopeTest(unittest.TestCase):
         # Unowned HTTP-only host `only-http.example.test` keeps its fail-closed 503 when no HTTPS catch-all exists.
         self.assertEqual(one_proxy(self, nr_nocatch_res.config, "=/legacy", "only-http.example.test")["labels"][
             "ferrum-migration/status"], "refused")
+
+
+class NginxWeightBlindAlgorithmTest(unittest.TestCase):
+    """random, least_conn and ip_hash use server weights in NGINX; their Ferrum algorithms do not."""
+
+    @staticmethod
+    def _conf(directive, blue=9, green=1):
+        return f"""
+            events {{}}
+            http {{
+              upstream shop {{
+                {directive}
+                server blue.example.com:8080 weight={blue};
+                server green.example.com:8080 weight={green};
+              }}
+              server {{
+                listen 80;
+                server_name shop.example.com;
+                location / {{ proxy_pass http://shop; }}
+              }}
+            }}
+        """
+
+    def _convert(self, directive, blue=9, green=1):
+        result, report, _ = nginx(self._conf(directive, blue, green))
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return upstream_of(result.config, proxy), report
+
+    def test_unequal_weights_with_weight_blind_algorithm_are_reported(self):
+        for directive, algorithm in (("random;", "random"), ("least_conn;", "least_connections"),
+                                     ("ip_hash;", "consistent_hashing")):
+            with self.subTest(directive=directive):
+                upstream, report = self._convert(directive)
+                self.assertEqual(upstream["algorithm"], algorithm)
+                self.assertEqual([t["weight"] for t in upstream["targets"]], [9, 1])
+                ignored = [c for c in report.caveats if c.code == "upstream-weights-ignored"]
+                self.assertEqual(len(ignored), 1)
+                self.assertEqual(ignored[0].severity, "warning")
+                self.assertIn("nginx upstream 'shop'", ignored[0].ref)
+                self.assertIn(algorithm, ignored[0].message)
+
+    def test_equal_weights_are_not_reported(self):
+        for directive in ("random;", "least_conn;"):
+            with self.subTest(directive=directive):
+                _upstream, report = self._convert(directive, 3, 3)
+                self.assertNotIn("upstream-weights-ignored", codes(report))
+
+    def test_default_weighted_round_robin_is_not_reported(self):
+        upstream, report = self._convert("")
+        self.assertEqual(upstream["algorithm"], "weighted_round_robin")
+        self.assertNotIn("upstream-weights-ignored", codes(report))
 
 
 if __name__ == "__main__":
