@@ -100,6 +100,22 @@ Once a release is listed on
 python -m pip install ferrum-migration        # or: python -m pip install ferrum-migration==X.Y.Z
 ```
 
+With [Homebrew](https://github.com/ferrum-edge/homebrew-tap) on macOS (Apple Silicon and Intel) or Linux (x86_64 and
+ARM64), which installs the PyPI sdist into a private Python 3.13 virtualenv:
+
+```bash
+brew install ferrum-edge/tap/ferrum-migration
+ferrum-migrate --version
+```
+
+Use the fully qualified name the first time; it trusts just that formula. On Intel
+Macs, Homebrew builds its Python first, which adds roughly 20 minutes to the first
+install. The tap pins an exact release (`brew info ferrum-edge/tap/ferrum-migration`
+shows it) and verifies it against a SHA-256 digest; that is not Apple notarization.
+Installing through Homebrew does not change the
+terms: PolyForm Noncommercial 1.0.0, with commercial use under a separate commercial
+license (see [License](#license)).
+
 ## Use
 
 ```bash
