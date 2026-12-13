@@ -3208,7 +3208,7 @@ class _Builder:
         weights = {t.weight for t in spec.targets}
         if algorithm == "round_robin" and len(weights) > 1:
             algorithm = "weighted_round_robin"
-        if algorithm in WEIGHT_BLIND_ALGORITHMS and len(weights) > 1:
+        if algorithm in WEIGHT_BLIND_ALGORITHMS and len(weights) > 1 and not spec.source_ignores_weights:
             self.report.warning("upstream-weights-ignored", spec.ref,
                                 f"The targets have unequal weights, but Ferrum's {algorithm} selection does not use "
                                 "target weights: traffic is not split by weight as it was in the source.",

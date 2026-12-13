@@ -1856,5 +1856,35 @@ class EnvoyAuditFixesTest(unittest.TestCase):
                          {"x-override": "route-wins"})
 
 
+class EnvoyWeightBlindAlgorithmTest(unittest.TestCase):
+    """LEAST_REQUEST weighs endpoints in Envoy, RANDOM does not; Ferrum's mapped algorithms never do."""
+
+    def _convert(self, policy):
+        doc = minimal_bootstrap({"prefix": "/"})
+        cluster = doc["static_resources"]["clusters"][0]
+        cluster["type"] = "STATIC"
+        cluster["lb_policy"] = policy
+        cluster["load_assignment"] = {"cluster_name": "c", "endpoints": [{"lb_endpoints": [
+            {"endpoint": {"address": {"socket_address": {"address": "10.0.0.1", "port_value": 80}}},
+             "load_balancing_weight": 9},
+            {"endpoint": {"address": {"socket_address": {"address": "10.0.0.2", "port_value": 80}}},
+             "load_balancing_weight": 1}]}]}
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return upstream_of(result.config, proxy), report
+
+    def test_least_request_with_unequal_weights_is_reported(self):
+        upstream, report = self._convert("LEAST_REQUEST")
+        self.assertEqual(upstream["algorithm"], "least_connections")
+        self.assertIn("upstream-weights-ignored", codes(report, "warning"))
+
+    def test_random_is_unweighted_in_envoy_too(self):
+        upstream, report = self._convert("RANDOM")
+        self.assertEqual(upstream["algorithm"], "random")
+        self.assertEqual([t["weight"] for t in upstream["targets"]], [9, 1])
+        self.assertNotIn("upstream-weights-ignored", codes(report))
+
+
 if __name__ == "__main__":
     unittest.main()

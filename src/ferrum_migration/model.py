@@ -52,6 +52,9 @@ class UpstreamSpec:
     #: The source destinations (Envoy clusters, Istio host:port) whose traffic this upstream carries; a merged
     #: weighted upstream carries several. A source outlier detector is shared by every route to its destination.
     source_destinations: set[str] = field(default_factory=set)
+    #: The source's own selection already ignores target weights (Envoy/Istio RANDOM), so a weight-blind Ferrum
+    #: algorithm loses nothing and the emitter does not report ``upstream-weights-ignored``.
+    source_ignores_weights: bool = False
 
 
 @dataclass

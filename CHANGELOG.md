@@ -16,7 +16,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
   (warning `upstream-weights-ignored`). An NGINX `random` or `least_conn` upstream with `weight=9`
   and `weight=1` previously converted with no report, although Ferrum splits its traffic without
-  regard to the weights. Applies to every source.
+  regard to the weights. Applies to every source, except where the source's own selection ignores
+  weights as well (Envoy and Istio `RANDOM`).
 
 ## [1.1.0] - 2026-12-07
 
