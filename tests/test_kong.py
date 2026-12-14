@@ -1909,6 +1909,30 @@ class KongSourceDefaultsTest(unittest.TestCase):
         self.assertIn("kong-retries-post-connect", codes(report, "warning"))
         _, report, _ = self._convert(retries=0)
         self.assertNotIn("kong-retries-post-connect", codes(report))
+        # A service whose only route drops its retries (request_buffering: false) has no migrated retries to describe.
+        _, report, _ = self._convert(routes=[{"name": "r", "paths": ["/"], "request_buffering": False}])
+        self.assertNotIn("kong-retries-post-connect", codes(report))
+
+    def test_retry_buffering_is_reported_once(self):
+        # A Ferrum retry block makes Ferrum hold the request body in memory before the first attempt (ferrum-edge
+        # src/proxy/mod.rs: stream_request_body = !has_retry && ...); Kong streams it to the upstream or spools it.
+        result, report, _ = self._convert(routes=[{"name": "r", "paths": ["/"]}, {"name": "s", "paths": ["/s"]}])
+        self.assertIn("retry", one_proxy(self, result.config, "/s"))
+        buffering = [c for c in report.caveats if c.code == "kong-retries-buffering"]
+        self.assertEqual(len(buffering), 1)
+        self.assertEqual(buffering[0].severity, "warning")
+        for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", "256 MiB"):
+            self.assertIn(text, buffering[0].message)
+        self.assertIn("retries: 0", buffering[0].action)
+        self.assertEqual(sum(c.code == "kong-retries-post-connect" for c in report.caveats), 1)
+
+    def test_no_buffering_warning_without_a_retry(self):
+        for fields in ({"retries": 0}, {"protocol": "grpc"},
+                       {"routes": [{"name": "r", "paths": ["/"], "request_buffering": False}]}):
+            with self.subTest(fields=fields):
+                result, report, _ = self._convert(**fields)
+                self.assertNotIn("retry", one_proxy(self, result.config, "/"))
+                self.assertNotIn("kong-retries-buffering", codes(report))
 
     def test_streamed_requests_get_no_retry(self):
         # A Ferrum retry block buffers the whole request before dispatch; Kong streams gRPC and routes with

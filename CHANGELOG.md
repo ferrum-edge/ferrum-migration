@@ -26,8 +26,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   - **NGINX.** An omitted `proxy_`/`grpc_` connect, read or send timeout is written as NGINX's 60s
     default.
   - **NGINX `proxy_next_upstream`/`grpc_next_upstream`** are now migrated instead of being ignored
-    as cosmetic (or, for `grpc_next_upstream`, refused). A `proxy_pass`/`grpc_pass` to an `upstream`
-    block with more than one server gets a `retry` block:
+    as cosmetic (or, for `grpc_next_upstream`, refused). A `proxy_pass` to an `upstream` block with
+    more than one server gets a `retry` block:
     - connection failures are retried on another server, as with NGINX's default `error timeout`;
     - `max_retries` is the number of servers minus one, capped by `*_next_upstream_tries`;
     - `http_5xx`/`403`/`404`/`429` conditions become status retries for idempotent methods;
@@ -39,8 +39,23 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
       `kong-retries-post-connect`).
     - A Ferrum `retry` block makes Ferrum buffer the whole request first, so `grpc_pass` routes and
       routes with `proxy_request_buffering off`, which NGINX streams, get no retry and a warning.
-  - **NGINX implicit passive health.** NGINX's implicit `max_fails=1 fail_timeout=10s` is noted as
-    not reproduced (info `nginx-passive-health-default`).
+    - A route whose effective `client_max_body_size` is `0` (unlimited) or above 256 MiB gets no
+      default `retry` block, with a warning naming the route (`nginx-next-upstream-body-size`): the
+      buffered body could never fit Ferrum's request buffer budget. An explicit
+      `proxy_next_upstream`/`proxy_next_upstream_tries` still gets one.
+  - **Request buffering.** Routes that get a `retry` block are no longer streamed: Ferrum holds the
+    whole request body in memory before the first attempt. Before, a `proxy_pass` route to a
+    multi-server `upstream` block, and a Kong route whose service omits `retries`, streamed its
+    body; now the whole upload must arrive within the
+    route's `backend_read_timeout_ms` (else 408), and buffered bodies share
+    `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` (256 MiB by default, across all requests), so a single
+    larger upload is always refused. NGINX and Kong spool large bodies to disk. This is reported
+    once per conversion (`nginx-next-upstream-buffering`, `kong-retries-buffering`), and
+    `nginx-body-size-streaming` no longer claims those routes stream their body.
+  - **NGINX implicit passive health.** NGINX's implicit `max_fails=1 fail_timeout=10s` is reported as
+    not reproduced (`nginx-passive-health-default`). It is a warning when a route to the group carries
+    the default 60s connect timeout, since a server that drops connection attempts then costs every
+    request sent to it up to 60s; otherwise it is info.
   - **Kong.** An omitted service `connect_timeout`, `read_timeout` or `write_timeout` is written as
     60000 ms, and an omitted `retries` as 5. `retries: 0` still emits no retry. Kong streams `grpc`/`grpcs`
     services and routes with `request_buffering: false`, so their retries are no longer emitted (they

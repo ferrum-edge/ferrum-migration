@@ -18,9 +18,10 @@ from ..errors import InputError
 from ..limits import Limits
 from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
-from .common import (SourceContext, check_route_budget, choose_main_port, compression_config, header_name_ok,
-                     header_value_ok, is_edge_sensitive_template_header, literal_value, replaced_prefix_backend_path,
-                     replaced_prefix_keeps_double_slash, request_header_rule, response_header_rule)
+from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, SourceContext, check_route_budget, choose_main_port,
+                     compression_config, header_name_ok, header_value_ok, is_edge_sensitive_template_header,
+                     literal_value, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
+                     request_header_rule, response_header_rule, retry_buffering_message)
 
 PLATFORM = "nginx"
 
@@ -201,6 +202,8 @@ NEXT_UPSTREAM_CONDITIONS = {"error", "timeout", "invalid_header", "http_500", "h
 #: Methods NGINX treats as idempotent for next-upstream status retries (all but POST, LOCK and PATCH), as far as
 #: Ferrum's retryable_methods can name them.
 NGINX_IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"]
+#: NGINX's default client_max_body_size (1m).
+NGINX_DEFAULT_BODY_SIZE = 1024 * 1024
 PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
@@ -236,6 +239,12 @@ class _Nginx:
         self.plan = Plan(platform=PLATFORM)
         self.upstream_blocks: dict[str, Directive] = {}
         self.post_connect_retry_refs: list[str] = []
+        #: Routes that got a Ferrum retry block (reported once: Ferrum buffers their request bodies).
+        self.retry_routes: list[RouteSpec] = []
+        #: Routes to an upstream block that carry NGINX's default 60s connect timeout.
+        self.default_connect_routes: list[RouteSpec] = []
+        #: Upstream key -> report ref, for multi-server upstreams relying on NGINX's implicit max_fails/fail_timeout.
+        self.implicit_passive_health: dict[str, str] = {}
         self.zones: dict[str, dict] = {}
         self.body_sizes: list[tuple[RouteSpec, int]] = []
         self.catch_all_routes: dict[int, list[RouteSpec]] = {}
@@ -461,6 +470,15 @@ class _Nginx:
         # plaintext-only server's routes off Ferrum's HTTPS listener (and vice versa) for every host name.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         self._finish_body_sizes()
+        self._finish_passive_health_defaults()
+        live_retry_routes = [route for route in self.retry_routes if route.retry and not route.refusals]
+        if live_retry_routes:
+            self.report.warning("nginx-next-upstream-buffering", "nginx proxy_next_upstream",
+                                retry_buffering_message("NGINX", len(live_retry_routes)),
+                                "Remove retry from upload routes in the generated config, or set "
+                                "proxy_next_upstream off (or proxy_request_buffering off) for those locations in the "
+                                "source, or raise FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's "
+                                "backend_read_timeout_ms.")
         if self.post_connect_retry_refs:
             self.report.warning("nginx-next-upstream-post-connect", "nginx proxy_next_upstream",
                                 f"{len(self.post_connect_retry_refs)} route(s) pass a failed request to the next "
@@ -2241,6 +2259,8 @@ class _Nginx:
         for name, attr in (("connect", "connect_timeout_ms"), ("read", "read_timeout_ms"), ("send", "write_timeout_ms")):
             setattr(route, attr, scope.timeouts.get(f"{prefix}_{name}", NGINX_DEFAULT_TIMEOUT_MS))
         if route.backend is not None and route.backend.upstream_key:
+            if f"{prefix}_connect" not in scope.timeouts:
+                self.default_connect_routes.append(route)
             self._next_upstream(route, scope, grpc)
         self._headers(route, scope, grpc, ref)
         self._auth_and_limits(route, scope, ref)
@@ -2285,6 +2305,23 @@ class _Nginx:
                                 "bidirectional-streaming RPCs). A request to a failed server fails instead.",
                                 "Add health checks to the Ferrum upstream so failed servers leave the rotation.")
             return
+        # The retry block makes Ferrum hold the whole body in memory within FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES, which
+        # an upload above that budget can never fit. Where the source allows such uploads and only NGINX's implicit
+        # default asks for the failover, the failover is left off; an explicit setting is kept (and reported).
+        explicit = prefix in scope.next_upstream or prefix in scope.next_upstream_tries
+        body_size = scope.body_size if scope.body_size is not None else NGINX_DEFAULT_BODY_SIZE
+        if not explicit and (body_size == 0 or body_size > FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES):
+            limit = "0 (unlimited)" if body_size == 0 else "above 256 MiB"
+            self.report.warning("nginx-next-upstream-body-size", ref,
+                                "NGINX's default failover to the next server (proxy_next_upstream error timeout) is "
+                                f"not migrated for this route: its client_max_body_size is {limit}, and a Ferrum "
+                                "retry block makes Ferrum hold the whole request body in memory within "
+                                "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES (256 MiB by default, shared by all requests), "
+                                "which refuses any larger upload. A request to a failed server fails instead.",
+                                "Add health checks to the Ferrum upstream so failed servers leave the rotation, or "
+                                "set proxy_next_upstream explicitly for this location to keep the failover (and "
+                                "raise FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and backend_read_timeout_ms).")
+            return
         statuses = sorted({int(condition[5:]) for condition in conditions if condition.startswith("http_")})
         connect = "error" in conditions or "timeout" in conditions
         if not (connect or statuses):
@@ -2313,6 +2350,7 @@ class _Nginx:
                                 f"{prefix}_next_upstream_timeout is not reproduced: Ferrum has no time limit for "
                                 "passing a request to the next server, only max_retries.")
         route.retry = retry
+        self.retry_routes.append(route)
 
     def _tls(self, scope: _Scope, grpc: bool) -> tuple[TlsSpec, list[str]]:
         ssl = scope.grpc_ssl if grpc else scope.proxy_ssl
@@ -2412,12 +2450,9 @@ class _Nginx:
                 self.report.warning("nginx-upstream-directive", ref,
                                     f"Upstream directive {safe_label(directive.name, 40)} is not migrated.")
         if not any_explicit_passive and len(spec.targets) > 1:
-            self.report.info("nginx-passive-health-default", ref,
-                             "NGINX's implicit max_fails=1 fail_timeout=10s (skip a server for 10s after one failed "
-                             "attempt) is not reproduced: Ferrum keeps selecting a failed server (a request that "
-                             "cannot connect to it is retried on another server unless next_upstream is off).",
-                             "Set max_fails/fail_timeout on the servers (mapped to passive health checks) or add "
-                             "health checks to the Ferrum upstream to take failed servers out of rotation.")
+            # Reported after all routes are built (_finish_passive_health_defaults): its severity depends on the
+            # routes' connect timeouts.
+            self.implicit_passive_health[key] = ref
         if any_explicit_passive and peer_passive_policies:
             distinct_policies = set(peer_passive_policies)
             if len(distinct_policies) > 1:
@@ -2602,8 +2637,29 @@ class _Nginx:
                                         "(serving identity, or 406 when identity is excluded).")
                 else:
                     self.report.warning("nginx-gzip", ref, f"gzip omitted ({comp_problem}).")
-        size = scope.body_size if scope.body_size is not None else 1024 * 1024
+        size = scope.body_size if scope.body_size is not None else NGINX_DEFAULT_BODY_SIZE
         self.body_sizes.append((route, size))
+
+    def _finish_passive_health_defaults(self) -> None:
+        message = ("NGINX's implicit max_fails=1 fail_timeout=10s (skip a server for 10s after one failed attempt) "
+                   "is not reproduced: Ferrum keeps selecting a failed server (a request that cannot connect to it is "
+                   "retried on another server unless next_upstream is off).")
+        action = ("Set max_fails/fail_timeout on the servers (mapped to passive health checks) or add health checks "
+                  "to the Ferrum upstream to take failed servers out of rotation.")
+        for key, ref in self.implicit_passive_health.items():
+            slow = any(route.backend is not None and route.backend.upstream_key == key and not route.refusals
+                       for route in self.default_connect_routes)
+            if slow:
+                # NGINX pays the connect timeout once per fail_timeout window for a server that drops connection
+                # attempts; Ferrum pays it on every request it sends there.
+                self.report.warning("nginx-passive-health-default", ref,
+                                    message + " Routes to this upstream carry NGINX's default 60s connect timeout, so "
+                                    "while a server silently drops connection attempts, every request sent to it "
+                                    "waits up to 60s before it moves to another server (or fails), where NGINX would "
+                                    "skip that server for 10s after the first failure.",
+                                    action + " A shorter proxy_connect_timeout also limits the wait.")
+            else:
+                self.report.info("nginx-passive-health-default", ref, message, action)
 
     def _finish_body_sizes(self) -> None:
         live = [(route, size) for route, size in self.body_sizes if not route.refusals]
@@ -2622,14 +2678,22 @@ class _Nginx:
         # With proxy_request_buffering on (the default), NGINX reads the whole body before contacting the upstream
         # and refuses an oversized chunked upload with 413 before the backend sees it. Ferrum's global body limit
         # and request_size_limiting are streaming ceilings (ferrum-edge docs/configuration.md and
-        # docs/plugins.md): an unknown-length body is forwarded until it passes the limit, then cut off.
-        self.report.warning("nginx-body-size-streaming", "nginx client_max_body_size",
-                            "NGINX (with proxy_request_buffering on, the default) reads the whole request body "
-                            "before contacting the upstream and rejects an oversized chunked upload with 413 before "
-                            "the backend sees it; Ferrum's body limits (FERRUM_MAX_REQUEST_BODY_SIZE_BYTES and "
-                            "request_size_limiting) stream an unknown-length body and stop at the limit, so the "
-                            "backend can receive up to the limit of a request that is then cut off with 413.",
-                            "Review upload handlers that must not see partial bodies of oversized chunked requests.")
+        # docs/plugins.md): an unknown-length body is forwarded until it passes the limit, then cut off. A route
+        # with a Ferrum retry block is not streamed (its body is collected first), so the caveat covers only the
+        # other routes.
+        streamed = sum(1 for route, _ in live if not route.retry)
+        if streamed:
+            message = ("NGINX (with proxy_request_buffering on, the default) reads the whole request body before "
+                       "contacting the upstream and rejects an oversized chunked upload with 413 before the backend "
+                       "sees it; Ferrum's body limits (FERRUM_MAX_REQUEST_BODY_SIZE_BYTES and request_size_limiting) "
+                       "stream an unknown-length body and stop at the limit, so the backend can receive up to the "
+                       "limit of a request that is then cut off with 413.")
+            if streamed < len(live):
+                message += (f" This applies to {streamed} of {len(live)} route(s): routes with a Ferrum retry block "
+                            "collect the body first (nginx-next-upstream-buffering).")
+            self.report.warning("nginx-body-size-streaming", "nginx client_max_body_size", message,
+                                "Review upload handlers that must not see partial bodies of oversized chunked "
+                                "requests.")
         for route, size in live:
             if 0 < size < ceiling:
                 route.plugins.append(PluginSpec("request_size_limiting", {"max_bytes": size}, route.ref))
