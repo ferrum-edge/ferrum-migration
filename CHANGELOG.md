@@ -20,6 +20,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
+  Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
+  as ordinary targets, so the standby took its share of traffic while the primary was healthy. They
+  are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
+  upstream with only failover targets refuses its routes.
+
 - An NGINX `proxy_pass`/`grpc_pass` whose host spells an `upstream` block's name in a different case
   (`http://pool` for `upstream Pool`) now uses that upstream block, as NGINX does. Before, it became a
   direct proxy to a host named `pool` on port 80, losing every server in the pool, with no report.
