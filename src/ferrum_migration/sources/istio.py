@@ -63,6 +63,9 @@ class _Istio:
         self.no_dr_warned = False
         # internal.istio.io/route-semantics of the VirtualService being translated ("ingress", "gateway" or None).
         self.route_semantics: str | None = None
+        # Input position of the VirtualService being translated: part of its routes' weighted-pool identity, since
+        # names can repeat (several objects without metadata.name all read as "unnamed").
+        self.current_vs_index = 0
         # Workload selector of the Gateway currently being bound (for DestinationRule workloadSelector checks).
         self.current_gw_selector: dict = {}
         self.resilience_cache: dict[tuple, tuple[dict | None, dict]] = {}
@@ -116,7 +119,8 @@ class _Istio:
         self._elect_ports()
         check_route_budget(sum(len(seq(mapping(v.get("spec")).get("http"))) for v in self.virtual_services),
                            self.ctx.limits)
-        for vs in self.virtual_services:
+        for index, vs in enumerate(self.virtual_services):
+            self.current_vs_index = index
             self._virtual_service(vs)
         self._check_frontend_scopes()
         self._resolve_https_redirects()
@@ -787,7 +791,7 @@ class _Istio:
                 spec.refuse(f"matches on {condition}, which Ferrum cannot express")
             # The route's identity for its weighted pool: its source position under this gateway binding, not its
             # display name, which can repeat (a generated name can equal another route's explicit one).
-            pool_id = json.dumps([namespace, vs_name, gateway_ref, index, number])
+            pool_id = json.dumps([self.current_vs_index, gateway_ref, index, number])
             self._route_action(spec, entry, namespace, gw_ns, requires_tls, pool_id)
             routes.append(spec)
         return routes

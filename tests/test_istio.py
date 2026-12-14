@@ -1817,6 +1817,45 @@ class IstioWeightedPoolIdentityTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self._pools(name), expected)
 
+    def test_virtual_services_without_names_keep_their_own_pools(self):
+        # Objects without metadata.name all read as "unnamed": the pool identity must not rest on the name.
+        gateway = self.DOC.split("---\n")[0]
+        doc = gateway + textwrap.dedent("""\
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {generateName: shop-a-}
+            spec:
+              gateways: [edge]
+              hosts: [shop.example.org]
+              http:
+              - name: catalog
+                match: [{uri: {exact: /catalog}}]
+                route:
+                - {destination: {host: blue, port: {number: 8080}}, weight: 70}
+                - {destination: {host: green, port: {number: 8080}}, weight: 30}
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {generateName: shop-b-}
+            spec:
+              gateways: [edge]
+              hosts: [shop.example.org]
+              http:
+              - name: cart
+                match: [{uri: {exact: /cart}}]
+                route:
+                - {destination: {host: primary, port: {number: 8080}}, weight: 60}
+                - {destination: {host: canary, port: {number: 8080}}, weight: 40}
+            """)
+        result, _report, _ = migrate("istio", doc)
+        pools = {}
+        for path in ("/catalog", "/cart"):
+            proxy = one_proxy(self, result.config, "=" + path)
+            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+            pools[path] = sorted(t["host"].split(".")[0] for t in upstream_of(result.config, proxy)["targets"])
+        self.assertEqual(pools, {"/catalog": ["blue", "green"], "/cart": ["canary", "primary"]})
+
 
 if __name__ == "__main__":
     unittest.main()
