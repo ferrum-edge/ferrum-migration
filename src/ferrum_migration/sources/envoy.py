@@ -190,6 +190,9 @@ class _Envoy:
         self._cors_config_cache: dict[tuple, tuple[Any, dict | None, str | None]] = {}
         # Hash policy key (as passed to _cluster and part of the upstream key) -> (hash_on, cookie config).
         self._hash_policies: dict[str, tuple[str, dict | None]] = {}
+        # Weighted pools created so far: each route's pool gets its own key, since route names (and so refs) can
+        # repeat (a generated name can equal another route's explicit one).
+        self._weighted_pools = 0
 
     def run(self) -> Plan:
         if self.root.get("dynamic_resources"):
@@ -1691,7 +1694,8 @@ class _Envoy:
         if approximate:
             self.report.warning("envoy-weights", spec.ref, "Weighted split was rounded to integer target weights.")
         base = self.plan.upstreams[first["backend"].upstream_key]
-        key = f"weighted:{spec.ref}"
+        self._weighted_pools += 1
+        key = f"weighted#{self._weighted_pools}:{spec.ref}"
         destinations = set().union(*(self.plan.upstreams[r["backend"].upstream_key].source_destinations for r in live))
         self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref, targets=targets,
                                                 tls=base.tls, algorithm="weighted_round_robin",

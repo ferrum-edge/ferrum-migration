@@ -1765,5 +1765,58 @@ class IstioAuditFixesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+
+class IstioWeightedPoolIdentityTest(unittest.TestCase):
+    """#37: an unnamed route's generated name can equal a later route's explicit name; each route must still keep
+    its own weighted pool."""
+
+    DOC = textwrap.dedent("""\
+        apiVersion: networking.istio.io/v1
+        kind: Gateway
+        metadata: {name: edge}
+        spec:
+          selector: {istio: ingressgateway}
+          servers:
+          - port: {number: 8080, name: http, protocol: HTTP}
+            hosts: [shop.example.org]
+        ---
+        apiVersion: networking.istio.io/v1
+        kind: VirtualService
+        metadata: {name: shop}
+        spec:
+          gateways: [edge]
+          hosts: [shop.example.org]
+          http:
+          - match: [{uri: {exact: /catalog}}]
+            route:
+            - {destination: {host: blue, port: {number: 8080}}, weight: 70}
+            - {destination: {host: green, port: {number: 8080}}, weight: 30}
+          - name: SECOND
+            match: [{uri: {exact: /cart}}]
+            route:
+            - {destination: {host: primary, port: {number: 8080}}, weight: 60}
+            - {destination: {host: canary, port: {number: 8080}}, weight: 40}
+        """)
+
+    def _pools(self, second_name):
+        result, report, _ = migrate("istio", self.DOC.replace("SECOND", second_name))
+        self.assertFalse(report.has_errors)
+        pools = {}
+        for path in ("/catalog", "/cart"):
+            proxy = one_proxy(self, result.config, "=" + path)
+            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+            upstream = upstream_of(result.config, proxy)
+            total = sum(t["weight"] for t in upstream["targets"])
+            pools[path] = sorted((t["host"].split(".")[0], round(100 * t["weight"] / total))
+                                 for t in upstream["targets"])
+        return pools
+
+    def test_route_named_like_a_generated_name_keeps_both_pools(self):
+        expected = {"/catalog": [("blue", 70), ("green", 30)], "/cart": [("canary", 40), ("primary", 60)]}
+        for name in ("shop-http-1", "cart"):
+            with self.subTest(name=name):
+                self.assertEqual(self._pools(name), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

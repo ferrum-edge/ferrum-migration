@@ -785,11 +785,15 @@ class _Istio:
             for condition in extra:
                 spec.extra_conditions = True
                 spec.refuse(f"matches on {condition}, which Ferrum cannot express")
-            self._route_action(spec, entry, namespace, gw_ns, requires_tls)
+            # The route's identity for its weighted pool: its source position under this gateway binding, not its
+            # display name, which can repeat (a generated name can equal another route's explicit one).
+            pool_id = json.dumps([namespace, vs_name, gateway_ref, index, number])
+            self._route_action(spec, entry, namespace, gw_ns, requires_tls, pool_id)
             routes.append(spec)
         return routes
 
-    def _route_action(self, spec: RouteSpec, entry: dict, namespace: str, gw_ns: str, requires_tls: bool) -> None:
+    def _route_action(self, spec: RouteSpec, entry: dict, namespace: str, gw_ns: str, requires_tls: bool,
+                      pool_id: str) -> None:
         ref = spec.ref
         if entry.get("delegate"):
             spec.refuse("delegate VirtualServices are not migrated")
@@ -834,7 +838,7 @@ class _Istio:
         if not destinations:
             spec.refuse("route has no destination")
             return
-        self._destinations(spec, destinations, namespace, gw_ns)
+        self._destinations(spec, destinations, namespace, gw_ns, pool_id)
         rewrite = mapping(entry.get("rewrite"))
         if rewrite.get("uriRegexRewrite"):
             spec.refuse("uriRegexRewrite is not supported")
@@ -1112,7 +1116,8 @@ class _Istio:
 
     # ------------------------------------------------------------ destinations
 
-    def _destinations(self, spec: RouteSpec, destinations: list[dict], namespace: str, gw_ns: str) -> None:
+    def _destinations(self, spec: RouteSpec, destinations: list[dict], namespace: str, gw_ns: str,
+                      pool_id: str) -> None:
         resolved = []
         live_count = sum(1 for raw in destinations
                          if (util.as_int(mapping(raw).get("weight")) or (100 if len(destinations) == 1 else 0)) > 0)
@@ -1171,7 +1176,7 @@ class _Istio:
             self.report.warning("istio-outlier-weighted", spec.ref,
                                 "Each weighted destination's outlierDetection applies to its own endpoints; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
-        key = f"weighted:{spec.ref}"
+        key = f"weighted:{pool_id}"
         self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref, targets=targets,
                                                 tls=first.tls, algorithm="weighted_round_robin",
                                                 health_checks=dict(health) if health else None,

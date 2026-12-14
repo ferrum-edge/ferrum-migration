@@ -1982,5 +1982,42 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
 
 
+
+class EnvoyWeightedPoolIdentityTest(unittest.TestCase):
+    """#37: an unnamed route's generated name (`<vhost>-route-1`) can equal another route's explicit name; each
+    route must still keep its own weighted pool."""
+
+    def _pools(self, second_name):
+        def cluster(name, address):
+            return {"name": name, "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
+                {"endpoint": {"address": {"socket_address": {"address": address, "port_value": 80}}}}]}]}}
+
+        def split(first, second):
+            return {"weighted_clusters": {"clusters": [{"name": first, "weight": 50}, {"name": second, "weight": 50}]}}
+
+        doc = minimal_bootstrap({"prefix": "/"})
+        vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]
+        vhost["name"] = "app"
+        vhost["routes"] = [{"match": {"path": "/catalog"}, "route": split("a", "b")},
+                           {"name": second_name, "match": {"path": "/cart"}, "route": split("c", "d")}]
+        doc["static_resources"]["clusters"] = [cluster("a", "10.0.0.1"), cluster("b", "10.0.0.2"),
+                                               cluster("c", "10.0.0.3"), cluster("d", "10.0.0.4")]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertFalse(report.has_errors)
+        pools = {}
+        for path in ("/catalog", "/cart"):
+            proxy = one_proxy(self, result.config, "=" + path)
+            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+            pools[path] = sorted(t["host"] for t in upstream_of(result.config, proxy)["targets"])
+        return pools
+
+    def test_route_named_like_a_generated_name_keeps_both_pools(self):
+        expected = {"/catalog": ["10.0.0.1", "10.0.0.2"], "/cart": ["10.0.0.3", "10.0.0.4"]}
+        for name in ("app-route-1", "cart"):
+            with self.subTest(name=name):
+                self.assertEqual(self._pools(name), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
