@@ -4226,6 +4226,18 @@ class NginxSourceDefaultsTest(unittest.TestCase):
         streaming = [c for c in report.caveats if c.code == "nginx-body-size-streaming"]
         self.assertEqual(len(streaming), 1)
         self.assertIn("1 of 2 route(s)", streaming[0].message)
+        # A status-only retry applies to NGINX's idempotent methods only, so a POST on that route still streams.
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream http_503;")
+        streaming = [c for c in report.caveats if c.code == "nginx-body-size-streaming"]
+        self.assertEqual(len(streaming), 1)
+        self.assertNotIn("route(s): routes", streaming[0].message)
+
+    def test_passive_health_note_does_not_promise_a_skipped_failover(self):
+        _, report, _ = self._convert("client_max_body_size 512m; proxy_pass http://pool;")
+        self.assertIn("nginx-next-upstream-body-size", codes(report))
+        note = next(c for c in report.caveats if c.code == "nginx-passive-health-default")
+        self.assertNotIn("unless next_upstream is off", note.message)
+        self.assertIn("only on routes that got a retry block", note.message)
 
 
 class NginxLargeWeightTest(unittest.TestCase):

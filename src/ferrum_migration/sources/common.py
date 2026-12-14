@@ -55,9 +55,11 @@ def retry_buffering_message(source: str, count: int) -> str:
             "whole upload must arrive within the route's backend_read_timeout_ms or Ferrum answers 408, and buffered "
             "bodies share the FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES budget (256 MiB by default, across all "
             "requests), so uploads are refused with 503 while it is exhausted and a single upload larger than the "
-            f"budget is always refused. {source} spools large bodies to disk and bounds only the idle time between "
-            "two reads. On these routes Ferrum checks the body limit on the collected body, so an oversized upload "
-            "is refused with 413 before the backend sees any of it.")
+            "budget (and any body above 4 GiB - 1 byte, whatever the budget) is always refused. "
+            f"{source} spools large bodies to disk and bounds only the idle time between two reads. For the requests "
+            "a retry applies to, Ferrum checks the body limit on the collected body, so an oversized upload is "
+            "refused with 413 before the backend sees any of it; a body-size streaming caveat in this report applies "
+            "to the other requests.")
 
 
 def streaming_body_limit_message(source: str, max_bytes: int) -> str:

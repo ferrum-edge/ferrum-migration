@@ -1926,6 +1926,14 @@ class KongSourceDefaultsTest(unittest.TestCase):
         self.assertIn("retries: 0", buffering[0].action)
         self.assertEqual(sum(c.code == "kong-retries-post-connect" for c in report.caveats), 1)
 
+    def test_refused_routes_are_not_counted(self):
+        # Overlapping regex routes with equal precedence are refused after they are built; their retries never reach
+        # the output, so neither retry caveat may describe them.
+        _, report, _ = self._convert(routes=[{"name": "r", "paths": ["~/api/.*"], "strip_path": False},
+                                             {"name": "s", "paths": ["~/api/v[0-9]"], "strip_path": False}])
+        self.assertIn("route-refused", codes(report))
+        self.assertFalse(codes(report) & {"kong-retries-buffering", "kong-retries-post-connect"})
+
     def test_no_buffering_warning_without_a_retry(self):
         for fields in ({"retries": 0}, {"protocol": "grpc"},
                        {"routes": [{"name": "r", "paths": ["/"], "request_buffering": False}]}):

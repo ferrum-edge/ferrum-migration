@@ -233,11 +233,11 @@ class _Kong:
         for index, (route, service_key, ref) in enumerate(self.routes):
             self._build_route(route, service_key, ref, index)
         check_route_budget(len(self.plan.routes), self.ctx.limits)
-        self._report_retries()
         self._check_disabled_service_interactions()
         self._check_regex_overlaps()
         self._build_consumers(consumers)
         self._note_certificates()
+        self._report_retries()
         return self.plan
 
     def _index_upstreams(self) -> None:
