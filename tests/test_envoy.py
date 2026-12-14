@@ -824,7 +824,8 @@ class EnvoyHardeningTest(unittest.TestCase):
             ]
             zf_res, zf_rep, _ = migrate("envoy", yaml.safe_dump(zero_fault))
             self.assertEqual(one_proxy(self, zf_res.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
-            self.assertEqual(zf_res.config["plugin_configs"], [])
+            # Only the connection manager's request-header sanitization remains (no fault_injection).
+            self.assertEqual([p["plugin_name"] for p in zf_res.config["plugin_configs"]], ["request_transformer"])
             self.assertIn("envoy-fault-noop", codes(zf_rep, "info"))
         # Numeric protobuf enum denominator (0 -> HUNDRED) migrates cleanly, while malformed or >100%
         # (including 310-digit quoted) numerators refuse without crashing.
@@ -885,7 +886,8 @@ class EnvoyHardeningTest(unittest.TestCase):
             "shadow_enabled": {"default_value": {"numerator": 100, "denominator": "HUNDRED"}},
         }
         sc_res, sc_rep, _ = migrate("envoy", yaml.safe_dump(shadow_cors))
-        self.assertEqual(sc_res.config["plugin_configs"], [])
+        # No cors plugin; only the connection manager's request-header sanitization remains.
+        self.assertEqual([p["plugin_name"] for p in sc_res.config["plugin_configs"]], ["request_transformer"])
         self.assertIn("envoy-cors-inactive", codes(sc_rep, "info"))
         # A single wildcard-only Envoy compressor refuses fail-closed (Envoy still compresses responses without
         # Content-Type and can strip Accept-Encoding via remove_accept_encoding_header: true).
@@ -923,7 +925,7 @@ class EnvoyHardeningTest(unittest.TestCase):
             "allow_credentials": {"value": True},
         }
         dis_res, dis_rep, _ = migrate("envoy", yaml.safe_dump(dis_cors))
-        self.assertEqual(dis_res.config["plugin_configs"], [])
+        self.assertEqual([p["plugin_name"] for p in dis_res.config["plugin_configs"]], ["request_transformer"])
         self.assertIn("envoy-cors-inactive", codes(dis_rep, "info"))
 
         typed_over_legacy = minimal_bootstrap({"path_separated_prefix": "/api"})
@@ -1195,7 +1197,7 @@ class EnvoyHardeningTest(unittest.TestCase):
                 }
                 df_res = migrate("envoy", yaml.safe_dump(dis_fault))[0]
                 self.assertEqual(one_proxy(self, df_res.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
-                self.assertEqual(df_res.config["plugin_configs"], [])
+                self.assertEqual([p["plugin_name"] for p in df_res.config["plugin_configs"]], ["request_transformer"])
 
         gw_fault = minimal_bootstrap({"path_separated_prefix": "/api"})
         gfhcm = gw_fault["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
@@ -1980,6 +1982,200 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
             "@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute", "disabled": True})
         self.assertTrue(report.has_errors)
         self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
+
+
+class EnvoyRequestSanitizationTest(unittest.TestCase):
+    """Envoy's connection manager strips or overwrites request headers a backend may trust; Ferrum forwards them."""
+
+    @staticmethod
+    def _hcm(doc):
+        return doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+
+    def _convert(self, mtls=False, route_headers=None, **hcm_fields):
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        if mtls:
+            doc = with_client_cert_listener(doc, {"trusted_ca": {"filename": "/etc/synthetic/client-ca.pem"}})
+        hcm = self._hcm(doc)
+        internal_only = hcm_fields.pop("internal_only_headers", None)
+        if internal_only is not None:
+            hcm["route_config"]["internal_only_headers"] = internal_only
+        if route_headers:
+            hcm["route_config"]["virtual_hosts"][0]["routes"][0]["request_headers_to_add"] = route_headers
+        hcm.update(hcm_fields)
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        assert_structurally_valid(self, result.config)
+        return result, report, one_proxy(self, result.config, "/api")
+
+    def _rules(self, result, proxy):
+        return plugin(self, result.config, proxy, "request_transformer")["config"]["rules"]
+
+    def _removed(self, result, proxy):
+        return [r["key"] for r in self._rules(result, proxy) if r["operation"] == "remove"]
+
+    def test_default_connection_manager_strips_envoy_internal_and_xfcc(self):
+        result, report, proxy = self._convert()
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        removed = self._removed(result, proxy)
+        for header in ("x-envoy-internal", "x-forwarded-client-cert", "x-envoy-retry-on", "x-envoy-ip-tags",
+                       "x-envoy-upstream-rq-timeout-ms", "x-envoy-max-retries"):
+            self.assertIn(header, removed)
+        # Edge-only sanitization needs use_remote_address.
+        self.assertNotIn("x-envoy-downstream-service-cluster", removed)
+        self.assertNotIn("x-envoy-external-address", [r["key"] for r in self._rules(result, proxy)])
+        self.assertFalse(report.has_errors)
+        self.assertNotIn("envoy-internal-requests", codes(report))
+
+    def test_edge_listener_with_internal_only_headers(self):
+        result, report, proxy = self._convert(
+            use_remote_address=True,
+            internal_address_config={"cidr_ranges": [{"address_prefix": "10.0.0.0", "prefix_len": 8}]},
+            internal_only_headers=["X-Internal-Role"])
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        removed = self._removed(result, proxy)
+        for header in ("x-internal-role", "x-envoy-internal", "x-forwarded-client-cert",
+                       "x-envoy-downstream-service-cluster", "x-envoy-downstream-service-node",
+                       "x-envoy-decorator-operation", "x-envoy-original-path"):
+            self.assertIn(header, removed)
+        self.assertIn({"operation": "update", "target": "header", "key": "x-envoy-external-address",
+                       "value": "$(client_ip)"}, self._rules(result, proxy))
+        self.assertIn("envoy-internal-requests", codes(report, "warning"))
+        self.assertFalse(report.has_errors)
+
+    def test_protobuf_bool_and_camel_case_spellings(self):
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        hcm = self._hcm(doc)
+        hcm["useRemoteAddress"] = {"value": True}
+        hcm["route_config"]["internalOnlyHeaders"] = ["x-internal-role"]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        proxy = one_proxy(self, result.config, "/api")
+        removed = self._removed(result, proxy)
+        self.assertIn("x-internal-role", removed)
+        self.assertIn("x-envoy-original-host", removed)
+
+    def test_internal_only_headers_alone_warn(self):
+        _result, report, _proxy = self._convert(internal_only_headers=["x-internal-role"])
+        self.assertIn("envoy-internal-requests", codes(report, "warning"))
+
+    def test_sanitization_runs_before_the_routes_own_header_operations(self):
+        result, _report, proxy = self._convert(
+            internal_only_headers=["x-internal-role"],
+            route_headers=[{"header": {"key": "x-internal-role", "value": "gateway"},
+                            "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}])
+        keyed = [(r["operation"], r["key"]) for r in self._rules(result, proxy) if r["key"] == "x-internal-role"]
+        self.assertEqual(keyed, [("remove", "x-internal-role"), ("update", "x-internal-role")])
+
+    def test_internal_only_header_removed_before_external_address_is_set(self):
+        # Envoy removes internal_only_headers before it writes x-envoy-external-address on edge requests.
+        result, _report, proxy = self._convert(use_remote_address=True,
+                                               internal_only_headers=["x-envoy-external-address"])
+        keyed = [(r["operation"], r["key"]) for r in self._rules(result, proxy)
+                 if r["key"] == "x-envoy-external-address"]
+        self.assertEqual(keyed, [("remove", "x-envoy-external-address"), ("update", "x-envoy-external-address")])
+
+    def test_internal_only_header_a_ferrum_plugin_reads_first_refuses(self):
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        hcm = self._hcm(doc)
+        hcm["http_filters"].insert(0, {"name": "envoy.filters.http.cors"})
+        hcm["route_config"]["virtual_hosts"][0]["cors"] = {
+            "allow_origin_string_match": [{"exact": "https://app.example.test"}]}
+        hcm["route_config"]["internal_only_headers"] = ["Origin"]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertEqual(one_proxy(self, result.config, "/api")["labels"]["ferrum-migration/status"], "refused")
+        self.assertTrue(report.has_errors)
+        # Without the cors plugin the same header is just removed.
+        _result, report, proxy = self._convert(internal_only_headers=["Origin"])
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_internal_only_gateway_owned_header_refuses(self):
+        _result, report, proxy = self._convert(internal_only_headers=["X-Forwarded-For"])
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertTrue(report.has_errors)
+
+    def test_header_prefix_renames_the_sanitized_envoy_headers(self):
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        doc["header_prefix"] = "X-Acme"
+        self._hcm(doc)["use_remote_address"] = True
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        proxy = one_proxy(self, result.config, "/api")
+        keys = [r["key"] for r in self._rules(result, proxy)]
+        self.assertIn("x-acme-internal", keys)
+        self.assertIn("x-acme-external-address", keys)
+        self.assertIn("x-acme-upstream-stream-duration-ms", keys)
+        self.assertFalse([k for k in keys if k.startswith("x-envoy-")])
+        doc["header_prefix"] = "bad prefix"
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertEqual(one_proxy(self, result.config, "/api")["labels"]["ferrum-migration/status"], "refused")
+
+    def test_copying_a_sanitized_header_into_another_refuses(self):
+        # Ferrum templates read the client's original headers; Envoy's %REQ()% reads them after sanitization.
+        for source in ("x-internal-role", "x-forwarded-client-cert", "x-envoy-external-address"):
+            with self.subTest(source=source):
+                _result, report, proxy = self._convert(
+                    use_remote_address=True, internal_only_headers=["x-internal-role"],
+                    route_headers=[{"header": {"key": "x-copied", "value": f"%REQ({source})%"},
+                                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}])
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        # A header the connection manager leaves alone can still be copied.
+        result, _report, proxy = self._convert(
+            route_headers=[{"header": {"key": "x-copied", "value": "%REQ(x-tenant)%"},
+                            "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}])
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn({"operation": "update", "target": "header", "key": "x-copied", "value": "$(header.x-tenant)"},
+                      self._rules(result, proxy))
+
+    def test_add_user_agent_is_reported(self):
+        _result, report, _proxy = self._convert(use_remote_address=True, add_user_agent=True)
+        self.assertIn("envoy-user-agent", codes(report, "warning"))
+
+    def test_invalid_internal_only_headers_refuse(self):
+        for value in (["bad header"], "x-internal-role", [7]):
+            with self.subTest(value=value):
+                _result, report, proxy = self._convert(internal_only_headers=value)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertTrue(report.has_errors)
+
+    def test_xfcc_without_client_certificates_is_removed_in_every_mode_but_always_forward_only(self):
+        for mode in ("SANITIZE", "FORWARD_ONLY", "APPEND_FORWARD", "SANITIZE_SET", 0, 1, 2, 3):
+            with self.subTest(mode=mode):
+                result, report, proxy = self._convert(forward_client_cert_details=mode)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertIn("x-forwarded-client-cert", self._removed(result, proxy))
+                self.assertFalse(report.has_errors)
+        for mode in ("ALWAYS_FORWARD_ONLY", 4):
+            with self.subTest(mode=mode):
+                result, _report, proxy = self._convert(forward_client_cert_details=mode)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertNotIn("x-forwarded-client-cert", self._removed(result, proxy))
+
+    def test_xfcc_set_from_the_client_certificate_refuses(self):
+        for mode in ("SANITIZE_SET", "APPEND_FORWARD", 2, 3):
+            with self.subTest(mode=mode):
+                _result, report, proxy = self._convert(
+                    mtls=True, forward_client_cert_details=mode,
+                    set_current_client_cert_details={"subject": True, "uri": True})
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn("envoy-forward-client-cert", codes(report, "error"))
+
+    def test_xfcc_on_client_certificate_listener(self):
+        result, report, proxy = self._convert(mtls=True)
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertIn("x-forwarded-client-cert", self._removed(result, proxy))
+        self.assertFalse(report.has_errors)
+        for mode in ("FORWARD_ONLY", "ALWAYS_FORWARD_ONLY"):
+            with self.subTest(mode=mode):
+                result, report, proxy = self._convert(mtls=True, forward_client_cert_details=mode)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertNotIn("x-forwarded-client-cert", self._removed(result, proxy))
+                self.assertNotIn("envoy-forward-client-cert", codes(report))
+
+    def test_unknown_xfcc_handling_refuses(self):
+        for fields in ({"forward_client_cert_details": "BOGUS"}, {"forward_client_cert_details": True},
+                       {"forward_client_cert_details": 9}, {"forward_client_cert_details": {"x": 1}},
+                       {"forward_client_cert_matcher": {"matcher_list": {"matchers": []}}}):
+            with self.subTest(fields=fields):
+                _result, report, proxy = self._convert(**copy.deepcopy(fields))
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn("envoy-forward-client-cert", codes(report, "error"))
 
 
 if __name__ == "__main__":
