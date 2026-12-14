@@ -1468,22 +1468,27 @@ class _Envoy:
             problems.append("v2 'hosts' clusters are not supported (use load_assignment)")
         assignment = mapping(raw.get("load_assignment"))
         locality_weighted = isinstance(mapping(raw.get("common_lb_config")).get("locality_weighted_lb_config"), dict)
-        # Priority-0 localities as (locality weight, their targets) when locality-weighted balancing is on.
-        localities: list[tuple[int, list[Target]]] = []
+        # With locality-weighted balancing: the locality identity of each priority-0 target (parallel to targets),
+        # and the weight registered for each identity.
+        target_localities: list[str] = []
+        locality_weights: dict[str, int] = {}
         for locality in seq(assignment.get("endpoints")):
             locality = mapping(locality)
             if util.as_int(locality.get("priority", 0)):
                 self.report.warning("envoy-priority", ref, "Failover-priority endpoints are not migrated (Ferrum has "
                                     "no standby tiers).")
                 continue
-            if locality_weighted:
-                raw_locality_weight = locality.get("load_balancing_weight")
-                # Envoy gives a locality without a weight no load; an explicit weight must be at least 1.
-                locality_weight = 0 if raw_locality_weight is None else _proto_uint32(raw_locality_weight)
-                if locality_weight is None or (raw_locality_weight is not None and locality_weight == 0):
+            # Envoy groups hosts by locality identity (region/zone/sub_zone; an absent locality is the empty one)
+            # and registers a weight only for a block that sets both `locality` and `load_balancing_weight`; a
+            # later block with the same identity replaces it (upstream_impl.cc PriorityStateManager).
+            locality_key = json.dumps(mapping(locality.get("locality")), sort_keys=True, default=str)
+            if locality_weighted and locality.get("load_balancing_weight") is not None:
+                locality_weight = _proto_uint32(locality.get("load_balancing_weight"))
+                if not locality_weight:
                     problems.append("a locality has an invalid load_balancing_weight")
                     continue
-                localities.append((locality_weight, []))
+                if isinstance(locality.get("locality"), dict):
+                    locality_weights[locality_key] = locality_weight
             for endpoint in seq(locality.get("lb_endpoints")):
                 endpoint = mapping(endpoint)
                 socket = mapping(mapping(mapping(endpoint.get("endpoint")).get("address")).get("socket_address"))
@@ -1505,11 +1510,20 @@ class _Envoy:
                     if endpoint.get("health_status") not in (None, "UNKNOWN", "HEALTHY", 0, 1):
                         # Envoy scales a locality's weight by its healthy share, which is not reproduced here.
                         problems.append("endpoint health_status with locality-weighted balancing is not migrated")
-                    localities[-1][1].append(targets[-1])
+                    target_localities.append(locality_key)
         if not targets and not problems:
             problems.append("cluster has no endpoints")
-        if locality_weighted and not problems:
-            return _locality_weighted_targets(localities, str(raw.get("lb_policy", "ROUND_ROBIN")).upper() == "RANDOM")
+        if locality_weighted and not problems and any(locality_weights.get(key) for key in target_localities):
+            unweighted_hosts = str(raw.get("lb_policy", "ROUND_ROBIN")).upper() == "RANDOM"
+            folded = _locality_weighted_targets(targets, target_localities, locality_weights, unweighted_hosts)
+            if len(folded) < len(targets) and (raw.get("health_checks") or raw.get("outlier_detection")):
+                self.report.warning("envoy-locality-unweighted", ref,
+                                    "Endpoints in localities without a load_balancing_weight get no load from Envoy "
+                                    "while a weighted locality has healthy hosts, and were left out; Envoy falls back "
+                                    "to them when health checks or outlier detection take every weighted locality "
+                                    "out, which Ferrum does not reproduce.")
+            return folded, problems
+        # No weighted locality: Envoy builds no locality scheduler and picks among all hosts as usual.
         return targets, problems
 
     def _upstream_tls(self, raw: dict, ref: str) -> tuple[TlsSpec, str, list[str]]:
@@ -1729,25 +1743,24 @@ _DENOMINATOR_MAX = {
 _DENOMINATOR_ENUM = {0: 100, 1: 10_000, 2: 1_000_000}
 
 
-def _locality_weighted_targets(localities: list[tuple[int, list[Target]]],
-                               unweighted_hosts: bool) -> tuple[list[Target], list[str]]:
+def _locality_weighted_targets(targets: list[Target], localities: list[str], weights: dict[str, int],
+                               unweighted_hosts: bool) -> list[Target]:
     """Fold Envoy locality-weighted balancing into flat target weights.
 
-    With ``common_lb_config.locality_weighted_lb_config`` Envoy first picks a locality in proportion to its
-    ``load_balancing_weight`` (a locality without one gets no load), then a host inside it by host weight
-    (``load_balancer_impl.cc`` ``chooseHealthyLocality``; RANDOM picks hosts inside the locality uniformly). An
-    endpoint's share is therefore ``locality_weight / sum(locality weights) * host_weight / sum(host weights in its
-    locality)``. Scaling every locality to the least common multiple of the per-locality host-weight sums keeps
-    those shares exact in integers; the emitter fits oversized weights for Ferrum."""
-    live = [(weight, [Target(t.host, t.port, 1 if unweighted_hosts else t.weight) for t in members])
-            for weight, members in localities if weight > 0 and members]
-    if not live:
-        return [], ["no locality with endpoints has a load_balancing_weight, so Envoy's locality-weighted "
-                    "balancing sends this cluster no traffic"]
-    common = math.lcm(*(sum(t.weight for t in members) for _weight, members in live))
-    targets = [Target(t.host, t.port, weight * t.weight * (common // sum(m.weight for m in members)))
-               for weight, members in live for t in members]
-    return targets, []
+    With ``common_lb_config.locality_weighted_lb_config`` Envoy first picks a locality in proportion to its weight
+    (a locality without one gets no load while another has weight), then a host inside it by host weight
+    (``locality_wrr.cc``, ``load_balancer_impl.cc`` ``hostSourceToUse``; RANDOM picks hosts inside the locality
+    uniformly). An endpoint's share is therefore ``locality_weight / sum(locality weights) * host_weight /
+    sum(host weights in its locality)``. Scaling every locality to the least common multiple of the per-locality
+    host-weight sums keeps those shares exact in integers; the emitter fits oversized weights for Ferrum."""
+    hosts = [(target, key, 1 if unweighted_hosts else target.weight)
+             for target, key in zip(targets, localities) if weights.get(key)]
+    sums: dict[str, int] = {}
+    for _target, key, weight in hosts:
+        sums[key] = sums.get(key, 0) + weight
+    common = math.lcm(*sums.values())
+    return [Target(target.host, target.port, weights[key] * weight * (common // sums[key]))
+            for target, key, weight in hosts]
 
 
 def _envoy_fractional_percent(value: Any) -> float | None:
