@@ -150,7 +150,7 @@ INHERITED_ARRAYS = {"proxy_set_header", "grpc_set_header", "allow", "deny", "add
 SAFE_IGNORED = {
     "access_log", "error_log", "log_format", "sendfile", "tcp_nopush", "tcp_nodelay", "keepalive_timeout",
     "keepalive_requests", "types_hash_max_size", "types_hash_bucket_size", "server_names_hash_bucket_size",
-    "server_names_hash_max_size", "default_type", "types", "charset", "server_tokens", "proxy_buffering",
+    "server_names_hash_max_size", "charset", "server_tokens", "proxy_buffering",
     "proxy_buffers", "proxy_buffer_size", "proxy_busy_buffers_size", "proxy_http_version",
     "proxy_request_buffering", "proxy_max_temp_file_size", "proxy_temp_path", "client_body_buffer_size",
     "client_header_buffer_size", "large_client_header_buffers", "client_body_timeout", "client_header_timeout",
@@ -193,6 +193,8 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
               "grpc_ssl_trusted_certificate", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_name",
               "grpc_ssl_server_name", "gzip", "gzip_types", "gzip_comp_level", "gzip_min_length",
               "gzip_proxied", "gzip_disable", "gzip_http_version"} | INHERITED_ARRAYS
+#: NGINX's types map when no ``types`` block or ``include mime.types`` is configured (ngx_http_core_default_types).
+NGINX_BUILTIN_TYPES = {"html": "text/html", "gif": "image/gif", "jpg": "image/jpeg"}
 PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
@@ -204,6 +206,8 @@ class _Scope:
     timeouts: dict[str, int] = field(default_factory=dict)
     auth_basic: str | None = None
     auth_basic_file: str | None = None
+    default_type: str = "text/plain"
+    types_configured: bool = False
     proxy_ssl: dict[str, str] = field(default_factory=dict)
     grpc_ssl: dict[str, str] = field(default_factory=dict)
     gzip: str | None = None
@@ -249,6 +253,7 @@ class _Nginx:
     def apply(self, parent: _Scope, directives: list[Directive], ref: str) -> _Scope:
         child = _Scope(arrays=dict(parent.arrays), body_size=parent.body_size, timeouts=dict(parent.timeouts),
                        auth_basic=parent.auth_basic, auth_basic_file=parent.auth_basic_file,
+                       default_type=parent.default_type, types_configured=parent.types_configured,
                        proxy_ssl=dict(parent.proxy_ssl), grpc_ssl=dict(parent.grpc_ssl),
                        gzip=parent.gzip,
                        gzip_types=list(parent.gzip_types) if parent.gzip_types is not None else None,
@@ -269,6 +274,7 @@ class _Nginx:
                 target = args[0] if args else ""
                 base = target.rsplit("/", 1)[-1]
                 if base == "mime.types":
+                    child.types_configured = True
                     continue
                 if base == "proxy_params":
                     level.setdefault("proxy_set_header", []).extend([[k, v] for k, v in PROXY_PARAMS])
@@ -290,6 +296,13 @@ class _Nginx:
                 else:
                     self.report.warning("nginx-timeout", ref,
                                         f"{safe_label(name, 40)} has an invalid or oversized duration and was ignored.")
+            elif name == "default_type":
+                if len(args) == 1 and header_value_ok(args[0], nonempty=True, strict_ws=True):
+                    child.default_type = args[0]
+                else:
+                    child.problems.append("default_type is not a single valid media type")
+            elif name == "types":
+                child.types_configured = True
             elif name == "auth_basic" and args:
                 child.auth_basic = args[0]
             elif name == "auth_basic_user_file" and args:
@@ -1433,7 +1446,7 @@ class _Nginx:
                 self.redirect_servers.append((ref, info, base, [route]))
                 return
             route = self._new_route(base, ret_path, ret_kind, ref + " return")
-            self._apply_return(route, server_return.args)
+            self._apply_return(route, server_return.args, scope)
             for problem in scope.problems:
                 route.refuse(problem)
             self.plan.routes.append(route)
@@ -1450,7 +1463,7 @@ class _Nginx:
                 sec_base = dict(base, **sec_overrides)
                 sec_kind, sec_path = ("hostonly", None) if sec_base["hosts"] else ("prefix", "/")
                 sec_route = self._new_route(sec_base, sec_path, sec_kind, ref + " return")
-                self._apply_return(sec_route, server_return.args)
+                self._apply_return(sec_route, server_return.args, scope)
                 for problem in (https_fb_problems if sec_tls else http_fb_problems):
                     sec_route.refuse(problem)
                 self.plan.routes.append(sec_route)
@@ -2084,7 +2097,7 @@ class _Nginx:
             if allow_https_redirect and _is_https_redirect(returns[0].args, base["literal_redirect_host"]):
                 route.https_redirect = True  # type: ignore[attr-defined]
                 return route
-            self._apply_return(route, returns[0].args)
+            self._apply_return(route, returns[0].args, scope)
             return route
         if deny_all:
             route.termination = {"status_code": 403, "content_type": "application/json", "message": "Forbidden"}
@@ -2097,7 +2110,7 @@ class _Nginx:
             route.plugins.insert(0, PluginSpec("ip_restriction", access_config, ref))
         return route
 
-    def _apply_return(self, route: RouteSpec, args: list[str]) -> None:
+    def _apply_return(self, route: RouteSpec, args: list[str], scope: _Scope) -> None:
         if not args:
             route.refuse("empty return")
             return
@@ -2123,7 +2136,34 @@ class _Nginx:
         elif code in (204, 205, 304):
             route.termination = {"status_code": code, "body": value or ""}
         else:
-            route.termination = {"status_code": code, "content_type": "text/plain", "body": value or ""}
+            route.termination = {"status_code": code, "content_type": self._return_content_type(route, scope),
+                                 "body": value or ""}
+
+    def _return_content_type(self, route: RouteSpec, scope: _Scope) -> str:
+        """The Content-Type NGINX gives a ``return`` text response (ngx_http_set_content_type).
+
+        NGINX looks the request URI's extension up in the types map and otherwise uses ``default_type``. The answer
+        is fixed only for an exact location; any other location answers URIs with every extension.
+        """
+        segment = (route.path or "").rsplit("/", 1)[-1] if route.kind == "exact" else ""
+        extension = segment.rsplit(".", 1)[1].lower() if "." in segment else ""
+        if not scope.types_configured:
+            # NGINX's built-in map only knows html, gif and jpg; other URIs get default_type.
+            return NGINX_BUILTIN_TYPES.get(extension, scope.default_type)
+        if route.kind == "exact" and not extension:
+            return scope.default_type
+        if route.kind == "exact":
+            self.report.warning("nginx-return-content-type", route.ref,
+                                "NGINX answers this return with the media type its types map (mime.types or a "
+                                "types block, which is not read) gives the location's file extension; Ferrum "
+                                "answers with the default_type instead.",
+                                "Check the emitted request_termination content_type.")
+        else:
+            self.report.info("nginx-return-content-type", route.ref,
+                             "NGINX picks this return response's media type from the request URI's file extension "
+                             "through its types map; Ferrum always answers with the default_type (URIs without an "
+                             "extension match).")
+        return scope.default_type
 
     def _apply_proxy(self, route: RouteSpec, directive: Directive, scope: _Scope, ref: str) -> None:
         if len(directive.args) != 1 or "$" in directive.args[0]:

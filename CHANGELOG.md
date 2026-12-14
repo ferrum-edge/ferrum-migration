@@ -20,6 +20,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- An NGINX `return` text response now carries the effective `default_type` as its media type,
+  instead of always `text/plain`. A `location = /health { default_type application/json; return 200
+  '{}'; }` used to answer as `text/plain`. The type is inherited from `http`/`server`, and an exact
+  location ending in `.html`, `.gif` or `.jpg` gets NGINX's built-in type. With `include mime.types`
+  or a `types` block, which is not read, a response whose type depends on the URI's extension is
+  reported (`nginx-return-content-type`).
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum

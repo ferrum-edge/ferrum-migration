@@ -4133,3 +4133,66 @@ class NginxBodySizeStreamingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NginxReturnContentTypeTest(unittest.TestCase):
+    # #40: NGINX gives a `return` text response the types-map type of the URI's extension, else default_type
+    # (inherited; built-in default text/plain). The converter always answered text/plain.
+    @staticmethod
+    def _convert(http_extra: str, server_extra: str, location: str):
+        return nginx("""\
+            events {}
+            http {
+              %s
+              server {
+                listen 8000;
+                %s
+                %s
+              }
+            }
+            """ % (http_extra, server_extra, location))
+
+    def _content_type(self, result, path):
+        proxy = one_proxy(self, result.config, path)
+        return plugin(self, result.config, proxy, "request_termination")["config"]["content_type"]
+
+    def test_local_default_type(self):
+        result, report, _ = self._convert("", "", "location = /health { default_type application/json; "
+                                                  "return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/health"), "application/json")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_inherited_default_type(self):
+        for http_extra, server_extra in (("default_type application/json;", ""),
+                                         ("default_type text/html;", "default_type application/json;")):
+            with self.subTest(http=http_extra, server=server_extra):
+                result, _, _ = self._convert(http_extra, server_extra, "location = /health { return 200 '{}'; }")
+                self.assertEqual(self._content_type(result, "=/health"), "application/json")
+
+    def test_server_level_return(self):
+        result, _, _ = self._convert("", "default_type application/json; return 200 '{}';", "")
+        self.assertEqual(self._content_type(result, "/"), "application/json")
+
+    def test_plain_text_control(self):
+        result, report, _ = self._convert("", "", "location = /health { return 200 'ok'; }")
+        self.assertEqual(self._content_type(result, "=/health"), "text/plain")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_builtin_types_for_an_exact_extension(self):
+        result, _, _ = self._convert("", "", "location = /index.html { return 200 'hi'; }")
+        self.assertEqual(self._content_type(result, "=/index.html"), "text/html")
+
+    def test_types_map_dependence_is_reported(self):
+        # mime.types is not read: an exact location with an extension, or any non-exact location, can get a type
+        # from the map that Ferrum does not reproduce.
+        result, report, _ = self._convert("include mime.types; default_type application/octet-stream;", "",
+                                          "location = /data.json { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/data.json"), "application/octet-stream")
+        self.assertIn("nginx-return-content-type", codes(report, "warning"))
+        result, report, _ = self._convert("include mime.types; default_type application/json;", "",
+                                          "location /api/ { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "/api"), "application/json")
+        self.assertIn("nginx-return-content-type", codes(report, "info"))
+        result, report, _ = self._convert("include mime.types; default_type application/json;", "",
+                                          "location = /health { return 200 '{}'; }")
+        self.assertNotIn("nginx-return-content-type", codes(report))
