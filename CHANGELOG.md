@@ -20,6 +20,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- A Traefik router with a negative `priority` no longer ranks by its rule length. Traefik keeps an
+  explicit negative priority, so a `priority: -1` catch-all loses to every other router. The
+  converter replaced it with the rule length and deleted a higher-priority exact route as
+  `route-shadowed`, sending its requests to the catch-all's backend. Only an omitted or zero priority
+  now falls back to the rule length.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
