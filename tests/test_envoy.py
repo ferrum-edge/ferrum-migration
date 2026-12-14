@@ -1939,6 +1939,43 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
                 self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"],
                                  "refused")
 
+    @staticmethod
+    def _convert_with(filters):
+        doc = minimal_bootstrap({"path_separated_prefix": "/up"})
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["http_filters"] = filters + [{"name": "envoy.filters.http.router"}]
+        return migrate("envoy", yaml.safe_dump(doc))
+
+    _BUFFER = {"name": "envoy.filters.http.buffer",
+               "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer",
+                                "max_request_bytes": 4096}}
+    _GRPC_WEB = {"name": "envoy.filters.http.grpc_web",
+                 "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb"}}
+    _FAULT_ABORT = {"name": "envoy.filters.http.fault",
+                    "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault",
+                                     "abort": {"http_status": 503,
+                                               "percentage": {"numerator": 100, "denominator": "HUNDRED"}}}}
+
+    def test_buffer_with_grpc_web_refuses(self):
+        # After grpc_web, Envoy's buffer measures the decoded body, not the bytes Ferrum's limit counts.
+        for filters in ([self._GRPC_WEB, self._BUFFER], [self._BUFFER, self._GRPC_WEB]):
+            with self.subTest(order=[f["name"] for f in filters]):
+                result, report, _ = self._convert_with(filters)
+                self.assertTrue(report.has_errors)
+                self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"],
+                                 "refused")
+
+    def test_buffer_ahead_of_a_fault_abort_refuses(self):
+        # Envoy can answer 413 before the abort; Ferrum aborts before reading the body.
+        result, report, _ = self._convert_with([self._BUFFER, self._FAULT_ABORT])
+        self.assertTrue(report.has_errors)
+        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
+        # A fault ahead of the buffer aborts first in Envoy too, so the limit migrates.
+        result, report, _ = self._convert_with([self._FAULT_ABORT, self._BUFFER])
+        proxy = one_proxy(self, result.config, "/up")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, proxy, "request_size_limiting")["config"], {"max_bytes": 4096})
+
     def test_per_route_buffer_override_refuses(self):
         result, report, _ = self._convert({"max_request_bytes": 4096}, route_override={
             "@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute", "disabled": True})
