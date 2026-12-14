@@ -419,7 +419,6 @@ class _Envoy:
         cors_enabled = False
         filter_refusal = None
         buffer_limit = None
-        buffer_index: int | None = None
         hcm_plugins: list[PluginSpec] = []
         hcm_compressors: list[dict[str, Any]] = []
         compressor_filter_count = 0
@@ -475,8 +474,6 @@ class _Envoy:
                 else:
                     # Several buffer filters each enforce their own limit, so the strictest one wins.
                     buffer_limit = parsed_max if buffer_limit is None else min(buffer_limit, parsed_max)
-                    if buffer_index is None:
-                        buffer_index = idx
             elif kind == "grpc_web":
                 if set(typed) - {"@type"}:
                     filter_refusal = "HTTP filter grpc_web has unsupported configuration fields"
@@ -559,7 +556,6 @@ class _Envoy:
                   "fault_index": fault_index,
                   "cors_index": cors_index,
                   "grpc_web_index": grpc_web_index,
-                  "buffer_index": buffer_index,
                   "has_local_reply": has_local_reply}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
@@ -606,15 +602,16 @@ class _Envoy:
             if filter_refusal:
                 spec.refuse(filter_refusal)
             if buffer_limit and buffer_limit > 0:
-                fault_index = shared.get("fault_index")
-                buffer_index = shared.get("buffer_index")
                 if spec.termination is not None:
                     spec.refuse("active Envoy buffer filter can return HTTP 413 before a direct_response or static "
                                 "redirect runs, which Ferrum request_termination cannot reproduce")
-                elif fault_index is not None and buffer_index is not None and buffer_index < fault_index and any(
-                        p.name == "fault_injection" and p.config.get("abort") is not None for p in spec.plugins):
-                    spec.refuse("active Envoy buffer filter ahead of the fault filter can return HTTP 413 before a "
-                                "fault abort, whereas Ferrum fault_injection aborts before the body is read")
+                elif any(p.name == "fault_injection" and p.config.get("abort") is not None for p in spec.plugins):
+                    # Envoy answers whichever of the two filters comes first (413 or the abort status); Ferrum
+                    # always checks a declared Content-Length before the abort and the abort before a streamed
+                    # body, so neither order is reproduced.
+                    spec.refuse("active Envoy buffer filter combined with a fault abort answers oversized "
+                                "requests in a different order than Ferrum request_size_limiting and "
+                                "fault_injection")
                 else:
                     spec.plugins.append(PluginSpec("request_size_limiting", {"max_bytes": buffer_limit}, ref))
             if not spec.termination and not getattr(spec, "https_redirect", False):

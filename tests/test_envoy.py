@@ -1965,16 +1965,15 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
                 self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"],
                                  "refused")
 
-    def test_buffer_ahead_of_a_fault_abort_refuses(self):
-        # Envoy can answer 413 before the abort; Ferrum aborts before reading the body.
-        result, report, _ = self._convert_with([self._BUFFER, self._FAULT_ABORT])
-        self.assertTrue(report.has_errors)
-        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
-        # A fault ahead of the buffer aborts first in Envoy too, so the limit migrates.
-        result, report, _ = self._convert_with([self._FAULT_ABORT, self._BUFFER])
-        proxy = one_proxy(self, result.config, "/up")
-        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(plugin(self, result.config, proxy, "request_size_limiting")["config"], {"max_bytes": 4096})
+    def test_buffer_with_a_fault_abort_refuses(self):
+        # Envoy answers whichever filter comes first (413 or the abort); Ferrum checks a declared length before
+        # the abort and the abort before a streamed body, so neither order is reproduced.
+        for filters in ([self._BUFFER, self._FAULT_ABORT], [self._FAULT_ABORT, self._BUFFER]):
+            with self.subTest(order=[f["name"] for f in filters]):
+                result, report, _ = self._convert_with(filters)
+                self.assertTrue(report.has_errors)
+                self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"],
+                                 "refused")
 
     def test_per_route_buffer_override_refuses(self):
         result, report, _ = self._convert({"max_request_bytes": 4096}, route_override={

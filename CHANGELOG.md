@@ -26,8 +26,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     (`traefik-buffering-request-streaming`, `envoy-buffer-streaming`), emitting
     `request_size_limiting` with the same `max_bytes`. Buffering settings Ferrum cannot represent
     still refuse: an Envoy `buffer` filter with any other field or an unreadable limit, a per-route
-    `BufferPerRoute` override, `direct_response`/static `redirect` routes or a fault abort behind
-    the filter, a `buffer` filter alongside `grpc_web`, a
+    `BufferPerRoute` override, `direct_response`/static `redirect` routes behind the filter or a
+    fault abort with it, a `buffer` filter alongside `grpc_web`, a
     Traefik `maxRequestBodyBytes`/`maxResponseBodyBytes` that is not a plain integer (such as
     `"+2048"`, previously dropped), and the existing Traefik `buffering` refusals. A Kong limit
     above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
