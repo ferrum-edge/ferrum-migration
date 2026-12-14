@@ -1930,6 +1930,61 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class KongFailoverTargetsTest(unittest.TestCase):
+    # #38: Kong 3.12+ failover targets take traffic only when every regular target is unhealthy. Ferrum has no
+    # standby targets, so they must not join the regular pool.
+    @staticmethod
+    def _convert(targets: list, algorithm: str = "round-robin"):
+        doc = {
+            "_format_version": "3.0",
+            "services": [{"name": "shop", "host": "shop-pool",
+                          "routes": [{"name": "r", "hosts": ["shop.example.com"]}]}],
+            "upstreams": [{"name": "shop-pool", "algorithm": algorithm, "targets": targets}],
+        }
+        return migrate("kong", yaml.safe_dump(doc))
+
+    def _targets(self, result):
+        proxy = one_proxy(self, result.config, None, "shop.example.com")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return [(t["host"], t["port"]) for t in upstream_of(result.config, proxy)["targets"]]
+
+    def test_failover_target_is_left_out_of_the_pool_with_a_warning(self):
+        result, report, _ = self._convert([{"target": "127.0.0.1:62684", "weight": 100},
+                                           {"target": "127.0.0.1:62685", "weight": 100, "failover": True}])
+        self.assertEqual(self._targets(result), [("127.0.0.1", 62684)])
+        self.assertIn("kong-upstream-failover", codes(report, "warning"))
+
+    def test_regular_targets_control(self):
+        for failover in (False, None):
+            with self.subTest(failover=failover):
+                second = {"target": "127.0.0.1:62685", "weight": 100}
+                if failover is not None:
+                    second["failover"] = failover
+                result, report, _ = self._convert([{"target": "127.0.0.1:62684", "weight": 100}, second])
+                self.assertEqual(self._targets(result), [("127.0.0.1", 62684), ("127.0.0.1", 62685)])
+                self.assertNotIn("kong-upstream-failover", codes(report))
+
+    def test_consistent_hashing_never_uses_failover_targets(self):
+        # Kong ignores failover targets entirely with consistent-hashing, so leaving them out is exact.
+        result, report, _ = self._convert([{"target": "127.0.0.1:62684"}, {"target": "127.0.0.1:62686"},
+                                           {"target": "127.0.0.1:62685", "failover": True}],
+                                          algorithm="consistent-hashing")
+        self.assertEqual(self._targets(result), [("127.0.0.1", 62684), ("127.0.0.1", 62686)])
+        self.assertNotIn("kong-upstream-failover", codes(report))
+
+    def test_only_failover_targets_refuses_the_route(self):
+        result, report, _ = self._convert([{"target": "127.0.0.1:62685", "failover": True}])
+        proxy = one_proxy(self, result.config, None, "shop.example.com")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn("kong-upstream-failover", codes(report, "warning"))
+
+    def test_non_boolean_failover_is_not_added_to_the_pool(self):
+        result, report, _ = self._convert([{"target": "127.0.0.1:62684"},
+                                           {"target": "127.0.0.1:62685", "failover": "yes"}])
+        self.assertEqual(self._targets(result), [("127.0.0.1", 62684)])
+        self.assertIn("kong-target-invalid", codes(report, "error"))
+
+
 class KongHashFallbackTest(unittest.TestCase):
     # #41: Kong hashes on hash_fallback when the primary header/cookie is missing. Ferrum hashes on one key and falls
     # back to the client IP, so a non-IP fallback must be reported.

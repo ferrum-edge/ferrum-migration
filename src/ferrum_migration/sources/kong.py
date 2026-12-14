@@ -1306,6 +1306,8 @@ class _Kong:
         raw = self.upstreams[name]
         ref = f"kong upstream '{safe_label(name)}'"
         spec = UpstreamSpec(key=key, name=name, ref=ref, tls=tls)
+        algorithm = str(raw.get("algorithm") or "round-robin")
+        failover_targets = 0
         for target in seq(raw.get("targets")):
             if not isinstance(target, dict):
                 continue
@@ -1313,12 +1315,29 @@ class _Kong:
             weight = 100 if weight is None else weight
             if weight <= 0:
                 continue
+            failover = target.get("failover")
+            if failover is not None and not isinstance(failover, bool):
+                self.report.error("kong-target-invalid", ref, "A target has a non-boolean failover field; skipped.")
+                continue
+            if failover:
+                # Kong 3.12+ failover targets take traffic only when every regular target is unhealthy (and never
+                # with consistent-hashing or sticky-sessions). Ferrum has no standby targets, so adding them to the
+                # pool would give them regular traffic: leave them out.
+                failover_targets += 1
+                continue
             parsed = util.split_host_port(str(target.get("target", "")), 8000)
             if parsed is None:
                 self.report.error("kong-target-invalid", ref, "A target is not host[:port]; skipped.")
                 continue
             spec.targets.append(Target(parsed[0], parsed[1], weight))
-        algorithm = str(raw.get("algorithm") or "round-robin")
+        if failover_targets and algorithm not in ("consistent-hashing", "sticky-sessions"):
+            self.report.warning("kong-upstream-failover", ref,
+                                f"{failover_targets} failover target(s) were not migrated: Ferrum has no standby "
+                                "targets, so it does not fall back to them when every regular target is unhealthy "
+                                "(an upstream with only failover targets has no usable targets and its routes are "
+                                "refused).",
+                                "Add the standby servers as regular targets only if they may take regular traffic, "
+                                "or keep the regular targets highly available before cutover.")
         mapped = {"round-robin": "round_robin", "consistent-hashing": "consistent_hashing",
                   "least-connections": "least_connections", "latency": "least_latency"}.get(algorithm)
         if mapped is None:

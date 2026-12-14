@@ -20,10 +20,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
-- Kong consistent-hashing upstreams with a `hash_fallback` other than `none` or `ip` (for example
-  a fallback header) are now reported (warning `kong-hash-fallback`). Ferrum hashes on one key and
-  uses the client IP when the primary header or cookie is missing, so requests without it can be
-  balanced differently than in Kong. Before, the fallback was dropped without a caveat.
+- Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
+  Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
+  as ordinary targets, so the standby took its share of traffic while the primary was healthy. They
+  are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
+  upstream with only failover targets refuses its routes.
 
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
@@ -52,6 +53,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   and `weight=1` previously converted with no report, although Ferrum splits its traffic without
   regard to the weights. Applies to every source, except where the source's own selection ignores
   weights as well (Envoy and Istio `RANDOM`).
+- Kong consistent-hashing upstreams with a `hash_fallback` other than `none` or `ip` (for example
+  a fallback header) are now reported (warning `kong-hash-fallback`). Ferrum hashes on one key and
+  uses the client IP when the primary header or cookie is missing, so requests without it can be
+  balanced differently than in Kong. Before, the fallback was dropped without a caveat.
+
 - Upstream target weights above Ferrum's 65535 limit are no longer clipped one by one, which
   flattened a 900000/100000 split to 65535/65535 (50/50, plain round robin) without a report.
   The whole upstream is now divided by its common divisor when that is exact (900000/100000 becomes
