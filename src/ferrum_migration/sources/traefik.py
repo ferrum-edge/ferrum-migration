@@ -731,8 +731,10 @@ class _Traefik:
             self.report.error("traefik-router-invalid", ref, "Router without a rule; skipped.")
             return
         rule = router["rule"]
+        # Traefik replaces only an omitted or zero priority with the rule length; an explicit negative priority is
+        # kept and ranks below every default-priority router.
         priority = util.as_int(router.get("priority"))
-        priority = priority if priority and priority > 0 else len(rule)
+        priority = priority if priority else len(rule)
         requires_tls = router.get("tls") is not None
         # A Traefik router matches TLS requests only with a tls block and plaintext requests only without one, so
         # each router has exactly one frontend. entryPoint-level TLS (and everything else an entryPoint adds) lives

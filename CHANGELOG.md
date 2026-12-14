@@ -69,6 +69,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
   - The Kong, Traefik and Envoy warnings also say when the limit exceeds Ferrum's 10 MiB default
     `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies on top of a route limit.
+- A Traefik router with a negative `priority` no longer ranks by its rule length. Traefik keeps an
+  explicit negative priority, so a `priority: -1` catch-all loses to every other router. The
+  converter replaced it with the rule length and deleted a higher-priority exact route as
+  `route-shadowed`, sending its requests to the catch-all's backend. Only an omitted or zero priority
+  now falls back to the rule length.
+
 - Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,
   `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
   (warning `upstream-weights-ignored`). An NGINX `random` or `least_conn` upstream with `weight=9`
