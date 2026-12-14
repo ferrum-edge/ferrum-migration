@@ -312,6 +312,9 @@ class _Nginx:
                     if entry.name == "include":
                         level_types_unread = True  # an included types file is not read
                         continue
+                    if "\\" in entry.name or any("\\" in extension for extension in entry.args):
+                        level_types_unread = True  # escaped values are not decoded here: treat as unknown
+                        continue
                     for extension in entry.args:
                         level_types[extension.lower()] = entry.name
             elif name == "auth_basic" and args:
@@ -2154,7 +2157,9 @@ class _Nginx:
             route.termination = {"status_code": code, "content_type": "text/plain", "body": ""}
         else:
             content_type = self._return_content_type(route, scope)
-            if not header_value_ok(content_type, nonempty=True, strict_ws=True):
+            # Ferrum accepts surrounding whitespace in content_type; backslash escapes are not decoded here.
+            if not header_value_ok(content_type, nonempty=True) or not content_type.strip(" \t") \
+                    or "\\" in content_type:
                 route.refuse("the effective default_type is not a representable Content-Type value")
                 return
             route.termination = {"status_code": code, "content_type": content_type, "body": value}

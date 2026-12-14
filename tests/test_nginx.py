@@ -4208,6 +4208,14 @@ class NginxReturnContentTypeTest(unittest.TestCase):
         self.assertEqual(self._content_type(result, "=/json"), "application/json")
         self.assertEqual(status["=/bare"], "refused")
 
+    def test_default_type_whitespace_and_escapes(self):
+        # Ferrum accepts surrounding whitespace in content_type; escapes are not decoded, so they fail closed.
+        result, _, _ = self._convert("", "", "location = /a { default_type 'application/json '; return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/a").strip(), "application/json")
+        result, _, _ = self._convert("", "", "location = /b { default_type 'application/json; profile=\\\"x\\\"'; "
+                                             "return 200 '{}'; }")
+        self.assertEqual(one_proxy(self, result.config, "=/b")["labels"]["ferrum-migration/status"], "refused")
+
     def test_inline_and_empty_types_blocks(self):
         # An inline types block is read; an empty one turns extension mapping off (no caveat).
         result, report, _ = self._convert("include mime.types;", "types { application/json json; }",
