@@ -1386,6 +1386,18 @@ class _Kong:
                 self.report.warning("kong-hash-on", ref,
                                     "hash_on source has no equivalent; using round robin (stickiness lost).")
                 spec.algorithm = "round_robin"
+            # Kong hashes on hash_fallback when the primary header or cookie is missing. Ferrum hashes on one key and
+            # falls back to the client IP (docs/load_balancing.md), which matches only hash_fallback: ip (or none,
+            # handled as before). An IP primary is always present, so its fallback never applies.
+            fallback = raw.get("hash_fallback")
+            if spec.algorithm == "consistent_hashing" and hash_on in ("header", "cookie") \
+                    and fallback not in (None, "none", "ip"):
+                self.report.warning("kong-hash-fallback", ref,
+                                    "hash_fallback is not migrated: Ferrum hashes on one key and, when the primary "
+                                    "header or cookie is missing, uses the client IP instead of Kong's fallback key, "
+                                    "so those requests can be balanced to different targets than in Kong.",
+                                    "Make sure clients always send the primary key before cutover, or choose one "
+                                    "effective hash key for the Ferrum upstream.")
         if raw.get("host_header"):
             self.report.warning("kong-host-header", ref, "Upstream host_header is not migrated; Ferrum sends the "
                                 "selected target's authority.")

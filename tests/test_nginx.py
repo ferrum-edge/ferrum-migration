@@ -390,7 +390,7 @@ class NginxClientCaScopeTest(unittest.TestCase):
             ssl_certificate /etc/synthetic/server.crt;
             ssl_certificate_key /etc/synthetic/server.key;
             ssl_client_certificate CA_A;
-            ssl_verify_client on;
+            ssl_verify_client on; ssl_verify_depth 6;
             location /a/ { proxy_pass http://a.internal:8080; }
         }
         server {
@@ -399,7 +399,7 @@ class NginxClientCaScopeTest(unittest.TestCase):
             ssl_certificate /etc/synthetic/server.crt;
             ssl_certificate_key /etc/synthetic/server.key;
             ssl_client_certificate CA_B;
-            ssl_verify_client on;
+            ssl_verify_client on; ssl_verify_depth 6;
             location /b/ { proxy_pass http://b.internal:8080; }
         }
         server {
@@ -444,7 +444,7 @@ class NginxClientCaScopeTest(unittest.TestCase):
     def test_inherited_verify_without_client_ca_file_is_refused(self):
         result, report, plan = nginx("""
             http {
-                ssl_verify_client on;
+                ssl_verify_client on; ssl_verify_depth 6;
                 server {
                     listen 443 ssl;
                     server_name m.example.test;
@@ -478,7 +478,7 @@ class NginxFrontendScopeTest(unittest.TestCase):
             ssl_certificate /etc/synthetic/server.crt;
             ssl_certificate_key /etc/synthetic/server.key;
             ssl_client_certificate /etc/synthetic/client-ca.pem;
-            ssl_verify_client on;
+            ssl_verify_client on; ssl_verify_depth 6;
             location /secure/ { proxy_pass http://secure.internal:8080; }
         }
     """
@@ -563,7 +563,7 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 server {{
                     listen 443 ssl; server_name app.example.test;
                     ssl_certificate /etc/synthetic/server.crt; ssl_certificate_key /etc/synthetic/server.key;
-                    ssl_client_certificate /etc/synthetic/client-ca.pem; ssl_verify_client on;
+                    ssl_client_certificate /etc/synthetic/client-ca.pem; ssl_verify_client on; ssl_verify_depth 6;
                     {directive}
                     location /api/ {{ proxy_pass http://app.internal:8080; }}
                 }}
@@ -4475,6 +4475,101 @@ class NginxBodySizeStreamingTest(unittest.TestCase):
         _result, report, plan = nginx(text)
         self.assertIsNone(plan.settings.max_request_body_bytes)
         self.assertNotIn("nginx-body-size-streaming", codes(report))
+
+
+class NginxSslVerifyDepthTest(unittest.TestCase):
+    # ssl_verify_depth bounds the client certificate chain; Ferrum Edge has no such setting (rustls-webpki, at most
+    # 6 intermediate CAs). Synthetic paths only: no certificate material is read.
+    @staticmethod
+    def _conf(server_extra="", http_extra="", verify="on"):
+        return f"""
+            events {{}}
+            http {{
+              {http_extra}
+              server {{
+                listen 443 ssl;
+                server_name api.example.test;
+                ssl_certificate /etc/synthetic/server.crt;
+                ssl_certificate_key /etc/synthetic/server.key;
+                ssl_client_certificate /etc/synthetic/client-ca.pem;
+                ssl_verify_client {verify};
+                {server_extra}
+                location /partners/ {{ proxy_pass http://partners.internal:8080; }}
+              }}
+            }}
+        """
+
+    def status(self, result):
+        return one_proxy(self, result.config, "/partners")["labels"]["ferrum-migration/status"]
+
+    def test_explicit_depth_below_ferrum_limit_refuses(self):
+        for server_extra, http_extra in (("ssl_verify_depth 1;", ""), ("ssl_verify_depth 0;", ""),
+                                         ("ssl_verify_depth 5;", ""), ("", "ssl_verify_depth 2;")):
+            with self.subTest(server=server_extra, http=http_extra):
+                result, report, plan = nginx(self._conf(server_extra, http_extra))
+                self.assertEqual(self.status(result), "refused")
+                self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+                self.assertEqual(plan.settings.client_ca_paths, [])
+
+    def test_optional_verification_is_checked_too(self):
+        result, report, _plan = nginx(self._conf("ssl_verify_depth 1;", verify="optional"))
+        self.assertEqual(self.status(result), "refused")
+        self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+
+    def test_server_depth_overrides_http_depth(self):
+        result, report, _plan = nginx(self._conf("ssl_verify_depth 8;", "ssl_verify_depth 1;"))
+        self.assertEqual(self.status(result), "migrated")
+        self.assertIn("nginx-ssl-verify-depth", codes(report, "warning"))
+        self.assertNotIn("nginx-ssl-verify-depth", codes(report, "error"))
+
+    def test_depth_at_or_above_ferrum_limit_migrates(self):
+        for depth in (6, 10):
+            with self.subTest(depth=depth):
+                result, report, plan = nginx(self._conf(f"ssl_verify_depth {depth};"))
+                self.assertEqual(self.status(result), "migrated")
+                self.assertFalse(report.has_errors)
+                self.assertEqual(plan.settings.client_ca_paths, ["/etc/synthetic/client-ca.pem"])
+                # Deeper than Ferrum's limit is stricter in Ferrum and only reported then.
+                self.assertEqual("nginx-ssl-verify-depth" in codes(report, "warning"), depth > 6)
+
+    def test_implicit_default_depth_refuses(self):
+        # NGINX's default ssl_verify_depth 1 is the same control as an explicit one.
+        result, report, plan = nginx(self._conf())
+        self.assertEqual(self.status(result), "refused")
+        self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+        self.assertEqual(plan.settings.client_ca_paths, [])
+
+    def test_invalid_depth_refuses(self):
+        for value in ("deep", "-1"):
+            with self.subTest(value=value):
+                result, report, _plan = nginx(self._conf(f"ssl_verify_depth {value};"))
+                self.assertEqual(self.status(result), "refused")
+                self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+
+    def test_depth_without_client_verification_is_inert(self):
+        result, report, _plan = nginx(self._conf("ssl_verify_depth 1;", verify="off"))
+        self.assertEqual(self.status(result), "migrated")
+        self.assertNotIn("nginx-ssl-verify-depth", codes(report))
+
+    def test_optional_no_ca_still_enforces_the_depth(self):
+        # A too-long chain is not one of the verification errors optional_no_ca tolerates.
+        result, report, _plan = nginx(self._conf("ssl_verify_depth 1;", verify="optional_no_ca"))
+        self.assertEqual(self.status(result), "refused")
+        self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+
+    def test_unknown_ssl_and_gzip_directives_are_not_skipped(self):
+        for directive in ("ssl_future_client_policy strict;", "gzip_future on;"):
+            with self.subTest(directive=directive):
+                result, report, _plan = nginx(self._conf(f"ssl_verify_depth 6; {directive}"))
+                self.assertEqual(self.status(result), "refused")
+                self.assertTrue(report.has_errors)
+
+    def test_known_harmless_ssl_directives_still_migrate(self):
+        extra = ("ssl_verify_depth 6; ssl_session_ticket_key /etc/synthetic/ticket.key; ssl_stapling_file "
+                 "/etc/synthetic/ocsp.der; ssl_certificate_cache max=10; gzip_static on;")
+        result, report, _plan = nginx(self._conf(extra))
+        self.assertEqual(self.status(result), "migrated")
+        self.assertFalse(report.has_errors)
 
 
 if __name__ == "__main__":
