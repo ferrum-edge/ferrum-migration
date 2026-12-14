@@ -1524,14 +1524,19 @@ class _Envoy:
             problems.append("cluster has no endpoints")
         if not locality_weighted or problems:
             return targets, problems, False
-        policy = str(raw.get("lb_policy", "ROUND_ROBIN")).upper()
+        raw_policy = raw.get("lb_policy", "ROUND_ROBIN")
+        # ProtoJSON also accepts the enum number (cluster.proto LbPolicy).
+        policy = _ENVOY_LB_POLICY_NUMBERS.get(raw_policy, "") if isinstance(raw_policy, int) \
+            else str(raw_policy).upper()
         if not any(locality_weights.get(key) for key in target_localities):
             if policy in ("RING_HASH", "MAGLEV"):
                 # Hash-table balancers normalize host weights by locality weight (thread_aware_lb_impl.cc) and
                 # build an empty table when no locality has a weight: Envoy routes nothing.
                 return targets, ["locality-weighted hash balancing with no locality load_balancing_weight sends "
                                  "this cluster no traffic in Envoy"], False
-            # Other policies build no locality scheduler and pick among all hosts as usual.
+            # Other policies build no locality scheduler and pick among all hosts as usual (RANDOM uniformly).
+            if policy == "RANDOM":
+                return [Target(t.host, t.port, 1) for t in targets], problems, False
             return targets, problems, False
         folded = _locality_weighted_targets(targets, target_localities, locality_weights, policy == "RANDOM")
         dropped = len(folded) < len(targets)
@@ -1760,6 +1765,10 @@ _DENOMINATOR_MAX = {
     "MILLION": 1_000_000,
 }
 _DENOMINATOR_ENUM = {0: 100, 1: 10_000, 2: 1_000_000}
+
+
+_ENVOY_LB_POLICY_NUMBERS = {0: "ROUND_ROBIN", 1: "LEAST_REQUEST", 2: "RING_HASH", 3: "RANDOM", 5: "MAGLEV",
+                            6: "CLUSTER_PROVIDED", 7: "LOAD_BALANCING_POLICY_CONFIG"}
 
 
 def _locality_weighted_targets(targets: list[Target], localities: list[str], weights: dict[str, int],

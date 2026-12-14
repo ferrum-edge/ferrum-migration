@@ -2068,8 +2068,13 @@ class EnvoyLocalityWeightTest(unittest.TestCase):
         result, _report, proxy = self._convert(blocks)
         self.assertEqual(self._weights(result, proxy)[1], {"10.0.0.1": 1, "10.0.0.2": 1})
 
+    def test_random_without_locality_weights_picks_hosts_uniformly(self):
+        result, _report, proxy = self._convert([_locality(None, "10.0.0.1", "10.0.0.2", host_weights=[9, 1])],
+                                               policy="RANDOM")
+        self.assertEqual(self._weights(result, proxy)[1], {"10.0.0.1": 1, "10.0.0.2": 1})
+
     def test_hash_policies_without_locality_weights_route_nothing(self):
-        for policy in ("RING_HASH", "MAGLEV"):
+        for policy in ("RING_HASH", "MAGLEV", 2, 5):
             with self.subTest(policy=policy):
                 _result, report, proxy = self._convert([_locality(None, "10.0.0.1"), _locality(None, "10.0.0.2")],
                                                        policy=policy)
