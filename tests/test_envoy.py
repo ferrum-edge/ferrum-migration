@@ -1982,5 +1982,158 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
 
 
+
+def _endpoint(address, status=None, key="health_status", weight=None):
+    entry = {"endpoint": {"address": {"socket_address": {"address": address, "port_value": 80}}}}
+    if status is not None:
+        entry[key] = status
+    if weight is not None:
+        entry["load_balancing_weight"] = weight
+    return entry
+
+
+class EnvoyEndpointHealthStatusTest(unittest.TestCase):
+    """#35: Envoy sends no traffic to UNHEALTHY, TIMEOUT or DRAINING endpoints (and DEGRADED ones only as a
+    fallback), so they must not become live Ferrum targets; Envoy fallback routing Ferrum cannot reproduce
+    (panic, degraded or failover-priority spill-over) refuses the route."""
+
+    def _convert(self, endpoints, cluster_type="STATIC", failover=None, cluster_extra=None, policy=None):
+        doc = minimal_bootstrap({"prefix": "/"})
+        cluster = doc["static_resources"]["clusters"][0]
+        cluster["type"] = cluster_type
+        localities = [{"lb_endpoints": endpoints}]
+        if failover:
+            localities.append({"priority": 1, "lb_endpoints": failover})
+        cluster["load_assignment"] = {"cluster_name": "c", "endpoints": localities}
+        if policy is not None:
+            cluster["load_assignment"]["policy"] = policy
+        cluster.update(cluster_extra or {})
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        return result, report, one_proxy(self, result.config, "/")
+
+    def _hosts(self, result, proxy):
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return [t["host"] for t in upstream_of(result.config, proxy)["targets"]]
+
+    def _assert_refused(self, report, proxy):
+        self.assertTrue(report.has_errors)
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+
+    def test_missing_healthy_and_unknown_status_keep_every_endpoint(self):
+        for status in (None, "HEALTHY", "UNKNOWN", 1, 0):
+            with self.subTest(status=status):
+                result, report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", status)])
+                self.assertEqual(self._hosts(result, proxy), ["10.0.0.1", "10.0.0.2"])
+                self.assertNotIn("envoy-endpoint-health", codes(report))
+
+    def test_unavailable_endpoint_is_left_out(self):
+        # The issue's case: one healthy and one DRAINING (or UNHEALTHY) endpoint; Envoy sends 100/0.
+        for status in ("DRAINING", "UNHEALTHY", "TIMEOUT", 2, 3, 4):
+            for key in ("health_status", "healthStatus"):
+                with self.subTest(status=status, key=key):
+                    result, report, proxy = self._convert([_endpoint("10.0.0.1"),
+                                                           _endpoint("10.0.0.2", status, key)])
+                    self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
+                    self.assertIn("envoy-endpoint-health", codes(report, "info"))
+                    self.assertFalse(report.has_errors)
+
+    def test_drained_hosts_do_not_count_toward_the_panic_threshold(self):
+        # DRAINING hosts are excluded from Envoy's host count: one healthy host of three is still 100% healthy.
+        result, _report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "DRAINING"),
+                                                _endpoint("10.0.0.3", "DRAINING")])
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
+
+    def test_all_endpoints_unavailable_refuses(self):
+        for status in ("DRAINING", "UNHEALTHY"):
+            for threshold in (None, {"value": 0}):
+                with self.subTest(status=status, threshold=threshold):
+                    extra = {} if threshold is None else {"common_lb_config": {"healthy_panic_threshold": threshold}}
+                    _result, report, proxy = self._convert(
+                        [_endpoint("10.0.0.1", status), _endpoint("10.0.0.2", status)], cluster_extra=extra)
+                    self._assert_refused(report, proxy)
+
+    def test_panic_routing_refuses_and_a_disabled_panic_threshold_keeps_the_healthy_host(self):
+        endpoints = [_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "UNHEALTHY"), _endpoint("10.0.0.3", "UNHEALTHY")]
+        # 1 of 3 healthy is under Envoy's default 50% panic threshold: Envoy routes to all three hosts.
+        _result, report, proxy = self._convert(endpoints)
+        self._assert_refused(report, proxy)
+        result, report, proxy = self._convert(endpoints, cluster_extra={
+            "common_lb_config": {"healthy_panic_threshold": {"value": 0}}})
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
+        self.assertFalse(report.has_errors)
+
+    def test_degraded_endpoints(self):
+        # 3 healthy of 4 is 105% after the 1.4 overprovisioning factor: the DEGRADED host gets nothing.
+        result, report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2"), _endpoint("10.0.0.3"),
+                                               _endpoint("10.0.0.4", "DEGRADED")])
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1", "10.0.0.2", "10.0.0.3"])
+        self.assertIn("envoy-endpoint-health", codes(report, "info"))
+        # 1 healthy of 2 is 70%: Envoy sends the remaining 30% to the DEGRADED host.
+        _result, report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", 5)])
+        self._assert_refused(report, proxy)
+        # Without the default overprovisioning headroom the same 3-of-4 split also spills to the DEGRADED host.
+        _result, report, proxy = self._convert(
+            [_endpoint("10.0.0.1"), _endpoint("10.0.0.2"), _endpoint("10.0.0.3"), _endpoint("10.0.0.4", "DEGRADED")],
+            policy={"overprovisioning_factor": 100})
+        self._assert_refused(report, proxy)
+
+    def test_weighted_priority_health_uses_endpoint_weights(self):
+        endpoints = [_endpoint("10.0.0.1", weight=9), _endpoint("10.0.0.2", "UNHEALTHY", weight=1),
+                     _endpoint("10.0.0.3", "DEGRADED", weight=1)]
+        # Counted by hosts, 1 healthy of 3 is 46%: the DEGRADED host takes part of the load.
+        _result, report, proxy = self._convert(endpoints)
+        self._assert_refused(report, proxy)
+        # Weighted, 9 of 11 is 114%: the healthy host carries everything.
+        result, _report, proxy = self._convert(endpoints, policy={"weighted_priority_health": True})
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
+
+    def test_spill_over_to_a_failover_priority_refuses(self):
+        endpoints = [_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "UNHEALTHY")]
+        _result, report, proxy = self._convert(endpoints, failover=[_endpoint("10.0.1.1")])
+        self._assert_refused(report, proxy)
+        # Fully healthy priority 0 (the drained host is not counted): the failover tier stays idle, as before.
+        result, report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "DRAINING")],
+                                              failover=[_endpoint("10.0.1.1")])
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
+        self.assertIn("envoy-priority", codes(report, "warning"))
+
+    def test_unreadable_status_or_policy_refuses(self):
+        for status in ("draining", "BROKEN", 9, True, {"value": 3}):
+            with self.subTest(status=status):
+                _result, report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", status)])
+                self._assert_refused(report, proxy)
+        unhealthy = [_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "UNHEALTHY")]
+        for extra in ({"common_lb_config": {"healthy_panic_threshold": {"value": "half"}}},
+                      {"common_lb_config": {"healthy_panic_threshold": {"value": 150}}}):
+            with self.subTest(extra=extra):
+                _result, report, proxy = self._convert(unhealthy, cluster_extra=extra)
+                self._assert_refused(report, proxy)
+        _result, report, proxy = self._convert(unhealthy, policy={"overprovisioning_factor": 0})
+        self._assert_refused(report, proxy)
+
+    def test_strict_dns_cluster_with_unavailable_endpoint_refuses(self):
+        # A name can resolve to several hosts, so the healthy share of the host count is unknown.
+        _result, report, proxy = self._convert([_endpoint("a.internal"), _endpoint("b.internal", "DRAINING")],
+                                               cluster_type="STRICT_DNS")
+        self._assert_refused(report, proxy)
+        result, _report, proxy = self._convert([_endpoint("a.internal"), _endpoint("b.internal", "HEALTHY")],
+                                               cluster_type="STRICT_DNS")
+        self.assertEqual(self._hosts(result, proxy), ["a.internal", "b.internal"])
+
+    def test_weighted_clusters_merge_only_eligible_endpoints(self):
+        doc = minimal_bootstrap({"prefix": "/"})
+        route = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]["routes"][0]
+        route["route"] = {"weighted_clusters": {"clusters": [{"name": "c", "weight": 50}, {"name": "d", "weight": 50}]}}
+        doc["static_resources"]["clusters"] = [
+            {"name": "c", "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
+                _endpoint("10.0.0.1"), _endpoint("10.0.0.2", "DRAINING")]}]}},
+            {"name": "d", "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
+                _endpoint("10.0.1.1")]}]}}]
+        result, _report, _ = migrate("envoy", yaml.safe_dump(doc))
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual(sorted(self._hosts(result, proxy)), ["10.0.0.1", "10.0.1.1"])
+
+
 if __name__ == "__main__":
     unittest.main()
