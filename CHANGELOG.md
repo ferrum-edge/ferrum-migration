@@ -10,6 +10,33 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Security
+
+- **NGINX: `ssl_verify_depth` was dropped, so migrated mTLS admitted client certificates through longer CA chains.**
+  NGINX rejects a client certificate whose chain has more intermediate CAs than `ssl_verify_depth` (default 1).
+  Ferrum Edge has no such setting and accepts up to 6, and the converter skipped every unhandled `ssl_*` directive
+  without a report (exit 0). **A server that verifies client certificates with an effective depth below 6, including
+  NGINX's default of 1, now has its routes refused** (error `nginx-ssl-verify-depth`, exit 4); once the client CA
+  bundle is known not to issue deeper chains, set `ssl_verify_depth 6` in a copy of the input. A depth above 6 is
+  stricter in Ferrum (warning). Unhandled `ssl_*` and `gzip_*` directives are no longer skipped
+  silently: harmless TLS session, cache, stapling and logging settings are listed explicitly, and any other one
+  refuses its scope like an unknown directive.
+
+- **Envoy: request-header sanitization was dropped, so clients could send identity headers Envoy removed or
+  overwrote.** Envoy's connection manager removes `route_config.internal_only_headers`, a client-supplied
+  `x-forwarded-client-cert` (default `forward_client_cert_details: SANITIZE`), `x-envoy-internal` and the other
+  `x-envoy-*` control headers from requests it does not consider internal, and overwrites
+  `x-envoy-external-address` on edge listeners (`use_remote_address: true`). The converter ignored all of it and
+  Ferrum forwards these headers unchanged, so a backend that authorised on one of them accepted a client's value
+  (exit 0, no caveat). Every route of the connection manager now gets `request_transformer` rules that remove them
+  (and set `x-envoy-external-address` to the client address on edge listeners) before the route's own header
+  operations. Ferrum has no internal-request distinction, so internal callers lose `internal_only_headers` too
+  (warning `envoy-internal-requests`). `forward_client_cert_details: APPEND_FORWARD` or `SANITIZE_SET` on a listener
+  that verifies client certificates, where Envoy writes the verified certificate into the header,
+  `forward_client_cert_matcher`, and unknown values now refuse the connection manager's routes
+  (`envoy-forward-client-cert`, exit 4). Bootstrap `header_prefix` is honoured, and a route header that copies a
+  sanitized header with `%REQ()%` is refused, since Ferrum would read the client's original value.
+
 ### Fixed
 
 - Kong `key-auth`, `basic-auth` and `jwt` now report that the backend loses Kong's `X-Consumer-ID`
@@ -33,6 +60,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
   upstream with only failover targets refuses its routes.
 
+- An NGINX `proxy_pass`/`grpc_pass` whose host spells an `upstream` block's name in a different case
+  (`http://pool` for `upstream Pool`) now uses that upstream block, as NGINX does. Before, it became a
+  direct proxy to a host named `pool` on port 80, losing every server in the pool, with no report.
+  Two `upstream` blocks whose names differ only in case are now rejected, as NGINX rejects them.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
@@ -54,21 +86,44 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
   - The Kong, Traefik and Envoy warnings also say when the limit exceeds Ferrum's 10 MiB default
     `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies on top of a route limit.
+- A Traefik router with a negative `priority` no longer ranks by its rule length. Traefik keeps an
+  explicit negative priority, so a `priority: -1` catch-all loses to every other router. The
+  converter replaced it with the rule length and deleted a higher-priority exact route as
+  `route-shadowed`, sending its requests to the catch-all's backend. Only an omitted or zero priority
+  now falls back to the rule length.
+
 - Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,
   `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
   (warning `upstream-weights-ignored`). An NGINX `random` or `least_conn` upstream with `weight=9`
   and `weight=1` previously converted with no report, although Ferrum splits its traffic without
   regard to the weights. Applies to every source, except where the source's own selection ignores
   weights as well (Envoy and Istio `RANDOM`).
+- Kong consistent-hashing upstreams with a `hash_fallback` other than `none` or `ip` (for example
+  a fallback header) are now reported (warning `kong-hash-fallback`). Ferrum hashes on one key and
+  uses the client IP when the primary header or cookie is missing, so requests without it can be
+  balanced differently than in Kong. Before, the fallback was dropped without a caveat.
+
 - Upstream target weights above Ferrum's 65535 limit are no longer clipped one by one, which
   flattened a 900000/100000 split to 65535/65535 (50/50, plain round robin) without a report.
   The whole upstream is now divided by its common divisor when that is exact (900000/100000 becomes
   9/1, info `upstream-weights-reduced`), and otherwise scaled proportionally with a warning
   (`upstream-weights-scaled`). Applies to every source.
+- Traefik `h2c://` load-balancer servers are now reported (error `traefik-h2c-backend`, exit 4; the
+  route is still emitted, because native gRPC to such a backend works unchanged). They
+  became plain `http` targets with no caveat, but Ferrum uses HTTP/2 prior knowledge to a plaintext
+  backend only for native gRPC requests. Every other request goes over HTTP/1.1, which an
+  HTTP/2-only backend answers with an error, so Ferrum returns 502.
+
 - Traefik `weighted` services no longer drop children that omit `weight`. Traefik gives such a
   child weight 1, but the converter treated it as 0 and silently left it out of the merged upstream
   (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight
   that is not a non-negative integer now refuses the route instead of being treated as 0.
+
+- An NGINX `proxy_pass` to an `upstream` block that sends NGINX's default `Host` (no
+  `proxy_set_header Host`, or `Host $proxy_host`) is now reported (warning `nginx-upstream-host`).
+  NGINX sends the upstream block's name, while Ferrum sends the selected target's address and port,
+  so backends that rely on `Host` see a different value. Before, only an explicit custom `Host` was
+  reported, although the default has the same effect.
 
 ## [1.1.0] - 2026-12-07
 

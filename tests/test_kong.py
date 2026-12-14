@@ -1983,3 +1983,40 @@ class KongFailoverTargetsTest(unittest.TestCase):
                                            {"target": "127.0.0.1:62685", "failover": "yes"}])
         self.assertEqual(self._targets(result), [("127.0.0.1", 62684)])
         self.assertIn("kong-target-invalid", codes(report, "error"))
+
+
+class KongHashFallbackTest(unittest.TestCase):
+    # #41: Kong hashes on hash_fallback when the primary header/cookie is missing. Ferrum hashes on one key and falls
+    # back to the client IP, so a non-IP fallback must be reported.
+    @staticmethod
+    def _convert(**upstream_fields):
+        upstream = {"name": "pool", "algorithm": "consistent-hashing", "hash_on": "header",
+                    "hash_on_header": "X-Tenant",
+                    "targets": [{"target": "a.example:8080"}, {"target": "b.example:8080"}]}
+        upstream.update(upstream_fields)
+        doc = {"_format_version": "3.0",
+               "services": [{"name": "s", "host": "pool", "routes": [{"hosts": ["app.example"]}]}],
+               "upstreams": [upstream]}
+        return migrate("kong", yaml.safe_dump(doc))
+
+    def test_header_fallback_is_reported(self):
+        for header in ("X-Team", "X-Group"):
+            with self.subTest(header=header):
+                result, report, _ = self._convert(hash_fallback="header", hash_fallback_header=header)
+                self.assertEqual(result.config["upstreams"][0]["hash_on"], "header:x-tenant")
+                self.assertIn("kong-hash-fallback", codes(report, "warning"))
+
+    def test_other_non_ip_fallbacks_are_reported(self):
+        for fallback in ("consumer", "query_arg", "uri_capture", "path", "cookie"):
+            with self.subTest(fallback=fallback):
+                _, report, _ = self._convert(hash_fallback=fallback)
+                self.assertIn("kong-hash-fallback", codes(report, "warning"))
+
+    def test_ip_and_no_fallback_are_not_reported(self):
+        # Ferrum falls back to the client IP when the header is missing, which is exactly hash_fallback: ip.
+        for fields in ({}, {"hash_fallback": "none"}, {"hash_fallback": "ip"},
+                       {"hash_on": "ip", "hash_on_header": None, "hash_fallback": "header",
+                        "hash_fallback_header": "X-Team"}):
+            with self.subTest(fields=fields):
+                _, report, _ = self._convert(**fields)
+                self.assertNotIn("kong-hash-fallback", codes(report))

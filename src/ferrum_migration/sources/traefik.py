@@ -731,8 +731,10 @@ class _Traefik:
             self.report.error("traefik-router-invalid", ref, "Router without a rule; skipped.")
             return
         rule = router["rule"]
+        # Traefik replaces only an omitted or zero priority with the rule length; an explicit negative priority is
+        # kept and ranks below every default-priority router.
         priority = util.as_int(router.get("priority"))
-        priority = priority if priority and priority > 0 else len(rule)
+        priority = priority if priority else len(rule)
         requires_tls = router.get("tls") is not None
         # A Traefik router matches TLS requests only with a tls block and plaintext requests only without one, so
         # each router has exactly one frontend. entryPoint-level TLS (and everything else an entryPoint adds) lives
@@ -1755,6 +1757,7 @@ class _Traefik:
         problems: list[str] = []
         scheme = None
         targets: list[Target] = []
+        h2c = False
         for server in seq(lb.get("servers")):
             url = server.get("url") if isinstance(server, dict) else None
             try:
@@ -1765,7 +1768,9 @@ class _Traefik:
             if path not in ("", "/"):
                 problems.append("server URLs with paths are not supported")
                 continue
-            server_scheme = "http" if server_scheme == "h2c" else server_scheme
+            if server_scheme == "h2c":
+                h2c = True
+                server_scheme = "http"
             if scheme and scheme != server_scheme:
                 problems.append("servers mix http and https")
                 continue
@@ -1776,6 +1781,17 @@ class _Traefik:
                 targets.append(Target(host, port, weight))
         if not targets and not problems:
             problems.append("load balancer has no servers")
+        if h2c and not problems:
+            # Ferrum has no h2c backend scheme: a plaintext backend gets HTTP/2 prior knowledge only for native gRPC
+            # requests (gRPC is a per-request flavor), and every other request is sent over HTTP/1.1.
+            # Reported as an error with the route kept: gRPC over h2c works unchanged, but an ordinary request to an
+            # HTTP/2-only backend fails on every call, so the conversion must not exit 0 on it.
+            self.report.error("traefik-h2c-backend", ref,
+                              "Servers use h2c:// (cleartext HTTP/2 prior knowledge). Ferrum sends native gRPC "
+                              "requests to a plaintext backend over HTTP/2 prior knowledge, but every other request "
+                              "over HTTP/1.1, so a backend that accepts only HTTP/2 answers those with an error "
+                              "(Ferrum returns 502).",
+                              "Keep this route for gRPC traffic, or make the backend accept HTTP/1.1 before cutover.")
         return scheme, targets, problems
 
     def _load_balancer(self, name: str, lb: dict, ref: str) -> dict:
