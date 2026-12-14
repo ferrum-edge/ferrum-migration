@@ -20,6 +20,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- An NGINX `proxy_pass` to an `upstream` block that sends NGINX's default `Host` (no
+  `proxy_set_header Host`, or `Host $proxy_host`) is now reported (warning `nginx-upstream-host`).
+  NGINX sends the upstream block's name, while Ferrum sends the selected target's address and port,
+  so backends that rely on `Host` see a different value. Before, only an explicit custom `Host` was
+  reported, although the default has the same effect.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
