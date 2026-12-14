@@ -12,6 +12,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ### Fixed
 
+- Kong `key-auth`, `basic-auth` and `jwt` now report that the backend loses Kong's `X-Consumer-ID`
+  (consumer UUID) and `X-Credential-Identifier` upstream headers (warning `kong-consumer-headers`);
+  Ferrum Edge sends only `X-Consumer-Username` and `X-Consumer-Custom-Id`. The `acl` caveat
+  `kong-acl-header` (Kong's `X-Consumer-Groups` header is not reproduced) now fires whenever
+  `hide_groups_header` is not `true`, including Kong's default, and is a warning instead of info.
+  Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
+  reported at all.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum

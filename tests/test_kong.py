@@ -1876,6 +1876,55 @@ class KongRequestSizeStreamingTest(unittest.TestCase):
         self.assertTrue(report.has_errors)
         self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
 
+class KongConsumerHeadersTest(unittest.TestCase):
+    # #34: Kong's auth plugins send X-Consumer-ID / X-Credential-Identifier upstream, and acl sends
+    # X-Consumer-Groups unless hide_groups_header is true (default false). Ferrum sends only
+    # X-Consumer-Username and X-Consumer-Custom-Id, so each migrated auth/acl plugin must say so.
+    @staticmethod
+    def _convert(plugins: list[dict]):
+        doc = {
+            "_format_version": "3.0",
+            "consumers": [{"username": "test-only-alice", "acls": [{"group": "partners"}]}],
+            "services": [{
+                "name": "s", "url": "http://s.internal:8080",
+                "routes": [{"name": "r", "paths": ["/r"], "plugins": plugins}],
+            }],
+        }
+        return migrate("kong", yaml.safe_dump(doc))
+
+    def test_each_auth_plugin_reports_the_missing_consumer_headers(self):
+        for auth in (
+            {"name": "key-auth", "config": {"key_names": ["apikey"]}},
+            {"name": "basic-auth", "config": {}},
+            {"name": "jwt", "config": {"uri_param_names": []}},
+        ):
+            with self.subTest(plugin=auth["name"]):
+                result, report, _ = self._convert([auth])
+                self.assertEqual(one_proxy(self, result.config, "/r")["labels"]["ferrum-migration/status"], "migrated")
+                self.assertIn("kong-consumer-headers", codes(report, "warning"))
+                caveat = next(c for c in report.caveats if c.code == "kong-consumer-headers")
+                self.assertIn("X-Consumer-ID", caveat.message)
+                self.assertIn("X-Credential-Identifier", caveat.message)
+
+    def test_default_acl_reports_the_missing_groups_header(self):
+        for config, reported in (
+            ({"allow": ["partners"]}, True),
+            ({"allow": ["partners"], "hide_groups_header": False}, True),
+            ({"allow": ["partners"], "hide_groups_header": True}, False),
+        ):
+            with self.subTest(config=config):
+                plugins = [{"name": "key-auth", "config": {"key_names": ["apikey"]}},
+                           {"name": "acl", "config": config}]
+                result, report, _ = self._convert(plugins)
+                proxy = one_proxy(self, result.config, "/r")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual("kong-acl-header" in codes(report, "warning"), reported)
+                self.assertNotIn("kong-acl-header", codes(report, "info"))
+
+    def test_a_route_without_auth_has_no_consumer_header_caveat(self):
+        _result, report, _ = self._convert([{"name": "cors", "config": {"origins": ["https://a.example"]}}])
+        self.assertNotIn("kong-consumer-headers", codes(report))
+
 
 if __name__ == "__main__":
     unittest.main()

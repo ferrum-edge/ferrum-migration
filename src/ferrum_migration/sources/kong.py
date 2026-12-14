@@ -1731,6 +1731,19 @@ class _Kong:
 
 # ------------------------------------------------------------------ plugins
 
+def _kong_consumer_headers(self: _Kong, ref: str) -> None:
+    # Kong's authentication plugins send the authenticated consumer's id and the
+    # credential id upstream; Ferrum Edge writes only its own X-Consumer-Username
+    # and X-Consumer-Custom-Id (ferrum-edge src/proxy/request_headers.rs, and the
+    # gateway-owned x-consumer-* namespace in docs/plugins.md).
+    self.report.warning("kong-consumer-headers", ref,
+                        "Kong sends X-Consumer-ID (the consumer UUID) and X-Credential-Identifier to the upstream "
+                        "after authentication; Ferrum Edge sends only X-Consumer-Username and X-Consumer-Custom-Id, "
+                        "so backends that read the other two no longer receive them.",
+                        "Update backends to identify callers by X-Consumer-Username or X-Consumer-Custom-Id "
+                        "(a backend keyed on the Kong consumer id can use that id as the Ferrum consumer's custom_id).")
+
+
 def _kong_key_auth(self: _Kong, config: dict, ref: str) -> tuple:
     raw_names = config.get("key_names")
     names = str_list(raw_names)
@@ -1757,6 +1770,7 @@ def _kong_key_auth(self: _Kong, config: dict, ref: str) -> tuple:
         self.report.warning("kong-anonymous", ref, "Anonymous fallback is not supported: requests without a valid "
                             "key are rejected instead of proceeding as the anonymous consumer (stricter).")
     value: Any = locations if len(locations) > 1 else locations[0]
+    _kong_consumer_headers(self, ref)
     return ("plugin", PluginSpec("key_auth", {"key_location": value,
                                               "hide_credentials": config.get("hide_credentials") is True}, ref))
 
@@ -1767,6 +1781,7 @@ def _kong_basic_auth(self: _Kong, config: dict, ref: str) -> tuple:
     self.report.error("kong-basic-auth", ref, "basic_auth is emitted fail-closed: no Kong password can be "
                       "converted, so nobody can authenticate until new hmac_sha256 credentials exist.",
                       "Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE and create credentials in Ferrum.")
+    _kong_consumer_headers(self, ref)
     return ("plugin", PluginSpec("basic_auth", {"hide_credentials": config.get("hide_credentials") is True}, ref))
 
 
@@ -1803,6 +1818,7 @@ def _kong_jwt(self: _Kong, config: dict, ref: str) -> tuple:
     if config.get("anonymous"):
         self.report.warning("kong-anonymous", ref, "Anonymous fallback is not supported (stricter).")
     self.report.info("kong-jwt", ref, "Ferrum validates exp/nbf whenever present, even if Kong did not verify them.")
+    _kong_consumer_headers(self, ref)
     return ("plugin", PluginSpec("jwt_auth", plugin_config, ref))
 
 
@@ -1820,8 +1836,15 @@ def _kong_acl(self: _Kong, config: dict, ref: str) -> tuple:
         plugin_config["disallowed_groups"] = deny
     if not plugin_config:
         return ("refuse", "ACL without allow or deny groups")
-    if config.get("hide_groups_header") is False:
-        self.report.info("kong-acl-header", ref, "Kong's X-Consumer-Groups upstream header is not reproduced.")
+    if config.get("hide_groups_header") is not True:
+        # Kong's acl plugin sends X-Consumer-Groups upstream unless
+        # hide_groups_header is true (default false).
+        self.report.warning("kong-acl-header", ref,
+                            "Kong sends the consumer's groups upstream in X-Consumer-Groups (hide_groups_header is "
+                            "not true); Ferrum Edge does not send that header, so backends that read it no longer "
+                            "receive it.",
+                            "Update backends that authorize on X-Consumer-Groups; Ferrum's access_control still "
+                            "enforces the allow/deny groups at the gateway.")
     return ("plugin", PluginSpec("access_control", plugin_config, ref))
 
 
