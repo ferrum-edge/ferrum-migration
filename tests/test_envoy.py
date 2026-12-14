@@ -2182,6 +2182,38 @@ class EnvoyEndpointHealthStatusTest(unittest.TestCase):
                                                cluster_type="STRICT_DNS")
         self.assertEqual(self._hosts(result, proxy), ["a.internal", "b.internal"])
 
+    def test_hash_table_policies_send_degraded_load_to_healthy_hosts(self):
+        # Ring hash and Maglev tables hold only healthy hosts, so a DEGRADED host never receives requests.
+        for policy in ("RING_HASH", "MAGLEV"):
+            with self.subTest(policy=policy):
+                result, report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "DEGRADED")],
+                                                      cluster_extra={"lb_policy": policy})
+                self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
+                self.assertFalse(report.has_errors)
+
+    def test_strict_dns_failover_tier_does_not_matter_while_priority_zero_is_healthy(self):
+        result, _report, proxy = self._convert([_endpoint("a.internal")], cluster_type="STRICT_DNS",
+                                               failover=[_endpoint("b.internal"), _endpoint("c.internal", "UNHEALTHY")])
+        self.assertEqual(self._hosts(result, proxy), ["a.internal"])
+
+    def test_zero_weight_cluster_without_eligible_endpoints_is_ignored(self):
+        doc = minimal_bootstrap({"prefix": "/"})
+        route = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]["routes"][0]
+        route["route"] = {"weighted_clusters": {"clusters": [{"name": "c", "weight": 100}, {"name": "d", "weight": 0}]}}
+        doc["static_resources"]["clusters"] = [
+            {"name": "c", "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
+                _endpoint("10.0.0.1")]}]}},
+            {"name": "d", "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
+                _endpoint("10.0.1.1", "DRAINING")]}]}}]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertEqual(self._hosts(result, one_proxy(self, result.config, "/")), ["10.0.0.1"])
+        self.assertFalse(report.has_errors)
+        # With traffic, the same canary refuses the route.
+        route["route"]["weighted_clusters"]["clusters"][1]["weight"] = 10
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self._assert_refused(report, one_proxy(self, result.config, "/"))
+
     def test_weighted_clusters_merge_only_eligible_endpoints(self):
         doc = minimal_bootstrap({"prefix": "/"})
         route = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][

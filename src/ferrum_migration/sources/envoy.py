@@ -1392,10 +1392,10 @@ class _Envoy:
         cluster_type = str(raw.get("type", "STATIC")).upper()
         if raw.get("cluster_type") or cluster_type not in ("STATIC", "STRICT_DNS", "LOGICAL_DNS"):
             return {"problems": [f"cluster {safe_label(name, 48)} uses dynamic or custom discovery"]}
-        targets, problems, left_out = self._endpoints(raw, ref)
+        targets, problems, left_out, health_refused = self._endpoints(raw, ref)
         tls, scheme, tls_problems = self._upstream_tls(raw, ref)
         problems += tls_problems
-        result: dict[str, Any] = {"problems": problems}
+        result: dict[str, Any] = {"problems": problems, "health_refused": health_refused and not tls_problems}
         connect = util.proto_duration_ms(raw.get("connect_timeout")) if raw.get("connect_timeout") else 5_000
         result["connect"] = connect
         if problems:
@@ -1463,8 +1463,9 @@ class _Envoy:
                                 " are not migrated: Ferrum file mode has no per-upstream connection, pending-request, "
                                 "active-request or retry concurrency limits.")
 
-    def _endpoints(self, raw: dict, ref: str) -> tuple[list[Target], list[str], int]:
-        """Priority-0 targets, problems, and how many priority-0 endpoints were left out for their health status."""
+    def _endpoints(self, raw: dict, ref: str) -> tuple[list[Target], list[str], int, bool]:
+        """Priority-0 targets, problems, how many priority-0 endpoints were left out for their health status, and
+        whether the only problem is that Envoy would not send all of the load to the healthy priority-0 ones."""
         targets: list[Target] = []
         problems: list[str] = []
         if raw.get("hosts"):
@@ -1512,12 +1513,12 @@ class _Envoy:
         if not targets and not problems:
             problems.append("cluster has no endpoints")
         if problems or (not tiers and all(status == "healthy" for status in statuses)):
-            return targets, problems, 0
+            return targets, problems, 0, False
         tier_list = [[(status, target.weight) for target, status in zip(targets, statuses)]]
         tier_list += [tiers[priority] for priority in sorted(tiers)]
         problem = self._priority_zero_takes_all(raw, tier_list)
         if problem:
-            return targets, [problem], 0
+            return targets, [problem], 0, True
         eligible = [target for target, status in zip(targets, statuses) if status == "healthy"]
         left_out = len(targets) - len(eligible)
         if left_out:
@@ -1525,12 +1526,13 @@ class _Envoy:
                              f"{left_out} endpoint(s) with health_status UNHEALTHY, TIMEOUT, DRAINING or DEGRADED were "
                              "left out of the upstream: Envoy sends them no traffic while the healthy endpoints carry "
                              "the whole load.")
-        if "degraded" in statuses and (raw.get("health_checks") or raw.get("outlier_detection")):
+        if "degraded" in statuses and (raw.get("health_checks") or raw.get("outlier_detection")) \
+                and not _envoy_thread_aware(raw):
             self.report.warning("envoy-endpoint-degraded", ref,
                                 "DEGRADED endpoints are Envoy's fallback when health checks or outlier detection take "
                                 "healthy endpoints out; Ferrum has no standby tier, so they were left out and that "
                                 "fallback is not migrated.")
-        return eligible, [], left_out
+        return eligible, [], left_out, False
 
     def _priority_zero_takes_all(self, raw: dict, tiers: list[list[tuple[str, int]]]) -> str | None:
         """Check that Envoy sends all of a cluster's load to its healthy priority-0 endpoints (``None``), or return
@@ -1555,11 +1557,10 @@ class _Envoy:
         threshold = _envoy_panic_threshold(mapping(raw.get("common_lb_config")).get("healthy_panic_threshold"))
         if threshold is None:
             return "common_lb_config has an invalid healthy_panic_threshold"
-        if str(raw.get("type", "STATIC")).upper() == "STRICT_DNS" and any(
-                len({status for status, _weight in tier if status != "draining"}) > 1 for tier in tiers):
-            # Each name can resolve to several hosts, so a mixed priority's healthy share is unknown.
-            return ("endpoint health_status on a STRICT_DNS cluster (the healthy share of its resolved hosts, and so "
-                    "Envoy's degraded, failover and panic routing, cannot be determined)")
+        # On a STRICT_DNS cluster each name can resolve to several hosts, so the shares of a priority that mixes
+        # healthy, unhealthy and degraded names depend on unknown host counts.
+        mixed = [str(raw.get("type", "STATIC")).upper() == "STRICT_DNS"
+                 and len({status for status, _weight in tier if status != "draining"}) > 1 for tier in tiers]
         health: list[int] = []
         degraded: list[int] = []
         in_panic: list[bool] = []
@@ -1578,8 +1579,11 @@ class _Envoy:
             degraded.append(min(100, factor * degraded_w // total_w) if hosts and total_w else 0)
             in_panic.append((100.0 * (healthy_n + degraded_n) / hosts if hosts else 0.0) < threshold)
         availability = min(100, sum(health) + sum(degraded))
-        if availability == 100 and health[0] == 100:
+        if health[0] == 100 and not mixed[0]:
             return None
+        if any(mixed):
+            return ("endpoint health_status on a STRICT_DNS cluster (the healthy share of its resolved hosts, and so "
+                    "Envoy's degraded, failover and panic routing, cannot be determined)")
         if self.has_runtime:
             return ("the healthy endpoints carry only part of the load, and Envoy runtime can override "
                     "upstream.healthy_panic_threshold, so Envoy's fallback routing cannot be determined")
@@ -1600,6 +1604,10 @@ class _Envoy:
             else:
                 degraded_load[first_degraded] += remaining
         if healthy_load[0] == 100:
+            return None
+        if _envoy_thread_aware(raw) and healthy_load[0] + degraded_load[0] == 100 and health[0] > 0:
+            # Ring hash and Maglev build each priority's table from its healthy hosts only (thread_aware_lb_impl.cc
+            # normalizeWeights): the load picked for the priority's degraded hosts lands on its healthy ones.
             return None
         if degraded_load[0]:
             return ("the healthy endpoints carry only part of the load and Envoy sends the rest to DEGRADED "
@@ -1769,6 +1777,9 @@ class _Envoy:
                                           "typed_per_filter_config", "per_filter_config", "host_rewrite_literal")):
                 problems.append("per-cluster header, host-rewrite or filter overrides in weighted clusters")
             result = self._cluster(str(child.get("name")), hash_on)
+            if result.get("health_refused") and (child.get("weight") is None or _proto_uint32(child["weight"]) == 0):
+                # Envoy sends a zero-weight cluster no requests, so how it would spread them does not matter.
+                continue
             problems += result["problems"]
             if result.get("backend") is None:
                 continue
@@ -1841,6 +1852,11 @@ def _envoy_health_status(value: Any) -> str | None:
     if isinstance(value, str) and value in _ENVOY_HEALTH_CLASS:
         return value
     return None
+
+
+def _envoy_thread_aware(raw: dict) -> bool:
+    """Whether the cluster's policy is one of Envoy's hash-table balancers (RING_HASH, MAGLEV)."""
+    return str(raw.get("lb_policy", "ROUND_ROBIN")).upper() in ("RING_HASH", "MAGLEV")
 
 
 def _envoy_distribute_load(availability: list[int], total_load: int, normalized: int) -> tuple[list[int], int, int]:
