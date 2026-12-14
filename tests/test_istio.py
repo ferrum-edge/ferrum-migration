@@ -1765,5 +1765,103 @@ class IstioAuditFixesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+class IstioVirtualServiceExportTest(unittest.TestCase):
+    # A VirtualService is only visible to gateway proxies in namespaces it is exported to; the gateway pods'
+    # namespace is not in the input, so a restricted exportTo cannot be proven to reach the ingress gateway.
+    GATEWAY = """
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: public-gw, namespace: istio-system}
+spec:
+  selector: {istio: ingressgateway}
+  servers:
+  - port: {number: 80, name: http, protocol: HTTP}
+    hosts: ["*.example.com"]
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata: {name: backend, namespace: team-a}
+spec:
+  hosts: ["backend.team-a.internal"]
+  location: MESH_INTERNAL
+  resolution: STATIC
+  ports: [{number: 19000, name: http, protocol: HTTP}]
+  endpoints: [{address: 192.0.2.10}]
+"""
+
+    def _vs(self, name, export_to=None):
+        export = "" if export_to is None else f"\n  exportTo: {json.dumps(export_to)}"
+        return f"""
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: {{name: {name}, namespace: team-a}}
+spec:
+  hosts: ["{name}.example.com"]
+  gateways: ["istio-system/public-gw"]{export}
+  http:
+  - route: [{{destination: {{host: backend.team-a.internal, port: {{number: 19000}}}}}}]
+"""
+
+    def _convert(self, *docs):
+        result, report, _plan = migrate("istio", self.GATEWAY + "".join(docs))
+        assert_structurally_valid(self, result.config)
+        return result, report
+
+    def _status(self, result, host):
+        found = proxies(result.config, host=host)
+        return [p["labels"]["ferrum-migration/status"] for p in found]
+
+    def test_restricted_export_is_not_served_live(self):
+        for export_to in (["."], ["team-b"], ["istio-system"], [".", "istio-system"], ["~", "team-a"]):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("shop"), self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "shop.example.com"), ["migrated"])
+                self.assertEqual(set(self._status(result, "admin.example.com")), {"refused"})
+                self.assertIn("istio-virtualservice-export", codes(report, "error"))
+                self.assertNotIn(("/", ["admin.example.com"]), live_routes(result.config))
+
+    def test_restricted_export_does_not_refuse_another_virtualservice_on_the_same_host(self):
+        public = self._vs("app").replace("  - route:", "  - match: [{uri: {exact: /public}}]\n    route:")
+        private = self._vs("app", ["."]).replace("name: app,", "name: app-private,").replace(
+            "  - route:", "  - match: [{uri: {exact: /private}}]\n    route:")
+        result, report = self._convert(public, private)
+        self.assertEqual(one_proxy(self, result.config, "=/public", "app.example.com")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertEqual(one_proxy(self, result.config, "=/private", "app.example.com")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("istio-virtualservice-export", codes(report, "error"))
+
+    def test_restricted_export_without_gateway_routes_is_not_reported(self):
+        mesh_only = self._vs("admin", ["."]).replace(
+            'gateways: ["istio-system/public-gw"]', 'gateways: ["mesh", "istio-system/public-gw"]').replace(
+            "  - route:", "  - match: [{gateways: [mesh]}]\n    route:")
+        result, report = self._convert(self._vs("shop"), mesh_only)
+        statuses = self._status(result, "admin.example.com")
+        self.assertNotIn("migrated", statuses)
+        self.assertNotIn("refused", statuses)
+        self.assertNotIn("istio-virtualservice-export", codes(report))
+
+    def test_public_export_stays_live(self):
+        for export_to in (None, [], ["*"], [".", "*"]):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "admin.example.com"), ["migrated"])
+                self.assertNotIn("istio-virtualservice-export", codes(report))
+
+    def test_export_to_no_namespace_is_not_migrated(self):
+        result, report = self._convert(self._vs("shop"), self._vs("admin", ["~"]))
+        self.assertEqual(self._status(result, "admin.example.com"), [])
+        self.assertIn("istio-virtualservice-export", codes(report, "warning"))
+        self.assertEqual(self._status(result, "shop.example.com"), ["migrated"])
+
+    def test_malformed_export_is_not_migrated(self):
+        for export_to in (".", [7], {"ns": "."}):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "admin.example.com"), [])
+                self.assertIn("istio-virtualservice-export", codes(report, "error"))
+
+
 if __name__ == "__main__":
     unittest.main()
