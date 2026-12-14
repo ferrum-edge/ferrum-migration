@@ -2368,11 +2368,13 @@ class TraefikH2cBackendTest(unittest.TestCase):
         proxy = one_proxy(self, result.config, "=/items")
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
         self.assertEqual(proxy["backend_scheme"], "http")
-        self.assertIn("traefik-h2c-backend", codes(report, "warning"))
+        self.assertIn("traefik-h2c-backend", codes(report, "error"))
+        self.assertNotIn("traefik-h2c-backend", codes(report, "warning"))
 
     def test_mixed_h2c_and_http_pool_is_reported(self):
         _, report, _ = self._convert("h2c://127.0.0.1:18381", "http://127.0.0.1:18382")
-        self.assertIn("traefik-h2c-backend", codes(report, "warning"))
+        self.assertIn("traefik-h2c-backend", codes(report, "error"))
+        self.assertNotIn("traefik-h2c-backend", codes(report, "warning"))
 
     def test_plain_http_control(self):
         _, report, _ = self._convert("http://127.0.0.1:18381")
