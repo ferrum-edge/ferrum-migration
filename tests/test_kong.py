@@ -1928,3 +1928,32 @@ class KongConsumerHeadersTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KongSourceDefaultsTest(unittest.TestCase):
+    # #48: Kong's service schema defaults connect/read/write timeouts to 60000 ms and retries to 5. An omitted field
+    # must carry Kong's default, not Ferrum's (5s/30s/30s, no retry).
+    @staticmethod
+    def _convert(**service_fields):
+        service = {"name": "orders", "host": "orders.internal", "routes": [{"name": "r", "paths": ["/"]}]}
+        service.update(service_fields)
+        doc = {"_format_version": "3.0", "services": [service],
+               "upstreams": [{"name": "orders.internal",
+                              "targets": [{"target": "127.0.0.1:8080"}, {"target": "127.0.0.1:8081"}]}]}
+        return migrate("kong", yaml.safe_dump(doc))
+
+    def test_omitted_fields_use_kong_defaults(self):
+        result, _, _ = self._convert()
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"],
+                          proxy["backend_write_timeout_ms"]), (60000, 60000, 60000))
+        self.assertEqual(proxy["retry"], {"max_retries": 5, "retry_on_connect_failure": True,
+                                          "retryable_status_codes": []})
+
+    def test_explicit_values_are_kept(self):
+        result, _, _ = self._convert(retries=0, read_timeout=5000)
+        proxy = one_proxy(self, result.config, "/")
+        self.assertNotIn("retry", proxy)
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"]), (60000, 5000))
+        result, _, _ = self._convert(retries=2)
+        self.assertEqual(one_proxy(self, result.config, "/")["retry"]["max_retries"], 2)

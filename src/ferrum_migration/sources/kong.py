@@ -28,6 +28,9 @@ from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, check_route_bud
 PLATFORM = "kong"
 HTTP_PROTOCOLS = {"http", "https", "grpc", "grpcs", "ws", "wss"}
 STREAM_PROTOCOLS = {"tcp", "tls", "udp", "tls_passthrough"}
+#: Kong service schema defaults (kong/db/schema/entities/services.lua).
+KONG_DEFAULT_TIMEOUT_MS = 60_000
+KONG_DEFAULT_RETRIES = 5
 TLS_PROTOCOLS = {"https", "grpcs", "wss"}
 SERVICE_SCHEMES = {"http": "http", "grpc": "http", "ws": "http", "https": "https", "grpcs": "https", "wss": "https"}
 OBSERVABILITY_PLUGINS = {
@@ -1289,11 +1292,15 @@ class _Kong:
         else:
             result["backend"] = BackendRef(scheme=scheme, host=host, port=port, tls=tls)
         result["path"] = path if isinstance(path, str) and path not in ("", "/") else None
+        # Kong's service schema defaults the three timeouts to 60000 ms and retries to 5. Ferrum's defaults differ
+        # (5s connect, 30s read/write, no retry), so an omitted Kong field is written out with Kong's default.
         for field_name, attr in (("connect_timeout", "connect"), ("read_timeout", "read"), ("write_timeout", "write")):
-            value = util.as_int(service.get(field_name))
+            raw_value = service.get(field_name)
+            value = KONG_DEFAULT_TIMEOUT_MS if raw_value is None else util.as_int(raw_value)
             if value is not None:
                 result[attr] = value
-        retries = util.as_int(service.get("retries"))
+        raw_retries = service.get("retries")
+        retries = KONG_DEFAULT_RETRIES if raw_retries is None else util.as_int(raw_retries)
         if retries:
             result["retry"] = {"max_retries": min(retries, util.MAX_RETRIES), "retry_on_connect_failure": True,
                                "retryable_status_codes": []}

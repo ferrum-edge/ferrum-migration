@@ -162,7 +162,7 @@ SAFE_IGNORED = {
     "open_file_cache_errors", "reset_timedout_connection", "index", "absolute_redirect", "port_in_redirect",
     "server_name_in_redirect", "chunked_transfer_encoding", "proxy_ignore_client_abort",
     "proxy_socket_keepalive", "keepalive_disable", "lingering_close", "lingering_time", "lingering_timeout",
-    "output_buffers", "postpone_output", "aio", "directio", "proxy_next_upstream_tries",
+    "output_buffers", "postpone_output", "aio", "directio",
     "proxy_next_upstream_timeout", "real_ip_recursive", "variables_hash_max_size", "variables_hash_bucket_size",
     "map_hash_max_size", "map_hash_bucket_size", "status_zone", "http2_push_preload", "ssl_early_data",
     "grpc_buffer_size", "proxy_headers_hash_max_size", "proxy_headers_hash_bucket_size",
@@ -177,7 +177,7 @@ SAFE_IGNORED = {
 COSMETIC_IGNORED = {"error_page", "proxy_cache", "proxy_cache_valid", "proxy_cache_key", "proxy_cache_bypass",
                     "proxy_no_cache", "proxy_cache_use_stale", "proxy_cache_lock", "proxy_cache_methods",
                     "proxy_cookie_domain", "proxy_cookie_path", "sub_filter", "sub_filter_once", "sub_filter_types",
-                    "expires", "etag", "proxy_intercept_errors", "proxy_next_upstream", "limit_rate",
+                    "expires", "etag", "proxy_intercept_errors", "limit_rate",
                     "limit_rate_after", "proxy_pass_header", "proxy_ignore_headers", "proxy_redirect",
                     "add_trailer"}
 DEFINITIONS = {"map", "geo", "split_clients", "limit_conn_zone", "proxy_cache_path", "upstream", "limit_req_zone",
@@ -193,6 +193,14 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
               "grpc_ssl_trusted_certificate", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_name",
               "grpc_ssl_server_name", "gzip", "gzip_types", "gzip_comp_level", "gzip_min_length",
               "gzip_proxied", "gzip_disable", "gzip_http_version"} | INHERITED_ARRAYS
+#: NGINX's default proxy_/grpc_ connect, read and send timeouts (60s each).
+NGINX_DEFAULT_TIMEOUT_MS = 60_000
+#: proxy_next_upstream/grpc_next_upstream conditions NGINX accepts; the default is "error timeout".
+NEXT_UPSTREAM_CONDITIONS = {"error", "timeout", "invalid_header", "http_500", "http_502", "http_503", "http_504",
+                            "http_403", "http_404", "http_429", "non_idempotent", "off"}
+#: Methods NGINX treats as idempotent for next-upstream status retries (all but POST, LOCK and PATCH), as far as
+#: Ferrum's retryable_methods can name them.
+NGINX_IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"]
 PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
@@ -202,6 +210,8 @@ class _Scope:
     arrays: dict[str, list[list[str]]] = field(default_factory=dict)
     body_size: int | None = None
     timeouts: dict[str, int] = field(default_factory=dict)
+    next_upstream: dict[str, list[str]] = field(default_factory=dict)
+    next_upstream_tries: dict[str, int] = field(default_factory=dict)
     auth_basic: str | None = None
     auth_basic_file: str | None = None
     proxy_ssl: dict[str, str] = field(default_factory=dict)
@@ -248,6 +258,8 @@ class _Nginx:
 
     def apply(self, parent: _Scope, directives: list[Directive], ref: str) -> _Scope:
         child = _Scope(arrays=dict(parent.arrays), body_size=parent.body_size, timeouts=dict(parent.timeouts),
+                       next_upstream=dict(parent.next_upstream),
+                       next_upstream_tries=dict(parent.next_upstream_tries),
                        auth_basic=parent.auth_basic, auth_basic_file=parent.auth_basic_file,
                        proxy_ssl=dict(parent.proxy_ssl), grpc_ssl=dict(parent.grpc_ssl),
                        gzip=parent.gzip,
@@ -290,6 +302,20 @@ class _Nginx:
                 else:
                     self.report.warning("nginx-timeout", ref,
                                         f"{safe_label(name, 40)} has an invalid or oversized duration and was ignored.")
+            elif name in ("proxy_next_upstream", "grpc_next_upstream"):
+                unknown = [arg for arg in args if arg not in NEXT_UPSTREAM_CONDITIONS]
+                if not args or unknown:
+                    self.report.warning("nginx-next-upstream", ref, f"{safe_label(name, 40)} has no or unknown "
+                                        "conditions and was ignored.")
+                else:
+                    child.next_upstream[name.split("_", 1)[0]] = list(args)
+            elif name in ("proxy_next_upstream_tries", "grpc_next_upstream_tries"):
+                tries = util.as_int(args[0]) if len(args) == 1 else None
+                if tries is None or tries < 0:
+                    self.report.warning("nginx-next-upstream", ref, f"{safe_label(name, 40)} is not a non-negative "
+                                        "number and was ignored.")
+                else:
+                    child.next_upstream_tries[name.split("_", 1)[0]] = tries
             elif name == "auth_basic" and args:
                 child.auth_basic = args[0]
             elif name == "auth_basic_user_file" and args:
@@ -2180,11 +2206,47 @@ class _Nginx:
                     self.report.warning("nginx-slash-mismatch", ref, "The location ends with '/' but the proxy_pass "
                                         "URI does not: NGINX joins the rest of the path without a slash "
                                         "(/v1 + x = /v1x), whereas Ferrum inserts one (/v1/x).")
+        # NGINX applies 60s connect/read/send timeouts when none is configured; Ferrum's defaults are shorter
+        # (5s connect, 30s read and write), so the source defaults are written out.
         for name, attr in (("connect", "connect_timeout_ms"), ("read", "read_timeout_ms"), ("send", "write_timeout_ms")):
-            if name in scope.timeouts:
-                setattr(route, attr, scope.timeouts[name])
+            setattr(route, attr, scope.timeouts.get(name, NGINX_DEFAULT_TIMEOUT_MS))
+        if route.backend is not None and route.backend.upstream_key:
+            self._next_upstream(route, scope, grpc)
         self._headers(route, scope, grpc, ref)
         self._auth_and_limits(route, scope, ref)
+
+    def _next_upstream(self, route: RouteSpec, scope: _Scope, grpc: bool) -> None:
+        """Reproduce proxy_next_upstream/grpc_next_upstream for a route that uses an upstream block.
+
+        NGINX passes a failed request to the next server of the group (default conditions ``error timeout``),
+        at most ``*_next_upstream_tries`` times in total (0: no limit) and never to a server it already tried, so
+        a pool of N servers gets at most N - 1 retries. Ferrum's ``retry`` rotates targets in the same way.
+        """
+        prefix = "grpc" if grpc else "proxy"
+        conditions = scope.next_upstream.get(prefix, ["error", "timeout"])
+        if "off" in conditions:
+            return
+        servers = len(self.plan.upstreams[route.backend.upstream_key].targets)
+        retries = servers - 1
+        tries = scope.next_upstream_tries.get(prefix, 0)
+        if tries:
+            retries = min(retries, tries - 1)
+        retries = min(retries, util.MAX_RETRIES)
+        statuses = sorted(int(condition[5:]) for condition in conditions if condition.startswith("http_"))
+        connect = "error" in conditions or "timeout" in conditions
+        if retries <= 0 or not (connect or statuses):
+            return
+        retry: dict = {"max_retries": retries, "retry_on_connect_failure": connect, "retryable_status_codes": statuses}
+        if statuses:
+            methods = list(NGINX_IDEMPOTENT_METHODS)
+            if "non_idempotent" in conditions:
+                methods += ["POST", "PATCH"]
+            retry["retryable_methods"] = methods
+        route.retry = retry
+        if "invalid_header" in conditions:
+            self.report.warning("nginx-next-upstream", route.ref,
+                                f"{prefix}_next_upstream invalid_header is not reproduced: Ferrum does not pass a "
+                                "request with an invalid backend response to the next server.")
 
     def _tls(self, scope: _Scope, grpc: bool) -> tuple[TlsSpec, list[str]]:
         ssl = scope.grpc_ssl if grpc else scope.proxy_ssl
@@ -2283,6 +2345,13 @@ class _Nginx:
             else:
                 self.report.warning("nginx-upstream-directive", ref,
                                     f"Upstream directive {safe_label(directive.name, 40)} is not migrated.")
+        if not any_explicit_passive and len(spec.targets) > 1:
+            self.report.info("nginx-passive-health-default", ref,
+                             "NGINX's implicit max_fails=1 fail_timeout=10s (skip a server for 10s after one failed "
+                             "attempt) is not reproduced: Ferrum keeps selecting a failed server (a request that "
+                             "cannot connect to it is retried on another server unless next_upstream is off).",
+                             "Set max_fails/fail_timeout on the servers (mapped to passive health checks) or add "
+                             "health checks to the Ferrum upstream to take failed servers out of rotation.")
         if any_explicit_passive and peer_passive_policies:
             distinct_policies = set(peer_passive_policies)
             if len(distinct_policies) > 1:

@@ -4133,3 +4133,92 @@ class NginxBodySizeStreamingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NginxSourceDefaultsTest(unittest.TestCase):
+    # #48: NGINX applies 60s proxy timeouts and passes a failed request to the next server of an upstream block
+    # (proxy_next_upstream error timeout) even when nothing is written; Ferrum's defaults are 5s/30s/30s and no retry.
+    @staticmethod
+    def _convert(location: str, servers: str = "server 127.0.0.1:18081; server 127.0.0.1:18082;", extra: str = ""):
+        return nginx("""\
+            events {}
+            http {
+              upstream pool { %s }
+              server {
+                listen 8000;
+                %s
+                location / { %s }
+              }
+            }
+            """ % (servers, extra, location))
+
+    def _proxy(self, result):
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return proxy
+
+    def test_omitted_timeouts_and_next_upstream_use_nginx_defaults(self):
+        result, report, _ = self._convert("proxy_pass http://pool;")
+        proxy = self._proxy(result)
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"],
+                          proxy["backend_write_timeout_ms"]), (60000, 60000, 60000))
+        self.assertEqual(proxy["retry"], {"max_retries": 1, "retry_on_connect_failure": True,
+                                          "retryable_status_codes": []})
+        self.assertIn("nginx-passive-health-default", codes(report, "info"))
+
+    def test_explicit_timeout_is_kept(self):
+        result, _, _ = self._convert("proxy_pass http://pool;", extra="proxy_read_timeout 5s;")
+        proxy = self._proxy(result)
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"]), (60000, 5000))
+
+    def test_next_upstream_off_disables_retry(self):
+        for directive in ("proxy_next_upstream off;", "proxy_next_upstream_tries 1;"):
+            with self.subTest(directive=directive):
+                result, report, _ = self._convert("proxy_pass http://pool; " + directive)
+                self.assertNotIn("retry", self._proxy(result))
+                self.assertNotIn("nginx-directive-omitted", codes(report))
+
+    def test_tries_caps_the_retries(self):
+        four = " ".join(f"server 127.0.0.1:1808{i};" for i in range(1, 5))
+        result, _, _ = self._convert("proxy_pass http://pool;", servers=four)
+        self.assertEqual(self._proxy(result)["retry"]["max_retries"], 3)
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream_tries 2;", servers=four)
+        self.assertEqual(self._proxy(result)["retry"]["max_retries"], 1)
+
+    def test_status_conditions_become_status_retries(self):
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error http_503 http_502;")
+        retry = self._proxy(result)["retry"]
+        self.assertEqual(retry["retryable_status_codes"], [502, 503])
+        self.assertTrue(retry["retry_on_connect_failure"])
+        self.assertNotIn("POST", retry["retryable_methods"])
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream http_502 non_idempotent;")
+        retry = self._proxy(result)["retry"]
+        self.assertFalse(retry["retry_on_connect_failure"])
+        self.assertIn("POST", retry["retryable_methods"])
+
+    def test_invalid_header_is_reported(self):
+        result, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error invalid_header;")
+        self.assertTrue(self._proxy(result)["retry"]["retry_on_connect_failure"])
+        self.assertIn("nginx-next-upstream", codes(report, "warning"))
+
+    def test_single_server_backup_and_direct_backends_get_no_retry(self):
+        cases = [("proxy_pass http://pool;", "server 127.0.0.1:18081;"),
+                 ("proxy_pass http://pool;", "server 127.0.0.1:18081; server 127.0.0.1:18082 backup;"),
+                 ("proxy_pass http://127.0.0.1:18081;", "server 127.0.0.1:18081; server 127.0.0.1:18082;")]
+        for location, servers in cases:
+            with self.subTest(location=location, servers=servers):
+                result, _, _ = self._convert(location, servers=servers)
+                proxy = self._proxy(result)
+                self.assertNotIn("retry", proxy)
+                self.assertEqual(proxy["backend_read_timeout_ms"], 60000)
+
+    def test_grpc_next_upstream(self):
+        result, report, _ = self._convert("grpc_pass grpc://pool; grpc_next_upstream off;")
+        self.assertNotIn("retry", self._proxy(result))
+        result, _, _ = self._convert("grpc_pass grpc://pool;")
+        self.assertEqual(self._proxy(result)["retry"]["max_retries"], 1)
+
+    def test_explicit_passive_health_has_no_default_note(self):
+        result, report, _ = self._convert(
+            "proxy_pass http://pool;", servers="server 127.0.0.1:18081 max_fails=2; server 127.0.0.1:18082 max_fails=2;")
+        self.assertNotIn("nginx-passive-health-default", codes(report))

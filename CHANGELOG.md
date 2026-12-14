@@ -20,6 +20,27 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- NGINX and Kong inputs that omit upstream timeouts or retries now get the source's defaults instead
+  of Ferrum's. Before, a pool with one dead server answered about half its requests with 502, and a
+  response taking 30-60 s ended in 504, with exit 0 and no caveat.
+  - **NGINX.** An omitted `proxy_`/`grpc_` connect, read or send timeout is written as NGINX's 60s
+    default.
+  - **NGINX `proxy_next_upstream`/`grpc_next_upstream`** are now migrated instead of being ignored
+    as cosmetic (or, for `grpc_next_upstream`, refused). A `proxy_pass`/`grpc_pass` to an `upstream`
+    block with more than one server gets a `retry` block:
+    - connection failures are retried on another server, as with NGINX's default `error timeout`;
+    - `max_retries` is the number of servers minus one, capped by `*_next_upstream_tries`;
+    - `http_5xx`/`403`/`404`/`429` conditions become status retries for idempotent methods (plus
+      `POST`/`PATCH` with `non_idempotent`);
+    - `off` emits no retry, and `invalid_header` is reported as not reproduced
+      (`nginx-next-upstream`).
+  - **NGINX implicit passive health.** NGINX's implicit `max_fails=1 fail_timeout=10s` is noted as
+    not reproduced (info `nginx-passive-health-default`).
+  - **Kong.** An omitted service `connect_timeout`, `read_timeout` or `write_timeout` is written as
+    60000 ms, and an omitted `retries` as 5. `retries: 0` still emits no retry.
+  - **`--strict`.** Because every forwarding Kong route now carries timeouts, Kong conversions
+    report the `timeout-approximate` warning like the other sources, so `--strict` exits 4 for them.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
