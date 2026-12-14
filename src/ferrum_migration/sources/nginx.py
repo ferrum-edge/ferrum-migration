@@ -2285,7 +2285,7 @@ class _Nginx:
                                 "bidirectional-streaming RPCs). A request to a failed server fails instead.",
                                 "Add health checks to the Ferrum upstream so failed servers leave the rotation.")
             return
-        statuses = sorted(int(condition[5:]) for condition in conditions if condition.startswith("http_"))
+        statuses = sorted({int(condition[5:]) for condition in conditions if condition.startswith("http_")})
         connect = "error" in conditions or "timeout" in conditions
         if not (connect or statuses):
             return
@@ -2294,6 +2294,11 @@ class _Nginx:
                                 f"{prefix}_next_upstream http_504 without timeout: Ferrum answers a backend response "
                                 "timeout with its own 504, which it also retries, while NGINX does not pass a timed-out "
                                 "request on unless timeout is listed.")
+        if 502 in statuses and "error" not in conditions:
+            self.report.warning("nginx-next-upstream", ref,
+                                f"{prefix}_next_upstream http_502 without error: Ferrum answers a connection reset "
+                                "after the request was sent with its own 502, which it also retries, while NGINX does "
+                                "not pass such a request on unless error is listed.")
         if connect:
             self.post_connect_retry_refs.append(ref)
         if connect and not ("error" in conditions and "timeout" in conditions):

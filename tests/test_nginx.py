@@ -4233,6 +4233,18 @@ class NginxSourceDefaultsTest(unittest.TestCase):
         _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout http_504;")
         self.assertNotIn("nginx-next-upstream", codes(report))
 
+    def test_http_502_without_error_is_reported(self):
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream timeout http_502;")
+        msgs = [c.message for c in report.caveats if c.code == "nginx-next-upstream"]
+        self.assertTrue(any("http_502" in m for m in msgs))
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout http_502;")
+        self.assertNotIn("nginx-next-upstream", codes(report))
+
+    def test_repeated_status_conditions_are_deduplicated(self):
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout http_503; "
+                                     "proxy_next_upstream http_503;")
+        self.assertEqual(self._proxy(result)["retry"]["retryable_status_codes"], [503])
+
     def test_post_connect_failover_is_reported_once(self):
         result, report, _ = nginx("""\
             events {}
