@@ -484,6 +484,23 @@ def _validate_termination(route: RouteSpec) -> None:
         route.refuse(problem)
 
 
+def _fit_upstream_weights(upstream: UpstreamSpec, report: Report) -> None:
+    """Bring target weights into Ferrum's range for the whole upstream at once, keeping the split's ratios."""
+    weights, outcome = util.fit_target_weights([target.weight for target in upstream.targets])
+    for target, weight in zip(upstream.targets, weights):
+        target.weight = weight
+    if outcome == "reduced":
+        report.info("upstream-weights-reduced", upstream.ref,
+                    f"Target weights exceed Ferrum's {util.MAX_TARGET_WEIGHT} limit and were divided by their common "
+                    "divisor; the traffic shares are unchanged.")
+    elif outcome == "scaled":
+        report.warning("upstream-weights-scaled", upstream.ref,
+                       f"Target weights exceed Ferrum's {util.MAX_TARGET_WEIGHT} limit and have no common divisor "
+                       "that brings them within it; they were scaled proportionally and rounded, so traffic shares "
+                       "differ slightly from the source.",
+                       "Check the emitted target weights, or restate the source weights in smaller units.")
+
+
 def _validate_backend(route: RouteSpec, plan: Plan, options: EmitOptions, report: Report) -> None:
     backend = route.backend
     if backend is None:
@@ -506,7 +523,7 @@ def _validate_backend(route: RouteSpec, plan: Plan, options: EmitOptions, report
                 route.refuse(f"upstream target {safe_label(target.host)} is not a valid host/port")
                 return
             target.host = host
-            target.weight = max(1, min(int(target.weight), util.MAX_TARGET_WEIGHT))
+        _fit_upstream_weights(upstream, report)
         if backend.scheme == "https":
             if upstream.tls.sni is not None and not util.valid_backend_tls_sni(upstream.tls.sni):
                 route.refuse("upstream backend TLS SNI is not a valid DNS hostname")

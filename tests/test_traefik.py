@@ -269,6 +269,56 @@ class TraefikServersTransportTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/w")["labels"]["ferrum-migration/status"], "refused")
 
 
+class TraefikWeightedChildWeightTest(unittest.TestCase):
+    """Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 excludes the child."""
+
+    def _convert(self, children):
+        doc = yaml.safe_dump({"http": {
+            "routers": {"r": {"rule": "PathPrefix(`/w`)", "service": "split"}},
+            "services": {
+                "split": {"weighted": {"services": children}},
+                "blue": {"loadBalancer": {"servers": [{"url": "http://blue.internal:80"}]}},
+                "green": {"loadBalancer": {"servers": [{"url": "http://green.internal:80"}]}},
+            },
+        }})
+        result, report, _ = asserted(doc)
+        return one_proxy(self, result.config, "/w"), result.config, report
+
+    def _targets(self, config, proxy):
+        return {t["host"]: t["weight"] for t in upstream_of(config, proxy)["targets"]}
+
+    def test_omitted_weight_defaults_to_one(self):
+        omitted, config, report = self._convert([{"name": "blue", "weight": 3}, {"name": "green"}])
+        explicit, explicit_config, _ = self._convert([{"name": "blue", "weight": 3}, {"name": "green", "weight": 1}])
+        self.assertEqual(omitted["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(self._targets(config, omitted), {"blue.internal": 1000, "green.internal": 333})
+        self.assertEqual(self._targets(config, omitted), self._targets(explicit_config, explicit))
+        self.assertNotIn("route-refused", codes(report))
+
+    def test_all_weights_omitted_split_evenly(self):
+        proxy, config, _ = self._convert([{"name": "blue"}, {"name": "green"}])
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(self._targets(config, proxy), {"blue.internal": 1000, "green.internal": 1000})
+
+    def test_explicit_null_weight_defaults_to_one(self):
+        proxy, config, _ = self._convert([{"name": "blue", "weight": 3}, {"name": "green", "weight": None}])
+        self.assertEqual(self._targets(config, proxy), {"blue.internal": 1000, "green.internal": 333})
+
+    def test_explicit_zero_weight_still_excludes_child(self):
+        proxy, config, _ = self._convert([{"name": "blue", "weight": 3}, {"name": "green", "weight": 0}])
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(set(self._targets(config, proxy)), {"blue.internal"})
+        proxy, _config, _ = self._convert([{"name": "blue", "weight": 0}, {"name": "green", "weight": 0}])
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+
+    def test_invalid_weight_refuses_route(self):
+        for bad in ("heavy", -1, 1.5, True, [1]):
+            with self.subTest(weight=bad):
+                proxy, _config, report = self._convert([{"name": "blue", "weight": 3}, {"name": "green", "weight": bad}])
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn("route-refused", codes(report, "error"))
+
+
 class TraefikClientAuthTest(unittest.TestCase):
     """The default TLS options' clientAuth becomes the frontend client CA of every HTTPS route, or refuses them all;
     it is never dropped. (Other TLS options refuse HTTPS through the handshake scope; see TraefikHandshakeScopeTest.)"""

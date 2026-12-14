@@ -18,6 +18,15 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   and `weight=1` previously converted with no report, although Ferrum splits its traffic without
   regard to the weights. Applies to every source, except where the source's own selection ignores
   weights as well (Envoy and Istio `RANDOM`).
+- Upstream target weights above Ferrum's 65535 limit are no longer clipped one by one, which
+  flattened a 900000/100000 split to 65535/65535 (50/50, plain round robin) without a report.
+  The whole upstream is now divided by its common divisor when that is exact (900000/100000 becomes
+  9/1, info `upstream-weights-reduced`), and otherwise scaled proportionally with a warning
+  (`upstream-weights-scaled`). Applies to every source.
+- Traefik `weighted` services no longer drop children that omit `weight`. Traefik gives such a
+  child weight 1, but the converter treated it as 0 and silently left it out of the merged upstream
+  (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight
+  that is not a non-negative integer now refuses the route instead of being treated as 0.
 
 ## [1.1.0] - 2026-12-07
 
