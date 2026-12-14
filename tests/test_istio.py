@@ -1765,5 +1765,90 @@ class IstioAuditFixesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+
+class IstioDottedDestinationHostTest(unittest.TestCase):
+    """#47: Istio expands only a destination host without a dot (pilot ResolveShortnameToFQDN). A two-label host
+    such as `legacy.corp` is taken as written, so a ServiceEntry declaring it must be used."""
+
+    GATEWAY_AND_ROUTE = textwrap.dedent("""\
+        apiVersion: networking.istio.io/v1
+        kind: Gateway
+        metadata: {name: gw, namespace: istio-system}
+        spec:
+          selector: {istio: ingressgateway}
+          servers:
+          - port: {number: 8080, name: http, protocol: HTTP}
+            hosts: ["*"]
+        ---
+        apiVersion: networking.istio.io/v1
+        kind: VirtualService
+        metadata: {name: legacy, namespace: apps}
+        spec:
+          hosts: ["legacy.example.com"]
+          gateways: ["istio-system/gw"]
+          http:
+          - route: [{destination: {host: HOST, port: {number: 19000}}}]
+        """)
+
+    @staticmethod
+    def service_entry(host, resolution, endpoints=True):
+        text = textwrap.dedent(f"""\
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: ServiceEntry
+            metadata: {{name: legacy, namespace: apps}}
+            spec:
+              hosts: ["{host}"]
+              location: MESH_EXTERNAL
+              resolution: {resolution}
+              ports: [{{number: 19000, name: http, protocol: HTTP}}]
+            """)
+        if endpoints:
+            text += "  endpoints: [{address: 10.20.30.40}]\n"
+        return text
+
+    def _convert(self, host, extra=""):
+        result, report, _ = migrate("istio", self.GATEWAY_AND_ROUTE.replace("HOST", host) + extra)
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return upstream_of(result.config, proxy), report
+
+    def test_two_label_service_entry_host_uses_its_endpoints(self):
+        for host in ("legacy.corp", "legacy.corp.example"):
+            with self.subTest(host=host):
+                upstream, report = self._convert(host, self.service_entry(host, "STATIC"))
+                self.assertEqual([(t["host"], t["port"]) for t in upstream["targets"]], [("10.20.30.40", 19000)])
+                self.assertNotIn("istio-destination-host", codes(report))
+
+    def test_two_label_dns_service_entry_host_is_used_as_written(self):
+        upstream, _report = self._convert("httpbin.org", self.service_entry("httpbin.org", "DNS", endpoints=False))
+        self.assertEqual([(t["host"], t["port"]) for t in upstream["targets"]], [("httpbin.org", 19000)])
+
+    def test_destination_rule_for_a_two_label_service_entry_host_still_applies(self):
+        rule = textwrap.dedent("""\
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: legacy, namespace: apps}
+            spec:
+              host: legacy.corp
+              trafficPolicy:
+                loadBalancer: {simple: LEAST_REQUEST}
+            """)
+        upstream, _report = self._convert("legacy.corp", self.service_entry("legacy.corp", "STATIC") + rule)
+        self.assertEqual(upstream["algorithm"], "least_connections")
+        self.assertEqual([t["host"] for t in upstream["targets"]], ["10.20.30.40"])
+
+    def test_two_label_host_without_service_entry_is_used_as_written_and_reported(self):
+        upstream, report = self._convert("reviews.prod")
+        self.assertEqual([t["host"] for t in upstream["targets"]], ["reviews.prod"])
+        self.assertIn("istio-destination-host", codes(report, "warning"))
+
+    def test_short_name_is_still_expanded_in_the_rule_namespace(self):
+        upstream, report = self._convert("reviews")
+        self.assertEqual([t["host"] for t in upstream["targets"]], ["reviews.apps.svc.cluster.local"])
+        self.assertNotIn("istio-destination-host", codes(report))
+
+
 if __name__ == "__main__":
     unittest.main()

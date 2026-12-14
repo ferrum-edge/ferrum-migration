@@ -20,6 +20,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Istio destination hosts with exactly two labels (`httpbin.org`, `legacy.corp`) are no longer rewritten to
+  `<host>.svc.cluster.local`. Istio expands only a host without a dot, so a ServiceEntry declaring such a
+  host was never matched: its endpoints were dropped and the route pointed at a name that does not resolve
+  (502), with exit 0. Such hosts are now taken as written, and a two-label host that no ServiceEntry
+  declares gets warning `istio-destination-host` instead of being read as `<service>.<namespace>`. An IPv6
+  destination address is no longer expanded either.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum

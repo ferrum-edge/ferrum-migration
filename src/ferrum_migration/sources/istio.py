@@ -1129,6 +1129,12 @@ class _Istio:
                 spec.refuse("subset routing needs pod labels; use Ferrum's native Istio support in Kubernetes")
                 return
             fqdn = _fqdn(host.lower(), namespace)
+            if fqdn.count(".") == 1 and not _is_ip(fqdn) and not self._has_service_entry(fqdn):
+                self.report.warning("istio-destination-host", spec.ref,
+                                    f"Destination host {safe_label(fqdn)} contains a dot, so Istio does not expand it "
+                                    "as a short name, and no ServiceEntry in the input declares it; it is used as "
+                                    "written. If it names a Kubernetes Service in another namespace, write the full "
+                                    "<service>.<namespace>.svc.cluster.local name.")
             raw_port = mapping(destination.get("port")).get("number")
             port = util.parse_port(raw_port)
             if raw_port is not None and port is None:
@@ -1822,14 +1828,20 @@ _PORT_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?")
 
 
 def _fqdn(host: str, namespace: str) -> str:
-    if host.endswith(".svc.cluster.local") or "*" in host:
+    """Resolve a rule's host as Istio does (pilot ``ResolveShortnameToFQDN``): only a short name without a dot is
+    expanded to ``<name>.<rule namespace>.svc.cluster.local``. A host with a dot (``httpbin.org``,
+    ``reviews.prod``), an IP address and ``*`` are taken as written; ``reviews.prod`` is not a Service shorthand."""
+    if "." in host or "*" in host or _is_ip(host):
         return host
-    parts = host.split(".")
-    if len(parts) == 1:
-        return f"{host}.{namespace}.svc.cluster.local"
-    if len(parts) == 2:
-        return f"{host}.svc.cluster.local"
-    return host
+    return f"{host}.{namespace}.svc.cluster.local"
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 def _bind_hosts(vs_hosts: list[str], vs_ns: str, gw_ns: str, server_hosts: list[str]) -> list[str] | None:
