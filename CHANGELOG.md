@@ -23,9 +23,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 - An NGINX `return` text response now carries the effective `default_type` as its media type,
   instead of always `text/plain`. A `location = /health { default_type application/json; return 200
   '{}'; }` used to answer as `text/plain`. The type is inherited from `http`/`server`, and an exact
-  location ending in `.html`, `.gif` or `.jpg` gets NGINX's built-in type. With `include mime.types`
-  or a `types` block, which is not read, a response whose type depends on the URI's extension is
-  reported (`nginx-return-content-type`).
+  location ending in `.html`, `.gif` or `.jpg` gets NGINX's built-in type. An inline `types` block
+  is read; with an included types file (`include mime.types`), which is not read, a response whose
+  type depends on the URI's extension is reported (`nginx-return-content-type`).
 
 - Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
   Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
