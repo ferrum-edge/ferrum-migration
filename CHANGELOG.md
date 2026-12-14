@@ -12,6 +12,16 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ### Security
 
+- **NGINX: `ssl_verify_depth` was dropped, so migrated mTLS admitted client certificates through longer CA chains.**
+  NGINX rejects a client certificate whose chain has more intermediate CAs than `ssl_verify_depth` (default 1).
+  Ferrum Edge has no such setting and accepts up to 6, and the converter skipped every unhandled `ssl_*` directive
+  without a report (exit 0). **A server that verifies client certificates with an effective depth below 6, including
+  NGINX's default of 1, now has its routes refused** (error `nginx-ssl-verify-depth`, exit 4); once the client CA
+  bundle is known not to issue deeper chains, set `ssl_verify_depth 6` in a copy of the input. A depth above 6 is
+  stricter in Ferrum (warning). Unhandled `ssl_*` and `gzip_*` directives are no longer skipped
+  silently: harmless TLS session, cache, stapling and logging settings are listed explicitly, and any other one
+  refuses its scope like an unknown directive.
+
 - **Envoy: request-header sanitization was dropped, so clients could send identity headers Envoy removed or
   overwrote.** Envoy's connection manager removes `route_config.internal_only_headers`, a client-supplied
   `x-forwarded-client-cert` (default `forward_client_cert_details: SANITIZE`), `x-envoy-internal` and the other
