@@ -1777,7 +1777,8 @@ class _Envoy:
                                           "typed_per_filter_config", "per_filter_config", "host_rewrite_literal")):
                 problems.append("per-cluster header, host-rewrite or filter overrides in weighted clusters")
             result = self._cluster(str(child.get("name")), hash_on)
-            if result.get("health_refused") and (child.get("weight") is None or _proto_uint32(child["weight"]) == 0):
+            if result.get("health_refused") and not weighted.get("runtime_key_prefix") \
+                    and (child.get("weight") is None or _proto_uint32(child["weight"]) == 0):
                 # Envoy sends a zero-weight cluster no requests, so how it would spread them does not matter.
                 continue
             problems += result["problems"]
@@ -1855,8 +1856,10 @@ def _envoy_health_status(value: Any) -> str | None:
 
 
 def _envoy_thread_aware(raw: dict) -> bool:
-    """Whether the cluster's policy is one of Envoy's hash-table balancers (RING_HASH, MAGLEV)."""
-    return str(raw.get("lb_policy", "ROUND_ROBIN")).upper() in ("RING_HASH", "MAGLEV")
+    """Whether the cluster's policy is one of Envoy's hash-table balancers (RING_HASH, MAGLEV). A typed
+    ``load_balancing_policy`` takes precedence over ``lb_policy`` in Envoy and is not read here, so it counts as no."""
+    return not raw.get("load_balancing_policy") \
+        and str(raw.get("lb_policy", "ROUND_ROBIN")).upper() in ("RING_HASH", "MAGLEV")
 
 
 def _envoy_distribute_load(availability: list[int], total_load: int, normalized: int) -> tuple[list[int], int, int]:

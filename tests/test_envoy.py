@@ -2190,6 +2190,14 @@ class EnvoyEndpointHealthStatusTest(unittest.TestCase):
                                                       cluster_extra={"lb_policy": policy})
                 self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
                 self.assertFalse(report.has_errors)
+        # A typed load_balancing_policy takes precedence over lb_policy in Envoy: no hash-table exception.
+        _result, report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "DEGRADED")],
+                                               cluster_extra={"lb_policy": "RING_HASH", "load_balancing_policy": {
+                                                   "policies": [{"typed_extension_config": {
+                                                       "name": "rr", "typed_config": {"@type": "type.googleapis.com/"
+                                                       "envoy.extensions.load_balancing_policies.round_robin.v3."
+                                                       "RoundRobin"}}}]}})
+        self._assert_refused(report, proxy)
 
     def test_strict_dns_failover_tier_does_not_matter_while_priority_zero_is_healthy(self):
         result, _report, proxy = self._convert([_endpoint("a.internal")], cluster_type="STRICT_DNS",
@@ -2209,10 +2217,14 @@ class EnvoyEndpointHealthStatusTest(unittest.TestCase):
         result, report, _ = migrate("envoy", yaml.safe_dump(doc))
         self.assertEqual(self._hosts(result, one_proxy(self, result.config, "/")), ["10.0.0.1"])
         self.assertFalse(report.has_errors)
-        # With traffic, the same canary refuses the route.
-        route["route"]["weighted_clusters"]["clusters"][1]["weight"] = 10
-        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
-        self._assert_refused(report, one_proxy(self, result.config, "/"))
+        # With traffic, or with runtime-overridable weights, the same canary refuses the route.
+        for change in ({"clusters": [{"name": "c", "weight": 100}, {"name": "d", "weight": 10}]},
+                       {"clusters": [{"name": "c", "weight": 100}, {"name": "d", "weight": 0}],
+                        "runtime_key_prefix": "routing.canary"}):
+            with self.subTest(change=change):
+                route["route"]["weighted_clusters"].update(change)
+                result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+                self._assert_refused(report, one_proxy(self, result.config, "/"))
 
     def test_weighted_clusters_merge_only_eligible_endpoints(self):
         doc = minimal_bootstrap({"prefix": "/"})
