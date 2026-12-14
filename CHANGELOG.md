@@ -91,6 +91,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   The whole upstream is now divided by its common divisor when that is exact (900000/100000 becomes
   9/1, info `upstream-weights-reduced`), and otherwise scaled proportionally with a warning
   (`upstream-weights-scaled`). Applies to every source.
+- Traefik `h2c://` load-balancer servers are now reported (error `traefik-h2c-backend`, exit 4; the
+  route is still emitted, because native gRPC to such a backend works unchanged). They
+  became plain `http` targets with no caveat, but Ferrum uses HTTP/2 prior knowledge to a plaintext
+  backend only for native gRPC requests. Every other request goes over HTTP/1.1, which an
+  HTTP/2-only backend answers with an error, so Ferrum returns 502.
+
 - Traefik `weighted` services no longer drop children that omit `weight`. Traefik gives such a
   child weight 1, but the converter treated it as 0 and silently left it out of the merged upstream
   (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight
