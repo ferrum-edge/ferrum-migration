@@ -10,6 +10,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- Traefik `weighted` services no longer drop children that omit `weight`. Traefik gives such a
+  child weight 1, but the converter treated it as 0 and silently left it out of the merged upstream
+  (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight
+  that is not a non-negative integer now refuses the route instead of being treated as 0.
+
 ## [1.1.0] - 2026-12-07
 
 Targets **Ferrum Edge `v1.1.0`** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`), replacing
