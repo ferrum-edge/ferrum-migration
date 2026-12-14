@@ -207,7 +207,8 @@ class _Scope:
     auth_basic: str | None = None
     auth_basic_file: str | None = None
     default_type: str = "text/plain"
-    types_configured: bool = False
+    types_map: dict[str, str] = field(default_factory=lambda: dict(NGINX_BUILTIN_TYPES))
+    types_unread: bool = False
     proxy_ssl: dict[str, str] = field(default_factory=dict)
     grpc_ssl: dict[str, str] = field(default_factory=dict)
     gzip: str | None = None
@@ -253,7 +254,8 @@ class _Nginx:
     def apply(self, parent: _Scope, directives: list[Directive], ref: str) -> _Scope:
         child = _Scope(arrays=dict(parent.arrays), body_size=parent.body_size, timeouts=dict(parent.timeouts),
                        auth_basic=parent.auth_basic, auth_basic_file=parent.auth_basic_file,
-                       default_type=parent.default_type, types_configured=parent.types_configured,
+                       default_type=parent.default_type, types_map=parent.types_map,
+                       types_unread=parent.types_unread,
                        proxy_ssl=dict(parent.proxy_ssl), grpc_ssl=dict(parent.grpc_ssl),
                        gzip=parent.gzip,
                        gzip_types=list(parent.gzip_types) if parent.gzip_types is not None else None,
@@ -263,6 +265,10 @@ class _Nginx:
                        gzip_http_version=parent.gzip_http_version,
                        problems=list(parent.problems))
         level: dict[str, list[list[str]]] = {}
+        # A level with `types` blocks (an included mime.types is one) replaces the inherited types map; several
+        # blocks in one level add up. mime.types itself is never read.
+        level_types: dict[str, str] | None = None
+        level_types_unread = False
         for directive in directives:
             name, args = directive.name, directive.args
             if name in ("allow", "deny"):
@@ -274,7 +280,8 @@ class _Nginx:
                 target = args[0] if args else ""
                 base = target.rsplit("/", 1)[-1]
                 if base == "mime.types":
-                    child.types_configured = True
+                    level_types = level_types if level_types is not None else {}
+                    level_types_unread = True
                     continue
                 if base == "proxy_params":
                     level.setdefault("proxy_set_header", []).extend([[k, v] for k, v in PROXY_PARAMS])
@@ -296,13 +303,14 @@ class _Nginx:
                 else:
                     self.report.warning("nginx-timeout", ref,
                                         f"{safe_label(name, 40)} has an invalid or oversized duration and was ignored.")
-            elif name == "default_type":
-                if len(args) == 1 and header_value_ok(args[0], nonempty=True, strict_ws=True):
-                    child.default_type = args[0]
-                else:
-                    child.problems.append("default_type is not a single valid media type")
+            elif name == "default_type" and len(args) == 1:
+                # Any string is accepted, as in NGINX; it is checked where a return response uses it.
+                child.default_type = args[0]
             elif name == "types":
-                child.types_configured = True
+                level_types = level_types if level_types is not None else {}
+                for entry in directive.block or []:
+                    for extension in entry.args:
+                        level_types[extension.lower()] = entry.name
             elif name == "auth_basic" and args:
                 child.auth_basic = args[0]
             elif name == "auth_basic_user_file" and args:
@@ -348,6 +356,8 @@ class _Nginx:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
             child.arrays[name] = entries
+        if level_types is not None:
+            child.types_map, child.types_unread = level_types, level_types_unread
         return child
 
     # ----------------------------------------------------------------- run
@@ -2135,9 +2145,15 @@ class _Nginx:
             route.termination = {"status_code": code, "headers": {"location": value}, "body": ""}
         elif code in (204, 205, 304):
             route.termination = {"status_code": code, "body": value or ""}
+        elif value is None:
+            # A status-only return answers with NGINX's own status page; the types map is not consulted.
+            route.termination = {"status_code": code, "content_type": "text/plain", "body": ""}
         else:
-            route.termination = {"status_code": code, "content_type": self._return_content_type(route, scope),
-                                 "body": value or ""}
+            content_type = self._return_content_type(route, scope)
+            if not header_value_ok(content_type, nonempty=True, strict_ws=True):
+                route.refuse("the effective default_type is not a representable Content-Type value")
+                return
+            route.termination = {"status_code": code, "content_type": content_type, "body": value}
 
     def _return_content_type(self, route: RouteSpec, scope: _Scope) -> str:
         """The Content-Type NGINX gives a ``return`` text response (ngx_http_set_content_type).
@@ -2146,19 +2162,20 @@ class _Nginx:
         is fixed only for an exact location; any other location answers URIs with every extension.
         """
         segment = (route.path or "").rsplit("/", 1)[-1] if route.kind == "exact" else ""
-        extension = segment.rsplit(".", 1)[1].lower() if "." in segment else ""
-        if not scope.types_configured:
-            # NGINX's built-in map only knows html, gif and jpg; other URIs get default_type.
-            return NGINX_BUILTIN_TYPES.get(extension, scope.default_type)
-        if route.kind == "exact" and not extension:
-            return scope.default_type
+        dot = segment.rfind(".")
+        # A dot that starts the last segment (/.env) does not begin an extension in NGINX's URI parser.
+        extension = segment[dot + 1:].lower() if dot > 0 else ""
         if route.kind == "exact":
-            self.report.warning("nginx-return-content-type", route.ref,
-                                "NGINX answers this return with the media type its types map (mime.types or a "
-                                "types block, which is not read) gives the location's file extension; Ferrum "
-                                "answers with the default_type instead.",
-                                "Check the emitted request_termination content_type.")
-        else:
+            if extension in scope.types_map:
+                return scope.types_map[extension]
+            if extension and scope.types_unread:
+                self.report.warning("nginx-return-content-type", route.ref,
+                                    "NGINX answers this return with the media type its types map (mime.types, which "
+                                    "is not read) gives the location's file extension; Ferrum answers with the "
+                                    "default_type instead.",
+                                    "Check the emitted request_termination content_type.")
+            return scope.default_type
+        if scope.types_unread or (scope.types_map and scope.types_map != NGINX_BUILTIN_TYPES):
             self.report.info("nginx-return-content-type", route.ref,
                              "NGINX picks this return response's media type from the request URI's file extension "
                              "through its types map; Ferrum always answers with the default_type (URIs without an "

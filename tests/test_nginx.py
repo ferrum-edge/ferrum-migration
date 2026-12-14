@@ -4196,3 +4196,38 @@ class NginxReturnContentTypeTest(unittest.TestCase):
         result, report, _ = self._convert("include mime.types; default_type application/json;", "",
                                           "location = /health { return 200 '{}'; }")
         self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_empty_default_type_only_affects_return_responses(self):
+        # NGINX accepts any string; an unrepresentable one refuses only a return response that uses it.
+        result, _, _ = self._convert('default_type "";', "",
+                                     "location /api/ { proxy_pass http://127.0.0.1:8080; } "
+                                     "location = /json { default_type application/json; return 200 '{}'; } "
+                                     "location = /bare { return 200 'x'; }")
+        status = {p.get("listen_path"): p["labels"]["ferrum-migration/status"] for p in result.config["proxies"]}
+        self.assertEqual(status["/api"], "migrated")
+        self.assertEqual(self._content_type(result, "=/json"), "application/json")
+        self.assertEqual(status["=/bare"], "refused")
+
+    def test_inline_and_empty_types_blocks(self):
+        # An inline types block is read; an empty one turns extension mapping off (no caveat).
+        result, report, _ = self._convert("include mime.types;", "types { application/json json; }",
+                                          "location = /data.json { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/data.json"), "application/json")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+        result, report, _ = self._convert("include mime.types;", "",
+                                          "location = /file.jpg { types {} default_type application/octet-stream; "
+                                          "return 200 'test'; }")
+        self.assertEqual(self._content_type(result, "=/file.jpg"), "application/octet-stream")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_status_only_return_does_not_consult_types(self):
+        result, report, _ = self._convert("include mime.types;", "", "location = /error.json { return 404; }")
+        self.assertEqual(self._content_type(result, "=/error.json"), "text/plain")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_leading_dot_is_not_an_extension(self):
+        result, _, _ = self._convert("", "", "location = /.html { default_type application/json; "
+                                             "return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/.html"), "application/json")
+        _, report, _ = self._convert("include mime.types;", "", "location = /.env { return 200 'x'; }")
+        self.assertNotIn("nginx-return-content-type", codes(report))
