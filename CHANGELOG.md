@@ -20,6 +20,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Kong consistent-hashing upstreams with a `hash_fallback` other than `none` or `ip` (for example
+  a fallback header) are now reported (warning `kong-hash-fallback`). Ferrum hashes on one key and
+  uses the client IP when the primary header or cookie is missing, so requests without it can be
+  balanced differently than in Kong. Before, the fallback was dropped without a caveat.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
