@@ -1982,5 +1982,34 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
 
 
+
+class EnvoyEmptyMessageMatcherTest(unittest.TestCase):
+    """#46: `grpc: {}` is an empty message that still restricts the route to gRPC requests; it must refuse like a
+    non-empty gRPC matcher instead of being read as absent. Empty repeated matchers still add no condition."""
+
+    def _convert(self, extra_match):
+        doc = minimal_bootstrap({"path_separated_prefix": "/orders", **extra_match})
+        vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]
+        vhost["routes"].append({"name": "ordinary", "match": {"prefix": "/"}, "route": {"cluster": "c"}})
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        return result, report, one_proxy(self, result.config, "/orders")
+
+    def test_empty_message_matchers_refuse_the_route(self):
+        for extra in ({"grpc": {}}, {"grpc": {"unused": True}}, {"runtime_fraction": {}}):
+            with self.subTest(extra=extra):
+                _result, report, proxy = self._convert(extra)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertTrue(report.has_errors)
+
+    def test_absent_null_and_empty_repeated_matchers_still_migrate(self):
+        for extra in ({}, {"grpc": None}, {"headers": []}, {"query_parameters": []}, {"dynamic_metadata": []},
+                      {"tls_context": {}}):
+            with self.subTest(extra=extra):
+                _result, report, proxy = self._convert(extra)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertFalse(report.has_errors)
+
+
 if __name__ == "__main__":
     unittest.main()

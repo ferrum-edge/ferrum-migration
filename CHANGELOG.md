@@ -20,6 +20,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- An Envoy route matching on an empty `grpc: {}` message is now refused like any other gRPC matcher. The
+  empty message still restricts the route to gRPC requests in Envoy, but the converter read it as absent
+  and migrated the route for every request, so ordinary HTTP requests reached the gRPC backend instead of
+  the HTTP fallback route. Empty repeated matchers (`headers: []`) still add no condition.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
