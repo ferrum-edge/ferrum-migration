@@ -49,15 +49,15 @@ constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 | route `paths` (one proxy per path), `hosts`, `methods`, `strip_path`, `preserve_host`, `regex_priority` | `listen_path`, `hosts`, `allowed_methods`, `strip_listen_path`, `preserve_host_header` | `~regex` paths become start-anchored Ferrum regexes (matching Kong's traditional / `traditional_compatible` start-anchored regex behavior); regex + `strip_path` refused. Regex routes are reordered by Kong's traditional-router precedence (`match_weight`, plain-host-only, `regex_priority` descending) so Ferrum's config-order regex matching preserves representable Kong priority; overlapping regex routes with equal precedence, conflicting host-tier/wildcard specificity, or non-covering method restrictions are refused (fail closed). Literal paths are string prefixes in Kong's traditional and traditional_compatible routers, so `/api` also matched `/apix`. The path is never widened; when such siblings do not reach an equivalent route in Ferrum (always the case with `strip_path: true`), the route gets a `prefix-string-siblings` error |
 | route `headers`, `snis`, `expression`, `sources/destinations` | refused + overlap poisoning | |
 | `protocols: [https]` only | emitted only in TLS-only mode | route `protocols` are the route's source frontends: `[http]` only routes are refused in TLS-only mode, and keep HTTPS disabled otherwise |
-| upstream targets/weights, algorithm, `hash_on` ip/header/cookie, healthchecks | targets, `weighted_round_robin`/`least_connections`/`least_latency`/`consistent_hashing`, `hash_on`, `health_checks` (approximate) | weight 0 targets dropped; default target port 8000 |
+| upstream targets/weights, algorithm, `hash_on` ip/header/cookie, healthchecks | targets, `weighted_round_robin`/`least_connections`/`least_latency`/`consistent_hashing`, `hash_on`, `health_checks` (approximate) | weight 0 targets dropped; default target port 8000; `hash_on: ip` is reported (`kong-client-ip-hash`, warning) unless `--assert-kong-trusted-ips-empty` (see "Kong client address" below) |
 | `key-auth` (`key_names` × header/query) | `key_auth.key_location` (max 8) | `anonymous` and body keys are not supported (stricter); upstream identity headers differ (warning `kong-consumer-headers`, see below) |
 | `basic-auth` | `basic_auth` without credentials (fail closed) | password hashes are not convertible; upstream identity headers differ (warning `kong-consumer-headers`) |
 | `jwt` (HS*) | `jwt_auth` (`consumer_claim_field` = `key_claim_name`, algorithm pinned) | `maximum_expiration`, `secret_is_base64` refused; query/cookie tokens dropped (stricter); upstream identity headers differ (warning `kong-consumer-headers`) |
 | several of `key-auth`, `basic-auth`, `jwt` in one route's effective policy (global plugins not replaced by a same-name service/route plugin, plus service and route plugins) | **refused** (placeholder, error `kong-auth-composition`) | Kong requires all of them (or any one with `anonymous`) and authenticates the consumer of the plugin that runs last; Ferrum commits the first accepted principal. One method per route is migrated as before |
 | `acl` allow/deny | `access_control` allowed/disallowed groups | `include_consumer_groups` refused; unless `hide_groups_header: true`, Kong's `X-Consumer-Groups` upstream header is not reproduced (warning `kong-acl-header`) |
-| `rate-limiting` second/minute/hour, limit_by consumer/ip/service | `rate_limiting` presets | day/month/year and other `limit_by` refused; cluster/redis policy is reported as an error (per-node in Ferrum) |
+| `rate-limiting` second/minute/hour, limit_by consumer/ip/service | `rate_limiting` presets | day/month/year and other `limit_by` refused; cluster/redis policy is reported as an error (per-node in Ferrum); `limit_by: ip` is **refused** without `--assert-kong-trusted-ips-empty` (`kong-client-ip-unverified`, see "Kong client address" below) |
 | `cors` | `cors` (`unmatched_preflights: ignore`) | emits `unmatched_preflights: ignore` so unmatched normal requests forward without HTTP 403 and explicit empty `methods: []` stays empty (defaulting omitted `methods` to Kong's full method list; omitted or explicit empty `headers: []` emits Ferrum's default headers with warning `kong-cors-headers`); `preflight_continue: true` (upstream-controlled OPTIONS CORS), regex origins, non-canonical host/URL origins (such as `example.com` or trailing-slash URLs), untranslatable CORS policies, and routes combining `cors` with scoped or global `request-termination` (this converter does not attach CORS to static termination routes) **refuse** fail-closed; `null`, single-origin explicit default-port literals (`https://app.example:443`), any zero-padded port (`https://app.example:08443`, `:0443` in both single- and multi-origin lists because LuaSocket preserves port text), and non-lowercase origins wrap as `{"exact": ...}`, while multi-origin canonical lowercase URLs stay plain strings (matching Kong's multi-origin literal `80`/`443` port stripping) |
-| `ip-restriction` | `ip_restriction` | |
+| `ip-restriction` | `ip_restriction` | **refused** without `--assert-kong-trusted-ips-empty` (`kong-client-ip-unverified`, see "Kong client address" below) |
 | `request-size-limiting` | `request_size_limiting.max_bytes` | warning `kong-request-size-streaming`: Kong buffers the body and rejects an oversized chunked upload with 413 before contacting the backend, whereas Ferrum `request_size_limiting` streams an unknown-length body and stops at `max_bytes`, so the backend can receive up to `max_bytes` of a request that is then cut off (the warning also says when the limit, 128 MB by default, exceeds Ferrum's 10 MiB default `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies); `require_content_length: true` and a limit above `u64::MAX` bytes are **refused** (no Ferrum equivalent) |
 | `request-transformer` remove/rename/add (headers, querystring) | `request_transformer` rules | replace/append/body/uri/http_method and Kong templates refused |
 | `response-transformer` remove/rename/add headers | `response_transformer` | other parts omitted (warning) |
@@ -93,6 +93,30 @@ proxies:
     listen_path: /
     plugins: [{plugin_config_id: kong-legacy-root-guard}, ...]   # path_prefix /orders and /admin guards
 ```
+
+### Kong client address
+
+Kong evaluates `ip-restriction` (`ngx.var.binary_remote_addr`), `rate-limiting` keyed by IP
+(`kong.client.get_forwarded_ip()`, which is also the fallback key of `limit_by: consumer` for a request without
+a consumer) and upstream `hash_on: ip` (`ngx.var.remote_addr`) against the client address that NGINX's realip
+module resolves. Kong configures that module from `kong.conf` (`trusted_ips`, rendered as `set_real_ip_from`;
+`real_ip_header`, default `X-Real-IP`; `real_ip_recursive`, default `off`; `kong.conf.default`,
+`kong/templates/nginx_kong.lua`), not from the declarative input. With Kong's default, an empty `trusted_ips`, the
+address is never replaced and the controls evaluate the connection's address, which is what Ferrum's
+`ip_restriction`, `limit_by: ip` and `hash_on: ip` evaluate while `FERRUM_TRUSTED_PROXIES` is unset. With a
+non-empty `trusted_ips` they evaluate the address a trusted load balancer reports, which Ferrum would replace with
+the load balancer's own.
+
+So `ip-restriction` and `rate-limiting` with `limit_by: ip` are refused wherever they apply (error
+`kong-client-ip-unverified`, exit 4; a global plugin refuses every route), unless the operator states with
+`--assert-kong-trusted-ips-empty`, after checking every Kong node, that `trusted_ips` is empty and no
+`set_real_ip_from` is injected (`nginx_http_*` / `nginx_proxy_*` directives, a custom template). With the
+statement they are migrated as written and the report carries the warning `kong-trusted-ips-asserted`; no
+trusted-proxy setting is written. `hash_on: ip` only spreads load, so without the statement it is migrated with
+the warning `kong-client-ip-hash`. `limit_by: consumer` keeps its fallback in both (Ferrum keys a request without
+a consumer by the client address, `src/plugins/rate_limiting.rs`), so behind trusted proxies such requests share
+the load balancer's limit in Ferrum, which is stricter. Translating a non-empty `trusted_ips` is not supported:
+configure `FERRUM_TRUSTED_PROXIES` (and `FERRUM_REAL_IP_HEADER`) by hand and recreate the refused plugins.
 
 ## NGINX OSS
 
@@ -157,7 +181,7 @@ proxies:
 | `require_client_certificate` or `validation_context` with a file `trusted_ca` | frontend client CA | optional `validation_context` becomes mandatory (`envoy-mtls-optional`, stricter); inline/SDS/combined/missing CA or extra validation constraints (SAN/hash/SPKI pins, CRLs) → listener's routes refused (`envoy-client-ca`) |
 | HCM with inline `route_config` | routes | RDS/scoped routes/xDS not read |
 | virtual host `domains` | `hosts` (+ host-only 404 closure) | prefix wildcards refused |
-| route `prefix` / `path` / `safe_regex` / `path_separated_prefix` | prefix / exact / regex / prefix (segment, no guard) | header/query/grpc/runtime matchers refused + poisoning. `prefix` is a string prefix (`/api` also matched `/apix`): never widened, `prefix-string-siblings` error when such siblings do not reach an equivalent route |
+| route `prefix` / `path` / `safe_regex` / `path_separated_prefix` | prefix / exact / regex / prefix (segment, no guard) | header/query/grpc/runtime matchers refused + poisoning (a present message matcher counts even when empty: `grpc: {}` restricts the route to gRPC requests; empty `headers: []`/`query_parameters: []` lists add no condition). `prefix` is a string prefix (`/api` also matched `/apix`): never widened, `prefix-string-siblings` error when such siblings do not reach an equivalent route |
 | `case_sensitive: false` (prefix, path, path_separated_prefix) | exact-case path only | Ferrum matches paths case-sensitively; every route that could receive the case variants (`/API` for `/api`) is refused (route-refused). Overlap/coverage is compared case-folded |
 | ordered routes | first-match analysis | a `path_separated_prefix` only shadows later routes under its own segments (`/api`, `/api/...`), never `/apix`; it is also treated as disjoint from an exact `path` outside its segments (`/apix`) when both are case-sensitive. Other overlap checks stay conservative (string-prefix), so such a pair may be refused instead |
 | `cluster`, `weighted_clusters` | upstream / merged weighted upstream | EDS/original_dst refused; priority>0 endpoints dropped; weighted-cluster per-cluster header/host-rewrite/filter overrides and differing `connect_timeout` values are refused |

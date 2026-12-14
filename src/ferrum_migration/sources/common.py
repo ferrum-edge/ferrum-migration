@@ -29,6 +29,11 @@ class SourceContext:
     #: Istio only (``--kubernetes-service-discovery``): resolve in-cluster Service destinations through Ferrum's
     #: Kubernetes service discovery (EndpointSlices, one target per ready pod) instead of the Service's DNS name.
     kubernetes_service_discovery: bool = False
+    #: Kong only (``--assert-kong-trusted-ips-empty``): the operator states, after checking every Kong node, that
+    #: ``trusted_ips`` is empty and no other ``set_real_ip_from`` applies, so Kong evaluated client-IP controls against
+    #: the connection's address. The operator's representation, never a validation; every other adapter ignores it.
+    #: Last, so positional construction keeps its meaning.
+    kong_trusted_ips_empty: bool = False
 
 
 #: Ferrum Edge's default ``FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`` (ferrum-edge docs/configuration.md). Ferrum applies the
