@@ -20,6 +20,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Envoy `retry_policy` settings that Ferrum's retry config cannot carry now each raise an
+  `envoy-retry` warning instead of disappearing: `per_try_timeout` and `per_try_idle_timeout`
+  (with the parsed millisecond value; a per-try deadline that cannot fire is skipped),
+  `retry_back_off` (Ferrum keeps its fixed 100 ms delay), and any other set field such as
+  `retry_host_predicate` or `retriable_request_headers`. A retry count above Ferrum's maximum of 100
+  is now reported when it is capped, for Envoy and Istio alike (`envoy-retry`, `istio-retry`).
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum

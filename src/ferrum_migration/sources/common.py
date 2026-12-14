@@ -1752,6 +1752,8 @@ def retry_from_policy(retry_on: Any, attempts: Any) -> tuple[dict | None, list[s
             notes.append(f"retry condition {safe_label(condition, 40)} has no Ferrum equivalent")
     if not connect and not statuses:
         return None, notes
+    if count > util.MAX_RETRIES:
+        notes.append(f"retry count {count} exceeds Ferrum's maximum and is capped at {util.MAX_RETRIES}")
     return {
         "max_retries": min(count, util.MAX_RETRIES),
         "retry_on_connect_failure": connect,

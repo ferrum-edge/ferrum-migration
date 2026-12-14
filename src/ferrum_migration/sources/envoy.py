@@ -1008,6 +1008,7 @@ class _Envoy:
                 spec.retry = config
                 for note in notes:
                     self.report.warning("envoy-retry", ref, note)
+            self._retry_unmapped(retry, action, spec.retry is not None, ref)
         # Envoy resolves request_mirror_policies by most-specific non-empty list across route, vhost, route_config.
         raw_mirrors = (seq(action.get("request_mirror_policies"))
                        or seq(vhost.get("request_mirror_policies"))
@@ -1015,6 +1016,50 @@ class _Envoy:
                        or [])
         if raw_mirrors:
             self._mirror_policies(spec, raw_mirrors, ref)
+
+    def _retry_unmapped(self, retry: dict, action: dict, retries: bool, ref: str) -> None:
+        """Warn for each Envoy retry_policy setting the Ferrum retry config cannot carry."""
+        raw_timeout = action.get("timeout")
+        route_ms = 15_000 if raw_timeout is None else util.proto_duration_ms(raw_timeout)
+        # A per-attempt deadline bounds the first attempt too, so it matters even when nothing is retried.
+        for key, label in (("per_try_timeout", "deadline"), ("per_try_idle_timeout", "idle timeout")):
+            if retry.get(key) is None:
+                continue
+            limit_ms = util.proto_duration_ms(retry.get(key))
+            if limit_ms is None:
+                self.report.warning("envoy-retry", ref, f"retry_policy.{key} is invalid and is not carried over; "
+                                    f"Ferrum has no per-attempt {label}.")
+                continue
+            # Zero disables the limit; Envoy also drops a per-try deadline that the route timeout reaches first.
+            if limit_ms == 0 or (key == "per_try_timeout" and route_ms and limit_ms >= route_ms):
+                continue
+            self.report.warning("envoy-retry", ref, f"retry_policy.{key} of {limit_ms} ms is not carried over; "
+                                f"Ferrum has no per-attempt {label}, so an attempt that Envoy would end early keeps "
+                                "running until a route timeout ends it.")
+        if not retries:
+            return
+        back_off = retry.get("retry_back_off")
+        if back_off is not None:
+            base_ms = util.proto_duration_ms(mapping(back_off).get("base_interval"))
+            raw_max = mapping(back_off).get("max_interval")
+            max_ms = (base_ms * 10 if base_ms is not None else None) if raw_max is None \
+                else util.proto_duration_ms(raw_max)
+            interval = f" ({base_ms} ms base, {max_ms} ms cap)" if base_ms and max_ms else ""
+            self.report.warning("envoy-retry", ref, f"retry_policy.retry_back_off{interval} is not carried over; "
+                                "Ferrum waits a fixed 100 ms between attempts instead of Envoy's jittered "
+                                "exponential backoff.")
+        handled = {"retry_on", "num_retries", "retriable_status_codes", "per_try_timeout",
+                   "per_try_idle_timeout", "retry_back_off"}
+        others = []
+        for key, value in retry.items():
+            if key in handled or value is None or value == [] or value == {}:
+                continue
+            if key == "host_selection_retry_max_attempts" and (util.as_int(value) or 0) <= 1:
+                continue
+            others.append(safe_label(key, 48))
+        if others:
+            self.report.warning("envoy-retry", ref, f"retry_policy field(s) {', '.join(sorted(others))} are not "
+                                "carried over; Ferrum retries without them.")
 
     def _mirror_policies(self, spec: RouteSpec, policies: list, ref: str) -> None:
         # Envoy mirrors rewrite :authority (appending '-shadow' by default, or keeping client :authority when

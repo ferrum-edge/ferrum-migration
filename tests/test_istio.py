@@ -29,6 +29,18 @@ class IstioFixtureTest(unittest.TestCase):
         self.assertEqual([(t["host"], t["port"], t["weight"]) for t in upstream["targets"]],
                          [("cart.shop.svc.cluster.local", 8080, 1000), ("cart-next.shop.svc.cluster.local", 8080, 111)])
 
+    def test_retry_attempts_above_ferrum_maximum_warn(self):
+        # #45: the shared retry mapping capped the count at Ferrum's 100 without saying so.
+        text = read_fixture("istio", "istio.yaml")
+        self.assertEqual(text.count("attempts: 3\n"), 1)
+        for attempts, expected, warned in ((101, 100, True), (100, 100, False)):
+            with self.subTest(attempts=attempts):
+                result, report, _ = migrate("istio", text.replace("attempts: 3\n", f"attempts: {attempts}\n"))
+                proxy = one_proxy(self, result.config, "/cart", "shop.example.com")
+                self.assertEqual(proxy["retry"]["max_retries"], expected)
+                capped = [c for c in report.caveats if c.code == "istio-retry" and "capped at 100" in c.message]
+                self.assertEqual(bool(capped), warned)
+
     def test_destination_rule_tls_lb_rewrite_and_cors(self):
         proxy = one_proxy(self, self.config, "/catalog", "shop.example.com")
         self.assertEqual(proxy["allowed_methods"], ["GET"])
