@@ -20,6 +20,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Envoy locality weights under `common_lb_config.locality_weighted_lb_config` are now migrated. Envoy
+  splits traffic by locality `load_balancing_weight` first and by host weight inside the locality, but the
+  converter read only host weights, so two single-host localities weighted 9 and 1 ran 50/50 instead of
+  90/10. Each target's weight now carries both shares. A locality without a weight gets no load, as in
+  Envoy; a zero or unreadable locality weight, no weighted locality, and endpoint `health_status` in such a
+  cluster refuse the route.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
