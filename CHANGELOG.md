@@ -23,7 +23,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 - Envoy and Istio routes with a weighted split no longer share another route's weighted pool when an
   unnamed route's generated name (`<virtual host>-route-1`, `<VirtualService>-http-1`) equals another
   route's explicit name. The second pool overwrote the first, so the first route silently sent all of its
-  traffic to the second route's backends. Each route's pool is now keyed by its source position.
+  traffic to the second route's backends. Weighted pools are now keyed by their content (targets, TLS
+  and policy), so routes with identical splits share one upstream and different splits never collide.
 
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the

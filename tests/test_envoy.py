@@ -2018,6 +2018,27 @@ class EnvoyWeightedPoolIdentityTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self._pools(name), expected)
 
+    def test_identical_splits_share_one_pool_and_stay_equivalent(self):
+        # /apix reaches the / fallback in Envoy and Ferrum alike when both routes forward the same way, whatever the
+        # second route is called, so no fail-closed guard is needed.
+        for name in ("app-route-1", "fallback"):
+            with self.subTest(name=name):
+                doc = minimal_bootstrap({"prefix": "/"})
+                vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+                    "route_config"]["virtual_hosts"][0]
+                vhost["name"] = "app"
+                split = {"weighted_clusters": {"clusters": [{"name": "a", "weight": 50}, {"name": "b", "weight": 50}]}}
+                vhost["routes"] = [{"match": {"prefix": "/api"}, "route": split},
+                                   {"name": name, "match": {"prefix": "/"}, "route": split}]
+                doc["static_resources"]["clusters"] = [
+                    {"name": c, "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
+                        {"endpoint": {"address": {"socket_address": {"address": ip, "port_value": 80}}}}]}]}}
+                    for c, ip in (("a", "10.0.0.1"), ("b", "10.0.0.2"))]
+                result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+                self.assertFalse(report.has_errors, [c.code for c in report.caveats if c.severity == "error"])
+                api, root = one_proxy(self, result.config, "/api"), one_proxy(self, result.config, "/")
+                self.assertEqual(api["upstream_id"], root["upstream_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

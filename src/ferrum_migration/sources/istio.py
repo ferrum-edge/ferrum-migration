@@ -63,9 +63,6 @@ class _Istio:
         self.no_dr_warned = False
         # internal.istio.io/route-semantics of the VirtualService being translated ("ingress", "gateway" or None).
         self.route_semantics: str | None = None
-        # Input position of the VirtualService being translated: part of its routes' weighted-pool identity, since
-        # names can repeat (several objects without metadata.name all read as "unnamed").
-        self.current_vs_index = 0
         # Workload selector of the Gateway currently being bound (for DestinationRule workloadSelector checks).
         self.current_gw_selector: dict = {}
         self.resilience_cache: dict[tuple, tuple[dict | None, dict]] = {}
@@ -119,8 +116,7 @@ class _Istio:
         self._elect_ports()
         check_route_budget(sum(len(seq(mapping(v.get("spec")).get("http"))) for v in self.virtual_services),
                            self.ctx.limits)
-        for index, vs in enumerate(self.virtual_services):
-            self.current_vs_index = index
+        for vs in self.virtual_services:
             self._virtual_service(vs)
         self._check_frontend_scopes()
         self._resolve_https_redirects()
@@ -789,15 +785,11 @@ class _Istio:
             for condition in extra:
                 spec.extra_conditions = True
                 spec.refuse(f"matches on {condition}, which Ferrum cannot express")
-            # The route's identity for its weighted pool: its source position under this gateway binding, not its
-            # display name, which can repeat (a generated name can equal another route's explicit one).
-            pool_id = json.dumps([self.current_vs_index, gateway_ref, index, number])
-            self._route_action(spec, entry, namespace, gw_ns, requires_tls, pool_id)
+            self._route_action(spec, entry, namespace, gw_ns, requires_tls)
             routes.append(spec)
         return routes
 
-    def _route_action(self, spec: RouteSpec, entry: dict, namespace: str, gw_ns: str, requires_tls: bool,
-                      pool_id: str) -> None:
+    def _route_action(self, spec: RouteSpec, entry: dict, namespace: str, gw_ns: str, requires_tls: bool) -> None:
         ref = spec.ref
         if entry.get("delegate"):
             spec.refuse("delegate VirtualServices are not migrated")
@@ -842,7 +834,7 @@ class _Istio:
         if not destinations:
             spec.refuse("route has no destination")
             return
-        self._destinations(spec, destinations, namespace, gw_ns, pool_id)
+        self._destinations(spec, destinations, namespace, gw_ns)
         rewrite = mapping(entry.get("rewrite"))
         if rewrite.get("uriRegexRewrite"):
             spec.refuse("uriRegexRewrite is not supported")
@@ -1120,8 +1112,7 @@ class _Istio:
 
     # ------------------------------------------------------------ destinations
 
-    def _destinations(self, spec: RouteSpec, destinations: list[dict], namespace: str, gw_ns: str,
-                      pool_id: str) -> None:
+    def _destinations(self, spec: RouteSpec, destinations: list[dict], namespace: str, gw_ns: str) -> None:
         resolved = []
         live_count = sum(1 for raw in destinations
                          if (util.as_int(mapping(raw).get("weight")) or (100 if len(destinations) == 1 else 0)) > 0)
@@ -1180,13 +1171,17 @@ class _Istio:
             self.report.warning("istio-outlier-weighted", spec.ref,
                                 "Each weighted destination's outlierDetection applies to its own endpoints; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
-        key = f"weighted:{pool_id}"
-        self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref, targets=targets,
-                                                tls=first.tls, algorithm="weighted_round_robin",
-                                                health_checks=dict(health) if health else None,
-                                                proxy_settings=dict(settings),
-                                                source_destinations=set().union(*(m.source_destinations
-                                                                                  for m in members)))
+        destinations = set().union(*(m.source_destinations for m in members))
+        # Keyed by the pool's content, not the route's ref: refs come from route names, which can repeat (a generated
+        # name can equal another route's explicit one) and then one route's pool replaced the other's. Routes with
+        # identical pools share one upstream.
+        key = "weighted:" + json.dumps([[[t.host, t.port, t.weight] for t in targets], first.tls.key(), health,
+                                        settings, sorted(destinations)], sort_keys=True)
+        if key not in self.plan.upstreams:
+            self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
+                                                    targets=targets, tls=first.tls, algorithm="weighted_round_robin",
+                                                    health_checks=dict(health) if health else None,
+                                                    proxy_settings=dict(settings), source_destinations=destinations)
         spec.backend = BackendRef(scheme=resolved[0][1]["backend"].scheme, upstream_key=key)
 
     def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True) -> dict:
