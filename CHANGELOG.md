@@ -27,6 +27,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   does. A locality without a weight gets no load while another has one, as in Envoy; a zero or unreadable
   locality weight and endpoint `health_status` in such a cluster refuse the route.
 
+- Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
+  Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
+  as ordinary targets, so the standby took its share of traffic while the primary was healthy. They
+  are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
+  upstream with only failover targets refuses its routes.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
