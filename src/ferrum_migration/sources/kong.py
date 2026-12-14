@@ -47,7 +47,7 @@ KNOWN_TOP_LEVEL = {"_format_version", "_transform", "_info", "_workspace", "_kon
                    "plugins_partials"}
 _REGEX_HINT = re.compile(r"[\\^$*+?()\[\]{}|]")
 #: The operator's statement that Kong resolved no client address from trusted proxies (see ``_client_ip_control``).
-TRUSTED_IPS_ASSERTION_FLAG = "--assert-kong-trusted-ips-empty"
+REAL_IP_ASSERTION_FLAG = "--assert-kong-trusted-ips-empty"
 CLIENT_IP_CHECKLIST = (
     "Check the client-address settings of every Kong node that served this configuration: trusted_ips in kong.conf "
     "or KONG_TRUSTED_IPS, and any set_real_ip_from injected through nginx_http_* / nginx_proxy_* directives or a "
@@ -252,7 +252,7 @@ class _Kong:
         if self.client_ip_asserted_used:
             self.report.warning(
                 "kong-trusted-ips-asserted", "kong client address",
-                f"Client-IP based controls were translated on the operator's statement ({TRUSTED_IPS_ASSERTION_FLAG}) "
+                f"Client-IP based controls were translated on the operator's statement ({REAL_IP_ASSERTION_FLAG}) "
                 "that Kong's trusted_ips is empty and no other set_real_ip_from applies, so Kong evaluated them "
                 "against the connection's address, as Ferrum does without FERRUM_TRUSTED_PROXIES. The tool did not "
                 "and cannot verify it.",
@@ -282,11 +282,11 @@ class _Kong:
             "non-empty trusted_ips, Ferrum without FERRUM_TRUSTED_PROXIES would evaluate the proxy's address instead "
             "(behind a load balancer in an allowed range, admitting every client), so the routes this plugin applies "
             "to were refused (fail closed).",
-            f"{CLIENT_IP_CHECKLIST} If none is set (Kong's default), convert again with {TRUSTED_IPS_ASSERTION_FLAG}. "
+            f"{CLIENT_IP_CHECKLIST} If none is set (Kong's default), convert again with {REAL_IP_ASSERTION_FLAG}. "
             "Otherwise configure FERRUM_TRUSTED_PROXIES (and FERRUM_REAL_IP_HEADER) to match and recreate the "
             "plugin manually.")
         return ("refuse", f"{what} depends on Kong's trusted_ips, which the input does not contain (see "
-                          f"{TRUSTED_IPS_ASSERTION_FLAG})")
+                          f"{REAL_IP_ASSERTION_FLAG})")
 
     def _index_upstreams(self) -> None:
         for index, upstream in enumerate(seq(self.root.get("upstreams"))):
@@ -1415,7 +1415,7 @@ class _Kong:
                         "hash_on: ip hashes the client address Kong resolves from kong.conf trusted_ips, which the "
                         "input does not contain; Ferrum hashes the socket peer unless FERRUM_TRUSTED_PROXIES is set, "
                         "so behind a load balancer every client would stick to the same target.",
-                        f"{CLIENT_IP_CHECKLIST} If none is set, convert with {TRUSTED_IPS_ASSERTION_FLAG}; otherwise "
+                        f"{CLIENT_IP_CHECKLIST} If none is set, convert with {REAL_IP_ASSERTION_FLAG}; otherwise "
                         "configure FERRUM_TRUSTED_PROXIES to match.")
             elif header_key:
                 spec.hash_on = header_key

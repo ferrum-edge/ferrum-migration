@@ -32,7 +32,7 @@ from .report import Report
 from .safe_load import read_input
 from .sources import DESCRIPTIONS, SOURCES
 from .sources.common import SourceContext
-from .sources.kong import TRUSTED_IPS_ASSERTION_FLAG
+from .sources.kong import REAL_IP_ASSERTION_FLAG
 from .sources.traefik import CONTROLS_ASSERTION_FLAG
 from .writer import write_output_files
 
@@ -85,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
                                   "Without it, Traefik routes that would forward traffic are refused; unresolved or "
                                   "unreproducible controls in the input (such as enabled sniStrict) are refused "
                                   "either way")
-        command.add_argument(TRUSTED_IPS_ASSERTION_FLAG, dest="kong_trusted_ips_empty", action="store_true",
+        command.add_argument(REAL_IP_ASSERTION_FLAG, dest="kong_trusted_ips_empty", action="store_true",
                              help="Kong only. Your statement, made after checking every Kong node that served this "
                                   "configuration, that trusted_ips is empty (Kong's default; kong.conf or "
                                   "KONG_TRUSTED_IPS) and that no set_real_ip_from is injected through nginx_http_* / "
@@ -181,9 +181,9 @@ INSECURE_TLS_REFUSAL = ("ferrum-migrate: --allow-insecure-backend-tls is not sup
 
 K8S_SD_FLAG = "--kubernetes-service-discovery"
 K8S_SD_SCOPE = (f"ferrum-migrate: {K8S_SD_FLAG} applies only to --from istio. Nothing was written.")
-TRUSTED_IPS_ASSERTION_SCOPE = (f"ferrum-migrate: {TRUSTED_IPS_ASSERTION_FLAG} applies only to --from kong (Kong's "
-                               "client-address configuration); it changes nothing for other sources. Nothing was "
-                               "written.")
+REAL_IP_ASSERTION_SCOPE = (f"ferrum-migrate: {REAL_IP_ASSERTION_FLAG} applies only to --from kong (Kong's "
+                           "client-address configuration); it changes nothing for other sources. Nothing was "
+                           "written.")
 CONTROLS_ASSERTION_SCOPE = (f"ferrum-migrate: {CONTROLS_ASSERTION_FLAG} applies only to --from traefik "
                             "(controls outside Traefik dynamic configuration); it changes nothing for other sources. "
                             "Nothing was written.")
@@ -235,7 +235,7 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
         print(CONTROLS_ASSERTION_SCOPE, file=sys.stderr)
         return EXIT_USAGE
     if args.kong_trusted_ips_empty and args.platform != "kong":
-        print(TRUSTED_IPS_ASSERTION_SCOPE, file=sys.stderr)
+        print(REAL_IP_ASSERTION_SCOPE, file=sys.stderr)
         return EXIT_USAGE
     if args.kubernetes_service_discovery and args.platform != "istio":
         print(K8S_SD_SCOPE, file=sys.stderr)
@@ -317,7 +317,7 @@ def _print_text(report: Report, summary: dict, details: bool = True) -> None:
 
 #: Operator statements the tool cannot verify: accepted only when spelled out in full, never as an argparse
 #: abbreviation (``--assert-kong-trusted-ips`` would otherwise state that trusted_ips is empty).
-STATEMENT_FLAGS = (TRUSTED_IPS_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG)
+STATEMENT_FLAGS = (REAL_IP_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG)
 
 
 def _abbreviated_statement(tokens: Sequence[str]) -> str | None:
