@@ -25,6 +25,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   and migrated the route for every request, so ordinary HTTP requests reached the gRPC backend instead of
   the HTTP fallback route. Empty repeated matchers (`headers: []`) still add no condition.
 
+- Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
+  Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
+  as ordinary targets, so the standby took its share of traffic while the primary was healthy. They
+  are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
+  upstream with only failover targets refuses its routes.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
