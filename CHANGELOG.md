@@ -75,6 +75,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   and `weight=1` previously converted with no report, although Ferrum splits its traffic without
   regard to the weights. Applies to every source, except where the source's own selection ignores
   weights as well (Envoy and Istio `RANDOM`).
+- Kong consistent-hashing upstreams with a `hash_fallback` other than `none` or `ip` (for example
+  a fallback header) are now reported (warning `kong-hash-fallback`). Ferrum hashes on one key and
+  uses the client IP when the primary header or cookie is missing, so requests without it can be
+  balanced differently than in Kong. Before, the fallback was dropped without a caveat.
+
 - Upstream target weights above Ferrum's 65535 limit are no longer clipped one by one, which
   flattened a 900000/100000 split to 65535/65535 (50/50, plain round robin) without a report.
   The whole upstream is now divided by its common divisor when that is exact (900000/100000 becomes
