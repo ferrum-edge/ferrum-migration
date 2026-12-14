@@ -432,6 +432,31 @@ class CliTest(unittest.TestCase):
     def test_strict_turns_warnings_into_review(self):
         self.assertEqual(run_cli("check", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--strict")[0], 4)
 
+    def test_strict_turns_body_size_streaming_warning_into_review(self):
+        # #33: a buffer limit migrated as a Ferrum streaming limit exits 0 with a warning, and 4 under --strict.
+        path = os.path.join(self.temp.name, "envoy.yaml")
+        with open(path, "w", encoding="utf-8") as handle:
+            yaml.safe_dump({"static_resources": {
+                "listeners": [{"name": "l", "address": {"socket_address": {"address": "0.0.0.0", "port_value": 8080}},
+                               "filter_chains": [{"filters": [{
+                                   "name": "envoy.filters.network.http_connection_manager",
+                                   "typed_config": {
+                                       "route_config": {"virtual_hosts": [{
+                                           "name": "v", "domains": ["*"],
+                                           "routes": [{"match": {"prefix": "/"}, "route": {"cluster": "c"}}]}]},
+                                       "http_filters": [
+                                           {"name": "envoy.filters.http.buffer", "typed_config": {
+                                               "@type": "type.googleapis.com/"
+                                                        "envoy.extensions.filters.http.buffer.v3.Buffer",
+                                               "max_request_bytes": 4096}},
+                                           {"name": "envoy.filters.http.router"}]}}]}]}],
+                "clusters": [{"name": "c", "type": "STRICT_DNS", "load_assignment": {"endpoints": [{
+                    "lb_endpoints": [{"endpoint": {"address": {"socket_address": {
+                        "address": "c.internal", "port_value": 80}}}}]}]}}]}}, handle)
+        code, out, _err = run_cli("check", path, "--from", "envoy")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(run_cli("check", path, "--from", "envoy", "--strict")[0], 4)
+
     def test_usage_errors(self):
         self.assertEqual(run_cli("convert", fixture_path("kong", "kong.yaml"))[0], 2)
         self.assertEqual(run_cli("check", fixture_path("nginx", "nginx.conf"), "--from", "nginx",

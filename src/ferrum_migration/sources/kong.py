@@ -19,11 +19,11 @@ from ..errors import InputError
 from ..model import BackendRef, ConsumerSpec, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..safe_load import load_structured
-from .common import (SourceContext, check_route_budget, cookie_path_ok, correlation_id_header_ok, cors_config,
-                     hash_on_value,
+from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, check_route_budget, cookie_path_ok,
+                     correlation_id_header_ok, cors_config, hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
                      is_canonical_http_origin, mapping, query_rule, request_header_rule, response_header_rule, seq,
-                     str_list)
+                     str_list, streaming_body_limit_message)
 
 PLATFORM = "kong"
 HTTP_PROTOCOLS = {"http", "https", "grpc", "grpcs", "ws", "wss"}
@@ -1956,15 +1956,11 @@ def _kong_request_size(self: _Kong, config: dict, ref: str) -> tuple:
         return ("refuse", "require_content_length (rejecting requests without Content-Length) has no Ferrum "
                           "equivalent; Ferrum request_size_limiting accepts chunked uploads")
     # Kong reads the whole body before contacting the upstream, so an oversized chunked upload is refused with
-    # 413 and never forwarded. Ferrum's limit is a streaming ceiling (ferrum-edge docs/plugins.md,
-    # request_size_limiting): an unknown-length body is forwarded until it passes max_bytes, then cut off.
-    self.report.warning("kong-request-size-streaming", ref,
-                        "Kong buffers the request body and rejects an oversized chunked upload with 413 before "
-                        "contacting the backend; Ferrum request_size_limiting streams an unknown-length body and "
-                        "stops at max_bytes, so the backend can receive up to max_bytes of a request that is then "
-                        "cut off with 413.",
-                        "Review upload handlers that must not see partial bodies of oversized chunked requests.")
-    return ("plugin", PluginSpec("request_size_limiting", {"max_bytes": number * factor}, ref))
+    # 413 and never forwarded. Ferrum bounds the body at the same size as a streaming limit: migrate with a warning.
+    max_bytes = number * factor
+    self.report.warning("kong-request-size-streaming", ref, streaming_body_limit_message("Kong", max_bytes),
+                        STREAMING_BODY_LIMIT_ACTION)
+    return ("plugin", PluginSpec("request_size_limiting", {"max_bytes": max_bytes}, ref))
 
 
 def _split_pair(entry: Any) -> tuple[str, str] | None:

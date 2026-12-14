@@ -20,13 +20,14 @@ from ..errors import InputError
 from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (SourceContext, apply_first_match_order, apply_termination_response_headers,
+from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_outlier_passive,
                      fault_injection_config, hash_on_value,
                      header_value_ok, is_edge_sensitive_template_header, literal_value, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
-                     request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list)
+                     request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list,
+                     streaming_body_limit_message)
 
 PLATFORM = "envoy"
 _REDIRECT_CODES = {"MOVED_PERMANENTLY": 301, "FOUND": 302, "SEE_OTHER": 303, "TEMPORARY_REDIRECT": 307,
@@ -461,12 +462,18 @@ class _Envoy:
             elif kind in ("grpc_stats", "health_check"):
                 self.report.warning("envoy-http-filter-omitted", ref, f"HTTP filter {kind} is not migrated.")
             elif kind == "buffer":
-                # Envoy's buffer filter buffers the entire request body before forwarding or running local replies
-                # (returning HTTP 413 on oversized chunked uploads), whereas Ferrum request_size_limiting streams
-                # unknown-length chunked bodies upstream. Refuse fail-closed like Traefik buffering.maxRequestBodyBytes.
-                filter_refusal = ("HTTP filter buffer buffers and rejects oversized chunked uploads before "
-                                  "forwarding or local replies, whereas Ferrum request_size_limiting streams "
-                                  "chunked bodies up to max_bytes")
+                # Envoy's buffer filter buffers the entire request body and answers 413 before forwarding or running
+                # local replies. Ferrum bounds the body at the same size as a streaming limit, so max_request_bytes
+                # migrates to request_size_limiting with a warning; any other field is refused.
+                unknown = set(typed) - {"@type", "max_request_bytes"}
+                parsed_max = _proto_uint32(typed.get("max_request_bytes"))
+                if unknown:
+                    filter_refusal = "HTTP filter buffer has configuration fields other than max_request_bytes"
+                elif parsed_max is None or parsed_max <= 0:
+                    filter_refusal = "HTTP filter buffer has an unreadable or non-positive max_request_bytes"
+                else:
+                    # Several buffer filters each enforce their own limit, so the strictest one wins.
+                    buffer_limit = parsed_max if buffer_limit is None else min(buffer_limit, parsed_max)
             elif kind == "grpc_web":
                 if set(typed) - {"@type"}:
                     filter_refusal = "HTTP filter grpc_web has unsupported configuration fields"
@@ -517,6 +524,11 @@ class _Envoy:
                                 "Envoy compresses responses without a Content-Type header and strips strong ETag "
                                 "validators when compressing, whereas Ferrum Edge v1.1.0 requires a matching Content-Type "
                                 "and skips strong-ETag responses by default.")
+        if buffer_limit is not None and filter_refusal is None:
+            self.report.warning("envoy-buffer-streaming", ref,
+                                streaming_body_limit_message("Envoy HTTP filter buffer (max_request_bytes)",
+                                                             buffer_limit),
+                                STREAMING_BODY_LIMIT_ACTION)
         route_config = mapping(config.get("route_config"))
         has_local_reply = bool(config.get("local_reply_config"))
         if has_local_reply:

@@ -55,10 +55,10 @@ from ..errors import InputError
 from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (MAX_COOKIE_TTL_SECONDS, SourceContext, check_route_budget, compression_config, cookie_domain_ok,
-                     cookie_path_ok, cors_config, hash_on_value, literal_value, mapping, merge_weighted_targets,
-                     parse_percentage, request_header_rule, request_mirror_config, response_header_rule, seq,
-                     str_list)
+from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, SourceContext, check_route_budget,
+                     compression_config, cookie_domain_ok, cookie_path_ok, cors_config, hash_on_value, literal_value,
+                     mapping, merge_weighted_targets, parse_percentage, request_header_rule, request_mirror_config,
+                     response_header_rule, seq, str_list, streaming_body_limit_message)
 
 PLATFORM = "traefik"
 REPRESENTABLE_MATCHERS = {"Host", "HostHeader", "Path", "PathPrefix", "Method"}
@@ -1194,9 +1194,21 @@ class _Traefik:
                 return
             req_size = None if disable_req is True else util.as_int(config.get("maxRequestBodyBytes"))
             if req_size and req_size > 0:
-                acc.refusals.append("buffering.maxRequestBodyBytes buffers and rejects oversized chunked uploads "
-                                    "before contacting the backend, whereas Ferrum request_size_limiting streams "
-                                    "chunked bodies up to max_bytes")
+                if req_size > (1 << 64) - 1:
+                    acc.refusals.append("buffering.maxRequestBodyBytes exceeds Ferrum's u64::MAX limit")
+                else:
+                    # Traefik buffers the whole request and answers 413 before contacting the backend; Ferrum
+                    # bounds the body at the same size as a streaming limit, so migrate it with a warning. Chained
+                    # buffering middlewares each enforce their own limit, so the strictest one wins.
+                    existing = next((p for p in acc.plugins if p.name == "request_size_limiting"), None)
+                    if existing is None:
+                        acc.plugins.append(PluginSpec("request_size_limiting", {"max_bytes": req_size}, ref))
+                    else:
+                        existing.config = {"max_bytes": min(existing.config["max_bytes"], req_size)}
+                    self.report.warning("traefik-buffering-request-streaming", ref,
+                                        streaming_body_limit_message("Traefik buffering.maxRequestBodyBytes",
+                                                                     req_size),
+                                        STREAMING_BODY_LIMIT_ACTION)
             resp_size = None if disable_resp is True else util.as_int(config.get("maxResponseBodyBytes"))
             if resp_size and resp_size > 0:
                 if resp_size > (1 << 64) - 1:
@@ -1224,7 +1236,9 @@ class _Traefik:
             if any(config.get(k) for k in ("memRequestBodyBytes", "memResponseBodyBytes")) \
                     or not ((req_size and req_size > 0) or (resp_size and resp_size > 0)):
                 self.report.info("traefik-buffering", ref,
-                                 "Only active maxResponseBodyBytes is migrated from buffering.")
+                                 "Only active maxRequestBodyBytes and maxResponseBodyBytes are migrated from "
+                                 "buffering; memRequestBodyBytes/memResponseBodyBytes only set Traefik's in-memory "
+                                 "threshold before spooling to disk.")
         elif mw_type == "compress":
             acc.has_compress = True
             if acc.resp_size_limited:
