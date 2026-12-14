@@ -9,6 +9,7 @@ import unittest
 from helpers import assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, one_proxy, \
     plugin, plugins_of, proxies, read_fixture, upstream_of
 
+from ferrum_migration import util
 from ferrum_migration.cli import main as cli_main
 from ferrum_migration.envprofile import render
 from ferrum_migration.errors import InputError
@@ -3957,6 +3958,83 @@ class NginxFrontendScopeTest(unittest.TestCase):
         # Unowned HTTP-only host `only-http.example.test` keeps its fail-closed 503 when no HTTPS catch-all exists.
         self.assertEqual(one_proxy(self, nr_nocatch_res.config, "=/legacy", "only-http.example.test")["labels"][
             "ferrum-migration/status"], "refused")
+
+
+class NginxLargeWeightTest(unittest.TestCase):
+    """Weights above Ferrum's 65535 limit are fitted for the whole upstream, never clipped one by one."""
+
+    @staticmethod
+    def _conf(blue, green, extra=""):
+        return f"""
+            events {{}}
+            http {{
+              upstream shop {{
+                {extra}
+                server blue.example.com:8080 weight={blue};
+                server green.example.com:8080 weight={green};
+              }}
+              server {{
+                listen 80;
+                server_name shop.example.com;
+                location / {{ proxy_pass http://shop; }}
+              }}
+            }}
+        """
+
+    def _convert(self, blue, green, extra=""):
+        result, report, _ = nginx(self._conf(blue, green, extra))
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        upstream = upstream_of(result.config, proxy)
+        return upstream, report
+
+    def test_reducible_large_weights_keep_the_exact_ratio(self):
+        large, report = self._convert(900000, 100000)
+        small, small_report = self._convert(9, 1)
+        self.assertEqual([t["weight"] for t in large["targets"]], [9, 1])
+        self.assertEqual(large["algorithm"], "weighted_round_robin")
+        self.assertEqual(large["targets"], small["targets"])
+        self.assertEqual(large["algorithm"], small["algorithm"])
+        self.assertIn("upstream-weights-reduced", codes(report, "info"))
+        self.assertNotIn("upstream-weights-scaled", codes(report))
+        self.assertNotIn("upstream-weights-reduced", codes(small_report))
+
+    def test_irreducible_large_weights_are_scaled_with_a_warning(self):
+        upstream, report = self._convert(900001, 100000)
+        blue, green = (t["weight"] for t in upstream["targets"])
+        self.assertEqual(upstream["algorithm"], "weighted_round_robin")
+        self.assertEqual(blue, 65535)
+        self.assertLessEqual(max(blue, green), 65535)
+        self.assertAlmostEqual(green / (blue + green), 100000 / 1000001, places=4)
+        self.assertIn("upstream-weights-scaled", codes(report, "warning"))
+
+    def test_tiny_share_next_to_huge_weight_keeps_its_target(self):
+        upstream, report = self._convert(10 ** 12 + 1, 1)
+        self.assertEqual([t["weight"] for t in upstream["targets"]], [65535, 1])
+        self.assertIn("upstream-weights-scaled", codes(report, "warning"))
+
+    def test_shared_upstream_is_fitted_once(self):
+        conf = self._conf(900001, 100000).replace(
+            "location / { proxy_pass http://shop; }",
+            "location / { proxy_pass http://shop; }\n                location /b/ { proxy_pass http://shop; }")
+        result, report, _ = nginx(conf)
+        first = upstream_of(result.config, one_proxy(self, result.config, "/"))
+        second = upstream_of(result.config, one_proxy(self, result.config, "/b"))
+        self.assertEqual(first["targets"], second["targets"])
+        self.assertEqual([t["weight"] for t in first["targets"]], [65535, 7282])
+        self.assertEqual([c.code for c in report.caveats].count("upstream-weights-scaled"), 1)
+
+    def test_fit_target_weights(self):
+        self.assertEqual(util.fit_target_weights([]), ([], "unchanged"))
+        self.assertEqual(util.fit_target_weights([0, 5]), ([1, 5], "unchanged"))
+        self.assertEqual(util.fit_target_weights([200000, 300000, 100000]), ([2, 3, 1], "reduced"))
+        self.assertEqual(util.fit_target_weights([131070, 1]), ([65535, 1], "scaled"))
+        self.assertEqual(util.fit_target_weights([10 ** 30, 10 ** 29 + 1]), ([65535, 6554], "scaled"))
+
+    def test_weights_at_the_limit_are_untouched(self):
+        upstream, report = self._convert(65535, 3)
+        self.assertEqual([t["weight"] for t in upstream["targets"]], [65535, 3])
+        self.assertFalse({"upstream-weights-reduced", "upstream-weights-scaled"} & codes(report))
 
 
 if __name__ == "__main__":
