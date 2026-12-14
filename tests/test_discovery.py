@@ -127,6 +127,13 @@ class ExactOrReportedTest(unittest.TestCase):
                     ports = f"[{{name: p, port: 8080, protocol: {protocol}}}]"
                     result, _report, _plan = convert(routes, service("a", ports, extra), *others)
                     self.assertEqual(status(result), expected)
+        # A zero-weight UDP destination receives no traffic and does not refuse the split.
+        idle = split.replace("{destination: {host: b, port: {number: 8080}}, weight: 50}",
+                             "{destination: {host: b, port: {number: 8080}}, weight: 50}\n"
+                             "        - {destination: {host: c, port: {number: 8080}}, weight: 0}")
+        result, _report, _plan = convert(idle, service("a", "[{name: p, port: 8080}]"), tcp_b,
+                                         service("c", "[{name: p, port: 8080, protocol: UDP}]"))
+        self.assertEqual(status(result), "migrated")
         # The same port number listed for TCP and UDP is served over TCP.
         both = "[{name: tcp, port: 8080, protocol: TCP}, {name: udp, port: 8080, protocol: UDP}]"
         result, _report, _plan = convert(route("/a", "a"), service("a", both, "  internalTrafficPolicy: Local\n"))

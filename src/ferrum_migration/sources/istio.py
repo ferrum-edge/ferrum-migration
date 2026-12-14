@@ -1134,12 +1134,14 @@ class _Istio:
             if raw_port is not None and port is None:
                 spec.refuse("destination port is not a valid port number")
                 return
-            result = self._backend(fqdn, port, gw_ns, spec.ref, allow_discovery=live_count <= 1)
+            weight = util.as_int(raw.get("weight"))
+            weight = 100 if weight is None and len(destinations) == 1 else (weight or 0)
+            result = self._backend(fqdn, port, gw_ns, spec.ref, allow_discovery=live_count <= 1,
+                                   serves_traffic=weight > 0)
             if result.get("problem"):
                 spec.refuse(result["problem"])
                 return
-            weight = util.as_int(raw.get("weight"))
-            resolved.append((100 if weight is None and len(destinations) == 1 else (weight or 0), result))
+            resolved.append((weight, result))
         live = [item for item in resolved if item[0] > 0]
         if len(resolved) == 1 or len(live) == 1:
             # One destination receives all the traffic: route to it as it is, with its own policy.
@@ -1180,7 +1182,8 @@ class _Istio:
                                                                                   for m in members)))
         spec.backend = BackendRef(scheme=resolved[0][1]["backend"].scheme, upstream_key=key)
 
-    def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True) -> dict:
+    def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True,
+                 serves_traffic: bool = True) -> dict:
         if port is None and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
                 and not self._has_service_entry(fqdn):
             # Istio takes the port of a single-port Service; the Service object in the input supplies it.
@@ -1196,8 +1199,8 @@ class _Istio:
         if self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
                 and not self._has_service_entry(fqdn):
             # A known Service port that is not TCP is never served over HTTP, whether the destination then uses
-            # discovery or keeps its DNS name (and for every destination of a weighted split).
-            problem = self._service_port_protocol_problem(fqdn, port)
+            # discovery or keeps its DNS name (and for every destination of a weighted split that gets traffic).
+            problem = self._service_port_protocol_problem(fqdn, port) if serves_traffic else None
             if problem:
                 return {"problem": problem}
             if allow_discovery:
