@@ -4232,6 +4232,31 @@ class NginxSourceDefaultsTest(unittest.TestCase):
         self.assertEqual(len(streaming), 1)
         self.assertNotIn("route(s): routes", streaming[0].message)
 
+    def test_caveats_count_only_routes_the_emitter_keeps(self):
+        # The port 8080 server is an extra listener the emitter refuses: its default retry and 60s connect timeout
+        # never reach the output, so neither the buffering warning nor the passive-health warning may count it.
+        result, report, _ = nginx("""\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server { listen 80; location / { proxy_pass http://pool; proxy_next_upstream off;
+                                                proxy_connect_timeout 2s; } }
+              server { listen 8080; location / { proxy_pass http://pool; } }
+            }
+            """)
+        self.assertIn("extra-listener-refused", codes(report))
+        self.assertNotIn("retry", one_proxy(self, result.config, "/"))
+        self.assertFalse(codes(report) & {"nginx-next-upstream-buffering", "nginx-next-upstream-post-connect"})
+        self.assertIn("nginx-passive-health-default", codes(report, "info"))
+        self.assertNotIn("nginx-passive-health-default", codes(report, "warning"))
+
+    def test_passive_health_warning_names_the_grpc_directive(self):
+        _, report, _ = self._convert("grpc_pass grpc://pool;")
+        note = next(c for c in report.caveats if c.code == "nginx-passive-health-default")
+        self.assertEqual(note.severity, "warning")
+        self.assertIn("grpc_connect_timeout", note.action)
+        self.assertNotIn("proxy_connect_timeout", note.action)
+
     def test_passive_health_note_does_not_promise_a_skipped_failover(self):
         _, report, _ = self._convert("client_max_body_size 512m; proxy_pass http://pool;")
         self.assertIn("nginx-next-upstream-body-size", codes(report))

@@ -237,7 +237,8 @@ class _Kong:
         self._check_regex_overlaps()
         self._build_consumers(consumers)
         self._note_certificates()
-        self._report_retries()
+        # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
+        self.plan.final_route_reports.append(self._report_retries)
         return self.plan
 
     def _index_upstreams(self) -> None:

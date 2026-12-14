@@ -60,15 +60,17 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
       default `retry` block, with a warning naming the route (`nginx-next-upstream-body-size`): the
       buffered body could never fit Ferrum's request buffer budget. An explicit
       `proxy_next_upstream`/`proxy_next_upstream_tries` still gets one.
-  - **Request buffering.** Routes that get a `retry` block are no longer streamed: Ferrum holds the
-    whole request body in memory before the first attempt. Before, a `proxy_pass` route to a
+  - **Request buffering.** Routes that get a `retry` block covering connection failures (every
+    default one) are no longer streamed: Ferrum holds the whole request body in memory before the
+    first attempt (a status-only `retry` does so only for the methods it retries). Before, a `proxy_pass` route to a
     multi-server `upstream` block, and a Kong route whose service omits `retries`, streamed its
     body; now the whole upload must arrive within the
     route's `backend_read_timeout_ms` (else 408), and buffered bodies share
     `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` (256 MiB by default, across all requests), so a single
     larger upload is always refused. NGINX and Kong spool large bodies to disk. This is reported
-    once per conversion (`nginx-next-upstream-buffering`, `kong-retries-buffering`), and
-    `nginx-body-size-streaming` no longer claims those routes stream their body.
+    once per conversion (`nginx-next-upstream-buffering`, `kong-retries-buffering`), counting only
+    the routes that reach the output, and `nginx-body-size-streaming` no longer claims those routes
+    stream their body.
   - **NGINX implicit passive health.** NGINX's implicit `max_fails=1 fail_timeout=10s` is reported as
     not reproduced (`nginx-passive-health-default`). It is a warning when a route to the group carries
     the default 60s connect timeout, since a server that drops connection attempts then costs every

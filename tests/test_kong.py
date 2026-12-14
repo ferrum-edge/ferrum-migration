@@ -1933,6 +1933,11 @@ class KongSourceDefaultsTest(unittest.TestCase):
                                              {"name": "s", "paths": ["~/api/v[0-9]"], "strip_path": False}])
         self.assertIn("route-refused", codes(report))
         self.assertFalse(codes(report) & {"kong-retries-buffering", "kong-retries-post-connect"})
+        # The emitter refuses routes too (here two method-split routes on one path); the caveats are counted after it.
+        _, report, _ = self._convert(routes=[{"name": "r", "paths": ["/"], "methods": ["GET"]},
+                                             {"name": "s", "paths": ["/"], "methods": ["POST"]}])
+        self.assertIn("route-refused", codes(report))
+        self.assertFalse(codes(report) & {"kong-retries-buffering", "kong-retries-post-connect"})
 
     def test_no_buffering_warning_without_a_retry(self):
         for fields in ({"retries": 0}, {"protocol": "grpc"},

@@ -238,11 +238,11 @@ class _Nginx:
         self.report = ctx.report
         self.plan = Plan(platform=PLATFORM)
         self.upstream_blocks: dict[str, Directive] = {}
-        self.post_connect_retry_refs: list[str] = []
+        self.post_connect_retry_routes: list[RouteSpec] = []
         #: Routes that got a Ferrum retry block (reported once: Ferrum buffers their request bodies).
         self.retry_routes: list[RouteSpec] = []
-        #: Routes to an upstream block that carry NGINX's default 60s connect timeout.
-        self.default_connect_routes: list[RouteSpec] = []
+        #: Routes to an upstream block that carry NGINX's default 60s connect timeout, with the directive that sets it.
+        self.default_connect_routes: list[tuple[RouteSpec, str]] = []
         #: Upstream key -> report ref, for multi-server upstreams relying on NGINX's implicit max_fails/fail_timeout.
         self.implicit_passive_health: dict[str, str] = {}
         self.zones: dict[str, dict] = {}
@@ -470,8 +470,14 @@ class _Nginx:
         # plaintext-only server's routes off Ferrum's HTTPS listener (and vice versa) for every host name.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         self._finish_body_sizes()
+        # Counted once the emitter has applied its own refusals (extra listeners, route conflicts).
+        self.plan.final_route_reports.append(self._report_final_routes)
+        return self.plan
+
+    def _report_final_routes(self) -> None:
+        """Per-conversion retry and passive-health caveats, for the routes that reach the output."""
         self._finish_passive_health_defaults()
-        live_retry_routes = [route for route in self.retry_routes if route.retry and not route.refusals]
+        live_retry_routes = [route for route in self.retry_routes if _live(route)]
         if live_retry_routes:
             self.report.warning("nginx-next-upstream-buffering", "nginx proxy_next_upstream",
                                 retry_buffering_message("NGINX", len(live_retry_routes)),
@@ -479,16 +485,16 @@ class _Nginx:
                                 "proxy_next_upstream off (or proxy_request_buffering off) for those locations in the "
                                 "source, or raise FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's "
                                 "backend_read_timeout_ms.")
-        if self.post_connect_retry_refs:
+        post_connect = sum(1 for route in self.post_connect_retry_routes if _live(route))
+        if post_connect:
             self.report.warning("nginx-next-upstream-post-connect", "nginx proxy_next_upstream",
-                                f"{len(self.post_connect_retry_refs)} route(s) pass a failed request to the next "
+                                f"{post_connect} route(s) pass a failed request to the next "
                                 "server (proxy_next_upstream error/timeout). Ferrum's retry_on_connect_failure only "
                                 "retries failures before the request reached the backend; NGINX also passes an "
                                 "idempotent request on after a connection reset or a response-header timeout, which "
                                 "fail in Ferrum (502/504) instead.",
                                 "Add http_502/http_504 to retryable_status_codes in Ferrum only if the backends may "
                                 "receive such requests twice.")
-        return self.plan
 
     def _trusted_proxy(self, value: str) -> None:
         """``set_real_ip_from`` into a ``FERRUM_TRUSTED_PROXIES`` entry.
@@ -2260,7 +2266,7 @@ class _Nginx:
             setattr(route, attr, scope.timeouts.get(f"{prefix}_{name}", NGINX_DEFAULT_TIMEOUT_MS))
         if route.backend is not None and route.backend.upstream_key:
             if f"{prefix}_connect" not in scope.timeouts:
-                self.default_connect_routes.append(route)
+                self.default_connect_routes.append((route, f"{prefix}_connect_timeout"))
             self._next_upstream(route, scope, grpc)
         self._headers(route, scope, grpc, ref)
         self._auth_and_limits(route, scope, ref)
@@ -2339,7 +2345,7 @@ class _Nginx:
                                 "after the request was sent with its own 502, which it also retries, while NGINX does "
                                 "not pass such a request on unless error is listed.")
         if connect:
-            self.post_connect_retry_refs.append(ref)
+            self.post_connect_retry_routes.append(route)
         if connect and not ("error" in conditions and "timeout" in conditions):
             self.report.warning("nginx-next-upstream", ref,
                                 f"{prefix}_next_upstream lists only one of error and timeout; Ferrum's "
@@ -2649,9 +2655,9 @@ class _Nginx:
         action = ("Set max_fails/fail_timeout on the servers (mapped to passive health checks) or add health checks "
                   "to the Ferrum upstream to take failed servers out of rotation.")
         for key, ref in self.implicit_passive_health.items():
-            slow = any(route.backend is not None and route.backend.upstream_key == key and not route.refusals
-                       for route in self.default_connect_routes)
-            if slow:
+            slow_directives = {directive for route, directive in self.default_connect_routes
+                               if route.backend is not None and route.backend.upstream_key == key and _live(route)}
+            if slow_directives:
                 # NGINX pays the connect timeout once per fail_timeout window for a server that drops connection
                 # attempts; Ferrum pays it on every request it sends there.
                 self.report.warning("nginx-passive-health-default", ref,
@@ -2659,7 +2665,8 @@ class _Nginx:
                                     "while a server silently drops connection attempts, every request sent to it "
                                     "waits up to 60s before it moves to another server (or fails), where NGINX would "
                                     "skip that server for 10s after the first failure.",
-                                    action + " A shorter proxy_connect_timeout also limits the wait.")
+                                    action + " A shorter " + " or ".join(sorted(slow_directives)) + " also "
+                                    "limits the wait.")
             else:
                 self.report.info("nginx-passive-health-default", ref, message, action)
 
@@ -2703,6 +2710,11 @@ class _Nginx:
 
 
 # ------------------------------------------------------------------ helpers
+
+def _live(route: RouteSpec) -> bool:
+    """Whether a route reaches the output (read after the emitter's own refusals)."""
+    return not route.skip and not route.refusals
+
 
 def _parse_listen(args: list[str]) -> dict | None:
     target = args[0]

@@ -194,6 +194,8 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _report_routes(routes, report)
     _report_deferred_listener_defaults(plan, candidates, mode, report)
     _report_timeout_semantics(plan, routes, report)
+    for final_route_report in plan.final_route_reports:
+        final_route_report()
     stats = builder.stats(routes, candidates)
     stats["tls_only"] = tls_only
     stats["frontend_protocols"] = mode
