@@ -1876,6 +1876,53 @@ class KongRequestSizeStreamingTest(unittest.TestCase):
         self.assertTrue(report.has_errors)
         self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
 
+class KongSourceDefaultsTest(unittest.TestCase):
+    # #48: Kong's service schema defaults connect/read/write timeouts to 60000 ms and retries to 5. An omitted field
+    # must carry Kong's default, not Ferrum's (5s/30s/30s, no retry).
+    @staticmethod
+    def _convert(**service_fields):
+        service = {"name": "orders", "host": "orders.internal", "routes": [{"name": "r", "paths": ["/"]}]}
+        service.update(service_fields)
+        doc = {"_format_version": "3.0", "services": [service],
+               "upstreams": [{"name": "orders.internal",
+                              "targets": [{"target": "127.0.0.1:8080"}, {"target": "127.0.0.1:8081"}]}]}
+        return migrate("kong", yaml.safe_dump(doc))
+
+    def test_omitted_fields_use_kong_defaults(self):
+        result, _, _ = self._convert()
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"],
+                          proxy["backend_write_timeout_ms"]), (60000, 60000, 60000))
+        self.assertEqual(proxy["retry"], {"max_retries": 5, "retry_on_connect_failure": True,
+                                          "retryable_status_codes": []})
+
+    def test_explicit_values_are_kept(self):
+        result, _, _ = self._convert(retries=0, read_timeout=5000)
+        proxy = one_proxy(self, result.config, "/")
+        self.assertNotIn("retry", proxy)
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"]), (60000, 5000))
+        result, _, _ = self._convert(retries=2)
+        self.assertEqual(one_proxy(self, result.config, "/")["retry"]["max_retries"], 2)
+
+    def test_post_connect_retries_are_reported(self):
+        _, report, _ = self._convert()
+        self.assertIn("kong-retries-post-connect", codes(report, "warning"))
+        _, report, _ = self._convert(retries=0)
+        self.assertNotIn("kong-retries-post-connect", codes(report))
+
+    def test_streamed_requests_get_no_retry(self):
+        # A Ferrum retry block buffers the whole request before dispatch; Kong streams gRPC and routes with
+        # request_buffering: false, so their retries are reported instead of emitted.
+        for fields in ({"protocol": "grpc"}, {"protocol": "grpc", "retries": 3},
+                       {"routes": [{"name": "r", "paths": ["/"], "request_buffering": False}]}):
+            with self.subTest(fields=fields):
+                result, report, _ = self._convert(**fields)
+                proxy = one_proxy(self, result.config, "/")
+                self.assertNotIn("retry", proxy)
+                self.assertEqual(proxy["backend_read_timeout_ms"], 60000)
+                self.assertTrue(codes(report, "warning") & {"kong-grpc-retries", "kong-request-buffering-retries"})
+
+
 class KongConsumerHeadersTest(unittest.TestCase):
     # #34: Kong's auth plugins send X-Consumer-ID / X-Credential-Identifier upstream, and acl sends
     # X-Consumer-Groups unless hide_groups_header is true (default false). Ferrum sends only
@@ -1930,48 +1977,56 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class KongSourceDefaultsTest(unittest.TestCase):
-    # #48: Kong's service schema defaults connect/read/write timeouts to 60000 ms and retries to 5. An omitted field
-    # must carry Kong's default, not Ferrum's (5s/30s/30s, no retry).
+class KongFailoverTargetsTest(unittest.TestCase):
+    # #38: Kong 3.12+ failover targets take traffic only when every regular target is unhealthy. Ferrum has no
+    # standby targets, so they must not join the regular pool.
     @staticmethod
-    def _convert(**service_fields):
-        service = {"name": "orders", "host": "orders.internal", "routes": [{"name": "r", "paths": ["/"]}]}
-        service.update(service_fields)
-        doc = {"_format_version": "3.0", "services": [service],
-               "upstreams": [{"name": "orders.internal",
-                              "targets": [{"target": "127.0.0.1:8080"}, {"target": "127.0.0.1:8081"}]}]}
+    def _convert(targets: list, algorithm: str = "round-robin"):
+        doc = {
+            "_format_version": "3.0",
+            "services": [{"name": "shop", "host": "shop-pool",
+                          "routes": [{"name": "r", "hosts": ["shop.example.com"]}]}],
+            "upstreams": [{"name": "shop-pool", "algorithm": algorithm, "targets": targets}],
+        }
         return migrate("kong", yaml.safe_dump(doc))
 
-    def test_omitted_fields_use_kong_defaults(self):
-        result, _, _ = self._convert()
-        proxy = one_proxy(self, result.config, "/")
-        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"],
-                          proxy["backend_write_timeout_ms"]), (60000, 60000, 60000))
-        self.assertEqual(proxy["retry"], {"max_retries": 5, "retry_on_connect_failure": True,
-                                          "retryable_status_codes": []})
+    def _targets(self, result):
+        proxy = one_proxy(self, result.config, None, "shop.example.com")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return [(t["host"], t["port"]) for t in upstream_of(result.config, proxy)["targets"]]
 
-    def test_explicit_values_are_kept(self):
-        result, _, _ = self._convert(retries=0, read_timeout=5000)
-        proxy = one_proxy(self, result.config, "/")
-        self.assertNotIn("retry", proxy)
-        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"]), (60000, 5000))
-        result, _, _ = self._convert(retries=2)
-        self.assertEqual(one_proxy(self, result.config, "/")["retry"]["max_retries"], 2)
+    def test_failover_target_is_left_out_of_the_pool_with_a_warning(self):
+        result, report, _ = self._convert([{"target": "127.0.0.1:62684", "weight": 100},
+                                           {"target": "127.0.0.1:62685", "weight": 100, "failover": True}])
+        self.assertEqual(self._targets(result), [("127.0.0.1", 62684)])
+        self.assertIn("kong-upstream-failover", codes(report, "warning"))
 
-    def test_post_connect_retries_are_reported(self):
-        _, report, _ = self._convert()
-        self.assertIn("kong-retries-post-connect", codes(report, "warning"))
-        _, report, _ = self._convert(retries=0)
-        self.assertNotIn("kong-retries-post-connect", codes(report))
+    def test_regular_targets_control(self):
+        for failover in (False, None):
+            with self.subTest(failover=failover):
+                second = {"target": "127.0.0.1:62685", "weight": 100}
+                if failover is not None:
+                    second["failover"] = failover
+                result, report, _ = self._convert([{"target": "127.0.0.1:62684", "weight": 100}, second])
+                self.assertEqual(self._targets(result), [("127.0.0.1", 62684), ("127.0.0.1", 62685)])
+                self.assertNotIn("kong-upstream-failover", codes(report))
 
-    def test_streamed_requests_get_no_retry(self):
-        # A Ferrum retry block buffers the whole request before dispatch; Kong streams gRPC and routes with
-        # request_buffering: false, so their retries are reported instead of emitted.
-        for fields in ({"protocol": "grpc"}, {"protocol": "grpc", "retries": 3},
-                       {"routes": [{"name": "r", "paths": ["/"], "request_buffering": False}]}):
-            with self.subTest(fields=fields):
-                result, report, _ = self._convert(**fields)
-                proxy = one_proxy(self, result.config, "/")
-                self.assertNotIn("retry", proxy)
-                self.assertEqual(proxy["backend_read_timeout_ms"], 60000)
-                self.assertTrue(codes(report, "warning") & {"kong-grpc-retries", "kong-request-buffering-retries"})
+    def test_consistent_hashing_never_uses_failover_targets(self):
+        # Kong ignores failover targets entirely with consistent-hashing, so leaving them out is exact.
+        result, report, _ = self._convert([{"target": "127.0.0.1:62684"}, {"target": "127.0.0.1:62686"},
+                                           {"target": "127.0.0.1:62685", "failover": True}],
+                                          algorithm="consistent-hashing")
+        self.assertEqual(self._targets(result), [("127.0.0.1", 62684), ("127.0.0.1", 62686)])
+        self.assertNotIn("kong-upstream-failover", codes(report))
+
+    def test_only_failover_targets_refuses_the_route(self):
+        result, report, _ = self._convert([{"target": "127.0.0.1:62685", "failover": True}])
+        proxy = one_proxy(self, result.config, None, "shop.example.com")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn("kong-upstream-failover", codes(report, "warning"))
+
+    def test_non_boolean_failover_is_not_added_to_the_pool(self):
+        result, report, _ = self._convert([{"target": "127.0.0.1:62684"},
+                                           {"target": "127.0.0.1:62685", "failover": "yes"}])
+        self.assertEqual(self._targets(result), [("127.0.0.1", 62684)])
+        self.assertIn("kong-target-invalid", codes(report, "error"))
