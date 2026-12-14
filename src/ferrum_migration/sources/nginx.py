@@ -235,6 +235,7 @@ class _Nginx:
         self.report = ctx.report
         self.plan = Plan(platform=PLATFORM)
         self.upstream_blocks: dict[str, Directive] = {}
+        self.post_connect_retry_refs: list[str] = []
         self.zones: dict[str, dict] = {}
         self.body_sizes: list[tuple[RouteSpec, int]] = []
         self.catch_all_routes: dict[int, list[RouteSpec]] = {}
@@ -274,6 +275,7 @@ class _Nginx:
                        gzip_http_version=parent.gzip_http_version,
                        problems=list(parent.problems))
         level: dict[str, list[list[str]]] = {}
+        level_next_upstream: dict[str, list[str]] = {}
         for directive in directives:
             name, args = directive.name, directive.args
             if name in ("allow", "deny"):
@@ -313,7 +315,9 @@ class _Nginx:
                     self.report.warning("nginx-next-upstream", ref, f"{safe_label(name, 40)} has no or unknown "
                                         "conditions and was ignored.")
                 else:
-                    child.next_upstream[name.split("_", 1)[0]] = conditions
+                    # Repeated directives in one context add their flags together (bitmask slot); a level that sets
+                    # the directive replaces the inherited conditions.
+                    level_next_upstream.setdefault(name.split("_", 1)[0], []).extend(conditions)
             elif name in ("proxy_next_upstream_timeout", "grpc_next_upstream_timeout"):
                 limit = util.parse_nginx_time_ms(args[0], allow_ms=True) if len(args) == 1 else None
                 if limit is None:
@@ -376,6 +380,7 @@ class _Nginx:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
             child.arrays[name] = entries
+        child.next_upstream.update(level_next_upstream)
         return child
 
     # ----------------------------------------------------------------- run
@@ -456,6 +461,15 @@ class _Nginx:
         # plaintext-only server's routes off Ferrum's HTTPS listener (and vice versa) for every host name.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         self._finish_body_sizes()
+        if self.post_connect_retry_refs:
+            self.report.warning("nginx-next-upstream-post-connect", "nginx proxy_next_upstream",
+                                f"{len(self.post_connect_retry_refs)} route(s) pass a failed request to the next "
+                                "server (proxy_next_upstream error/timeout). Ferrum's retry_on_connect_failure only "
+                                "retries failures before the request reached the backend; NGINX also passes an "
+                                "idempotent request on after a connection reset or a response-header timeout, which "
+                                "fail in Ferrum (502/504) instead.",
+                                "Add http_502/http_504 to retryable_status_codes in Ferrum only if the backends may "
+                                "receive such requests twice.")
         return self.plan
 
     def _trusted_proxy(self, value: str) -> None:
@@ -2275,6 +2289,13 @@ class _Nginx:
         connect = "error" in conditions or "timeout" in conditions
         if not (connect or statuses):
             return
+        if 504 in statuses and "timeout" not in conditions:
+            self.report.warning("nginx-next-upstream", ref,
+                                f"{prefix}_next_upstream http_504 without timeout: Ferrum answers a backend response "
+                                "timeout with its own 504, which it also retries, while NGINX does not pass a timed-out "
+                                "request on unless timeout is listed.")
+        if connect:
+            self.post_connect_retry_refs.append(ref)
         if connect and not ("error" in conditions and "timeout" in conditions):
             self.report.warning("nginx-next-upstream", ref,
                                 f"{prefix}_next_upstream lists only one of error and timeout; Ferrum's "

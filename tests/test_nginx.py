@@ -4215,6 +4215,40 @@ class NginxSourceDefaultsTest(unittest.TestCase):
         self.assertNotIn("retry", self._proxy(result))
         self.assertNotIn("nginx-next-upstream", codes(report))
 
+    def test_repeated_directives_combine(self):
+        # NGINX ORs the flags of repeated directives in one context, and off wins.
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream off; "
+                                     "proxy_next_upstream error timeout;")
+        self.assertNotIn("retry", self._proxy(result))
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout; "
+                                     "proxy_next_upstream http_502;")
+        retry = self._proxy(result)["retry"]
+        self.assertTrue(retry["retry_on_connect_failure"])
+        self.assertEqual(retry["retryable_status_codes"], [502])
+
+    def test_http_504_without_timeout_is_reported(self):
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error http_504;")
+        msgs = [c.message for c in report.caveats if c.code == "nginx-next-upstream"]
+        self.assertTrue(any("http_504" in m for m in msgs))
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout http_504;")
+        self.assertNotIn("nginx-next-upstream", codes(report))
+
+    def test_post_connect_failover_is_reported_once(self):
+        result, report, _ = nginx("""\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server {
+                listen 8000;
+                location /a/ { proxy_pass http://pool; }
+                location /b/ { proxy_pass http://pool; }
+              }
+            }
+            """)
+        self.assertEqual(sum(1 for c in report.caveats if c.code == "nginx-next-upstream-post-connect"), 1)
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream off;")
+        self.assertNotIn("nginx-next-upstream-post-connect", codes(report))
+
     def test_unrepresentable_condition_details_are_reported(self):
         for directive in ("proxy_next_upstream timeout;", "proxy_next_upstream error;",
                           "proxy_next_upstream_timeout 1s;"):

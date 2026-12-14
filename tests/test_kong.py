@@ -1958,6 +1958,12 @@ class KongSourceDefaultsTest(unittest.TestCase):
         result, _, _ = self._convert(retries=2)
         self.assertEqual(one_proxy(self, result.config, "/")["retry"]["max_retries"], 2)
 
+    def test_post_connect_retries_are_reported(self):
+        _, report, _ = self._convert()
+        self.assertIn("kong-retries-post-connect", codes(report, "warning"))
+        _, report, _ = self._convert(retries=0)
+        self.assertNotIn("kong-retries-post-connect", codes(report))
+
     def test_streamed_requests_get_no_retry(self):
         # A Ferrum retry block buffers the whole request before dispatch; Kong streams gRPC and routes with
         # request_buffering: false, so their retries are reported instead of emitted.

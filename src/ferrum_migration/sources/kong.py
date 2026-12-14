@@ -172,6 +172,7 @@ class _Kong:
         self.disabled_services: set[str] = set()
         self.invalid_enabled_services: set[str] = set()
         self.unresolved_service_routes: set[int] = set()
+        self.post_connect_retry_reported = False
         self.disabled_routes_skipped: bool = False
         self.disabled_expression_routes: bool = False
 
@@ -1312,6 +1313,15 @@ class _Kong:
                                 "target fails instead of moving to another target.",
                                 "Add health checks to the Ferrum upstream so failed targets leave the rotation.")
         elif retries:
+            if not self.post_connect_retry_reported:
+                self.post_connect_retry_reported = True
+                self.report.warning("kong-retries-post-connect", ref,
+                                    "Service retries were migrated as Ferrum retry_on_connect_failure, which only "
+                                    "retries failures before the request reached the backend. Kong also retries "
+                                    "after a connection reset or a timeout once the request was sent; those requests "
+                                    "fail in Ferrum (502/504) instead. Reported once for all services.",
+                                    "Add 502/504 to retryable_status_codes in Ferrum only if the backends may "
+                                    "receive such requests twice.")
             result["retry"] = {"max_retries": min(retries, util.MAX_RETRIES), "retry_on_connect_failure": True,
                                "retryable_status_codes": []}
         return result

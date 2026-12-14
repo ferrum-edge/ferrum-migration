@@ -34,6 +34,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     - `off` emits no retry;
     - `non_idempotent`, `invalid_header` and `*_next_upstream_timeout` are reported as not
       reproduced (`nginx-next-upstream`).
+    - Failures after the connection (a reset, a response-header timeout), which NGINX and Kong also
+      pass to the next server, are reported once per conversion (`nginx-next-upstream-post-connect`,
+      `kong-retries-post-connect`).
     - A Ferrum `retry` block makes Ferrum buffer the whole request first, so `grpc_pass` routes and
       routes with `proxy_request_buffering off`, which NGINX streams, get no retry and a warning.
   - **NGINX implicit passive health.** NGINX's implicit `max_fails=1 fail_timeout=10s` is noted as
