@@ -12,6 +12,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ### Fixed
 
+- Kong `key-auth`, `basic-auth` and `jwt` now report that the backend loses Kong's `X-Consumer-ID`
+  (consumer UUID) and `X-Credential-Identifier` upstream headers (warning `kong-consumer-headers`);
+  Ferrum Edge sends only `X-Consumer-Username` and `X-Consumer-Custom-Id`. The `acl` caveat
+  `kong-acl-header` (Kong's `X-Consumer-Groups` header is not reproduced) now fires whenever
+  `hide_groups_header` is not `true`, including Kong's default, and is a warning instead of info.
+  Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
+  reported at all.
 - Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,
   `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
   (warning `upstream-weights-ignored`). An NGINX `random` or `least_conn` upstream with `weight=9`
