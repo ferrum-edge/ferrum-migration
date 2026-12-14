@@ -2400,8 +2400,10 @@ class _Nginx:
             return
         default_port = 443 if backend.scheme == "https" else 80
         name = spec.name.lower()
-        if spec.targets and all(target.host.lower() == name and util.parse_port(target.port) == default_port
-                                for target in spec.targets):
+        # Compare the host Ferrum will actually send: the emitter normalizes target hosts (for example it drops a
+        # trailing dot that NGINX keeps in $proxy_host).
+        if spec.targets and all((util.normalize_backend_host(target.host) or "").lower() == name
+                                and util.parse_port(target.port) == default_port for target in spec.targets):
             return
         self.report.warning("nginx-upstream-host", ref,
                             "NGINX sent the upstream block's name as the Host header to this pool ($proxy_host); "

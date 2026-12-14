@@ -4175,6 +4175,10 @@ class NginxUpstreamHostTest(unittest.TestCase):
         _, report, _ = self._convert("proxy_pass http://api.internal.example.com;",
                                      "upstream api.internal.example.com { server api.internal.example.com:8080; }")
         self.assertIn("nginx-upstream-host", codes(report, "warning"))
+        # NGINX keeps a trailing dot in $proxy_host; Ferrum drops it from the target host.
+        _, report, _ = self._convert("proxy_pass http://api.internal.example.com.;",
+                                     "upstream api.internal.example.com. { server api.internal.example.com.; }")
+        self.assertIn("nginx-upstream-host", codes(report, "warning"))
 
     def test_custom_host_keeps_its_own_warning(self):
         _, report, _ = self._convert("proxy_set_header Host tenant-a.internal.example.com; "
