@@ -112,6 +112,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight
   that is not a non-negative integer now refuses the route instead of being treated as 0.
 
+- An NGINX `proxy_pass` to an `upstream` block that sends NGINX's default `Host` (no
+  `proxy_set_header Host`, or `Host $proxy_host`) is now reported (warning `nginx-upstream-host`).
+  NGINX sends the upstream block's name, while Ferrum sends the selected target's address and port,
+  so backends that rely on `Host` see a different value. Before, only an explicit custom `Host` was
+  reported, although the default has the same effect.
+
 ## [1.1.0] - 2026-12-07
 
 Targets **Ferrum Edge `v1.1.0`** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`), replacing
