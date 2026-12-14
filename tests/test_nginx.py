@@ -4250,6 +4250,49 @@ class NginxSourceDefaultsTest(unittest.TestCase):
         self.assertIn("nginx-passive-health-default", codes(report, "info"))
         self.assertNotIn("nginx-passive-health-default", codes(report, "warning"))
 
+    def test_emitter_refusals_drop_body_size_and_passive_health_caveats(self):
+        # Only the port 80 server is emitted. When it is a direct backend, the pool on the refused port 8080 is not
+        # in the output, so no passive-health caveat describes it. When it uses the pool's default retry, every
+        # emitted route collects its body, so the streaming caveat must not claim "1 of 2 route(s)" stream.
+        text = """\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server { listen 80; location / { proxy_pass %s; } }
+              server { listen 8080; location / { proxy_pass %s; } }
+            }
+            """
+        _, report, _ = nginx(text % ("http://127.0.0.1:18089", "http://pool"))
+        self.assertIn("extra-listener-refused", codes(report))
+        self.assertNotIn("nginx-passive-health-default", codes(report))
+        self.assertIn("nginx-body-size-streaming", codes(report))
+        _, report, _ = nginx(text % ("http://pool", "http://127.0.0.1:18089"))
+        self.assertIn("extra-listener-refused", codes(report))
+        self.assertNotIn("nginx-body-size-streaming", codes(report))
+        self.assertIn("nginx-next-upstream-buffering", codes(report))
+
+    def test_passive_health_names_both_directives_for_a_shared_upstream(self):
+        # One upstream block used by proxy_pass https:// and grpc_pass grpcs:// with different TLS names becomes two
+        # Ferrum upstreams with one source ref; the single caveat names both connect timeout directives.
+        _, report, plan = nginx("""\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server {
+                listen 8000;
+                location /a/ { proxy_pass https://pool; proxy_ssl_verify on; proxy_ssl_name a.test;
+                               proxy_ssl_server_name on; proxy_ssl_trusted_certificate /etc/ca.pem; }
+                location /b/ { grpc_pass grpcs://pool; grpc_ssl_verify on; grpc_ssl_name b.test;
+                               grpc_ssl_server_name on; grpc_ssl_trusted_certificate /etc/ca.pem; }
+              }
+            }
+            """)
+        self.assertEqual(len(plan.upstreams), 2)
+        notes = [c for c in report.caveats if c.code == "nginx-passive-health-default"]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("grpc_connect_timeout", notes[0].action)
+        self.assertIn("proxy_connect_timeout", notes[0].action)
+
     def test_passive_health_warning_names_the_grpc_directive(self):
         _, report, _ = self._convert("grpc_pass grpc://pool;")
         note = next(c for c in report.caveats if c.code == "nginx-passive-health-default")

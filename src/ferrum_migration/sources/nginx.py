@@ -247,6 +247,8 @@ class _Nginx:
         self.implicit_passive_health: dict[str, str] = {}
         self.zones: dict[str, dict] = {}
         self.body_sizes: list[tuple[RouteSpec, int]] = []
+        #: Routes under a migrated client_max_body_size, for the nginx-body-size-streaming caveat.
+        self.limited_body_routes: list[RouteSpec] = []
         self.catch_all_routes: dict[int, list[RouteSpec]] = {}
         self.dropped_tls_servers: set[int] = set()
         self.redirect_servers: list[tuple[str, dict, dict, list[RouteSpec]]] = []
@@ -475,7 +477,8 @@ class _Nginx:
         return self.plan
 
     def _report_final_routes(self) -> None:
-        """Per-conversion retry and passive-health caveats, for the routes that reach the output."""
+        """Per-conversion body-size, retry and passive-health caveats, for the routes that reach the output."""
+        self._report_body_size_streaming()
         self._finish_passive_health_defaults()
         live_retry_routes = [route for route in self.retry_routes if _live(route)]
         if live_retry_routes:
@@ -2654,9 +2657,17 @@ class _Nginx:
                    "retried on another server only on routes that got a retry block; see nginx-next-upstream).")
         action = ("Set max_fails/fail_timeout on the servers (mapped to passive health checks) or add health checks "
                   "to the Ferrum upstream to take failed servers out of rotation.")
+        # One upstream block can become several Ferrum upstreams (one per TLS posture); they share the block's ref
+        # and are reported together.
+        keys_by_ref: dict[str, set[str]] = {}
         for key, ref in self.implicit_passive_health.items():
+            keys_by_ref.setdefault(ref, set()).add(key)
+        for ref, keys in keys_by_ref.items():
+            if not any(route.backend is not None and route.backend.upstream_key in keys and _live(route)
+                       for route in self.plan.routes):
+                continue  # no route to this upstream reaches the output
             slow_directives = {directive for route, directive in self.default_connect_routes
-                               if route.backend is not None and route.backend.upstream_key == key and _live(route)}
+                               if route.backend is not None and route.backend.upstream_key in keys and _live(route)}
             if slow_directives:
                 # NGINX pays the connect timeout once per fail_timeout window for a server that drops connection
                 # attempts; Ferrum pays it on every request it sends there.
@@ -2684,6 +2695,14 @@ class _Nginx:
         else:
             ceiling = max(size for _, size in live)
         self.plan.settings.max_request_body_bytes = ceiling
+        for route, size in live:
+            if 0 < size < ceiling:
+                route.plugins.append(PluginSpec("request_size_limiting", {"max_bytes": size}, route.ref))
+        # Reported once the emitter has applied its own refusals (_report_final_routes).
+        self.limited_body_routes = [route for route, _ in live]
+
+    def _report_body_size_streaming(self) -> None:
+        live = [route for route in self.limited_body_routes if _live(route)]
         # With proxy_request_buffering on (the default), NGINX reads the whole body before contacting the upstream
         # and refuses an oversized chunked upload with 413 before the backend sees it. Ferrum's global body limit
         # and request_size_limiting are streaming ceilings (ferrum-edge docs/configuration.md and
@@ -2691,7 +2710,7 @@ class _Nginx:
         # whose retry covers connection failures is not streamed for any method (its body is collected first), so
         # the caveat covers only the other routes. A status-only retry is method-scoped (retryable_methods), so a
         # POST on such a route still streams.
-        streamed = sum(1 for route, _ in live if not (route.retry and route.retry.get("retry_on_connect_failure")))
+        streamed = sum(1 for route in live if not (route.retry and route.retry.get("retry_on_connect_failure")))
         if streamed:
             message = ("NGINX (with proxy_request_buffering on, the default) reads the whole request body before "
                        "contacting the upstream and rejects an oversized chunked upload with 413 before the backend "
@@ -2704,9 +2723,6 @@ class _Nginx:
             self.report.warning("nginx-body-size-streaming", "nginx client_max_body_size", message,
                                 "Review upload handlers that must not see partial bodies of oversized chunked "
                                 "requests.")
-        for route, size in live:
-            if 0 < size < ceiling:
-                route.plugins.append(PluginSpec("request_size_limiting", {"max_bytes": size}, route.ref))
 
 
 # ------------------------------------------------------------------ helpers
