@@ -4091,5 +4091,45 @@ class NginxWeightBlindAlgorithmTest(unittest.TestCase):
         self.assertNotIn("upstream-weights-ignored", codes(report))
 
 
+
+class NginxBodySizeStreamingTest(unittest.TestCase):
+    # #33: NGINX buffers the body and rejects an oversized chunked upload before the backend; Ferrum's body limits
+    # stream it up to the limit. A migrated limit must say so, as Traefik and Envoy are refused for the same gap.
+    def test_a_migrated_body_limit_reports_the_streaming_difference(self):
+        text = textwrap.dedent("""
+            events {}
+            http {
+              server {
+                listen 8080;
+                location /other/ { proxy_pass http://sink.internal:8080; }
+                location /up/ { client_max_body_size 64k; proxy_pass http://sink.internal:8080; }
+              }
+            }
+        """)
+        result, report, plan = nginx(text)
+        self.assertEqual(plan.settings.max_request_body_bytes, 1024 * 1024)
+        up = one_proxy(self, result.config, "/up")
+        self.assertEqual(plugin(self, result.config, up, "request_size_limiting")["config"], {"max_bytes": 64 * 1024})
+        self.assertIn("nginx-body-size-streaming", codes(report, "warning"))
+        caveat = next(c for c in report.caveats if c.code == "nginx-body-size-streaming")
+        self.assertIn("chunked", caveat.message)
+        self.assertEqual(sum(c.code == "nginx-body-size-streaming" for c in report.caveats), 1)
+
+    def test_no_body_limit_means_no_streaming_caveat(self):
+        text = textwrap.dedent("""
+            events {}
+            http {
+              client_max_body_size 0;
+              server {
+                listen 8080;
+                location /up/ { proxy_pass http://sink.internal:8080; }
+              }
+            }
+        """)
+        _result, report, plan = nginx(text)
+        self.assertIsNone(plan.settings.max_request_body_bytes)
+        self.assertNotIn("nginx-body-size-streaming", codes(report))
+
+
 if __name__ == "__main__":
     unittest.main()

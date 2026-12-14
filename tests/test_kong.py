@@ -1836,6 +1836,45 @@ class KongAuditFixesTest(unittest.TestCase):
                 self.assertEqual(one_proxy(self, bres.config, "/r")["labels"]["ferrum-migration/status"], "refused")
 
 
+class KongRequestSizeStreamingTest(unittest.TestCase):
+    # #33: Kong buffers the body and rejects an oversized chunked upload before the upstream; Ferrum streams it up
+    # to max_bytes. The mapping must say so, and require_content_length (no Ferrum equivalent) fails closed.
+    @staticmethod
+    def _convert(config: dict):
+        doc = {
+            "_format_version": "3.0",
+            "services": [{
+                "name": "s", "url": "http://s.internal:8080",
+                "routes": [{"name": "r", "paths": ["/up"],
+                            "plugins": [{"name": "request-size-limiting", "config": config}]}],
+            }],
+        }
+        return migrate("kong", yaml.safe_dump(doc))
+
+    def test_request_size_limiting_reports_the_streaming_difference(self):
+        result, report, _ = self._convert({"allowed_payload_size": 64, "size_unit": "kilobytes"})
+        proxy = one_proxy(self, result.config, "/up")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, proxy, "request_size_limiting")["config"], {"max_bytes": 65536})
+        self.assertIn("kong-request-size-streaming", codes(report, "warning"))
+        # Kong's default 128 MB limit is above Ferrum's 10 MiB global default, which still applies.
+        result, report, _ = self._convert({})
+        msgs = [c.message for c in report.caveats if c.code == "kong-request-size-streaming"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", msgs[0])
+
+    def test_require_content_length_is_refused(self):
+        result, report, _ = self._convert({"allowed_payload_size": 64, "size_unit": "kilobytes",
+                                           "require_content_length": True})
+        self.assertTrue(report.has_errors)
+        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
+        result, report, _ = self._convert({"allowed_payload_size": 64, "require_content_length": False})
+        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_limit_beyond_u64_is_refused(self):
+        result, report, _ = self._convert({"allowed_payload_size": 1 << 44, "size_unit": "megabytes"})
+        self.assertTrue(report.has_errors)
+        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
 
 class KongConsumerHeadersTest(unittest.TestCase):
     # #34: Kong's auth plugins send X-Consumer-ID / X-Credential-Identifier upstream, and acl sends

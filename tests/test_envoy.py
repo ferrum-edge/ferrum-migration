@@ -1886,5 +1886,101 @@ class EnvoyWeightBlindAlgorithmTest(unittest.TestCase):
         self.assertNotIn("upstream-weights-ignored", codes(report))
 
 
+class EnvoyBufferStreamingTest(unittest.TestCase):
+    # #33: the buffer filter's max_request_bytes is a body-size ceiling Ferrum enforces as a streaming limit, so it
+    # migrates to request_size_limiting at the same size with a warning; fields Ferrum cannot represent refuse.
+    @staticmethod
+    def _convert(*buffer_configs, route_override=None):
+        doc = minimal_bootstrap({"path_separated_prefix": "/up"})
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["http_filters"] = [
+            {"name": f"envoy.filters.http.buffer{i}",
+             "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer", **cfg}}
+            for i, cfg in enumerate(buffer_configs)
+        ] + [{"name": "envoy.filters.http.router"}]
+        if route_override is not None:
+            hcm["route_config"]["virtual_hosts"][0]["routes"][0]["typed_per_filter_config"] = {
+                "envoy.filters.http.buffer0": route_override}
+        return migrate("envoy", yaml.safe_dump(doc))
+
+    def test_max_request_bytes_migrates_with_streaming_warning(self):
+        for raw in (4096, {"value": 4096}):
+            with self.subTest(raw=raw):
+                result, report, _ = self._convert({"max_request_bytes": raw})
+                proxy = one_proxy(self, result.config, "/up")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(plugin(self, result.config, proxy, "request_size_limiting")["config"],
+                                 {"max_bytes": 4096})
+                self.assertIn("envoy-buffer-streaming", codes(report, "warning"))
+                self.assertFalse(report.has_errors)
+
+    def test_limit_above_ferrum_global_default_says_so(self):
+        _result, report, _ = self._convert({"max_request_bytes": 64 * 1024 * 1024})
+        msgs = [c.message for c in report.caveats if c.code == "envoy-buffer-streaming"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", msgs[0])
+
+    def test_several_buffer_filters_keep_the_strictest_limit(self):
+        result, _report, _ = self._convert({"max_request_bytes": 8192}, {"max_request_bytes": 1024})
+        self.assertEqual(plugin(self, result.config, one_proxy(self, result.config, "/up"),
+                                "request_size_limiting")["config"], {"max_bytes": 1024})
+
+    def test_unrepresentable_buffer_configuration_still_refuses(self):
+        for name, cfg in (
+            ("unknown-field", {"max_request_bytes": 4096, "max_request_time": "5s"}),
+            ("zero", {"max_request_bytes": 0}),
+            ("missing", {}),
+            ("not-a-number", {"max_request_bytes": "lots"}),
+        ):
+            with self.subTest(name):
+                result, report, _ = self._convert(cfg)
+                self.assertTrue(report.has_errors)
+                self.assertNotIn("envoy-buffer-streaming", codes(report))
+                self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"],
+                                 "refused")
+
+    @staticmethod
+    def _convert_with(filters):
+        doc = minimal_bootstrap({"path_separated_prefix": "/up"})
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["http_filters"] = filters + [{"name": "envoy.filters.http.router"}]
+        return migrate("envoy", yaml.safe_dump(doc))
+
+    _BUFFER = {"name": "envoy.filters.http.buffer",
+               "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer",
+                                "max_request_bytes": 4096}}
+    _GRPC_WEB = {"name": "envoy.filters.http.grpc_web",
+                 "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb"}}
+    _FAULT_ABORT = {"name": "envoy.filters.http.fault",
+                    "typed_config": {"@type": "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault",
+                                     "abort": {"http_status": 503,
+                                               "percentage": {"numerator": 100, "denominator": "HUNDRED"}}}}
+
+    def test_buffer_with_grpc_web_refuses(self):
+        # After grpc_web, Envoy's buffer measures the decoded body, not the bytes Ferrum's limit counts.
+        for filters in ([self._GRPC_WEB, self._BUFFER], [self._BUFFER, self._GRPC_WEB]):
+            with self.subTest(order=[f["name"] for f in filters]):
+                result, report, _ = self._convert_with(filters)
+                self.assertTrue(report.has_errors)
+                self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"],
+                                 "refused")
+
+    def test_buffer_with_a_fault_abort_refuses(self):
+        # Envoy answers whichever filter comes first (413 or the abort); Ferrum checks a declared length before
+        # the abort and the abort before a streamed body, so neither order is reproduced.
+        for filters in ([self._BUFFER, self._FAULT_ABORT], [self._FAULT_ABORT, self._BUFFER]):
+            with self.subTest(order=[f["name"] for f in filters]):
+                result, report, _ = self._convert_with(filters)
+                self.assertTrue(report.has_errors)
+                self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"],
+                                 "refused")
+
+    def test_per_route_buffer_override_refuses(self):
+        result, report, _ = self._convert({"max_request_bytes": 4096}, route_override={
+            "@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute", "disabled": True})
+        self.assertTrue(report.has_errors)
+        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
+
+
 if __name__ == "__main__":
     unittest.main()

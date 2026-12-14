@@ -432,6 +432,27 @@ class CliTest(unittest.TestCase):
     def test_strict_turns_warnings_into_review(self):
         self.assertEqual(run_cli("check", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--strict")[0], 4)
 
+    def test_strict_turns_body_size_streaming_warning_into_review(self):
+        # #33: a body limit migrated as a Ferrum streaming limit exits 0 with a warning, and 4 under --strict.
+        # The same input without the limit has no warning at all, so the limit is what trips --strict.
+        def kong_file(name, plugins):
+            path = os.path.join(self.temp.name, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                yaml.safe_dump({"_format_version": "3.0", "services": [{
+                    "name": "s", "url": "http://s.internal:8080",
+                    "routes": [{"name": "r", "paths": ["/up/"], "plugins": plugins}]}]}, handle)
+            return path
+
+        baseline = kong_file("plain.yaml", [])
+        self.assertEqual(run_cli("check", baseline, "--from", "kong", "--strict")[0], 0)
+        limited = kong_file("limited.yaml", [{"name": "request-size-limiting",
+                                               "config": {"allowed_payload_size": 64, "size_unit": "kilobytes"}}])
+        code, out, _err = run_cli("check", limited, "--from", "kong", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertIn("kong-request-size-streaming",
+                      [c["code"] for c in json.loads(out)["caveats"] if c["severity"] == "warning"])
+        self.assertEqual(run_cli("check", limited, "--from", "kong", "--strict")[0], 4)
+
     def test_usage_errors(self):
         self.assertEqual(run_cli("convert", fixture_path("kong", "kong.yaml"))[0], 2)
         self.assertEqual(run_cli("check", fixture_path("nginx", "nginx.conf"), "--from", "nginx",

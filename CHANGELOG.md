@@ -19,6 +19,28 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `hide_groups_header` is not `true`, including Kong's default, and is a warning instead of info.
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
+
+- Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
+  enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
+  body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
+  forwards an unknown-length body until it passes the limit and then cuts it off. A source control
+  Ferrum cannot enforce at all is refused. `--strict` turns the warnings into exit 4.
+  - Kong `request-size-limiting` and NGINX `client_max_body_size` were migrated without a word and
+    now warn (`kong-request-size-streaming`, `nginx-body-size-streaming`). Kong
+    `require_content_length: true`, which has no Ferrum equivalent and was silently dropped, now
+    refuses the route.
+  - **Traefik `buffering.maxRequestBodyBytes` and the Envoy `buffer` filter (`max_request_bytes`)
+    were refused and are now migrated routes with a warning**
+    (`traefik-buffering-request-streaming`, `envoy-buffer-streaming`), emitting
+    `request_size_limiting` with the same `max_bytes`. Buffering settings Ferrum cannot represent
+    still refuse: an Envoy `buffer` filter with any other field or an unreadable limit, a per-route
+    `BufferPerRoute` override, `direct_response`/static `redirect` routes behind the filter or a
+    fault abort with it, a `buffer` filter alongside `grpc_web`, a
+    Traefik `maxRequestBodyBytes`/`maxResponseBodyBytes` that is not a plain integer (such as
+    `"+2048"`, previously dropped), and the existing Traefik `buffering` refusals. A Kong limit
+    above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
+  - The Kong, Traefik and Envoy warnings also say when the limit exceeds Ferrum's 10 MiB default
+    `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies on top of a route limit.
 - Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,
   `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
   (warning `upstream-weights-ignored`). An NGINX `random` or `least_conn` upstream with `weight=9`

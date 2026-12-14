@@ -2484,6 +2484,17 @@ class _Nginx:
         else:
             ceiling = max(size for _, size in live)
         self.plan.settings.max_request_body_bytes = ceiling
+        # With proxy_request_buffering on (the default), NGINX reads the whole body before contacting the upstream
+        # and refuses an oversized chunked upload with 413 before the backend sees it. Ferrum's global body limit
+        # and request_size_limiting are streaming ceilings (ferrum-edge docs/configuration.md and
+        # docs/plugins.md): an unknown-length body is forwarded until it passes the limit, then cut off.
+        self.report.warning("nginx-body-size-streaming", "nginx client_max_body_size",
+                            "NGINX (with proxy_request_buffering on, the default) reads the whole request body "
+                            "before contacting the upstream and rejects an oversized chunked upload with 413 before "
+                            "the backend sees it; Ferrum's body limits (FERRUM_MAX_REQUEST_BODY_SIZE_BYTES and "
+                            "request_size_limiting) stream an unknown-length body and stop at the limit, so the "
+                            "backend can receive up to the limit of a request that is then cut off with 413.",
+                            "Review upload handlers that must not see partial bodies of oversized chunked requests.")
         for route, size in live:
             if 0 < size < ceiling:
                 route.plugins.append(PluginSpec("request_size_limiting", {"max_bytes": size}, route.ref))

@@ -1297,10 +1297,14 @@ class TraefikHardeningTest(unittest.TestCase):
             "percentage": 25.0,
             "mirror_request_body": False,
         })
-        # Traefik grpcWeb and buffering.maxRequestBodyBytes are refused fail-closed.
-        for refused_path in ("/grpc", "/upload"):
-            self.assertEqual(one_proxy(self, result.config, refused_path, "a.example.test")["labels"][
-                "ferrum-migration/status"], "refused", refused_path)
+        # Traefik grpcWeb is refused fail-closed.
+        self.assertEqual(one_proxy(self, result.config, "/grpc", "a.example.test")["labels"][
+            "ferrum-migration/status"], "refused")
+        # buffering.maxRequestBodyBytes migrates to the same request_size_limiting ceiling with a streaming warning.
+        upload = one_proxy(self, result.config, "/upload", "a.example.test")
+        self.assertEqual(upload["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, upload, "request_size_limiting")["config"], {"max_bytes": 1048576})
+        self.assertIn("traefik-buffering-request-streaming", codes(report, "warning"))
         # Omitted or 0 minResponseBodyBytes defaults explicitly to Traefik's 1024 bytes, remove_accept_encoding is
         # false, and omitted encodings defaults to Traefik v3.8's ["gzip", "br", "zstd"]; mirror with default
         # passHostHeader (true) is dropped so Host is never silently changed.
@@ -2285,6 +2289,65 @@ class TraefikAuditFixesTest(unittest.TestCase):
                 self.assertEqual(one_proxy(self, res.config, "/secure", "api.example.com")["labels"][
                     "ferrum-migration/status"], "refused")
                 self.assertNotIn("traefik-middleware-omitted", codes(rep, "warning"))
+
+
+class TraefikBufferingRequestStreamingTest(unittest.TestCase):
+    # #33: buffering.maxRequestBodyBytes is a body-size ceiling Ferrum enforces as a streaming limit, so it migrates
+    # to request_size_limiting at the same size with a warning; buffering controls Ferrum cannot represent refuse.
+    @staticmethod
+    def _convert(middlewares: dict, chain: list[str]):
+        return asserted(yaml.safe_dump({"http": {
+            "routers": {"r": {"rule": "Host(`a.example.test`) && PathPrefix(`/up/`)", "service": "main",
+                              "middlewares": chain}},
+            "middlewares": middlewares,
+            "services": {"main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}}},
+        }}))
+
+    def test_max_request_body_bytes_migrates_with_streaming_warning(self):
+        result, report, _ = self._convert({"b": {"buffering": {"maxRequestBodyBytes": 2048}}}, ["b"])
+        proxy = one_proxy(self, result.config, "/up", "a.example.test")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, proxy, "request_size_limiting")["config"], {"max_bytes": 2048})
+        msgs = [c.message for c in report.caveats if c.code == "traefik-buffering-request-streaming"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("traefik-buffering-request-streaming", codes(report, "warning"))
+        self.assertNotIn("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", msgs[0])
+        self.assertFalse(report.has_errors)
+
+    def test_limit_above_ferrum_global_default_says_so(self):
+        _result, report, _ = self._convert({"b": {"buffering": {"maxRequestBodyBytes": 20 * 1024 * 1024}}}, ["b"])
+        msgs = [c.message for c in report.caveats if c.code == "traefik-buffering-request-streaming"]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", msgs[0])
+
+    def test_chained_buffering_keeps_the_strictest_limit(self):
+        result, _report, _ = self._convert({"b1": {"buffering": {"maxRequestBodyBytes": 4096}},
+                                            "b2": {"buffering": {"maxRequestBodyBytes": 1024}}}, ["b1", "b2"])
+        proxy = one_proxy(self, result.config, "/up", "a.example.test")
+        limits = [p for p in plugins_of(result.config, proxy) if p["plugin_name"] == "request_size_limiting"]
+        self.assertEqual([p["config"] for p in limits], [{"max_bytes": 1024}])
+
+    def test_disabled_request_buffer_emits_no_limit(self):
+        result, report, _ = self._convert({"b": {"buffering": {"maxRequestBodyBytes": 2048,
+                                                               "disableRequestBuffer": True}}}, ["b"])
+        proxy = one_proxy(self, result.config, "/up", "a.example.test")
+        self.assertNotIn("request_size_limiting", [p["plugin_name"] for p in plugins_of(result.config, proxy)])
+        self.assertNotIn("traefik-buffering-request-streaming", codes(report))
+
+    def test_unrepresentable_buffering_controls_still_refuse(self):
+        for name, cfg in (
+            ("over-u64", {"maxRequestBodyBytes": 1 << 64}),
+            ("retry-with-disable", {"maxRequestBodyBytes": 2048, "retryExpression": "IsNetworkError()",
+                                    "disableResponseBuffer": True}),
+            ("non-bool-disable", {"maxRequestBodyBytes": 2048, "disableResponseBuffer": "yes"}),
+            ("unreadable-request-limit", {"maxRequestBodyBytes": "+2048"}),
+            ("unreadable-response-limit", {"maxRequestBodyBytes": 2048, "maxResponseBodyBytes": "+1024"}),
+        ):
+            with self.subTest(name):
+                result, report, _ = self._convert({"b": {"buffering": cfg}}, ["b"])
+                self.assertTrue(report.has_errors)
+                self.assertEqual(one_proxy(self, result.config, "/up", "a.example.test")["labels"][
+                    "ferrum-migration/status"], "refused")
 
 
 if __name__ == "__main__":

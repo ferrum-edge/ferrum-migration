@@ -31,6 +31,30 @@ class SourceContext:
     kubernetes_service_discovery: bool = False
 
 
+#: Ferrum Edge's default ``FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`` (ferrum-edge docs/configuration.md). Ferrum applies the
+#: stricter of this global ceiling and a route's ``request_size_limiting.max_bytes`` (ferrum-edge
+#: ``src/proxy/mod.rs::effective_request_body_limit``), so a route limit cannot raise it.
+FERRUM_DEFAULT_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
+STREAMING_BODY_LIMIT_ACTION = "Review upload handlers that must not see partial bodies of oversized chunked requests."
+
+
+def streaming_body_limit_message(source: str, max_bytes: int) -> str:
+    """Caveat for a source body-size ceiling migrated to Ferrum's streaming ``request_size_limiting``.
+
+    The source reads the whole body and refuses an oversized chunked upload with 413 before contacting the backend.
+    Ferrum bounds the body at the same size but as a streaming limit (ferrum-edge docs/plugins.md,
+    ``request_size_limiting``): an unknown-length body is forwarded until it passes ``max_bytes``, then cut off.
+    """
+    msg = (f"{source} buffers the request body and rejects an oversized chunked upload with 413 before contacting "
+           "the backend; Ferrum request_size_limiting enforces the same max_bytes as a streaming limit, forwarding "
+           "an unknown-length body until it passes max_bytes and then cutting it off with 413, so the backend can "
+           "receive up to max_bytes of a request that is then cut off.")
+    if max_bytes > FERRUM_DEFAULT_MAX_REQUEST_BODY_BYTES:
+        msg += (" The limit exceeds Ferrum's 10 MiB default FERRUM_MAX_REQUEST_BODY_SIZE_BYTES, which still applies; "
+                "raise it to accept bodies up to this limit.")
+    return msg
+
+
 def expect_mapping(value: Any, what: str) -> dict:
     if not isinstance(value, dict):
         raise InputError(f"{what} must be a mapping")
