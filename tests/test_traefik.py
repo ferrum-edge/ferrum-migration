@@ -2291,6 +2291,33 @@ class TraefikAuditFixesTest(unittest.TestCase):
                 self.assertNotIn("traefik-middleware-omitted", codes(rep, "warning"))
 
 
+class TraefikH2cBackendTest(unittest.TestCase):
+    # #44: Ferrum has no h2c backend scheme; an ordinary (non-gRPC) request to a plaintext backend goes over HTTP/1.1,
+    # which an HTTP/2-only backend rejects. The transport change must be reported.
+    @staticmethod
+    def _convert(*urls):
+        doc = {"http": {"routers": {"r": {"rule": "Path(`/items`)", "service": "s"}},
+                        "services": {"s": {"loadBalancer": {"servers": [{"url": url} for url in urls]}}}}}
+        return asserted(json.dumps(doc), fmt="json")
+
+    def test_h2c_server_is_reported(self):
+        result, report, _ = self._convert("h2c://127.0.0.1:18381")
+        proxy = one_proxy(self, result.config, "=/items")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(proxy["backend_scheme"], "http")
+        self.assertIn("traefik-h2c-backend", codes(report, "error"))
+        self.assertNotIn("traefik-h2c-backend", codes(report, "warning"))
+
+    def test_mixed_h2c_and_http_pool_is_reported(self):
+        _, report, _ = self._convert("h2c://127.0.0.1:18381", "http://127.0.0.1:18382")
+        self.assertIn("traefik-h2c-backend", codes(report, "error"))
+        self.assertNotIn("traefik-h2c-backend", codes(report, "warning"))
+
+    def test_plain_http_control(self):
+        _, report, _ = self._convert("http://127.0.0.1:18381")
+        self.assertNotIn("traefik-h2c-backend", codes(report))
+
+
 class TraefikBufferingRequestStreamingTest(unittest.TestCase):
     # #33: buffering.maxRequestBodyBytes is a body-size ceiling Ferrum enforces as a streaming limit, so it migrates
     # to request_size_limiting at the same size with a warning; buffering controls Ferrum cannot represent refuse.
@@ -2352,30 +2379,3 @@ class TraefikBufferingRequestStreamingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class TraefikH2cBackendTest(unittest.TestCase):
-    # #44: Ferrum has no h2c backend scheme; an ordinary (non-gRPC) request to a plaintext backend goes over HTTP/1.1,
-    # which an HTTP/2-only backend rejects. The transport change must be reported.
-    @staticmethod
-    def _convert(*urls):
-        doc = {"http": {"routers": {"r": {"rule": "Path(`/items`)", "service": "s"}},
-                        "services": {"s": {"loadBalancer": {"servers": [{"url": url} for url in urls]}}}}}
-        return asserted(json.dumps(doc), fmt="json")
-
-    def test_h2c_server_is_reported(self):
-        result, report, _ = self._convert("h2c://127.0.0.1:18381")
-        proxy = one_proxy(self, result.config, "=/items")
-        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(proxy["backend_scheme"], "http")
-        self.assertIn("traefik-h2c-backend", codes(report, "error"))
-        self.assertNotIn("traefik-h2c-backend", codes(report, "warning"))
-
-    def test_mixed_h2c_and_http_pool_is_reported(self):
-        _, report, _ = self._convert("h2c://127.0.0.1:18381", "http://127.0.0.1:18382")
-        self.assertIn("traefik-h2c-backend", codes(report, "error"))
-        self.assertNotIn("traefik-h2c-backend", codes(report, "warning"))
-
-    def test_plain_http_control(self):
-        _, report, _ = self._convert("http://127.0.0.1:18381")
-        self.assertNotIn("traefik-h2c-backend", codes(report))
