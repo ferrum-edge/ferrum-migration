@@ -1958,6 +1958,8 @@ def _kong_request_size(self: _Kong, config: dict, ref: str) -> tuple:
     # Kong reads the whole body before contacting the upstream, so an oversized chunked upload is refused with
     # 413 and never forwarded. Ferrum bounds the body at the same size as a streaming limit: migrate with a warning.
     max_bytes = number * factor
+    if max_bytes > (1 << 64) - 1:
+        return ("refuse", "allowed_payload_size exceeds Ferrum's u64::MAX request_size_limiting.max_bytes")
     self.report.warning("kong-request-size-streaming", ref, streaming_body_limit_message("Kong", max_bytes),
                         STREAMING_BODY_LIMIT_ACTION)
     return ("plugin", PluginSpec("request_size_limiting", {"max_bytes": max_bytes}, ref))

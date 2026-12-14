@@ -1192,6 +1192,12 @@ class _Traefik:
                 acc.refusals.append("buffering combines retryExpression with disableRequestBuffer/"
                                     "disableResponseBuffer, which Traefik v3.8 rejects at middleware construction")
                 return
+            # A body ceiling this converter cannot read (Traefik also accepts forms such as "+2048") is refused
+            # rather than dropped, so a configured limit never silently disappears.
+            for key, disabled in (("maxRequestBodyBytes", disable_req), ("maxResponseBodyBytes", disable_resp)):
+                if disabled is not True and config.get(key) is not None and util.as_int(config.get(key)) is None:
+                    acc.refusals.append(f"buffering.{key} is not a plain integer")
+                    return
             req_size = None if disable_req is True else util.as_int(config.get("maxRequestBodyBytes"))
             if req_size and req_size > 0:
                 if req_size > (1 << 64) - 1:

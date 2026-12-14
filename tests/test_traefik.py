@@ -2340,6 +2340,8 @@ class TraefikBufferingRequestStreamingTest(unittest.TestCase):
             ("retry-with-disable", {"maxRequestBodyBytes": 2048, "retryExpression": "IsNetworkError()",
                                     "disableResponseBuffer": True}),
             ("non-bool-disable", {"maxRequestBodyBytes": 2048, "disableResponseBuffer": "yes"}),
+            ("unreadable-request-limit", {"maxRequestBodyBytes": "+2048"}),
+            ("unreadable-response-limit", {"maxRequestBodyBytes": 2048, "maxResponseBodyBytes": "+1024"}),
         ):
             with self.subTest(name):
                 result, report, _ = self._convert({"b": {"buffering": cfg}}, ["b"])

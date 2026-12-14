@@ -26,8 +26,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     (`traefik-buffering-request-streaming`, `envoy-buffer-streaming`), emitting
     `request_size_limiting` with the same `max_bytes`. Buffering settings Ferrum cannot represent
     still refuse: an Envoy `buffer` filter with any other field or an unreadable limit, a per-route
-    `BufferPerRoute` override, `direct_response`/static `redirect` routes behind the filter, and the
-    existing Traefik `buffering` refusals.
+    `BufferPerRoute` override, `direct_response`/static `redirect` routes behind the filter, a
+    Traefik `maxRequestBodyBytes`/`maxResponseBodyBytes` that is not a plain integer (such as
+    `"+2048"`, previously dropped), and the existing Traefik `buffering` refusals. A Kong limit
+    above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
   - The Kong, Traefik and Envoy warnings also say when the limit exceeds Ferrum's 10 MiB default
     `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies on top of a route limit.
 - Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,

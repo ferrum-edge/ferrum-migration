@@ -1871,6 +1871,11 @@ class KongRequestSizeStreamingTest(unittest.TestCase):
         result, report, _ = self._convert({"allowed_payload_size": 64, "require_content_length": False})
         self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "migrated")
 
+    def test_limit_beyond_u64_is_refused(self):
+        result, report, _ = self._convert({"allowed_payload_size": 1 << 44, "size_unit": "megabytes"})
+        self.assertTrue(report.has_errors)
+        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
+
 
 if __name__ == "__main__":
     unittest.main()
