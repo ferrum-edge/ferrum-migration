@@ -1394,6 +1394,8 @@ class _Envoy:
             policy = str(raw.get("lb_policy", "ROUND_ROBIN")).upper()
             spec.algorithm = {"ROUND_ROBIN": "round_robin", "LEAST_REQUEST": "least_connections",
                               "RANDOM": "random"}.get(policy, "round_robin")
+            # Envoy's RANDOM picks uniformly among hosts (random_lb.cc), without endpoint weights.
+            spec.source_ignores_weights = policy == "RANDOM"
             if policy in ("RING_HASH", "MAGLEV"):
                 if hash_key:
                     spec.algorithm = "consistent_hashing"

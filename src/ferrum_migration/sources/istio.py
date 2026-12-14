@@ -1237,6 +1237,8 @@ class _Istio:
                                                     hash_on_cookie_config=cookie_config,
                                                     health_checks={"passive": passive} if passive else None,
                                                     proxy_settings=dict(pool_settings), outlier_scoped=bool(passive),
+                                                    # RANDOM is Envoy's unweighted random policy.
+                                                    source_ignores_weights=algorithm == "random",
                                                     service_discovery=discovery,
                                                     source_destinations={f"istio:{fqdn}:{port}"})
         return {"backend": BackendRef(scheme=scheme, upstream_key=key), "targets": targets,
