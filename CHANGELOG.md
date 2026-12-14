@@ -20,11 +20,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
-- An NGINX `proxy_pass` to an `upstream` block that sends NGINX's default `Host` (no
-  `proxy_set_header Host`, or `Host $proxy_host`) is now reported (warning `nginx-upstream-host`).
-  NGINX sends the upstream block's name, while Ferrum sends the selected target's address and port,
-  so backends that rely on `Host` see a different value. Before, only an explicit custom `Host` was
-  reported, although the default has the same effect.
+- Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
+  Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
+  as ordinary targets, so the standby took its share of traffic while the primary was healthy. They
+  are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
+  upstream with only failover targets refuses its routes.
 
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
@@ -62,6 +62,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   child weight 1, but the converter treated it as 0 and silently left it out of the merged upstream
   (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight
   that is not a non-negative integer now refuses the route instead of being treated as 0.
+
+- An NGINX `proxy_pass` to an `upstream` block that sends NGINX's default `Host` (no
+  `proxy_set_header Host`, or `Host $proxy_host`) is now reported (warning `nginx-upstream-host`).
+  NGINX sends the upstream block's name, while Ferrum sends the selected target's address and port,
+  so backends that rely on `Host` see a different value. Before, only an explicit custom `Host` was
+  reported, although the default has the same effect.
 
 ## [1.1.0] - 2026-12-07
 
