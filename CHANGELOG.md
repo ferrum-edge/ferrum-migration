@@ -43,6 +43,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
   upstream with only failover targets refuses its routes.
 
+- An NGINX `proxy_pass`/`grpc_pass` whose host spells an `upstream` block's name in a different case
+  (`http://pool` for `upstream Pool`) now uses that upstream block, as NGINX does. Before, it became a
+  direct proxy to a host named `pool` on port 80, losing every server in the pool, with no report.
+  Two `upstream` blocks whose names differ only in case are now rejected, as NGINX rejects them.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
