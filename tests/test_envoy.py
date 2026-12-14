@@ -2044,7 +2044,7 @@ class EnvoyLocalityWeightTest(unittest.TestCase):
     def test_locality_without_weight_gets_no_load(self):
         result, report, proxy = self._convert([_locality(9, "10.0.0.1"), _locality(None, "10.0.0.2")])
         self.assertEqual(list(self._weights(result, proxy)[1]), ["10.0.0.1"])
-        self.assertNotIn("envoy-locality-unweighted", codes(report))
+        self.assertNotIn("envoy-locality-health", codes(report))
         # Envoy falls back to the unweighted locality when health checks take the weighted ones out.
         doc_extra = [_locality(9, "10.0.0.1"), _locality(None, "10.0.0.2")]
         doc = minimal_bootstrap({"prefix": "/"})
@@ -2054,7 +2054,7 @@ class EnvoyLocalityWeightTest(unittest.TestCase):
                        health_checks=[{"timeout": "1s", "interval": "5s", "unhealthy_threshold": 2,
                                        "healthy_threshold": 2, "http_health_check": {"path": "/healthz"}}])
         _result, report, _ = migrate("envoy", yaml.safe_dump(doc))
-        self.assertIn("envoy-locality-unweighted", codes(report, "warning"))
+        self.assertIn("envoy-locality-health", codes(report, "warning"))
 
     def test_without_any_weighted_locality_envoy_balances_hosts_as_usual(self):
         # No locality weight registered: Envoy builds no locality scheduler and picks among all hosts.
@@ -2067,6 +2067,45 @@ class EnvoyLocalityWeightTest(unittest.TestCase):
             del block["locality"]
         result, _report, proxy = self._convert(blocks)
         self.assertEqual(self._weights(result, proxy)[1], {"10.0.0.1": 1, "10.0.0.2": 1})
+
+    def test_hash_policies_without_locality_weights_route_nothing(self):
+        for policy in ("RING_HASH", "MAGLEV"):
+            with self.subTest(policy=policy):
+                _result, report, proxy = self._convert([_locality(None, "10.0.0.1"), _locality(None, "10.0.0.2")],
+                                                       policy=policy)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertTrue(report.has_errors)
+
+    def test_left_out_localities_disable_outlier_detection_and_dns_fallback_is_reported(self):
+        doc = minimal_bootstrap({"prefix": "/"})
+        cluster = doc["static_resources"]["clusters"][0]
+        cluster.update(type="STATIC", common_lb_config={"locality_weighted_lb_config": {}},
+                       load_assignment={"endpoints": [_locality(1, "10.0.0.1", "10.0.0.2"),
+                                                      _locality(None, "10.0.0.3", "10.0.0.4")]},
+                       outlier_detection={"consecutive_5xx": 3, "max_ejection_percent": 25,
+                                          "enforcing_success_rate": 0})
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        upstream = upstream_of(result.config, one_proxy(self, result.config, "/"))
+        self.assertEqual(sorted(t["host"] for t in upstream["targets"]), ["10.0.0.1", "10.0.0.2"])
+        self.assertNotIn("passive", upstream.get("health_checks") or {})
+        self.assertIn("envoy-outlier-locality", codes(report, "warning"))
+        # A DNS cluster can lose its weighted hosts through resolution alone, falling back to unweighted ones.
+        _result, report, _proxy = self._convert([_locality(1, "a.internal"), _locality(None, "b.internal")])
+        self.assertNotIn("envoy-locality-health", codes(report))
+        doc = minimal_bootstrap({"prefix": "/"})
+        doc["static_resources"]["clusters"][0].update(
+            common_lb_config={"locality_weighted_lb_config": {}},
+            load_assignment={"endpoints": [_locality(1, "a.internal"), _locality(None, "b.internal")]})
+        _result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertIn("envoy-locality-health", codes(report, "warning"))
+
+    def test_empty_locality_fields_equal_absent_ones(self):
+        first = _locality(9, "10.0.0.1", zone="a")
+        second = _locality(None, "10.0.0.2", zone="a")
+        second["locality"]["region"] = ""
+        result, _report, proxy = self._convert([first, second, _locality(1, "10.0.0.3", zone="b")])
+        # One locality a (weight 9, two hosts) and b (weight 1): 45% / 45% / 10%.
+        self.assertEqual(self._weights(result, proxy)[1], {"10.0.0.1": 9, "10.0.0.2": 9, "10.0.0.3": 2})
 
     def test_blocks_with_the_same_locality_form_one_locality(self):
         # Hosts are grouped by locality identity; the later block's weight replaces the earlier one's.
