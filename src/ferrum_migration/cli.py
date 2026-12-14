@@ -32,6 +32,7 @@ from .report import Report
 from .safe_load import read_input
 from .sources import DESCRIPTIONS, SOURCES
 from .sources.common import SourceContext
+from .sources.kong import TRUSTED_IPS_ASSERTION_FLAG
 from .sources.traefik import CONTROLS_ASSERTION_FLAG
 from .writer import write_output_files
 
@@ -84,6 +85,14 @@ def build_parser() -> argparse.ArgumentParser:
                                   "Without it, Traefik routes that would forward traffic are refused; unresolved or "
                                   "unreproducible controls in the input (such as enabled sniStrict) are refused "
                                   "either way")
+        command.add_argument(TRUSTED_IPS_ASSERTION_FLAG, dest="kong_trusted_ips_empty", action="store_true",
+                             help="Kong only. Your statement, made after checking every Kong node that served this "
+                                  "configuration, that trusted_ips is empty (Kong's default; kong.conf or "
+                                  "KONG_TRUSTED_IPS) and that no set_real_ip_from is injected through nginx_http_* / "
+                                  "nginx_proxy_* directives or a custom NGINX template, so Kong evaluated "
+                                  "ip-restriction, rate-limiting by IP and hash_on: ip against the connection's "
+                                  "address. The tool does not verify it. Without it, ip-restriction and rate-limiting "
+                                  "limit_by: ip are refused (fail closed)")
         # Removed option, kept only to refuse it explicitly: insecure backend TLS is never emitted.
         command.add_argument("--allow-insecure-backend-tls", action="store_true", help=argparse.SUPPRESS)
         command.add_argument("--strict", action="store_true", help="exit 4 on warnings too")
@@ -172,6 +181,9 @@ INSECURE_TLS_REFUSAL = ("ferrum-migrate: --allow-insecure-backend-tls is not sup
 
 K8S_SD_FLAG = "--kubernetes-service-discovery"
 K8S_SD_SCOPE = (f"ferrum-migrate: {K8S_SD_FLAG} applies only to --from istio. Nothing was written.")
+TRUSTED_IPS_ASSERTION_SCOPE = (f"ferrum-migrate: {TRUSTED_IPS_ASSERTION_FLAG} applies only to --from kong (Kong's "
+                               "client-address configuration); it changes nothing for other sources. Nothing was "
+                               "written.")
 CONTROLS_ASSERTION_SCOPE = (f"ferrum-migrate: {CONTROLS_ASSERTION_FLAG} applies only to --from traefik "
                             "(controls outside Traefik dynamic configuration); it changes nothing for other sources. "
                             "Nothing was written.")
@@ -222,6 +234,9 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
         # Refused rather than ignored, so the statement is never mistaken for one about another source.
         print(CONTROLS_ASSERTION_SCOPE, file=sys.stderr)
         return EXIT_USAGE
+    if args.kong_trusted_ips_empty and args.platform != "kong":
+        print(TRUSTED_IPS_ASSERTION_SCOPE, file=sys.stderr)
+        return EXIT_USAGE
     if args.kubernetes_service_discovery and args.platform != "istio":
         print(K8S_SD_SCOPE, file=sys.stderr)
         return EXIT_USAGE
@@ -236,6 +251,7 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     text = read_input(args.input, limits)
     context = SourceContext(report=report, limits=limits, include_secrets=include_secrets,
                             traefik_controls_asserted=args.traefik_controls_asserted,
+                            kong_trusted_ips_empty=args.kong_trusted_ips_empty,
                             kubernetes_service_discovery=args.kubernetes_service_discovery)
     plan = SOURCES[args.platform].translate(text, fmt, context)
     options = EmitOptions(include_secrets=include_secrets, tls_only=args.tls_only)
@@ -299,7 +315,30 @@ def _print_text(report: Report, summary: dict, details: bool = True) -> None:
             print(line)
 
 
+#: Operator statements the tool cannot verify: accepted only when spelled out in full, never as an argparse
+#: abbreviation (``--assert-kong-trusted-ips`` would otherwise state that trusted_ips is empty).
+STATEMENT_FLAGS = (TRUSTED_IPS_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG)
+
+
+def _abbreviated_statement(tokens: Sequence[str]) -> str | None:
+    for token in tokens:
+        if token == "--":
+            break
+        name = token.split("=", 1)[0]
+        if not name.startswith("--") or name in STATEMENT_FLAGS:
+            continue
+        for flag in STATEMENT_FLAGS:
+            if flag.startswith(name):
+                return flag
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    abbreviated = _abbreviated_statement(list(sys.argv[1:] if argv is None else argv))
+    if abbreviated is not None:
+        print(f"ferrum-migrate: {abbreviated} is a statement and must be spelled out in full. Nothing was written.",
+              file=sys.stderr)
+        return EXIT_USAGE
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

@@ -27,6 +27,20 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   (`envoy-forward-client-cert`, exit 4). Bootstrap `header_prefix` is honoured, and a route header that copies a
   sanitized header with `%REQ()%` is refused, since Ferrum would read the client's original value.
 
+- **Kong: client-IP controls depended on settings outside the input.** Kong evaluates `ip-restriction`
+  and `rate-limiting` with `limit_by: ip` against the client address resolved from `kong.conf`
+  (`trusted_ips`, `real_ip_header`, `real_ip_recursive`), which the declarative input does not contain,
+  but the converter migrated them as Ferrum controls that evaluate the connection's address. Behind a
+  load balancer with a non-empty `trusted_ips`, an allow-list covering the load balancer admitted every
+  client. They are now refused wherever they apply (error `kong-client-ip-unverified`, exit 4) unless
+  `--assert-kong-trusted-ips-empty` states, after checking every Kong node, that `trusted_ips` is empty
+  (Kong's default) and no other `set_real_ip_from` applies; they are then migrated as before, with the
+  warning `kong-trusted-ips-asserted`. Upstream `hash_on: ip` reports `kong-client-ip-hash` without the
+  statement. Kong inputs with these plugins that converted with exit 0 now exit 4 unless the statement is
+  given. Operator statements (`--assert-kong-trusted-ips-empty`,
+  `--assert-traefik-input-includes-effective-controls`) must be spelled out in full: an abbreviation is
+  refused (exit 2).
+
 ### Fixed
 
 - Kong `key-auth`, `basic-auth` and `jwt` now report that the backend loses Kong's `X-Consumer-ID`
