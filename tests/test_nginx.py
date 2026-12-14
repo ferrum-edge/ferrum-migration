@@ -4479,3 +4479,59 @@ class NginxBodySizeStreamingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NginxUpstreamNameCaseTest(unittest.TestCase):
+    # #39: NGINX resolves `proxy_pass http://pool` to `upstream Pool` (names compare ASCII case-insensitively), so the
+    # pool must not turn into a direct host on port 80.
+    @staticmethod
+    def _convert(upstreams: str, target: str):
+        conf = textwrap.dedent("""\
+            events {}
+            http {
+              %s
+              server {
+                listen 127.0.0.1:18080;
+                location / { proxy_pass %s; }
+              }
+            }
+            """) % (upstreams, target)
+        return migrate("nginx", conf, fmt="nginx")
+
+    POOL = "upstream Pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }"
+
+    def test_both_spellings_resolve_to_the_upstream_block(self):
+        for target in ("http://Pool", "http://pool", "http://POOL"):
+            with self.subTest(target=target):
+                result, _, _ = self._convert(self.POOL, target)
+                proxy = one_proxy(self, result.config, "/")
+                self.assertNotIn("backend_host", proxy)
+                upstream = upstream_of(result.config, proxy)
+                self.assertEqual(upstream["name"], "Pool")
+                self.assertEqual([(t["host"], t["port"]) for t in upstream["targets"]],
+                                 [("127.0.0.1", 18081), ("127.0.0.1", 18082)])
+
+    def test_mixed_spellings_share_one_upstream(self):
+        conf = textwrap.dedent("""\
+            events {}
+            http {
+              upstream Pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server {
+                listen 127.0.0.1:18080;
+                location /a/ { proxy_pass http://pool; }
+                location /b/ { proxy_pass http://POOL; }
+              }
+            }
+            """)
+        result, _, _ = migrate("nginx", conf, fmt="nginx")
+        self.assertEqual(len(result.config["upstreams"]), 1)
+
+    def test_direct_hostname_control(self):
+        result, _, _ = self._convert(self.POOL, "http://api.example.com")
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual((proxy["backend_host"], proxy["backend_port"]), ("api.example.com", 80))
+
+    def test_case_only_duplicate_group_is_rejected(self):
+        # NGINX refuses to start: `duplicate upstream "pool"`.
+        with self.assertRaises(InputError):
+            self._convert(self.POOL + " upstream pool { server 127.0.0.1:18083; }", "http://pool")

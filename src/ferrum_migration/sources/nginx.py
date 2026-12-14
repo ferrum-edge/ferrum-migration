@@ -436,7 +436,13 @@ class _Nginx:
         real_ip_recursive = False  # NGINX default: off
         for directive in http:
             if directive.name == "upstream" and directive.args and directive.block is not None:
-                self.upstream_blocks[directive.args[0]] = directive
+                # NGINX looks upstream groups up by ASCII case-insensitive name (ngx_http_upstream_add compares
+                # with ngx_strncasecmp) and refuses to start on a second group whose name differs only in case.
+                upstream_name = _ascii_lower(directive.args[0])
+                if upstream_name in self.upstream_blocks:
+                    raise InputError(f"duplicate upstream block name at line {directive.line} (NGINX compares "
+                                     "upstream names case-insensitively and rejects duplicates)")
+                self.upstream_blocks[upstream_name] = directive
             elif directive.name == "limit_req_zone":
                 self._zone(directive)
             elif directive.name == "server" and directive.block is not None:
@@ -2223,8 +2229,8 @@ class _Nginx:
         if scheme == "https":
             for problem in tls_problems:
                 route.refuse(problem)
-        if hostport in self.upstream_blocks:
-            key = self._upstream(hostport, tls, scheme)
+        if _ascii_lower(hostport) in self.upstream_blocks:
+            key = self._upstream(_ascii_lower(hostport), tls, scheme)
             route.backend = BackendRef(scheme=scheme, upstream_key=key) if key else None
             if key is None:
                 route.refuse("upstream block is not representable")
@@ -2398,6 +2404,7 @@ class _Nginx:
         if key in self.plan.upstreams:
             return key
         block = self.upstream_blocks[name]
+        name = block.args[0]  # the spelling the upstream block declares, for ids and diagnostics
         ref = f"nginx upstream '{safe_label(name)}' (line {block.line})"
         spec = UpstreamSpec(key=key, name=name, ref=ref, tls=tls)
         any_explicit_passive = False
@@ -2730,6 +2737,14 @@ class _Nginx:
 def _live(route: RouteSpec) -> bool:
     """Whether a route reaches the output (read after the emitter's own refusals)."""
     return not route.skip and not route.refusals
+
+
+def _ascii_lower(value: str) -> str:
+    """Lower-case ASCII letters only, as NGINX's ``ngx_strncasecmp`` compares names."""
+    return value.translate(_ASCII_LOWER)
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 def _parse_listen(args: list[str]) -> dict | None:
