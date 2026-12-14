@@ -1957,3 +1957,15 @@ class KongSourceDefaultsTest(unittest.TestCase):
         self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"]), (60000, 5000))
         result, _, _ = self._convert(retries=2)
         self.assertEqual(one_proxy(self, result.config, "/")["retry"]["max_retries"], 2)
+
+    def test_streamed_requests_get_no_retry(self):
+        # A Ferrum retry block buffers the whole request before dispatch; Kong streams gRPC and routes with
+        # request_buffering: false, so their retries are reported instead of emitted.
+        for fields in ({"protocol": "grpc"}, {"protocol": "grpc", "retries": 3},
+                       {"routes": [{"name": "r", "paths": ["/"], "request_buffering": False}]}):
+            with self.subTest(fields=fields):
+                result, report, _ = self._convert(**fields)
+                proxy = one_proxy(self, result.config, "/")
+                self.assertNotIn("retry", proxy)
+                self.assertEqual(proxy["backend_read_timeout_ms"], 60000)
+                self.assertTrue(codes(report, "warning") & {"kong-grpc-retries", "kong-request-buffering-retries"})

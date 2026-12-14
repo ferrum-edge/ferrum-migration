@@ -1301,7 +1301,17 @@ class _Kong:
                 result[attr] = value
         raw_retries = service.get("retries")
         retries = KONG_DEFAULT_RETRIES if raw_retries is None else util.as_int(raw_retries)
-        if retries:
+        if retries and protocol in ("grpc", "grpcs"):
+            # An effective Ferrum retry block makes Ferrum collect the whole request before the first attempt
+            # (ferrum-edge docs/retry.md, Request Body Handling), while Kong streams gRPC: emitting it would stall
+            # client- and bidirectional-streaming RPCs.
+            self.report.warning("kong-grpc-retries", ref,
+                                "Service retries are not migrated for this gRPC service: a Ferrum retry block makes "
+                                "Ferrum collect the whole request before contacting the backend, which breaks "
+                                "client- and bidirectional-streaming RPCs that Kong streams. A request to a failed "
+                                "target fails instead of moving to another target.",
+                                "Add health checks to the Ferrum upstream so failed targets leave the rotation.")
+        elif retries:
             result["retry"] = {"max_retries": min(retries, util.MAX_RETRIES), "retry_on_connect_failure": True,
                                "retryable_status_codes": []}
         return result
@@ -1616,6 +1626,15 @@ class _Kong:
                 spec.read_timeout_ms = backend_info.get("read")
                 spec.write_timeout_ms = backend_info.get("write")
                 spec.retry = backend_info.get("retry")
+                if spec.retry and route.get("request_buffering") is False:
+                    # Kong streams this route's request body; a Ferrum retry block would buffer it first.
+                    spec.retry = None
+                    self.report.warning("kong-request-buffering-retries", ref,
+                                        "Service retries are not migrated for this route: it sets request_buffering: "
+                                        "false, so Kong streams the request body, while a Ferrum retry block makes "
+                                        "Ferrum collect the whole request before contacting the backend.",
+                                        "Add health checks to the Ferrum upstream so failed targets leave the "
+                                        "rotation.")
                 spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in plugins]
             self.plan.routes.append(spec)
 

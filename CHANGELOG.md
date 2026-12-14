@@ -30,14 +30,19 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     block with more than one server gets a `retry` block:
     - connection failures are retried on another server, as with NGINX's default `error timeout`;
     - `max_retries` is the number of servers minus one, capped by `*_next_upstream_tries`;
-    - `http_5xx`/`403`/`404`/`429` conditions become status retries for idempotent methods (plus
-      `POST`/`PATCH` with `non_idempotent`);
-    - `off` emits no retry, and `invalid_header` is reported as not reproduced
-      (`nginx-next-upstream`).
+    - `http_5xx`/`403`/`404`/`429` conditions become status retries for idempotent methods;
+    - `off` emits no retry;
+    - `non_idempotent`, `invalid_header` and `*_next_upstream_timeout` are reported as not
+      reproduced (`nginx-next-upstream`).
+    - A Ferrum `retry` block makes Ferrum buffer the whole request first, so `grpc_pass` routes and
+      routes with `proxy_request_buffering off`, which NGINX streams, get no retry and a warning.
   - **NGINX implicit passive health.** NGINX's implicit `max_fails=1 fail_timeout=10s` is noted as
     not reproduced (info `nginx-passive-health-default`).
   - **Kong.** An omitted service `connect_timeout`, `read_timeout` or `write_timeout` is written as
-    60000 ms, and an omitted `retries` as 5. `retries: 0` still emits no retry.
+    60000 ms, and an omitted `retries` as 5. `retries: 0` still emits no retry. Kong streams `grpc`/`grpcs`
+    services and routes with `request_buffering: false`, so their retries are no longer emitted (they
+    would make Ferrum buffer the request) and are reported instead (`kong-grpc-retries`,
+    `kong-request-buffering-retries`).
   - **`--strict`.** Because every forwarding Kong route now carries timeouts, Kong conversions
     report the `timeout-approximate` warning like the other sources, so `--strict` exits 4 for them.
 
