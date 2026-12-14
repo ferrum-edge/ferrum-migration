@@ -2027,9 +2027,12 @@ class EnvoyWeightedPoolIdentityTest(unittest.TestCase):
                 vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
                     "route_config"]["virtual_hosts"][0]
                 vhost["name"] = "app"
-                split = {"weighted_clusters": {"clusters": [{"name": "a", "weight": 50}, {"name": "b", "weight": 50}]}}
+                split = {"weighted_clusters": {"clusters": [{"name": "a", "weight": 70}, {"name": "b", "weight": 30}]}}
+                # The same split, listed in the other order.
+                reversed_split = {"weighted_clusters": {"clusters": [{"name": "b", "weight": 30},
+                                                                     {"name": "a", "weight": 70}]}}
                 vhost["routes"] = [{"match": {"prefix": "/api"}, "route": split},
-                                   {"name": name, "match": {"prefix": "/"}, "route": split}]
+                                   {"name": name, "match": {"prefix": "/"}, "route": reversed_split}]
                 doc["static_resources"]["clusters"] = [
                     {"name": c, "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
                         {"endpoint": {"address": {"socket_address": {"address": ip, "port_value": 80}}}}]}]}}

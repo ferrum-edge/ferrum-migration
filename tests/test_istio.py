@@ -1817,6 +1817,33 @@ class IstioWeightedPoolIdentityTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self._pools(name), expected)
 
+    def test_identical_splits_share_one_pool_and_stay_equivalent(self):
+        gateway = self.DOC.split("---\n")[0]
+        for name in ("shop-http-1", "fallback"):
+            with self.subTest(name=name):
+                doc = gateway + textwrap.dedent(f"""\
+                    ---
+                    apiVersion: networking.istio.io/v1
+                    kind: VirtualService
+                    metadata: {{name: shop}}
+                    spec:
+                      gateways: [edge]
+                      hosts: [shop.example.org]
+                      http:
+                      - match: [{{uri: {{prefix: /api}}}}]
+                        route:
+                        - {{destination: {{host: blue, port: {{number: 8080}}}}, weight: 70}}
+                        - {{destination: {{host: green, port: {{number: 8080}}}}, weight: 30}}
+                      - name: {name}
+                        route:
+                        - {{destination: {{host: green, port: {{number: 8080}}}}, weight: 30}}
+                        - {{destination: {{host: blue, port: {{number: 8080}}}}, weight: 70}}
+                    """)
+                result, report, _ = migrate("istio", doc)
+                self.assertFalse(report.has_errors, [c.code for c in report.caveats if c.severity == "error"])
+                api, root = one_proxy(self, result.config, "/api"), one_proxy(self, result.config, "/")
+                self.assertEqual(api["upstream_id"], root["upstream_id"])
+
     def test_virtual_services_without_names_keep_their_own_pools(self):
         # Objects without metadata.name all read as "unnamed": the pool identity must not rest on the name.
         gateway = self.DOC.split("---\n")[0]

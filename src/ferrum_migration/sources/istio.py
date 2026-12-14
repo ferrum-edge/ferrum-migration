@@ -1175,7 +1175,7 @@ class _Istio:
         # Keyed by the pool's content, not the route's ref: refs come from route names, which can repeat (a generated
         # name can equal another route's explicit one) and then one route's pool replaced the other's. Routes with
         # identical pools share one upstream.
-        key = "weighted:" + json.dumps([[[t.host, t.port, t.weight] for t in targets], first.tls.key(), health,
+        key = "weighted:" + json.dumps([sorted([t.host, t.port, t.weight] for t in targets), first.tls.key(), health,
                                         settings, sorted(destinations)], sort_keys=True)
         if key not in self.plan.upstreams:
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
