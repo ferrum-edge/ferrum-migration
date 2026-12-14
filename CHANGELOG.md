@@ -22,10 +22,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 - Envoy `retry_policy` settings that Ferrum's retry config cannot carry now each raise an
   `envoy-retry` warning instead of disappearing: `per_try_timeout` and `per_try_idle_timeout`
-  (with the parsed millisecond value; a per-try deadline that cannot fire is skipped),
-  `retry_back_off` (Ferrum keeps its fixed 100 ms delay), and any other set field such as
-  `retry_host_predicate` or `retriable_request_headers`. A retry count above Ferrum's maximum of 100
-  is now reported when it is capped, for Envoy and Istio alike (`envoy-retry`, `istio-retry`).
+  (with the parsed millisecond value), `retry_back_off` (Ferrum keeps its fixed 100 ms delay), and
+  any other set field such as `retry_host_predicate` or `retriable_request_headers`. A retry count
+  above Ferrum's maximum of 100 is now reported when it is capped, for Envoy and Istio alike
+  (`envoy-retry`, `istio-retry`). A route's own `retry_policy` now replaces the virtual host's even
+  when it is empty, and a policy without `retry_on` no longer becomes a connect-failure retry, since
+  Envoy retries nothing for it.
 
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
