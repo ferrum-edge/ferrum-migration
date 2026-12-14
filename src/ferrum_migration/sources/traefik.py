@@ -1951,7 +1951,14 @@ class _Traefik:
             tls_keys.add(tls_value.key())
             timeout_keys.add((timeouts.get("connect"), timeouts.get("read")))
             dropped_lb_options = dropped_lb_options or any(lb.get(key) is not None for key in ("healthCheck", "sticky"))
-            parts.append((util.as_int(child.get("weight")) or 0, targets))
+            # Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 keeps the
+            # child out of the rotation. Anything that is not a non-negative integer refuses the route.
+            raw_weight = child.get("weight")
+            weight = 1 if raw_weight is None else util.as_int(raw_weight)
+            if weight is None or weight < 0:
+                problems.append("weighted child weight is not a non-negative integer")
+                continue
+            parts.append((weight, targets))
         if len(schemes) > 1 or len(preserve) > 1 or len(tls_keys) > 1:
             problems.append("weighted children differ in scheme, passHostHeader or transport")
         if len(timeout_keys) > 1:

@@ -17,6 +17,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   The whole upstream is now divided by its common divisor when that is exact (900000/100000 becomes
   9/1, info `upstream-weights-reduced`), and otherwise scaled proportionally with a warning
   (`upstream-weights-scaled`). Applies to every source.
+- Traefik `weighted` services no longer drop children that omit `weight`. Traefik gives such a
+  child weight 1, but the converter treated it as 0 and silently left it out of the merged upstream
+  (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight
+  that is not a non-negative integer now refuses the route instead of being treated as 0.
 
 ## [1.1.0] - 2026-12-07
 
