@@ -2041,6 +2041,101 @@ class KongClientIpTest(unittest.TestCase):
         self.assertEqual(self.status(result, "/admin")[0], "migrated")
 
 
+class KongMappedIpEntriesTest(unittest.TestCase):
+    """Kong's matcher compares an IPv4 client with IPv4 entries only and a mapped client (``::ffff:a.b.c.d``) with
+    IPv6 entries only; Ferrum folds a mapped entry of /96 or longer, and a mapped client, into IPv4. The translation
+    is never looser than Kong."""
+
+    def convert(self, config, where="route"):
+        restriction = {"name": "ip-restriction", "config": config}
+        service = {"name": "admin", "url": "http://admin.internal:8080",
+                   "routes": [{"name": "admin", "paths": ["/admin/"],
+                               "plugins": [restriction] if where == "route" else []},
+                              {"name": "public", "paths": ["/public/"]}]}
+        document = {"_format_version": "3.0", "services": [service],
+                    "plugins": [restriction] if where == "global" else []}
+        return migrate("kong", yaml.safe_dump(document), kong_trusted_ips_empty=True)
+
+    @staticmethod
+    def restriction(result):
+        proxy = next(p for p in result.config["proxies"] if p["listen_path"].rstrip("/") == "/admin")
+        configs = [p["config"] for p in plugins_of(result.config, proxy) if p["plugin_name"] == "ip_restriction"]
+        return proxy["labels"]["ferrum-migration/status"], configs
+
+    def mapped_caveats(self, report):
+        return [c for c in report.caveats if c.code == "kong-ip-restriction-mapped"]
+
+    def test_mapped_allow_entries_kong_never_matches_are_left_out(self):
+        cases = [
+            # Before the fix the mapped entry was emitted and Ferrum read it as 10.0.0.0/8.
+            ({"allow": ["::ffff:10.0.0.0/104", "192.0.2.1"]}, {"allow": ["192.0.2.1"]}, "::ffff:10.0.0.0/104"),
+            ({"allow": ["::ffff:10.0.0.0/104", "2001:db8::/32", "192.0.2.0/24"], "deny": ["192.0.2.7"]},
+             {"allow": ["2001:db8::/32", "192.0.2.0/24"], "deny": ["192.0.2.7"]}, "::ffff:10.0.0.0/104"),
+            ({"allow": ["::FFFF:A00:1", "192.0.2.1"]}, {"allow": ["192.0.2.1"]}, "::ffff:10.0.0.1"),
+            # Every allow entry mapped: Kong admits no IPv4 client, so the plugin denies every client.
+            ({"allow": ["::ffff:10.0.0.0/104"]}, {"deny": ["0.0.0.0/0", "::/0"]}, "::ffff:10.0.0.0/104"),
+            ({"allow": ["::ffff:0:0/96"], "deny": ["192.0.2.1"]}, {"deny": ["0.0.0.0/0", "::/0"]},
+             "::ffff:0.0.0.0/96"),
+            ({"allow": ["::ffff:10.0.0.0/104"], "deny": ["::/0"]}, {"deny": ["0.0.0.0/0", "::/0"]},
+             "::ffff:10.0.0.0/104"),
+        ]
+        for config, expected, label in cases:
+            with self.subTest(config=config):
+                result, report, _ = self.convert(config)
+                self.assertFalse(report.has_errors, report.caveats)
+                self.assertEqual(self.restriction(result), ("migrated", [expected]))
+                [warning] = self.mapped_caveats(report)
+                self.assertEqual(warning.severity, "warning")
+                self.assertIn(f"({label})", warning.message)
+
+    def test_mapped_deny_entries_are_kept_as_stricter(self):
+        cases = [
+            ({"deny": ["::ffff:10.0.0.0/104"]}, {"deny": ["::ffff:10.0.0.0/104"]}),
+            ({"deny": ["::ffff:a00:1", "192.0.2.0/24"]}, {"deny": ["::ffff:10.0.0.1", "192.0.2.0/24"]}),
+            ({"allow": ["10.0.0.0/8"], "deny": ["::ffff:10.9.0.0/112"]},
+             {"allow": ["10.0.0.0/8"], "deny": ["::ffff:10.9.0.0/112"]}),
+            # Folded to 0.0.0.0/0 by Ferrum, so it also covers the mapped part of ::/0.
+            ({"deny": ["::ffff:0:0/96", "::/0"]}, {"deny": ["::ffff:0.0.0.0/96", "::/0"]}),
+        ]
+        for config, expected in cases:
+            with self.subTest(config=config):
+                result, report, _ = self.convert(config)
+                self.assertFalse(report.has_errors, report.caveats)
+                self.assertEqual(self.restriction(result), ("migrated", [expected]))
+                [warning] = self.mapped_caveats(report)
+                self.assertIn("stricter", warning.message)
+
+    def test_wide_ipv6_deny_without_ipv4_entries_is_refused(self):
+        for deny in (["::/0"], ["::/80"], ["::fffe:0:0/95"], ["2001:db8::/32", "::/0"],
+                     ["::ffff:10.0.0.0/104", "::/0"]):
+            for where in ("route", "global"):
+                with self.subTest(deny=deny, where=where):
+                    result, report, _ = self.convert({"deny": deny}, where=where)
+                    self.assertIn("kong-ip-restriction-ipv6-deny", codes(report, "error"))
+                    [error] = [c for c in report.caveats if c.code == "kong-ip-restriction-ipv6-deny"]
+                    self.assertIn("IPv4 entry", error.action)
+                    self.assertEqual(self.restriction(result), ("refused", []))
+                    self.assertNotIn("ip_restriction", json.dumps(result.config["plugin_configs"]))
+
+    def test_wide_ipv6_deny_that_ferrum_reproduces_is_kept(self):
+        cases = [
+            # An IPv4 entry states what IPv4 clients get.
+            {"deny": ["::/0", "192.0.2.0/24"]},
+            {"allow": ["10.0.0.0/8"], "deny": ["::/0"]},
+            {"deny": ["::/0", "0.0.0.0/0"]},
+            # A non-empty allow list without IPv4 entries denies every IPv4 client in both.
+            {"allow": ["2001:db8::/32"], "deny": ["::/0"]},
+            # An IPv6 deny that holds no mapped address.
+            {"deny": ["2001:db8::/32"]},
+        ]
+        for config in cases:
+            with self.subTest(config=config):
+                result, report, _ = self.convert(config)
+                self.assertFalse(report.has_errors, report.caveats)
+                self.assertEqual(self.restriction(result), ("migrated", [config]))
+                self.assertEqual(self.mapped_caveats(report), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

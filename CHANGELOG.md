@@ -22,6 +22,15 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   silently: harmless TLS session, cache, stapling and logging settings are listed explicitly, and any other one
   refuses its scope like an unknown directive.
 
+- **Kong: `ip-restriction` entries written as IPv4-mapped IPv6 networks are translated as Kong matches
+  them.** Kong compares IPv4 clients with IPv4 entries only, whereas Ferrum's `ip_restriction` reads a
+  mapped entry (`::ffff:a.b.c.d/96` or longer) as its IPv4 network. A mapped `allow` entry is now left
+  out with a warning (`kong-ip-restriction-mapped`); when every allow entry is mapped, the plugin denies
+  every client, as Kong does for IPv4 clients. A mapped `deny` entry is kept with a warning (stricter in
+  Ferrum). A wider IPv6 `deny` entry holding mapped addresses (such as `::/0`) in a plugin with no IPv4
+  entry and no allow list refuses the routes it applies to (error `kong-ip-restriction-ipv6-deny`, exit
+  4): state what IPv4 clients get with an IPv4 entry in that plugin.
+
 - **Envoy: request-header sanitization was dropped, so clients could send identity headers Envoy removed or
   overwrote.** Envoy's connection manager removes `route_config.internal_only_headers`, a client-supplied
   `x-forwarded-client-cert` (default `forward_client_cert_details: SANITIZE`), `x-envoy-internal` and the other
