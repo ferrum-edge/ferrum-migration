@@ -4385,6 +4385,58 @@ class NginxLargeWeightTest(unittest.TestCase):
         self.assertFalse({"upstream-weights-reduced", "upstream-weights-scaled"} & codes(report))
 
 
+class NginxUpstreamHostTest(unittest.TestCase):
+    # #49: for proxy_pass to an upstream block NGINX sends Host: <block name> ($proxy_host); Ferrum sends the selected
+    # target's authority. The default and an explicit $proxy_host must be reported like a custom Host.
+    @staticmethod
+    def _convert(location: str, upstream: str = "upstream api.internal.example.com { server 10.0.0.5:8080; }"):
+        return nginx("""\
+            events {}
+            http {
+              %s
+              server {
+                listen 8000;
+                location / { %s }
+              }
+            }
+            """ % (upstream, location))
+
+    def test_default_and_proxy_host_are_reported(self):
+        for location in ("proxy_pass http://api.internal.example.com;",
+                         "proxy_set_header Host $proxy_host; proxy_pass http://api.internal.example.com;"):
+            with self.subTest(location=location):
+                result, report, _ = self._convert(location)
+                self.assertFalse(one_proxy(self, result.config, "/")["preserve_host_header"])
+                self.assertIn("nginx-upstream-host", codes(report, "warning"))
+
+    def test_client_host_is_preserved_without_warning(self):
+        result, report, _ = self._convert("proxy_set_header Host $host; proxy_pass http://api.internal.example.com;")
+        self.assertTrue(one_proxy(self, result.config, "/")["preserve_host_header"])
+        self.assertNotIn("nginx-upstream-host", codes(report))
+
+    def test_direct_proxy_pass_is_not_reported(self):
+        result, report, _ = self._convert("proxy_pass http://10.0.0.5:8080;")
+        self.assertNotIn("nginx-upstream-host", codes(report))
+
+    def test_server_named_like_the_block_on_the_default_port_is_not_reported(self):
+        _, report, _ = self._convert("proxy_pass http://api.internal.example.com;",
+                                     "upstream api.internal.example.com { server api.internal.example.com; }")
+        self.assertNotIn("nginx-upstream-host", codes(report))
+        _, report, _ = self._convert("proxy_pass http://api.internal.example.com;",
+                                     "upstream api.internal.example.com { server api.internal.example.com:8080; }")
+        self.assertIn("nginx-upstream-host", codes(report, "warning"))
+        # NGINX keeps a trailing dot in $proxy_host; Ferrum drops it from the target host.
+        _, report, _ = self._convert("proxy_pass http://api.internal.example.com.;",
+                                     "upstream api.internal.example.com. { server api.internal.example.com.; }")
+        self.assertIn("nginx-upstream-host", codes(report, "warning"))
+
+    def test_custom_host_keeps_its_own_warning(self):
+        _, report, _ = self._convert("proxy_set_header Host tenant-a.internal.example.com; "
+                                     "proxy_pass http://api.internal.example.com;")
+        self.assertIn("nginx-host-override", codes(report, "warning"))
+        self.assertNotIn("nginx-upstream-host", codes(report))
+
+
 class NginxWeightBlindAlgorithmTest(unittest.TestCase):
     """random, least_conn and ip_hash use server weights in NGINX; their Ferrum algorithms do not."""
 

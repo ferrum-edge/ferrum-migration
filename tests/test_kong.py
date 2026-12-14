@@ -1695,7 +1695,7 @@ class KongAuditFixesTest(unittest.TestCase):
             }),
         ):
             with self.subTest(case=label):
-                res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+                res, rep, _ = migrate("kong", yaml.safe_dump(doc), kong_trusted_ips_empty=True)
                 assert_structurally_valid(self, res.config)
                 self.assertTrue(rep.has_errors)
                 proxy = one_proxy(self, res.config, "/secret")
@@ -1707,6 +1707,20 @@ class KongAuditFixesTest(unittest.TestCase):
                     p["plugin_name"] == "request_termination" and p["scope"] == "global"
                     for p in res.config["plugin_configs"]
                 ))
+
+        # Without the trusted_ips statement the global ip-restriction itself is refused, which must not let the
+        # global termination through either.
+        doc = {"_format_version": "3.0",
+               "plugins": [{"name": "ip-restriction", "config": {"allow": ["10.0.0.0/8"]}},
+                           {"name": "request-termination", "config": {"status_code": 200, "message": "protected"}}],
+               "services": [{"name": "s", "url": "http://s.internal:8080",
+                             "routes": [{"name": "r", "paths": ["/secret/"]}]}]}
+        res, rep, _ = migrate("kong", yaml.safe_dump(doc))
+        self.assertIn("kong-client-ip-unverified", codes(rep, "error"))
+        self.assertIn("kong-termination-order", codes(rep, "error"))
+        self.assertNotIn("protected", json.dumps(res.config))
+        self.assertFalse(any(p["plugin_name"] == "request_termination" and p["scope"] == "global"
+                             for p in res.config["plugin_configs"]))
 
         # Global request-termination with route-scoped ip-restriction refuses only the protected route.
         mixed_glob = {
@@ -1721,7 +1735,7 @@ class KongAuditFixesTest(unittest.TestCase):
                 ],
             }],
         }
-        mg_res, mg_rep, _ = migrate("kong", yaml.safe_dump(mixed_glob))
+        mg_res, mg_rep, _ = migrate("kong", yaml.safe_dump(mixed_glob), kong_trusted_ips_empty=True)
         assert_structurally_valid(self, mg_res.config)
         self.assertTrue(mg_rep.has_errors)
         self.assertEqual(one_proxy(self, mg_res.config, "/priv")["labels"]["ferrum-migration/status"], "refused")
@@ -1803,7 +1817,7 @@ class KongAuditFixesTest(unittest.TestCase):
                 ],
             }],
         }
-        res, rep, _ = migrate("kong", yaml.safe_dump(stream_doc))
+        res, rep, _ = migrate("kong", yaml.safe_dump(stream_doc), kong_trusted_ips_empty=True)
         assert_structurally_valid(self, res.config)
         self.assertFalse(rep.has_errors)
         self.assertIn("kong-plugin-stream-only", codes(rep, "info"))
@@ -2008,6 +2022,107 @@ class KongConsumerHeadersTest(unittest.TestCase):
     def test_a_route_without_auth_has_no_consumer_header_caveat(self):
         _result, report, _ = self._convert([{"name": "cors", "config": {"origins": ["https://a.example"]}}])
         self.assertNotIn("kong-consumer-headers", codes(report))
+
+
+
+class KongClientIpTest(unittest.TestCase):
+    """Kong evaluates ip-restriction, rate-limiting by IP and hash_on: ip against the address NGINX's realip module
+    resolves from kong.conf trusted_ips / real_ip_header / real_ip_recursive, which the declarative input does not
+    contain. Ferrum uses the socket peer unless FERRUM_TRUSTED_PROXIES is set, which matches Kong only with an empty
+    trusted_ips: without the operator's statement such controls are refused (fail closed)."""
+
+    def doc(self, plugins=(), route_plugins=(), global_plugins=(), upstream=None):
+        service = {"name": "admin", "url": "http://admin.internal:8080",
+                   "routes": [{"name": "admin", "paths": ["/admin/"], "plugins": list(route_plugins)},
+                              {"name": "public", "paths": ["/public/"]}],
+                   "plugins": list(plugins)}
+        document = {"_format_version": "3.0", "services": [service], "plugins": list(global_plugins)}
+        if upstream is not None:
+            service["host"] = "pool"
+            service.pop("url")
+            document["upstreams"] = [dict({"name": "pool", "targets": [{"target": "a.internal:8080"},
+                                                                       {"target": "b.internal:8080"}]}, **upstream)]
+        return yaml.safe_dump(document)
+
+    def status(self, result, path):
+        proxy = next(p for p in result.config["proxies"] if p["listen_path"].rstrip("/") == path)
+        names = [plugin["plugin_name"] for plugin in plugins_of(result.config, proxy)]
+        return proxy["labels"]["ferrum-migration/status"], names
+
+    def test_ip_restriction_without_the_statement_is_refused(self):
+        restriction = {"name": "ip-restriction", "config": {"allow": ["10.0.0.0/8"]}}
+        for where in ("route", "service", "global"):
+            with self.subTest(where=where):
+                text = self.doc(route_plugins=[restriction] if where == "route" else (),
+                                plugins=[restriction] if where == "service" else (),
+                                global_plugins=[restriction] if where == "global" else ())
+                result, report, _ = migrate("kong", text)
+                self.assertIn("kong-client-ip-unverified", codes(report, "error"))
+                [error] = [c for c in report.caveats if c.code == "kong-client-ip-unverified"]
+                self.assertIn("--assert-kong-trusted-ips-empty", error.action)
+                self.assertIn("trusted_ips", error.action)
+                status, names = self.status(result, "/admin")
+                self.assertEqual(status, "refused")
+                self.assertNotIn("ip_restriction", names)
+                public_status, _names = self.status(result, "/public")
+                # A route the plugin does not apply to stays migrated.
+                self.assertEqual(public_status, "migrated" if where == "route" else "refused")
+                self.assertNotIn("ip_restriction", json.dumps(result.config["plugin_configs"]))
+
+    def test_rate_limiting_by_ip_without_the_statement_is_refused(self):
+        limit = {"name": "rate-limiting", "config": {"minute": 60, "limit_by": "ip"}}
+        result, report, _ = migrate("kong", self.doc(route_plugins=[limit]))
+        self.assertIn("kong-client-ip-unverified", codes(report, "error"))
+        self.assertEqual(self.status(result, "/admin")[0], "refused")
+        # Other limit_by values do not key on the client address by configuration.
+        for limit_by in ("consumer", "service"):
+            with self.subTest(limit_by=limit_by):
+                limit = {"name": "rate-limiting", "config": {"minute": 60, "limit_by": limit_by}}
+                result, report, _ = migrate("kong", self.doc(route_plugins=[limit]))
+                self.assertNotIn("kong-client-ip-unverified", codes(report))
+                self.assertEqual(self.status(result, "/admin"), ("migrated", ["rate_limiting"]))
+
+    def test_statement_that_trusted_ips_is_empty_migrates_the_controls(self):
+        restriction = {"name": "ip-restriction", "config": {"allow": ["10.0.0.0/8"], "deny": ["10.9.0.0/16"]}}
+        limit = {"name": "rate-limiting", "config": {"minute": 60, "limit_by": "ip"}}
+        result, report, plan = migrate("kong", self.doc(route_plugins=[restriction, limit]),
+                                       kong_trusted_ips_empty=True)
+        self.assertFalse(report.has_errors, report.caveats)
+        self.assertIn("kong-trusted-ips-asserted", codes(report, "warning"))
+        status, names = self.status(result, "/admin")
+        self.assertEqual(status, "migrated")
+        self.assertEqual(sorted(names), ["ip_restriction", "rate_limiting"])
+        restriction_config = next(p for p in result.config["plugin_configs"] if p["plugin_name"] == "ip_restriction")
+        self.assertEqual(restriction_config["config"], {"allow": ["10.0.0.0/8"], "deny": ["10.9.0.0/16"]})
+        # The connection's address is what Kong evaluated: no trusted proxies are configured or suggested.
+        self.assertEqual(plan.settings.trusted_proxies, [])
+        # Without client-IP controls the statement is not relied on and not reported.
+        _result, report, _ = migrate("kong", self.doc(), kong_trusted_ips_empty=True)
+        self.assertNotIn("kong-trusted-ips-asserted", codes(report))
+
+    def test_hash_on_ip_reports_the_dependency(self):
+        upstream = {"algorithm": "consistent-hashing", "hash_on": "ip"}
+        result, report, _ = migrate("kong", self.doc(upstream=upstream))
+        self.assertIn("kong-client-ip-hash", codes(report, "warning"))
+        self.assertFalse(report.has_errors, report.caveats)
+        self.assertEqual(self.status(result, "/admin")[0], "migrated")
+        result, report, _ = migrate("kong", self.doc(upstream=upstream), kong_trusted_ips_empty=True)
+        self.assertNotIn("kong-client-ip-hash", codes(report))
+        self.assertIn("kong-trusted-ips-asserted", codes(report, "warning"))
+
+    def test_statement_field_keeps_positional_construction(self):
+        from ferrum_migration.limits import Limits
+        from ferrum_migration.report import Report
+        from ferrum_migration.sources.common import SourceContext
+        context = SourceContext(Report("kong", "x"), Limits(), False, False, True)
+        self.assertTrue(context.kubernetes_service_discovery)
+        self.assertFalse(context.kong_trusted_ips_empty)
+
+    def test_input_without_client_ip_controls_is_unchanged(self):
+        result, report, _ = migrate("kong", self.doc())
+        self.assertFalse({"kong-client-ip-unverified", "kong-client-ip-hash", "kong-trusted-ips-asserted"}
+                         & codes(report))
+        self.assertEqual(self.status(result, "/admin")[0], "migrated")
 
 
 if __name__ == "__main__":

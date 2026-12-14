@@ -2557,6 +2557,7 @@ class _Nginx:
     def _headers(self, route: RouteSpec, scope: _Scope, grpc: bool, ref: str) -> None:
         entries = scope.arrays.get("grpc_set_header" if grpc else "proxy_set_header", [])
         request_rules: list[dict] = []
+        host_value: str | None = None
         for entry in entries:
             if len(entry) != 2:
                 route.refuse("malformed proxy_set_header")
@@ -2564,6 +2565,7 @@ class _Nginx:
             name, value = entry
             lower = name.lower()
             if lower == "host":
+                host_value = value
                 if value in ("$host", "$http_host"):
                     route.preserve_host = True
                 elif value not in ("$proxy_host", "$upstream_addr"):
@@ -2592,6 +2594,8 @@ class _Nginx:
                 route.refuse(problem)
             else:
                 request_rules.append(rule)
+        if not grpc and not route.preserve_host and host_value in (None, "$proxy_host"):
+            self._report_upstream_host(route, ref)
         response_rules: list[dict] = []
         for entry in scope.arrays.get("add_header", []):
             if len(entry) < 2 or "$" in entry[1]:
@@ -2614,6 +2618,35 @@ class _Nginx:
             route.plugins.append(PluginSpec("request_transformer", {"rules": request_rules}, ref))
         if response_rules:
             route.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, ref))
+
+    def _report_upstream_host(self, route: RouteSpec, ref: str) -> None:
+        """Report the Host change for a proxy_pass to an upstream block that sends NGINX's default Host.
+
+        NGINX sends ``Host: $proxy_host``, which for an upstream block is the block's name, while Ferrum sends the
+        selected target's authority. They agree only when every server is that name on the scheme's default port.
+        A direct ``proxy_pass http://host:port`` sends the same authority in both and is not reported.
+        """
+        backend = route.backend
+        if backend is None or not backend.upstream_key or backend.upstream_key.startswith("direct:"):
+            return
+        spec = self.plan.upstreams.get(backend.upstream_key)
+        if spec is None:
+            return
+        default_port = 443 if backend.scheme == "https" else 80
+        name = spec.name.lower()
+        # Compare the host Ferrum will actually send: the emitter normalizes target hosts (for example it drops a
+        # trailing dot that NGINX keeps in $proxy_host).
+        if spec.targets and all((util.normalize_backend_host(target.host) or "").lower() == name
+                                and util.parse_port(target.port) == default_port for target in spec.targets):
+            return
+        self.report.warning("nginx-upstream-host", ref,
+                            "NGINX sent the upstream block's name as the Host header to this pool ($proxy_host); "
+                            "Ferrum sends the selected target's address and port instead, so backends that select a "
+                            "virtual host, check allowed hosts or build absolute redirects from Host see a different "
+                            "value.",
+                            "Use target hostnames the backends accept, set proxy_set_header Host $host if the "
+                            "client's Host is acceptable (preserve_host_header), or make the backends accept the "
+                            "target address.")
 
     def _auth_and_limits(self, route: RouteSpec, scope: _Scope, ref: str) -> None:
         if scope.auth_basic and scope.auth_basic != "off":

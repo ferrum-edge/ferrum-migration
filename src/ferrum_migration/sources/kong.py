@@ -49,6 +49,12 @@ KNOWN_TOP_LEVEL = {"_format_version", "_transform", "_info", "_workspace", "_kon
                    "acls", "consumer_groups", "consumer_group_consumers", "consumer_group_plugins", "filter_chains",
                    "plugins_partials"}
 _REGEX_HINT = re.compile(r"[\\^$*+?()\[\]{}|]")
+#: The operator's statement that Kong resolved no client address from trusted proxies (see ``_client_ip_control``).
+REAL_IP_ASSERTION_FLAG = "--assert-kong-trusted-ips-empty"
+CLIENT_IP_CHECKLIST = (
+    "Check the client-address settings of every Kong node that served this configuration: trusted_ips in kong.conf "
+    "or KONG_TRUSTED_IPS, and any set_real_ip_from injected through nginx_http_* / nginx_proxy_* directives or a "
+    "custom NGINX template.")
 _KEY_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 # Ferrum authentication plugins this translator can emit (from key-auth, basic-auth and jwt).
 AUTH_PLUGINS = frozenset({"key_auth", "basic_auth", "jwt_auth"})
@@ -59,6 +65,12 @@ TERMINATION_PRECEDING_PLUGINS = frozenset({
     "ip_restriction", "cors", "jwt_auth", "key_auth", "basic_auth",
     "access_control", "rate_limiting", "request_size_limiting",
 })
+#: The Kong plugins those Ferrum controls come from: a refused global one still ran before termination in Kong.
+KONG_TERMINATION_PRECEDING = {
+    "ip-restriction": "ip_restriction", "cors": "cors", "jwt": "jwt_auth", "key-auth": "key_auth",
+    "basic-auth": "basic_auth", "acl": "access_control", "rate-limiting": "rate_limiting",
+    "request-size-limiting": "request_size_limiting",
+}
 
 
 def translate(text: str, fmt: str, ctx: SourceContext) -> Plan:
@@ -174,6 +186,9 @@ class _Kong:
         self.unresolved_service_routes: set[int] = set()
         self.disabled_routes_skipped: bool = False
         self.disabled_expression_routes: bool = False
+        #: A client-IP based control (ip-restriction, rate-limiting by IP, hash_on ip) was translated on the
+        #: operator's statement that trusted_ips is empty.
+        self.client_ip_asserted_used = False
 
     # ------------------------------------------------------------ indexing
 
@@ -239,7 +254,44 @@ class _Kong:
         self._note_certificates()
         # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
         self.plan.final_route_reports.append(self._report_retries)
+        if self.client_ip_asserted_used:
+            self.report.warning(
+                "kong-trusted-ips-asserted", "kong client address",
+                f"Client-IP based controls were translated on the operator's statement ({REAL_IP_ASSERTION_FLAG}) "
+                "that Kong's trusted_ips is empty and no other set_real_ip_from applies, so Kong evaluated them "
+                "against the connection's address, as Ferrum does without FERRUM_TRUSTED_PROXIES. The tool did not "
+                "and cannot verify it.",
+                "Re-check whenever Kong's trusted_ips, real_ip_header or injected NGINX directives change; with a "
+                "non-empty trusted_ips the migrated controls would evaluate the load balancer's address.")
         return self.plan
+
+    def _client_ip_control(self, ref: str, what: str) -> tuple | None:
+        """Gate a control keyed on the client address (ip-restriction, rate-limiting by IP).
+
+        Kong evaluates these against ``$remote_addr`` as NGINX's realip module resolves it from kong.conf
+        ``trusted_ips`` (rendered as ``set_real_ip_from``), ``real_ip_header`` and ``real_ip_recursive``
+        (ip-restriction reads ``binary_remote_addr``; rate-limiting ``kong.client.get_forwarded_ip()``). None of that
+        is in the declarative input. Ferrum's ``ip_restriction`` and ``limit_by: ip`` use the socket peer unless
+        ``FERRUM_TRUSTED_PROXIES`` is set. Kong's default (empty ``trusted_ips``) is the socket peer too, so the
+        translation is exact only on the operator's statement; without it the plugin is refused (fail closed),
+        because behind a load balancer in an allowed range the migrated control would admit every client.
+        Returns ``None`` when the control may be translated, else the refusal outcome.
+        """
+        if self.ctx.kong_trusted_ips_empty:
+            self.client_ip_asserted_used = True
+            return None
+        self.report.error(
+            "kong-client-ip-unverified", ref,
+            f"Kong evaluates {what} against the client address its NGINX realip configuration resolves from kong.conf "
+            "(trusted_ips, real_ip_header, real_ip_recursive), which the declarative input does not contain. With a "
+            "non-empty trusted_ips, Ferrum without FERRUM_TRUSTED_PROXIES would evaluate the proxy's address instead "
+            "(behind a load balancer in an allowed range, admitting every client), so the routes this plugin applies "
+            "to were refused (fail closed).",
+            f"{CLIENT_IP_CHECKLIST} If none is set (Kong's default), convert again with {REAL_IP_ASSERTION_FLAG}. "
+            "Otherwise configure FERRUM_TRUSTED_PROXIES (and FERRUM_REAL_IP_HEADER) to match and recreate the "
+            "plugin manually.")
+        return ("refuse", f"{what} depends on Kong's trusted_ips, which the input does not contain (see "
+                          f"{REAL_IP_ASSERTION_FLAG})")
 
     def _index_upstreams(self) -> None:
         for index, upstream in enumerate(seq(self.root.get("upstreams"))):
@@ -1006,6 +1058,7 @@ class _Kong:
 
     def _translate_globals(self) -> None:
         global_term: tuple[str, dict, str] | None = None
+        refused_controls: set[str] = set()
         for plugin in self.plugins:
             if plugin.level != "global" or plugin.raw.get("enabled") is False:
                 continue
@@ -1040,11 +1093,14 @@ class _Kong:
                                       "without a scoped cors override is refused.")
                 else:
                     self.plan.global_refusals.append(f"{plugin.name}: {outcome[1]}")
+                    if plugin.name in KONG_TERMINATION_PRECEDING:
+                        refused_controls.add(KONG_TERMINATION_PRECEDING[plugin.name])
                     self.report.error("kong-plugin-refused", ref, f"Not translatable: {outcome[1]}. Every route is "
                                       "refused because this plugin applied globally.")
         if global_term is not None:
             term_name, term_cfg, term_ref = global_term
-            global_controls = sorted({p.name for p in self.plan.global_plugins} & TERMINATION_PRECEDING_PLUGINS)
+            global_controls = sorted(({p.name for p in self.plan.global_plugins} | refused_controls)
+                                     & TERMINATION_PRECEDING_PLUGINS)
             if global_controls:
                 # Ferrum's priority-125 global request_termination would answer before these global controls.
                 # Omit the global termination plugin and refuse globally so protected local responses cannot leak.
@@ -1370,6 +1426,16 @@ class _Kong:
             cookie_path = raw.get("hash_on_cookie_path") or "/"
             if hash_on == "ip":
                 spec.hash_on = "ip"
+                if self.ctx.kong_trusted_ips_empty:
+                    self.client_ip_asserted_used = True
+                else:
+                    self.report.warning(
+                        "kong-client-ip-hash", ref,
+                        "hash_on: ip hashes the client address Kong resolves from kong.conf trusted_ips, which the "
+                        "input does not contain; Ferrum hashes the socket peer unless FERRUM_TRUSTED_PROXIES is set, "
+                        "so behind a load balancer every client would stick to the same target.",
+                        f"{CLIENT_IP_CHECKLIST} If none is set, convert with {REAL_IP_ASSERTION_FLAG}; otherwise "
+                        "configure FERRUM_TRUSTED_PROXIES to match.")
             elif header_key:
                 spec.hash_on = header_key
             elif cookie_key and cookie_path_ok(cookie_path):
@@ -1944,6 +2010,10 @@ def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
     limit_by = {"consumer": "consumer", "ip": "ip", "service": "service"}.get(str(config.get("limit_by") or "consumer"))
     if limit_by is None:
         return ("refuse", "limit_by credential/header/path/consumer-group has no Ferrum equivalent")
+    if limit_by == "ip":
+        gated = self._client_ip_control(ref, "rate-limiting by IP (limit_by: ip)")
+        if gated is not None:
+            return gated
     policy = str(config.get("policy") or "local")
     if policy in ("cluster", "redis"):
         self.report.error("kong-rate-limit-policy", ref,
@@ -2040,6 +2110,9 @@ def _kong_ip_restriction(self: _Kong, config: dict, ref: str) -> tuple:
             plugin_config[target] = cidrs
     if not plugin_config:
         return ("refuse", "no allow or deny entries")
+    gated = self._client_ip_control(ref, "ip-restriction")
+    if gated is not None:
+        return gated
     return ("plugin", PluginSpec("ip_restriction", plugin_config, ref))
 
 
