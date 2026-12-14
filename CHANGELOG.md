@@ -22,10 +22,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 - Envoy endpoints marked `health_status: UNHEALTHY`, `TIMEOUT`, `DRAINING` or `DEGRADED` are no longer
   migrated as live targets. Envoy sends them no traffic while the healthy endpoints carry the load, but
-  the converter ignored the field, so a drained host received an equal share of requests. They are
-  now left out (info `envoy-endpoint-health`). Where Envoy would send part of the traffic to them or
-  elsewhere (DEGRADED fallback, failover priorities, panic routing below `healthy_panic_threshold`, no
-  eligible endpoint), and for an unreadable status or a `STRICT_DNS` cluster, the route is refused.
+  the converter ignored the field, so a drained host received an equal share of requests. They are now
+  left out (info `envoy-endpoint-health`). The route is refused where Envoy would send part of the load
+  elsewhere (DEGRADED fallback, failover priorities, panic routing below `healthy_panic_threshold`, a
+  runtime-overridable threshold) or no endpoint is eligible, for an unreadable status, and for a
+  `STRICT_DNS` priority mixing healthy and unhealthy names. A priority-0 tier that is all healthy but has
+  `overprovisioning_factor` below 100 now also refuses, since Envoy spills part of its load to the
+  failover tier.
 
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the

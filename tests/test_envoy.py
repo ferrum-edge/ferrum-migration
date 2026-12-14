@@ -2097,6 +2097,63 @@ class EnvoyEndpointHealthStatusTest(unittest.TestCase):
         self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
         self.assertIn("envoy-priority", codes(report, "warning"))
 
+    def test_failover_tiers_follow_envoy_load_distribution(self):
+        # An entirely unhealthy standby has no availability: Envoy keeps all the load on the healthy primary host.
+        result, _report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "UNHEALTHY")],
+                                               failover=[_endpoint("10.0.1.1", "UNHEALTHY")])
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
+        # A priority 0 without healthy hosts sends everything to the (unmigrated) failover priority.
+        _result, report, proxy = self._convert([_endpoint("10.0.0.1", "UNHEALTHY")],
+                                               failover=[_endpoint("10.0.1.1")])
+        self._assert_refused(report, proxy)
+        # Below a 100% overprovisioning factor even an all-healthy priority 0 spills over to the failover tier.
+        healthy = [_endpoint("10.0.0.1"), _endpoint("10.0.0.2")]
+        _result, report, proxy = self._convert(healthy, failover=[_endpoint("10.0.1.1")],
+                                               policy={"overprovisioning_factor": 50})
+        self._assert_refused(report, proxy)
+        result, _report, proxy = self._convert(healthy, failover=[_endpoint("10.0.1.1")])
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1", "10.0.0.2"])
+
+    def test_runtime_can_override_the_panic_threshold(self):
+        def convert(endpoints):
+            doc = minimal_bootstrap({"prefix": "/"})
+            doc["layered_runtime"] = {"layers": [{"name": "static", "static_layer": {
+                "upstream.healthy_panic_threshold": 60}}]}
+            cluster = doc["static_resources"]["clusters"][0]
+            cluster["type"] = "STATIC"
+            cluster["load_assignment"] = {"endpoints": [{"lb_endpoints": endpoints}]}
+            result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+            return result, report, one_proxy(self, result.config, "/")
+
+        # 1 of 2 healthy is below 100% availability, where a runtime panic threshold of 60% would apply.
+        _result, report, proxy = convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "UNHEALTHY")])
+        self._assert_refused(report, proxy)
+        # A drained host is not counted, so the healthy host still has full availability and no panic can apply.
+        result, _report, proxy = convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2", "DRAINING")])
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1"])
+
+    def test_degraded_fallback_under_health_checks_is_reported(self):
+        endpoints = [_endpoint("10.0.0.1"), _endpoint("10.0.0.2"), _endpoint("10.0.0.3"),
+                     _endpoint("10.0.0.4", "DEGRADED")]
+        result, report, proxy = self._convert(endpoints, cluster_extra={"health_checks": [{
+            "timeout": "1s", "interval": "5s", "unhealthy_threshold": 2, "healthy_threshold": 2,
+            "http_health_check": {"path": "/healthz"}}]})
+        self.assertEqual(self._hosts(result, proxy), ["10.0.0.1", "10.0.0.2", "10.0.0.3"])
+        self.assertIn("envoy-endpoint-degraded", codes(report, "warning"))
+        _result, report, _proxy = self._convert(endpoints)
+        self.assertNotIn("envoy-endpoint-degraded", codes(report))
+
+    def test_outlier_detection_is_not_migrated_when_endpoints_are_left_out(self):
+        # Envoy's ejection cap counts every host, including the left-out ones.
+        outlier = {"outlier_detection": {"consecutive_5xx": 3, "max_ejection_percent": 40,
+                                         "enforcing_success_rate": 0}}
+        result, report, proxy = self._convert([_endpoint("10.0.0.1"), _endpoint("10.0.0.2"),
+                                               _endpoint("10.0.0.3", "DRAINING")], cluster_extra=outlier)
+        upstream = upstream_of(result.config, proxy)
+        self.assertEqual([t["host"] for t in upstream["targets"]], ["10.0.0.1", "10.0.0.2"])
+        self.assertNotIn("passive", upstream.get("health_checks") or {})
+        self.assertIn("envoy-outlier-health-status", codes(report, "warning"))
+
     def test_unreadable_status_or_policy_refuses(self):
         for status in ("draining", "BROKEN", 9, True, {"value": 3}):
             with self.subTest(status=status):
@@ -2112,10 +2169,15 @@ class EnvoyEndpointHealthStatusTest(unittest.TestCase):
         self._assert_refused(report, proxy)
 
     def test_strict_dns_cluster_with_unavailable_endpoint_refuses(self):
-        # A name can resolve to several hosts, so the healthy share of the host count is unknown.
-        _result, report, proxy = self._convert([_endpoint("a.internal"), _endpoint("b.internal", "DRAINING")],
+        # A name can resolve to several hosts, so a priority mixing healthy and unhealthy names has an unknown
+        # healthy share.
+        _result, report, proxy = self._convert([_endpoint("a.internal"), _endpoint("b.internal", "UNHEALTHY")],
                                                cluster_type="STRICT_DNS")
         self._assert_refused(report, proxy)
+        # DRAINING hosts are not counted, so the healthy names keep full availability whatever they resolve to.
+        result, _report, proxy = self._convert([_endpoint("a.internal"), _endpoint("b.internal", "DRAINING")],
+                                               cluster_type="STRICT_DNS")
+        self.assertEqual(self._hosts(result, proxy), ["a.internal"])
         result, _report, proxy = self._convert([_endpoint("a.internal"), _endpoint("b.internal", "HEALTHY")],
                                                cluster_type="STRICT_DNS")
         self.assertEqual(self._hosts(result, proxy), ["a.internal", "b.internal"])
