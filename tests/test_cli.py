@@ -212,6 +212,43 @@ class CliTest(unittest.TestCase):
                     self.assertIn("only to --from traefik", stderr)
                     self.assertFalse(os.path.exists(out))
 
+    def test_kong_trusted_ips_assertion_is_refused_for_other_sources(self):
+        for platform, parts in (("nginx", ("nginx", "nginx.conf")), ("traefik", ("traefik", "dynamic.toml"))):
+            out = self.out_dir(platform)
+            for command in (("convert", fixture_path(*parts), "--from", platform, "--out", out),
+                            ("check", fixture_path(*parts), "--from", platform)):
+                with self.subTest(platform=platform, command=command[0]):
+                    code, _stdout, stderr = run_cli(*command, "--assert-kong-trusted-ips-empty")
+                    self.assertEqual(code, 2)
+                    self.assertIn("only to --from kong", stderr)
+                    self.assertFalse(os.path.exists(out))
+
+    def test_statements_are_never_abbreviated(self):
+        out = self.out_dir("kong")
+        for partial in ("--assert-kong-trusted-ips", "--assert-kong", "--assert-traefik-input-includes"):
+            for command in (("convert", fixture_path("kong", "kong.yaml"), "--from", "kong", "--out", out),
+                            ("check", fixture_path("kong", "kong.yaml"), "--from", "kong")):
+                with self.subTest(partial=partial, command=command[0]):
+                    code, _stdout, stderr = run_cli(*command, partial)
+                    self.assertEqual(code, 2)
+                    self.assertIn("spelled out in full", stderr)
+                    self.assertFalse(os.path.exists(out))
+
+    def test_kong_client_ip_controls_need_the_trusted_ips_statement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "kong.yaml")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("_format_version: '3.0'\nservices:\n  - name: admin\n    url: http://admin.internal:8080\n"
+                             "    routes: [{name: admin, paths: [/admin/]}]\n"
+                             "    plugins: [{name: ip-restriction, config: {allow: [10.0.0.0/8]}}]\n")
+            code, stdout, _stderr = run_cli("check", path, "--from", "kong", "--json")
+            self.assertEqual(code, 4)
+            errors = {c["code"] for c in json.loads(stdout)["caveats"] if c["severity"] == "error"}
+            self.assertIn("kong-client-ip-unverified", errors)
+            code, stdout, _stderr = run_cli("check", path, "--from", "kong", "--json",
+                                            "--assert-kong-trusted-ips-empty")
+            self.assertEqual(code, 0, stdout)
+
     def test_refuses_to_overwrite_without_force(self):
         out = self.out_dir()
         args = ("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out)
@@ -522,7 +559,7 @@ class CliTest(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
                          " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
-                         ' ssl_client_certificate "/etc/synthetic/client\nca.pem";\n ssl_verify_client on;\n'
+                         ' ssl_client_certificate "/etc/synthetic/client\nca.pem";\n ssl_verify_client on; ssl_verify_depth 6;\n'
                          " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
         for command in (("convert", path, "--from", "nginx", "--out", self.out_dir()), ("check", path, "--from", "nginx")):
             with self.subTest(command=command[0]):
@@ -600,7 +637,7 @@ class CliTest(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
                          " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
-                         " ssl_client_certificate /etc/synthetic/ca.pem;\n ssl_verify_client on;\n"
+                         " ssl_client_certificate /etc/synthetic/ca.pem;\n ssl_verify_client on; ssl_verify_depth 6;\n"
                          " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
         cp_out, dp_out = self.out_dir("mtls-cp"), self.out_dir("mtls-dp")
         run_cli("convert", path, "--from", "nginx", "--out", cp_out, "--run-mode", "cp")
@@ -653,7 +690,7 @@ class CliTest(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
                          " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
-                         ' ssl_client_certificate "/etc/synthetic/client ca #1.pem";\n ssl_verify_client on;\n'
+                         ' ssl_client_certificate "/etc/synthetic/client ca #1.pem";\n ssl_verify_client on; ssl_verify_depth 6;\n'
                          " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
         for command in (("convert", path, "--from", "nginx", "--out", self.out_dir()), ("check", path, "--from", "nginx")):
             with self.subTest(command=command[0]):
@@ -695,7 +732,7 @@ class CliTest(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as handle:
             handle.write("server {\n listen 443 ssl;\n server_name m.example.test;\n"
                          " ssl_certificate /etc/synthetic/server.crt;\n ssl_certificate_key /etc/synthetic/server.key;\n"
-                         f" ssl_client_certificate /etc/{'c' * 5000}.pem;\n ssl_verify_client on;\n"
+                         f" ssl_client_certificate /etc/{'c' * 5000}.pem;\n ssl_verify_client on; ssl_verify_depth 6;\n"
                          " location /m/ { proxy_pass http://m.internal:8080; }\n}\n")
         code, _out, err = run_cli("convert", path, "--from", "nginx", "--out", self.out_dir())
         self.assertEqual(code, 3)

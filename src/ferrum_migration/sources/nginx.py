@@ -169,6 +169,11 @@ SAFE_IGNORED = {
     "client_body_temp_path", "fastcgi_temp_path", "uwsgi_temp_path", "scgi_temp_path", "sendfile_max_chunk",
     "log_subrequest", "open_log_file_cache", "limit_req_status", "limit_req_log_level", "ssl_password_file",
     "http2_max_concurrent_streams", "client_body_in_file_only",
+    # TLS server-side performance, caching, stapling and debugging settings with no effect on who is admitted
+    # (ssl_ocsp_* only act with ssl_ocsp on, which is refused).
+    "ssl_certificate_cache", "ssl_certificate_compression", "ssl_key_log", "ssl_ocsp_cache", "ssl_ocsp_responder",
+    "ssl_session_ticket_key", "ssl_stapling_file", "ssl_stapling_responder", "ssl_object_cache_inheritable",
+    "ssl_engine", "gzip_static",
     # main-context directives that may appear in a bare snippet file
     "events", "worker_processes", "pid", "user", "worker_rlimit_nofile", "daemon", "master_process",
     "worker_cpu_affinity", "worker_priority", "pcre_jit", "timer_resolution", "lock_file", "working_directory",
@@ -184,7 +189,7 @@ DEFINITIONS = {"map", "geo", "split_clients", "limit_conn_zone", "proxy_cache_pa
                "log_not_found", "underscores_in_headers", "ignore_invalid_headers"}
 STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc_pass", "return", "if",
               "ssl_certificate", "ssl_certificate_key", "ssl_client_certificate", "ssl_verify_client",
-              "ssl_crl", "ssl_ocsp", "ssl_reject_handshake", "ssl_conf_command",
+              "ssl_crl", "ssl_ocsp", "ssl_reject_handshake", "ssl_conf_command", "ssl_verify_depth",
               "set_real_ip_from", "real_ip_header", "http2", "http3", "quic", "ssl", "include", "satisfy",
               "client_max_body_size", "proxy_connect_timeout", "proxy_read_timeout", "proxy_send_timeout",
               "grpc_connect_timeout", "grpc_read_timeout", "grpc_send_timeout", "auth_basic",
@@ -193,6 +198,10 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
               "grpc_ssl_trusted_certificate", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_name",
               "grpc_ssl_server_name", "gzip", "gzip_types", "gzip_comp_level", "gzip_min_length",
               "gzip_proxied", "gzip_disable", "gzip_http_version"} | INHERITED_ARRAYS
+# Ferrum Edge verifies frontend client certificates with rustls' WebPkiClientVerifier (src/tls/mod.rs), and
+# rustls-webpki builds paths with at most this many intermediate CAs (MAX_SUB_CA_COUNT, src/verify_cert.rs, 0.103.16
+# in Ferrum Edge v1.1.1). There is no setting to lower it.
+FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES = 6
 PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
@@ -329,8 +338,6 @@ class _Nginx:
             elif name in COSMETIC_IGNORED:
                 self.report.warning("nginx-directive-omitted", ref,
                                     f"{safe_label(name, 40)} is not migrated (cosmetic or caching behavior).")
-            elif name.startswith("gzip_") or name.startswith("ssl_"):
-                continue
             else:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
@@ -379,7 +386,13 @@ class _Nginx:
         real_ip_recursive = False  # NGINX default: off
         for directive in http:
             if directive.name == "upstream" and directive.args and directive.block is not None:
-                self.upstream_blocks[directive.args[0]] = directive
+                # NGINX looks upstream groups up by ASCII case-insensitive name (ngx_http_upstream_add compares
+                # with ngx_strncasecmp) and refuses to start on a second group whose name differs only in case.
+                upstream_name = _ascii_lower(directive.args[0])
+                if upstream_name in self.upstream_blocks:
+                    raise InputError(f"duplicate upstream block name at line {directive.line} (NGINX compares "
+                                     "upstream names case-insensitively and rejects duplicates)")
+                self.upstream_blocks[upstream_name] = directive
             elif directive.name == "limit_req_zone":
                 self._zone(directive)
             elif directive.name == "server" and directive.block is not None:
@@ -2019,7 +2032,46 @@ class _Nginx:
             self.report.warning("nginx-mtls-trusted-certificate", ref,
                                 "ssl_trusted_certificate also trusted client certificate issuers in NGINX; Ferrum "
                                 "trusts only the ssl_client_certificate bundle (stricter).")
+        depth_problem = self._client_verify_depth(server, ref, verify)
+        if depth_problem:
+            return [], depth_problem
         return [ca], None
+
+    def _client_verify_depth(self, server: Directive, ref: str, verify: str) -> str | None:
+        """Compare ``ssl_verify_depth`` with Ferrum's fixed client certificate path limit; a refusal reason or None.
+
+        NGINX (OpenSSL) admits a client certificate chain with at most ``ssl_verify_depth`` intermediate CAs
+        (default 1), for every ``ssl_verify_client`` mode: a too-long chain is not one of the errors
+        ``optional_no_ca`` tolerates. Ferrum Edge verifies client certificates with rustls-webpki, which has no
+        configurable depth and accepts up to FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES intermediate CAs.
+        """
+        raw = self._tls_setting(server, "ssl_verify_depth")
+        depth = 1 if raw is None else util.as_int(raw)
+        if depth is None or depth < 0:
+            self.report.error("nginx-ssl-verify-depth", ref,
+                              "ssl_verify_depth is not a valid depth, so the client certificate chain limit cannot be "
+                              "reproduced. The server's routes were refused (fail closed).")
+            return "ssl_verify_depth is not a valid depth"
+        if depth < FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES:
+            setting = f"ssl_verify_depth {depth}" if raw is not None else "NGINX's default ssl_verify_depth 1"
+            self.report.error("nginx-ssl-verify-depth", ref,
+                              f"{setting} admits client certificate chains with at most {depth} intermediate CA(s) "
+                              "below a trusted CA, whereas Ferrum Edge has no depth setting and accepts up to "
+                              f"{FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES}, so client certificates from deeper sub-CAs, "
+                              "which NGINX rejected, would be admitted. The server's routes were refused (fail "
+                              "closed).",
+                              "Check which CAs the ssl_client_certificate bundle trusts. If no client certificate "
+                              "chain they can issue is deeper than this limit, or Ferrum's limit of "
+                              f"{FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES} is acceptable, set ssl_verify_depth "
+                              f"{FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES} in a copy of the input and convert again; "
+                              "otherwise keep this trust boundary on NGINX.")
+            return "ssl_verify_depth limits client certificate chains more than Ferrum Edge can"
+        if depth > FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES:
+            self.report.warning("nginx-ssl-verify-depth", ref,
+                                f"ssl_verify_depth {depth}: Ferrum Edge accepts client certificate chains with at most "
+                                f"{FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES} intermediate CAs and has no depth setting, "
+                                "so deeper chains NGINX accepted are rejected (stricter).")
+        return None
 
     # ------------------------------------------------------------ locations
 
@@ -2141,8 +2193,8 @@ class _Nginx:
         if scheme == "https":
             for problem in tls_problems:
                 route.refuse(problem)
-        if hostport in self.upstream_blocks:
-            key = self._upstream(hostport, tls, scheme)
+        if _ascii_lower(hostport) in self.upstream_blocks:
+            key = self._upstream(_ascii_lower(hostport), tls, scheme)
             route.backend = BackendRef(scheme=scheme, upstream_key=key) if key else None
             if key is None:
                 route.refuse("upstream block is not representable")
@@ -2221,6 +2273,7 @@ class _Nginx:
         if key in self.plan.upstreams:
             return key
         block = self.upstream_blocks[name]
+        name = block.args[0]  # the spelling the upstream block declares, for ids and diagnostics
         ref = f"nginx upstream '{safe_label(name)}' (line {block.line})"
         spec = UpstreamSpec(key=key, name=name, ref=ref, tls=tls)
         any_explicit_passive = False
@@ -2323,6 +2376,7 @@ class _Nginx:
     def _headers(self, route: RouteSpec, scope: _Scope, grpc: bool, ref: str) -> None:
         entries = scope.arrays.get("grpc_set_header" if grpc else "proxy_set_header", [])
         request_rules: list[dict] = []
+        host_value: str | None = None
         for entry in entries:
             if len(entry) != 2:
                 route.refuse("malformed proxy_set_header")
@@ -2330,6 +2384,7 @@ class _Nginx:
             name, value = entry
             lower = name.lower()
             if lower == "host":
+                host_value = value
                 if value in ("$host", "$http_host"):
                     route.preserve_host = True
                 elif value not in ("$proxy_host", "$upstream_addr"):
@@ -2358,6 +2413,8 @@ class _Nginx:
                 route.refuse(problem)
             else:
                 request_rules.append(rule)
+        if not grpc and not route.preserve_host and host_value in (None, "$proxy_host"):
+            self._report_upstream_host(route, ref)
         response_rules: list[dict] = []
         for entry in scope.arrays.get("add_header", []):
             if len(entry) < 2 or "$" in entry[1]:
@@ -2380,6 +2437,35 @@ class _Nginx:
             route.plugins.append(PluginSpec("request_transformer", {"rules": request_rules}, ref))
         if response_rules:
             route.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, ref))
+
+    def _report_upstream_host(self, route: RouteSpec, ref: str) -> None:
+        """Report the Host change for a proxy_pass to an upstream block that sends NGINX's default Host.
+
+        NGINX sends ``Host: $proxy_host``, which for an upstream block is the block's name, while Ferrum sends the
+        selected target's authority. They agree only when every server is that name on the scheme's default port.
+        A direct ``proxy_pass http://host:port`` sends the same authority in both and is not reported.
+        """
+        backend = route.backend
+        if backend is None or not backend.upstream_key or backend.upstream_key.startswith("direct:"):
+            return
+        spec = self.plan.upstreams.get(backend.upstream_key)
+        if spec is None:
+            return
+        default_port = 443 if backend.scheme == "https" else 80
+        name = spec.name.lower()
+        # Compare the host Ferrum will actually send: the emitter normalizes target hosts (for example it drops a
+        # trailing dot that NGINX keeps in $proxy_host).
+        if spec.targets and all((util.normalize_backend_host(target.host) or "").lower() == name
+                                and util.parse_port(target.port) == default_port for target in spec.targets):
+            return
+        self.report.warning("nginx-upstream-host", ref,
+                            "NGINX sent the upstream block's name as the Host header to this pool ($proxy_host); "
+                            "Ferrum sends the selected target's address and port instead, so backends that select a "
+                            "virtual host, check allowed hosts or build absolute redirects from Host see a different "
+                            "value.",
+                            "Use target hostnames the backends accept, set proxy_set_header Host $host if the "
+                            "client's Host is acceptable (preserve_host_header), or make the backends accept the "
+                            "target address.")
 
     def _auth_and_limits(self, route: RouteSpec, scope: _Scope, ref: str) -> None:
         if scope.auth_basic and scope.auth_basic != "off":
@@ -2501,6 +2587,14 @@ class _Nginx:
 
 
 # ------------------------------------------------------------------ helpers
+
+def _ascii_lower(value: str) -> str:
+    """Lower-case ASCII letters only, as NGINX's ``ngx_strncasecmp`` compares names."""
+    return value.translate(_ASCII_LOWER)
+
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
 
 def _parse_listen(args: list[str]) -> dict | None:
     target = args[0]

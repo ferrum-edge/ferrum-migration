@@ -30,7 +30,7 @@ meanings; minor releases may add new flags:
   `--input-format` (`auto`, `yaml`, `json`, `toml`, `nginx`), `--run-mode`
   (`file`, `database`, `cp`, `dp`), `--tls-only`,
   `--kubernetes-service-discovery`,
-  `--assert-traefik-input-includes-effective-controls`, `--strict`,
+  `--assert-traefik-input-includes-effective-controls`, `--assert-kong-trusted-ips-empty`, `--strict`,
   `--max-input-bytes`
 * `convert` only: `--out`, `--force`, `--include-secrets`,
   `--resources-format` (`yaml`, `json`)
