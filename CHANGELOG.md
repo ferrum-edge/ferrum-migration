@@ -20,6 +20,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Traefik `h2c://` load-balancer servers are now reported (warning `traefik-h2c-backend`). They
+  became plain `http` targets with no caveat, but Ferrum uses HTTP/2 prior knowledge to a plaintext
+  backend only for native gRPC requests. Every other request goes over HTTP/1.1, which an
+  HTTP/2-only backend answers with an error, so Ferrum returns 502.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
