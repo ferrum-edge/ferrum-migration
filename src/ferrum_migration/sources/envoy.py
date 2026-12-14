@@ -24,7 +24,9 @@ from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, apply_first_mat
                      check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_outlier_passive,
                      fault_injection_config, hash_on_value,
-                     header_value_ok, is_edge_sensitive_template_header, literal_value, mapping,
+                     header_name_ok, header_value_ok, is_edge_sensitive_template_header,
+                     is_gateway_owned_request_header,
+                     literal_value, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list,
                      streaming_body_limit_message)
@@ -32,6 +34,38 @@ from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, apply_first_mat
 PLATFORM = "envoy"
 _REDIRECT_CODES = {"MOVED_PERMANENTLY": 301, "FOUND": 302, "SEE_OTHER": 303, "TEMPORARY_REDIRECT": 307,
                    "PERMANENT_REDIRECT": 308}
+
+# Request headers Envoy's connection manager removes from every request it does not consider internal
+# (ConnectionManagerUtility::mutateRequestHeaders / cleanInternalHeaders, source/common/http/conn_manager_utility.cc).
+# Ferrum has no internal-request distinction and forwards client-supplied values unchanged, so the migrated routes
+# remove them from every request.
+_ENVOY_EXTERNAL_SANITIZED_HEADERS = (
+    "x-envoy-internal", "x-envoy-retriable-status-codes", "x-envoy-retriable-header-names", "x-envoy-retry-on",
+    "x-envoy-retry-grpc-on", "x-envoy-max-retries", "x-envoy-upstream-alt-stat-name",
+    "x-envoy-upstream-rq-timeout-ms", "x-envoy-upstream-rq-per-try-timeout-ms",
+    "x-envoy-upstream-rq-timeout-alt-response", "x-envoy-expected-rq-timeout-ms", "x-envoy-force-trace",
+    "x-envoy-ip-tags", "x-envoy-original-url", "x-envoy-hedge-on-per-try-timeout",
+    "x-envoy-upstream-stream-duration-ms",
+)
+# Additionally removed from edge requests (use_remote_address: true and not internal).
+_ENVOY_EDGE_SANITIZED_HEADERS = (
+    "x-envoy-decorator-operation", "x-envoy-downstream-service-cluster", "x-envoy-downstream-service-node",
+    "x-envoy-original-path", "x-envoy-original-host",
+)
+# Request headers a migrated Ferrum plugin reads before request_transformer runs. Envoy strips
+# internal_only_headers before any HTTP filter sees the request, so removing one of these only in
+# request_transformer would let the plugin act on a header the Envoy filter never saw.
+_PLUGIN_REQUEST_INPUTS = {
+    "cors": frozenset({"origin", "access-control-request-method", "access-control-request-headers",
+                       "access-control-request-private-network"}),
+    "compression": frozenset({"accept-encoding"}),
+    "grpc_web": frozenset({"content-type", "accept"}),
+}
+# HttpConnectionManager.ForwardClientCertDetails (enum names and numbers).
+_ENVOY_XFCC_MODES = {"SANITIZE": "SANITIZE", "FORWARD_ONLY": "FORWARD_ONLY", "APPEND_FORWARD": "APPEND_FORWARD",
+                     "SANITIZE_SET": "SANITIZE_SET", "ALWAYS_FORWARD_ONLY": "ALWAYS_FORWARD_ONLY",
+                     0: "SANITIZE", 1: "FORWARD_ONLY", 2: "APPEND_FORWARD", 3: "SANITIZE_SET",
+                     4: "ALWAYS_FORWARD_ONLY"}
 
 
 # Map fields whose direct keys are user-chosen identifiers while their values are protobuf messages.
@@ -353,7 +387,10 @@ class _Envoy:
             return
         config = mapping(hcms[0].get("typed_config"))
         start = len(self.plan.routes)
-        self._hcm(config, ref, listen_port, info["tls"])
+        # A listener that verifies client certificates (or whose verification is refused below) can carry a peer
+        # certificate, which decides how Envoy treats x-forwarded-client-cert.
+        client_cert = bool(client_cas) or client_ca_problem is not None
+        self._hcm(config, ref, listen_port, info["tls"], client_cert=client_cert)
         for route in self.plan.routes[start:]:
             route.client_cas = list(client_cas)
             if client_ca_problem:
@@ -414,7 +451,7 @@ class _Envoy:
 
     # -------------------------------------------------------------------- HCM
 
-    def _hcm(self, config: dict, ref: str, listen_port: int | None, tls: bool) -> None:
+    def _hcm(self, config: dict, ref: str, listen_port: int | None, tls: bool, *, client_cert: bool = False) -> None:
         if config.get("rds") or config.get("scoped_routes"):
             self.report.error("envoy-rds", ref, "RDS/scoped routes are dynamic and not migrated.")
             return
@@ -546,7 +583,13 @@ class _Envoy:
                                 "HCM local_reply_config is not migrated; direct_response, redirect, and active fault "
                                 "aborts are refused, while gateway-generated errors on forwarding routes (such as "
                                 "upstream timeouts) will use Ferrum's default status and body.")
-        shared = {"request_add": seq(route_config.get("request_headers_to_add")),
+        sanitize_rules, sanitize_refusal = self._request_sanitization(config, route_config, ref, client_cert)
+        if sanitize_refusal and filter_refusal is None:
+            filter_refusal = sanitize_refusal
+        shared = {"request_sanitize": sanitize_rules,
+                  "internal_only": frozenset(name.lower() for name in seq(route_config.get("internal_only_headers"))
+                                             if isinstance(name, str)),
+                  "request_add": seq(route_config.get("request_headers_to_add")),
                   "request_remove": seq(route_config.get("request_headers_to_remove")),
                   "response_add": seq(route_config.get("response_headers_to_add")),
                   "response_remove": seq(route_config.get("response_headers_to_remove")),
@@ -565,6 +608,96 @@ class _Envoy:
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
+
+    def _request_sanitization(self, config: dict, route_config: dict, ref: str,
+                              client_cert: bool) -> tuple[list[tuple[str, str, str | None]], str | None]:
+        """Reproduce the request headers Envoy's connection manager strips or overwrites before routing.
+
+        Returns ``(operation, header, value)`` triples applied to every route of the connection manager before its
+        own header operations, and a refusal reason when Envoy writes a header Ferrum cannot produce. Envoy decides
+        per request whether it is internal (``internal_address_config``); Ferrum treats every request as external.
+        """
+        ops: list[tuple[str, str, str | None]] = []
+        refusal = None
+        raw_remote = config.get("use_remote_address")
+        # An unreadable use_remote_address is treated as an edge listener: that only strips more headers.
+        edge = raw_remote is not None and _proto_bool(raw_remote) is not False
+        # Bootstrap header_prefix replaces "x-envoy" in every Envoy header name.
+        raw_prefix = self.root.get("header_prefix")
+        prefix = "x-envoy"
+        if raw_prefix not in (None, ""):
+            if isinstance(raw_prefix, str) and header_name_ok(raw_prefix):
+                prefix = raw_prefix.lower()
+            else:
+                refusal = "bootstrap header_prefix is not a valid header name prefix"
+
+        def envoy_header(name: str) -> str:
+            return prefix + name[len("x-envoy"):]
+
+        names = [envoy_header(name) for name in _ENVOY_EXTERNAL_SANITIZED_HEADERS]
+        if edge:
+            names.extend(envoy_header(name) for name in _ENVOY_EDGE_SANITIZED_HEADERS)
+        ops.extend(("remove", name, None) for name in names)
+        internal_only = route_config.get("internal_only_headers")
+        if internal_only is not None and not isinstance(internal_only, list):
+            refusal = "route_config internal_only_headers is not a list of header names"
+        internal_names = seq(internal_only)
+        for name in internal_names:
+            # Invalid names refuse the routes when the rule is built (request_header_rule).
+            ops.append(("remove", name, None))
+            if isinstance(name, str) and is_gateway_owned_request_header(name.lower()):
+                refusal = (f"route_config internal_only_headers names {safe_label(name.lower(), 40)}, which Ferrum "
+                           "manages itself and cannot remove")
+        if edge:
+            # Envoy overwrites x-envoy-external-address with the client address on edge requests, after removing
+            # internal_only_headers.
+            ops.append(("update", envoy_header("x-envoy-external-address"), "$(client_ip)"))
+        if _proto_bool(config.get("add_user_agent")) is True:
+            self.report.warning("envoy-user-agent", ref,
+                                "add_user_agent is not migrated: Envoy sets x-envoy-downstream-service-cluster, "
+                                "x-envoy-downstream-service-node and a default User-Agent from its own identity; "
+                                "Ferrum does not, so the backend no longer receives them.")
+        if internal_names or config.get("internal_address_config") is not None:
+            self.report.warning(
+                "envoy-internal-requests", ref,
+                "Envoy keeps route_config internal_only_headers and sets x-envoy-internal: true only for requests "
+                "it considers internal (internal_address_config); Ferrum has no internal-request distinction, so the "
+                "migrated routes remove internal_only_headers and x-envoy-internal from every request, including "
+                "internal callers (stricter).",
+                "Check that internal callers do not depend on these headers reaching the backend.")
+        raw_xfcc = config.get("forward_client_cert_details")
+        mode = "SANITIZE" if raw_xfcc is None else (
+            _ENVOY_XFCC_MODES.get(raw_xfcc) if isinstance(raw_xfcc, (str, int)) and not isinstance(raw_xfcc, bool)
+            else None)
+        if config.get("forward_client_cert_matcher") is not None:
+            refusal = "forward_client_cert_matcher (per-request x-forwarded-client-cert handling) is not migrated"
+            self.report.error("envoy-forward-client-cert", ref,
+                              "forward_client_cert_matcher chooses the x-forwarded-client-cert handling per request, "
+                              "which Ferrum cannot reproduce. The connection manager's routes were refused "
+                              "(fail closed).")
+        elif mode is None:
+            refusal = "forward_client_cert_details has an unknown value"
+            self.report.error("envoy-forward-client-cert", ref,
+                              "forward_client_cert_details has an unknown value, so the x-forwarded-client-cert "
+                              "handling cannot be determined. The connection manager's routes were refused "
+                              "(fail closed).")
+        elif mode == "SANITIZE" or (not client_cert and mode != "ALWAYS_FORWARD_ONLY"):
+            # SANITIZE always removes the header; the other modes remove it when no client certificate was
+            # presented, which is every request on a listener that does not verify client certificates.
+            ops.append(("remove", "x-forwarded-client-cert", None))
+        elif mode in ("APPEND_FORWARD", "SANITIZE_SET"):
+            refusal = (f"forward_client_cert_details {mode} writes the verified client certificate into "
+                       "x-forwarded-client-cert, which Ferrum cannot reproduce")
+            self.report.error("envoy-forward-client-cert", ref,
+                              f"forward_client_cert_details {mode} makes Envoy write the verified client certificate "
+                              "into x-forwarded-client-cert for the backend. Ferrum cannot set this header from the "
+                              "client certificate and would forward a client-supplied value instead. The connection "
+                              "manager's routes were refused (fail closed).",
+                              "Move the backend's client identity check to Ferrum (for example mtls_auth) or keep "
+                              "these routes on Envoy.")
+        # FORWARD_ONLY on a client-certificate listener (Ferrum requires the certificate) and ALWAYS_FORWARD_ONLY
+        # pass the header through unchanged in both gateways.
+        return ops, refusal
 
     def _vhost(self, vhost: dict, index: int, listener_ref: str, listen_port: int | None, tls: bool,
                cors_enabled: bool, filter_refusal: str | None, buffer_limit: int | None, shared: dict) -> None:
@@ -622,6 +755,13 @@ class _Envoy:
             if not spec.termination and not getattr(spec, "https_redirect", False):
                 for hp in shared.get("hcm_plugins", []):
                     spec.plugins.append(PluginSpec(hp.name, hp.config, hp.ref))
+            internal_only = shared.get("internal_only") or frozenset()
+            for plugin_spec in spec.plugins:
+                read_first = sorted(internal_only & _PLUGIN_REQUEST_INPUTS.get(plugin_spec.name, frozenset()))
+                if read_first:
+                    spec.refuse(f"route_config internal_only_headers removes {safe_label(read_first[0], 40)} before "
+                                f"Envoy's filters run, whereas Ferrum's {plugin_spec.name} plugin reads it before "
+                                "request_transformer removes it")
             routes.append(spec)
         if not tls and routes and all(getattr(r, "https_redirect", False) for r in routes):
             self.redirect_vhosts.append((ref, hosts, listen_port, routes))
@@ -1057,6 +1197,20 @@ class _Envoy:
     def _headers(self, spec: RouteSpec, raw: dict, vhost: dict, shared: dict, ref: str) -> None:
         request_rules: list[dict] = []
         response_rules: list[dict] = []
+        sanitized: set[str] = set()
+        for op, name, value in shared.get("request_sanitize", ()):
+            rule, problem = request_header_rule(op, name, value)
+            request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
+            if rule:
+                sanitized.add(rule["key"])
+
+        def reads_sanitized(rule: dict) -> bool:
+            # Ferrum resolves $(header.<name>) against the client's original request headers, whereas Envoy's
+            # %REQ(<name>)% sees them after the connection manager removed or overwrote them.
+            value = rule.get("value")
+            return (isinstance(value, str) and value.startswith("$(header.") and value.endswith(")")
+                    and value[len("$(header."):-1] in sanitized)
+
         sources = (shared, vhost, raw)
         for source in sources:
             for name in seq(source.get("request_remove") if source is shared else source.get("request_headers_to_remove")):
@@ -1064,6 +1218,10 @@ class _Envoy:
                 request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
             for entry in seq(source.get("request_add") if source is shared else source.get("request_headers_to_add")):
                 rule, problem = self._header_entry(entry, True)
+                if rule and reads_sanitized(rule):
+                    spec.refuse("request header value copies a request header Envoy removes or overwrites before "
+                                "routing, which Ferrum would read from the client's original request")
+                    continue
                 request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
             for name in seq(source.get("response_remove") if source is shared else source.get("response_headers_to_remove")):
                 rule, _ = response_header_rule("remove", name)
@@ -1071,6 +1229,8 @@ class _Envoy:
                     response_rules.append(rule)
             for entry in seq(source.get("response_add") if source is shared else source.get("response_headers_to_add")):
                 rule, problem = self._header_entry(entry, False)
+                if rule and reads_sanitized(rule):
+                    rule, problem = None, "it copies a request header Envoy removes or overwrites before routing"
                 if rule:
                     response_rules.append(rule)
                 else:
