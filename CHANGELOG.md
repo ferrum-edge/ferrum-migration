@@ -10,6 +10,23 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Security
+
+- **Envoy: request-header sanitization was dropped, so clients could send identity headers Envoy removed or
+  overwrote.** Envoy's connection manager removes `route_config.internal_only_headers`, a client-supplied
+  `x-forwarded-client-cert` (default `forward_client_cert_details: SANITIZE`), `x-envoy-internal` and the other
+  `x-envoy-*` control headers from requests it does not consider internal, and overwrites
+  `x-envoy-external-address` on edge listeners (`use_remote_address: true`). The converter ignored all of it and
+  Ferrum forwards these headers unchanged, so a backend that authorised on one of them accepted a client's value
+  (exit 0, no caveat). Every route of the connection manager now gets `request_transformer` rules that remove them
+  (and set `x-envoy-external-address` to the client address on edge listeners) before the route's own header
+  operations. Ferrum has no internal-request distinction, so internal callers lose `internal_only_headers` too
+  (warning `envoy-internal-requests`). `forward_client_cert_details: APPEND_FORWARD` or `SANITIZE_SET` on a listener
+  that verifies client certificates, where Envoy writes the verified certificate into the header,
+  `forward_client_cert_matcher`, and unknown values now refuse the connection manager's routes
+  (`envoy-forward-client-cert`, exit 4). Bootstrap `header_prefix` is honoured, and a route header that copies a
+  sanitized header with `%REQ()%` is refused, since Ferrum would read the client's original value.
+
 ### Fixed
 
 - Kong `key-auth`, `basic-auth` and `jwt` now report that the backend loses Kong's `X-Consumer-ID`
