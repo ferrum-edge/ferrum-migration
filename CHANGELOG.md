@@ -12,6 +12,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ### Fixed
 
+- Kong `request-size-limiting` and NGINX `client_max_body_size` now report that Ferrum streams an
+  oversized chunked upload to the backend up to the limit before refusing it with 413, where Kong and
+  NGINX (with the default `proxy_request_buffering on`) buffer the body and never forward it (warnings
+  `kong-request-size-streaming`, `nginx-body-size-streaming`). The converter already refused Traefik
+  and Envoy for this difference but migrated Kong and NGINX without a word. Kong
+  `require_content_length: true`, which has no Ferrum equivalent and was silently dropped, now
+  refuses the route.
 - Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,
   `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
   (warning `upstream-weights-ignored`). An NGINX `random` or `least_conn` upstream with `weight=9`

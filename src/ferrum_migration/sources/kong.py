@@ -1952,6 +1952,18 @@ def _kong_request_size(self: _Kong, config: dict, ref: str) -> tuple:
     factor = {"megabytes": 1024 * 1024, "kilobytes": 1024, "bytes": 1}.get(unit)
     if factor is None:
         return ("refuse", "unknown size_unit")
+    if config.get("require_content_length") is True:
+        return ("refuse", "require_content_length (rejecting requests without Content-Length) has no Ferrum "
+                          "equivalent; Ferrum request_size_limiting accepts chunked uploads")
+    # Kong reads the whole body before contacting the upstream, so an oversized chunked upload is refused with
+    # 413 and never forwarded. Ferrum's limit is a streaming ceiling (ferrum-edge docs/plugins.md,
+    # request_size_limiting): an unknown-length body is forwarded until it passes max_bytes, then cut off.
+    self.report.warning("kong-request-size-streaming", ref,
+                        "Kong buffers the request body and rejects an oversized chunked upload with 413 before "
+                        "contacting the backend; Ferrum request_size_limiting streams an unknown-length body and "
+                        "stops at max_bytes, so the backend can receive up to max_bytes of a request that is then "
+                        "cut off with 413.",
+                        "Review upload handlers that must not see partial bodies of oversized chunked requests.")
     return ("plugin", PluginSpec("request_size_limiting", {"max_bytes": number * factor}, ref))
 
 

@@ -1836,5 +1836,37 @@ class KongAuditFixesTest(unittest.TestCase):
                 self.assertEqual(one_proxy(self, bres.config, "/r")["labels"]["ferrum-migration/status"], "refused")
 
 
+
+class KongRequestSizeStreamingTest(unittest.TestCase):
+    # #33: Kong buffers the body and rejects an oversized chunked upload before the upstream; Ferrum streams it up
+    # to max_bytes. The mapping must say so, and require_content_length (no Ferrum equivalent) fails closed.
+    @staticmethod
+    def _convert(config: dict):
+        doc = {
+            "_format_version": "3.0",
+            "services": [{
+                "name": "s", "url": "http://s.internal:8080",
+                "routes": [{"name": "r", "paths": ["/up"],
+                            "plugins": [{"name": "request-size-limiting", "config": config}]}],
+            }],
+        }
+        return migrate("kong", yaml.safe_dump(doc))
+
+    def test_request_size_limiting_reports_the_streaming_difference(self):
+        result, report, _ = self._convert({"allowed_payload_size": 64, "size_unit": "kilobytes"})
+        proxy = one_proxy(self, result.config, "/up")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, proxy, "request_size_limiting")["config"], {"max_bytes": 65536})
+        self.assertIn("kong-request-size-streaming", codes(report, "warning"))
+
+    def test_require_content_length_is_refused(self):
+        result, report, _ = self._convert({"allowed_payload_size": 64, "size_unit": "kilobytes",
+                                           "require_content_length": True})
+        self.assertTrue(report.has_errors)
+        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
+        result, report, _ = self._convert({"allowed_payload_size": 64, "require_content_length": False})
+        self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "migrated")
+
+
 if __name__ == "__main__":
     unittest.main()
