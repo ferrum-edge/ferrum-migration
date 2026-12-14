@@ -106,6 +106,32 @@ class ExactOrReportedTest(unittest.TestCase):
         proxy = [p for p in result.config["proxies"] if p.get("listen_path") == "/a"][0]
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
 
+    def test_non_tcp_port_refuses_whatever_the_dns_fallback_reason(self):  # #42
+        def status(result):
+            return [p for p in result.config["proxies"] if p.get("listen_path") == "/a"][0]["labels"][
+                "ferrum-migration/status"]
+
+        split = ("    - name: a\n      match: [{uri: {prefix: /a}}]\n      route:\n"
+                 "        - {destination: {host: a, port: {number: 8080}}, weight: 50}\n"
+                 "        - {destination: {host: b, port: {number: 8080}}, weight: 50}\n")
+        tcp_b = service("b", "[{name: http, port: 8080}]")
+        cases = [  # (reason the destination keeps its DNS name, VirtualService routes, Service extra, other docs)
+            ("node-local endpoints", route("/a", "a"), "  internalTrafficPolicy: Local\n", ()),
+            ("unready endpoints", route("/a", "a"), "  publishNotReadyAddresses: true\n", ()),
+            ("ExternalName alias", route("/a", "a"), "  type: ExternalName\n  externalName: a.example.test\n", ()),
+            ("weighted split", split, "", (tcp_b,)),
+        ]
+        for reason, routes, extra, others in cases:
+            for protocol, expected in (("UDP", "refused"), ("SCTP", "refused"), ("TCP", "migrated")):
+                with self.subTest(reason=reason, protocol=protocol):
+                    ports = f"[{{name: p, port: 8080, protocol: {protocol}}}]"
+                    result, _report, _plan = convert(routes, service("a", ports, extra), *others)
+                    self.assertEqual(status(result), expected)
+        # The same port number listed for TCP and UDP is served over TCP.
+        both = "[{name: tcp, port: 8080, protocol: TCP}, {name: udp, port: 8080, protocol: UDP}]"
+        result, _report, _plan = convert(route("/a", "a"), service("a", both, "  internalTrafficPolicy: Local\n"))
+        self.assertEqual(status(result), "migrated")
+
     def test_invalid_explicit_port_is_refused_not_inferred(self):  # F6
         result, _report, _plan = convert(route("/a", "a", "65536"), service("a", "[{name: http, port: 8080}]"))
         proxy = [p for p in result.config["proxies"] if p.get("listen_path") == "/a"][0]

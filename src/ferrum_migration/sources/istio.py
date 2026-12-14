@@ -1195,6 +1195,11 @@ class _Istio:
         discovery = None
         if self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
                 and not self._has_service_entry(fqdn):
+            # A known Service port that is not TCP is never served over HTTP, whether the destination then uses
+            # discovery or keeps its DNS name (and for every destination of a weighted split).
+            problem = self._service_port_protocol_problem(fqdn, port)
+            if problem:
+                return {"problem": problem}
             if allow_discovery:
                 discovery, port, problem = self._kubernetes_discovery(fqdn, port, ref)
                 if problem:
@@ -1243,6 +1248,21 @@ class _Istio:
                                                     source_destinations={f"istio:{fqdn}:{port}"})
         return {"backend": BackendRef(scheme=scheme, upstream_key=key), "targets": targets,
                 "tls_key": scheme + tls.key()}
+
+    def _service_port_protocol_problem(self, fqdn: str, port: int | None) -> str | None:
+        """The refusal for a destination whose port in the input's Service object only exists as UDP or SCTP.
+        Istio builds no outbound HTTP cluster for a non-TCP Service port, so the route is never served; Ferrum would
+        send HTTP to it. A port listed for both TCP and another protocol is served over TCP."""
+        labels = fqdn.split(".")
+        service = self.services.get((labels[1], labels[0])) if len(labels) == 5 else None
+        if service is None or port is None:
+            return None
+        matched = [mapping(p) for p in seq(mapping(service.get("spec")).get("ports"))
+                   if util.parse_port(mapping(p).get("port")) == port]
+        protocols = {str(p.get("protocol") or "TCP").upper() for p in matched}
+        if matched and "TCP" not in protocols:
+            return f"destination Service port {port} uses {safe_label('/'.join(sorted(protocols)), 16)}, not TCP"
+        return None
 
     def _has_service_entry(self, fqdn: str) -> bool:
         return any(matching.host_cover(h, fqdn) for entry in self.service_entries
