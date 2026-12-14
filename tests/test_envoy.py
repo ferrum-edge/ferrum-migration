@@ -2088,6 +2088,12 @@ class EnvoyRetryTimingTest(unittest.TestCase):
         result, report, _ = migrate("envoy", yaml.safe_dump(doc))
         self.assertNotIn("retry", one_proxy(self, result.config, "=/items"))
         self.assertNotIn("envoy-retry", codes(report))
+        vhost["routes"][0]["route"]["retry_policy"] = None  # null is unset, so the virtual host's policy applies
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertEqual(one_proxy(self, result.config, "=/items")["retry"]["max_retries"], 100)
+        messages = [c.message for c in report.caveats if c.code == "envoy-retry"]
+        self.assertTrue(any("capped at 100" in m for m in messages))
+        self.assertTrue(any("per_try_timeout" in m for m in messages))
 
     def test_policy_without_retry_on_retries_nothing(self):
         # Envoy only retries for request headers then, so no Ferrum retry, but a per-try deadline still applies.

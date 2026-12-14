@@ -997,8 +997,11 @@ class _Envoy:
         if timeout_ms == 0:
             timeout_ms = util.MAX_TIMEOUT_MS + 1
         spec.read_timeout_ms = timeout_ms
-        # A route's own retry_policy replaces the virtual host's whenever it is present, even when it is empty.
-        retry = action["retry_policy"] if "retry_policy" in action else vhost.get("retry_policy")
+        # A route's own retry_policy replaces the virtual host's whenever it is set, even when it is empty; a JSON
+        # null leaves the field unset.
+        retry = action.get("retry_policy")
+        if retry is None:
+            retry = vhost.get("retry_policy")
         if isinstance(retry, dict):
             raw_retries = retry.get("num_retries")
             num_retries = 1 if raw_retries is None else _proto_uint32(raw_retries)
