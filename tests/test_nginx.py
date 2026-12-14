@@ -4221,9 +4221,25 @@ class NginxReturnContentTypeTest(unittest.TestCase):
         self.assertNotIn("nginx-return-content-type", codes(report))
 
     def test_status_only_return_does_not_consult_types(self):
-        result, report, _ = self._convert("include mime.types;", "", "location = /error.json { return 404; }")
-        self.assertEqual(self._content_type(result, "=/error.json"), "text/plain")
-        self.assertNotIn("nginx-return-content-type", codes(report))
+        for location in ("location = /error.json { return 404; }",
+                         'location = /error.json { default_type ""; return 404 ""; }'):
+            with self.subTest(location=location):
+                result, report, _ = self._convert("include mime.types;", "", location)
+                self.assertEqual(self._content_type(result, "=/error.json"), "text/plain")
+                self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_unread_types_files_are_reported(self):
+        # An include inside a types block, or mime.types next to an inline block, may map the extension.
+        for http_extra, server_extra in (("", "types { include custom.types; }"),
+                                         ("", "types { text/plain json; } include mime.types;")):
+            with self.subTest(http=http_extra, server=server_extra):
+                _, report, _ = self._convert(http_extra, server_extra, "location = /data.json { return 200 '{}'; }")
+                self.assertIn("nginx-return-content-type", codes(report, "warning"))
+
+    def test_builtin_types_on_a_non_exact_location_are_noted(self):
+        _, report, _ = self._convert("", "", "location ~ [.]html$ { default_type application/json; "
+                                             "return 200 '{}'; }")
+        self.assertIn("nginx-return-content-type", codes(report, "info"))
 
     def test_leading_dot_is_not_an_extension(self):
         result, _, _ = self._convert("", "", "location = /.html { default_type application/json; "

@@ -309,6 +309,9 @@ class _Nginx:
             elif name == "types":
                 level_types = level_types if level_types is not None else {}
                 for entry in directive.block or []:
+                    if entry.name == "include":
+                        level_types_unread = True  # an included types file is not read
+                        continue
                     for extension in entry.args:
                         level_types[extension.lower()] = entry.name
             elif name == "auth_basic" and args:
@@ -2145,8 +2148,9 @@ class _Nginx:
             route.termination = {"status_code": code, "headers": {"location": value}, "body": ""}
         elif code in (204, 205, 304):
             route.termination = {"status_code": code, "body": value or ""}
-        elif value is None:
-            # A status-only return answers with NGINX's own status page; the types map is not consulted.
+        elif not value:
+            # A status-only return (or an empty text) answers with NGINX's own status page; the types map is not
+            # consulted.
             route.termination = {"status_code": code, "content_type": "text/plain", "body": ""}
         else:
             content_type = self._return_content_type(route, scope)
@@ -2166,16 +2170,15 @@ class _Nginx:
         # A dot that starts the last segment (/.env) does not begin an extension in NGINX's URI parser.
         extension = segment[dot + 1:].lower() if dot > 0 else ""
         if route.kind == "exact":
-            if extension in scope.types_map:
-                return scope.types_map[extension]
             if extension and scope.types_unread:
+                # An unread types file at this level may map the extension (and overrides earlier entries).
                 self.report.warning("nginx-return-content-type", route.ref,
-                                    "NGINX answers this return with the media type its types map (mime.types, which "
-                                    "is not read) gives the location's file extension; Ferrum answers with the "
-                                    "default_type instead.",
+                                    "NGINX answers this return with the media type its types map (an included types "
+                                    "file, which is not read) gives the location's file extension; Ferrum answers "
+                                    "with the type below instead.",
                                     "Check the emitted request_termination content_type.")
-            return scope.default_type
-        if scope.types_unread or (scope.types_map and scope.types_map != NGINX_BUILTIN_TYPES):
+            return scope.types_map.get(extension, scope.default_type) if extension else scope.default_type
+        if scope.types_unread or scope.types_map:
             self.report.info("nginx-return-content-type", route.ref,
                              "NGINX picks this return response's media type from the request URI's file extension "
                              "through its types map; Ferrum always answers with the default_type (URIs without an "
