@@ -134,6 +134,20 @@ class ExactOrReportedTest(unittest.TestCase):
         result, _report, _plan = convert(idle, service("a", "[{name: p, port: 8080}]"), tcp_b,
                                          service("c", "[{name: p, port: 8080, protocol: UDP}]"))
         self.assertEqual(status(result), "migrated")
+        # A 100/0 split: the idle UDP destination neither refuses the route nor stops the live one's discovery.
+        lopsided = ("    - name: a\n      match: [{uri: {prefix: /a}}]\n      route:\n"
+                    "        - {destination: {host: a, port: {number: 8080}}, weight: 100}\n"
+                    "        - {destination: {host: c, port: {number: 8080}}, weight: 0}\n")
+        result, _report, _plan = convert(lopsided, service("a", "[{name: p, port: 8080}]"),
+                                         service("c", "[{name: p, port: 8080, protocol: UDP}]"))
+        self.assertEqual(status(result), "migrated")
+        self.assertIn("service_discovery", upstream_of_path(result.config, "/a"))
+        # A sole destination takes all the traffic even with an explicit zero weight.
+        sole = route("/a", "a").replace("port: {number: 8080}}}]", "port: {number: 8080}}, weight: 0}]")
+        self.assertIn("weight: 0", sole)
+        result, _report, _plan = convert(sole, service("a", "[{name: p, port: 8080, protocol: UDP}]",
+                                                       "  internalTrafficPolicy: Local\n"))
+        self.assertEqual(status(result), "refused")
         # The same port number listed for TCP and UDP is served over TCP.
         both = "[{name: tcp, port: 8080, protocol: TCP}, {name: udp, port: 8080, protocol: UDP}]"
         result, _report, _plan = convert(route("/a", "a"), service("a", both, "  internalTrafficPolicy: Local\n"))

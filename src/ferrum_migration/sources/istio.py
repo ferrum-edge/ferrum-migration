@@ -1136,8 +1136,9 @@ class _Istio:
                 return
             weight = util.as_int(raw.get("weight"))
             weight = 100 if weight is None and len(destinations) == 1 else (weight or 0)
+            # A sole destination takes all the traffic whatever its weight; in a split, a zero weight takes none.
             result = self._backend(fqdn, port, gw_ns, spec.ref, allow_discovery=live_count <= 1,
-                                   serves_traffic=weight > 0)
+                                   serves_traffic=weight > 0 or len(destinations) == 1)
             if result.get("problem"):
                 spec.refuse(result["problem"])
                 return
@@ -1196,11 +1197,12 @@ class _Istio:
         if problem:
             return {"problem": problem}
         discovery = None
-        if self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
+        # A destination that receives no traffic (zero weight in a split) is neither checked nor discovered.
+        if serves_traffic and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
                 and not self._has_service_entry(fqdn):
             # A known Service port that is not TCP is never served over HTTP, whether the destination then uses
             # discovery or keeps its DNS name (and for every destination of a weighted split that gets traffic).
-            problem = self._service_port_protocol_problem(fqdn, port) if serves_traffic else None
+            problem = self._service_port_protocol_problem(fqdn, port)
             if problem:
                 return {"problem": problem}
             if allow_discovery:
