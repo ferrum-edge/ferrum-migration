@@ -105,7 +105,11 @@ input file --(safe_load / nginx parser)--> source translator --> Plan (IR) --> e
   routes from an internal-only Gateway stay internal. Review multi-Gateway inputs, and convert each
   Gateway workload's resources separately when their reachability differs.
 * Client-IP based plugins (`ip_restriction`, IP rate limits) use the socket peer until
-  `FERRUM_TRUSTED_PROXIES` is configured. Trusted-proxy settings are only suggested.
+  `FERRUM_TRUSTED_PROXIES` is configured. When migrated NGINX routes carry client-IP controls that
+  depend on `set_real_ip_from`, the trusted-proxy settings are written as active settings where Ferrum
+  reproduces the source's resolution for those controls; otherwise the routes are refused, or kept with
+  an error when the result depends on what the proxies send. The operator's statement
+  `--assert-nginx-trusted-proxies-write-bare-addresses` (not verified) turns that error into a warning.
 
 ## Determinism
 

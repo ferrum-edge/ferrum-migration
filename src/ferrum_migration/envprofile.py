@@ -65,6 +65,16 @@ def conf_value(key: str, value: object) -> str:
                      "quoting but contains both quote characters)")
 
 
+def writable_setting(key: str, value: str) -> bool:
+    """Whether ``key=value`` can be written as an active setting in both ``ferrum.conf`` and ``ferrum.env``."""
+    try:
+        rendered = conf_value(key, value)
+    except InputError:
+        return False
+    line = f"{key}={rendered}\n"
+    return bool(rendered) and not ENV_UNSAFE.search(rendered) and len(line.encode("utf-8")) <= MAX_ENV_LINE_BYTES
+
+
 class _Lines:
     def __init__(self) -> None:
         self.lines: list[str] = []
@@ -129,6 +139,17 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
         else:
             out.lines.append("#   FERRUM_PROXY_HTTP_PORT=0 (HTTPS only)")
         out.blank()
+    if run_mode == "cp" and settings.client_ip_required and settings.trusted_proxies:
+        out.comment("REQUIRED on every data plane that loads these resources: migrated ip_restriction/IP rate limits")
+        out.comment("evaluate the client address these proxies report, as the source did:")
+        out.suggest("FERRUM_TRUSTED_PROXIES", ",".join(settings.trusted_proxies), "Data plane setting.")
+        if settings.real_ip_header:
+            # The control plane refuses a data plane whose FERRUM_REAL_IP_HEADER differs from its own (Edge
+            # src/grpc/cp_server.rs), so the header is active here as well.
+            out.put("FERRUM_REAL_IP_HEADER", settings.real_ip_header,
+                    "REQUIRED with the same value on every CP and DP: the control plane refuses data planes whose "
+                    "FERRUM_REAL_IP_HEADER differs from its own.")
+        out.blank()
     if run_mode != "cp":
         out.comment("Listeners")
         if protocols == "https":
@@ -182,13 +203,21 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
                     "Largest request body any source route accepted; smaller per-route limits use request_size_limiting.")
         if settings.http3 and protocols != "http":
             out.suggest("FERRUM_ENABLE_HTTP3", "true", "The source enabled HTTP/3 (QUIC).")
-        if settings.trusted_proxies:
-            out.suggest("FERRUM_TRUSTED_PROXIES", ",".join(settings.trusted_proxies),
-                        "SUGGESTED: the source trusted these proxies (IP addresses or CIDRs, comma-separated) for "
-                        "client-IP resolution.")
-        if settings.real_ip_header:
-            out.suggest("FERRUM_REAL_IP_HEADER", settings.real_ip_header,
-                        "SUGGESTED: the source read the client IP from this header.")
+        if settings.client_ip_required and settings.trusted_proxies:
+            out.put("FERRUM_TRUSTED_PROXIES", ",".join(settings.trusted_proxies),
+                    "REQUIRED: migrated ip_restriction/IP rate limits evaluate the client address these proxies "
+                    "report, as the source did (without it they would evaluate the proxy's address).")
+            if settings.real_ip_header:
+                out.put("FERRUM_REAL_IP_HEADER", settings.real_ip_header,
+                        "REQUIRED with FERRUM_TRUSTED_PROXIES: the source read the client IP from this header.")
+        else:
+            if settings.trusted_proxies:
+                out.suggest("FERRUM_TRUSTED_PROXIES", ",".join(settings.trusted_proxies),
+                            "SUGGESTED: the source trusted these proxies (IP addresses or CIDRs, comma-separated) "
+                            "for client-IP resolution.")
+            if settings.real_ip_header:
+                out.suggest("FERRUM_REAL_IP_HEADER", settings.real_ip_header,
+                            "SUGGESTED: the source read the client IP from this header.")
         if settings.proxy_protocol and settings.proxy_protocol_version:
             # Ferrum accepts off|v1|v2|auto per listener and, once enabled, requires the header from
             # FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS peers. Sources whose header was optional, or whose
@@ -198,7 +227,9 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
                     "Enable it only on the listeners that receive it, and set the load balancers' CIDRs below.")
             if protocols != "https":
                 out.suggest("FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP", version, note)
-            if protocols != "http":
+            # Only where the source had an HTTPS listener: a plan with nothing live keeps both listeners open.
+            if protocols == "https" or (protocols == "both" and (settings.main_https_port
+                                                                 or settings.frontend_tls_expected)):
                 out.suggest("FERRUM_FRONTEND_PROXY_PROTOCOL_HTTPS", version, note)
             if settings.proxy_protocol_trusted:
                 out.suggest("FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS", ",".join(settings.proxy_protocol_trusted),
