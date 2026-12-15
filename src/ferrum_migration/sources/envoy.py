@@ -200,6 +200,11 @@ _EXACT_NAME_KINDS = {
 }
 
 
+# RouteMatch fields that are single messages: present (even empty) means the route only matches requests that
+# satisfy them. Envoy's `grpc: {}` (GrpcRouteMatchOptions) matches only requests with a gRPC content type.
+_ENVOY_MESSAGE_MATCHERS = frozenset({"grpc", "runtime_fraction", "cel_expr"})
+
+
 def _kind(item: Any) -> str:
     """Normalize a filter/transport identity using exact ``@type`` message names or canonical filter aliases."""
     item = mapping(item)
@@ -869,7 +874,11 @@ class _Envoy:
                                 "response, and routes that could receive them were refused.")
         for key in ("headers", "query_parameters", "grpc", "runtime_fraction", "tls_context", "dynamic_metadata",
                     "filter_state", "cel_expr"):
-            if match.get(key):
+            # Repeated matchers (headers, query_parameters...) add no condition when empty. A message matcher is a
+            # condition as soon as it is present: `grpc: {}` restricts the route to gRPC requests. (An empty
+            # tls_context sets neither of its checks and so matches everything.)
+            value = match.get(key)
+            if value or (key in _ENVOY_MESSAGE_MATCHERS and value is not None):
                 spec.extra_conditions = True
                 spec.refuse(f"matches on {key}, which Ferrum cannot express")
         # Per-route/vhost filter config is keyed by the exact HCM filter name (including disabled filters) and can
