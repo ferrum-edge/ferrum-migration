@@ -200,6 +200,10 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
               "grpc_ssl_trusted_certificate", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_name",
               "grpc_ssl_server_name", "gzip", "gzip_types", "gzip_comp_level", "gzip_min_length",
               "gzip_proxied", "gzip_disable", "gzip_http_version"} | INHERITED_ARRAYS
+# Ferrum Edge verifies frontend client certificates with rustls' WebPkiClientVerifier (src/tls/mod.rs), and
+# rustls-webpki builds paths with at most this many intermediate CAs (MAX_SUB_CA_COUNT, src/verify_cert.rs, 0.103.16
+# in Ferrum Edge v1.1.1). There is no setting to lower it.
+FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES = 6
 #: NGINX's default proxy_/grpc_ connect, read and send timeouts (60s each).
 NGINX_DEFAULT_TIMEOUT_MS = 60_000
 #: proxy_next_upstream/grpc_next_upstream conditions NGINX accepts; the default is "error timeout".
@@ -210,10 +214,6 @@ NEXT_UPSTREAM_CONDITIONS = {"error", "timeout", "invalid_header", "http_500", "h
 NGINX_IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"]
 #: NGINX's default client_max_body_size (1m).
 NGINX_DEFAULT_BODY_SIZE = 1024 * 1024
-# Ferrum Edge verifies frontend client certificates with rustls' WebPkiClientVerifier (src/tls/mod.rs), and
-# rustls-webpki builds paths with at most this many intermediate CAs (MAX_SUB_CA_COUNT, src/verify_cert.rs, 0.103.16
-# in Ferrum Edge v1.1.1). There is no setting to lower it.
-FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES = 6
 HTTP_REF = "nginx http"
 #: The operator's statement, made after checking the proxies, that every ``set_real_ip_from`` proxy writes the client
 #: address as one bare IP address: alone in a named ``real_ip_header``, or appended to ``X-Forwarded-For`` as its own
@@ -334,10 +334,10 @@ class _Nginx:
                        real_ip_custom_header=parent.real_ip_custom_header,
                        problems=list(parent.problems))
         level: dict[str, list[list[str]]] = {}
-        level_next_upstream: dict[str, list[str]] = {}
         real_ip_from: list[str] = []
         level_header: str | None = None
         level_custom: str | None = None
+        level_next_upstream: dict[str, list[str]] = {}
         for directive in directives:
             name, args = directive.name, directive.args
             if name in ("set_real_ip_from", "real_ip_header", "real_ip_recursive"):
@@ -382,6 +382,10 @@ class _Nginx:
                 else:
                     self.report.warning("nginx-timeout", ref,
                                         f"{safe_label(name, 40)} has an invalid or oversized duration and was ignored.")
+            elif name == "auth_basic" and args:
+                child.auth_basic = args[0]
+            elif name == "auth_basic_user_file" and args:
+                child.auth_basic_file = args[0]
             elif name in ("proxy_next_upstream", "grpc_next_upstream"):
                 # NGINX parses these flags case-insensitively (ngx_conf_set_bitmask_slot).
                 conditions = [arg.lower() for arg in args]
@@ -409,10 +413,6 @@ class _Nginx:
                                         "number and was ignored.")
                 else:
                     child.next_upstream_tries[name.split("_", 1)[0]] = tries
-            elif name == "auth_basic" and args:
-                child.auth_basic = args[0]
-            elif name == "auth_basic_user_file" and args:
-                child.auth_basic_file = args[0]
             elif name.startswith("proxy_ssl_") and name in STRUCTURAL and args:
                 child.proxy_ssl[name.split("_", 2)[2]] = args[0]
             elif name.startswith("grpc_ssl_") and name in STRUCTURAL and args:
@@ -452,7 +452,6 @@ class _Nginx:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
             child.arrays[name] = entries
-        child.next_upstream.update(level_next_upstream)
         if real_ip_from:
             child.real_ip_from = tuple(real_ip_from)
         if level_custom:
@@ -460,6 +459,7 @@ class _Nginx:
         if level_header is not None:
             # An empty name keeps the header name merged from the levels above (ngx_http_realip_merge_loc_conf), if any.
             child.real_ip_header = level_header or child.real_ip_custom_header or ""
+        child.next_upstream.update(level_next_upstream)
         return child
 
     # ----------------------------------------------------------------- run
