@@ -106,6 +106,53 @@ class ExactOrReportedTest(unittest.TestCase):
         proxy = [p for p in result.config["proxies"] if p.get("listen_path") == "/a"][0]
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
 
+    def test_non_tcp_port_refuses_whatever_the_dns_fallback_reason(self):  # #42
+        def status(result):
+            return [p for p in result.config["proxies"] if p.get("listen_path") == "/a"][0]["labels"][
+                "ferrum-migration/status"]
+
+        split = ("    - name: a\n      match: [{uri: {prefix: /a}}]\n      route:\n"
+                 "        - {destination: {host: a, port: {number: 8080}}, weight: 50}\n"
+                 "        - {destination: {host: b, port: {number: 8080}}, weight: 50}\n")
+        tcp_b = service("b", "[{name: http, port: 8080}]")
+        cases = [  # (reason the destination keeps its DNS name, VirtualService routes, Service extra, other docs)
+            ("node-local endpoints", route("/a", "a"), "  internalTrafficPolicy: Local\n", ()),
+            ("unready endpoints", route("/a", "a"), "  publishNotReadyAddresses: true\n", ()),
+            ("ExternalName alias", route("/a", "a"), "  type: ExternalName\n  externalName: a.example.test\n", ()),
+            ("weighted split", split, "", (tcp_b,)),
+        ]
+        for reason, routes, extra, others in cases:
+            for protocol, expected in (("UDP", "refused"), ("SCTP", "refused"), ("TCP", "migrated")):
+                with self.subTest(reason=reason, protocol=protocol):
+                    ports = f"[{{name: p, port: 8080, protocol: {protocol}}}]"
+                    result, _report, _plan = convert(routes, service("a", ports, extra), *others)
+                    self.assertEqual(status(result), expected)
+        # A zero-weight UDP destination receives no traffic and does not refuse the split.
+        idle = split.replace("{destination: {host: b, port: {number: 8080}}, weight: 50}",
+                             "{destination: {host: b, port: {number: 8080}}, weight: 50}\n"
+                             "        - {destination: {host: c, port: {number: 8080}}, weight: 0}")
+        result, _report, _plan = convert(idle, service("a", "[{name: p, port: 8080}]"), tcp_b,
+                                         service("c", "[{name: p, port: 8080, protocol: UDP}]"))
+        self.assertEqual(status(result), "migrated")
+        # A 100/0 split: the idle UDP destination neither refuses the route nor stops the live one's discovery.
+        lopsided = ("    - name: a\n      match: [{uri: {prefix: /a}}]\n      route:\n"
+                    "        - {destination: {host: a, port: {number: 8080}}, weight: 100}\n"
+                    "        - {destination: {host: c, port: {number: 8080}}, weight: 0}\n")
+        result, _report, _plan = convert(lopsided, service("a", "[{name: p, port: 8080}]"),
+                                         service("c", "[{name: p, port: 8080, protocol: UDP}]"))
+        self.assertEqual(status(result), "migrated")
+        self.assertIn("service_discovery", upstream_of_path(result.config, "/a"))
+        # A sole destination takes all the traffic even with an explicit zero weight.
+        sole = route("/a", "a").replace("port: {number: 8080}}}]", "port: {number: 8080}}, weight: 0}]")
+        self.assertIn("weight: 0", sole)
+        result, _report, _plan = convert(sole, service("a", "[{name: p, port: 8080, protocol: UDP}]",
+                                                       "  internalTrafficPolicy: Local\n"))
+        self.assertEqual(status(result), "refused")
+        # The same port number listed for TCP and UDP is served over TCP.
+        both = "[{name: tcp, port: 8080, protocol: TCP}, {name: udp, port: 8080, protocol: UDP}]"
+        result, _report, _plan = convert(route("/a", "a"), service("a", both, "  internalTrafficPolicy: Local\n"))
+        self.assertEqual(status(result), "migrated")
+
     def test_invalid_explicit_port_is_refused_not_inferred(self):  # F6
         result, _report, _plan = convert(route("/a", "a", "65536"), service("a", "[{name: http, port: 8080}]"))
         proxy = [p for p in result.config["proxies"] if p.get("listen_path") == "/a"][0]

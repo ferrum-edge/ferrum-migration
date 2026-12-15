@@ -136,6 +136,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   direct proxy to a host named `pool` on port 80, losing every server in the pool, with no report.
   Two `upstream` blocks whose names differ only in case are now rejected, as NGINX rejects them.
 
+- With `--kubernetes-service-discovery`, an Istio destination whose Service port is only UDP (or SCTP) is
+  now refused whatever else applies. The protocol check ran only on the discovery path, so a Service that
+  kept its DNS name (`internalTrafficPolicy: Local`, `publishNotReadyAddresses`, ExternalName, or a
+  weighted split) migrated with an HTTP upstream to a port Istio never serves over HTTP.
+
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
   body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
