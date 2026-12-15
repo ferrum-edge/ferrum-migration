@@ -128,11 +128,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   upstream targets, port, `subjectAltNames` and DestinationRule namespace, and turn off Kubernetes service discovery,
   for a host the Istio gateway resolved elsewhere. Istio only uses entries exported to the gateway pods' namespace,
   which is not in the input. **Routes to a host declared by an entry with a restricted or malformed `exportTo` are now
-  refused** (error `istio-serviceentry-export`, exit 4); an entry exported to `["~"]` is ignored (warning); several
-  entries declaring the same host refuse the routes (error `istio-serviceentry-ambiguous`), except that an exact host
-  takes precedence over wildcard hosts. Upgrading: inputs that converted with exit 0 may now exit 4. If the gateway
-  pods run in a namespace a restricted entry is exported to, add `"*"` to its `exportTo` in a copy of the input;
-  otherwise remove the entry. For an ambiguity, keep the one entry the gateway uses.
+  refused** (error `istio-serviceentry-export`, exit 4; `*` or `~` combined with other entries is malformed, as Istio's
+  validation rejects it); an entry exported to `["~"]` is ignored (warning); several entries declaring the same host
+  refuse the routes (error `istio-serviceentry-ambiguous`), except that an exact host takes precedence over wildcard
+  hosts. A destination port the selected entry does not declare now refuses the route instead of reaching the entry's
+  endpoints on that port. A destination without weight in a split is not checked. Upgrading: inputs that converted
+  with exit 0 may now exit 4. If the gateway pods run in a namespace a restricted entry is exported to, set its
+  `exportTo` to `["*"]` in a copy of the input; otherwise remove the entry. For an ambiguity, keep the one entry the
+  gateway uses.
 
 - An NGINX `return` text response now carries the effective `default_type` as its media type,
   instead of always `text/plain`. A `location = /health { default_type application/json; return 200

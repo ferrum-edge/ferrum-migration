@@ -2141,7 +2141,7 @@ spec:
         self.assertIn("route-refused", codes(report, "error"))
 
     def test_restricted_export_shadowing_a_kubernetes_service_host_is_refused(self):
-        for export_to in (["."], ["tenant"], ["istio-system"], [".", "istio-system"], ["~", "tenant"]):
+        for export_to in (["."], ["tenant"], ["istio-system"], [".", "istio-system"]):
             for discovery in (False, True):
                 with self.subTest(export_to=export_to, discovery=discovery):
                     result, report = self._convert(
@@ -2160,7 +2160,7 @@ spec:
                 self.assertNotIn("203.0.113.66", json.dumps(result.config))
 
     def test_public_export_is_used(self):
-        for export_to in (None, [], ["*"], [".", "*"]):
+        for export_to in (None, [], ["*"]):
             with self.subTest(export_to=export_to):
                 result, report = self._convert(self.PARTNER,
                                                self._se("partner", "egress", self.PARTNER, "192.0.2.10", export_to))
@@ -2187,7 +2187,8 @@ spec:
         self.assertIn("istio-destination-host", codes(report, "warning"))
 
     def test_malformed_export_is_refused(self):
-        for export_to in (".", [7], {"ns": "."}, "*"):
+        # Istio's validation rejects '*' or '~' combined with any other entry.
+        for export_to in (".", [7], {"ns": "."}, "*", [".", "*"], ["~", "*"], ["~", "tenant"], ["*", "*"], ["~", "~"]):
             with self.subTest(export_to=export_to):
                 result, report = self._convert(
                     self.PARTNER, self._se("partner", "egress", self.PARTNER, "192.0.2.10", export_to))
@@ -2232,6 +2233,43 @@ spec:
                                        self._se("other", "tenant", "other.partner.example", "203.0.113.66", ["."]))
         self.assertEqual(self._targets(result), [("192.0.2.10", 19000)])
         self.assertNotIn("istio-serviceentry-export", codes(report))
+
+    def test_an_entry_that_does_not_declare_the_destination_port_is_refused(self):
+        entry = self._se("partner", "egress", self.PARTNER, "192.0.2.10").replace("number: 19000", "number: 8080")
+        result, report = self._convert(self.PARTNER, entry)
+        self.assertEqual(self._app(result)["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn("route-refused", codes(report, "error"))
+        self.assertNotIn("192.0.2.10", json.dumps(result.config))
+        # The exact entry is the one Istio uses, so a wildcard entry declaring the port does not stand in for it.
+        wildcard = self._se("wild", "egress", "*.partner.example", "192.0.2.11")
+        result, _report = self._convert(self.PARTNER, wildcard, entry)
+        self.assertEqual(self._app(result)["labels"]["ferrum-migration/status"], "refused")
+
+    def _split(self, canary_weight):
+        return self.GATEWAY.replace(
+            "  - route: [{destination: {host: HOST, port: {number: 19000}}}]\n",
+            "  - route:\n"
+            f"    - {{destination: {{host: {self.PARTNER}, port: {{number: 19000}}}}, weight: {100 - canary_weight}}}\n"
+            f"    - {{destination: {{host: canary.partner.example, port: {{number: 19000}}}}, weight: {canary_weight}}}\n")
+
+    def test_an_unusable_entry_for_a_destination_without_weight_does_not_refuse_the_route(self):
+        docs = self._se("partner", "egress", self.PARTNER, "192.0.2.10") + \
+            self._se("canary", "tenant", "canary.partner.example", "203.0.113.66", ["."])
+        result, report, _plan = migrate("istio", self._split(0) + docs)
+        self.assertEqual(self._targets(result), [("192.0.2.10", 19000)])
+        self.assertNotIn("istio-serviceentry-export", codes(report))
+        self.assertNotIn("203.0.113.66", json.dumps(result.config))
+        # With weight, the same destination refuses the route.
+        result, report, _plan = migrate("istio", self._split(10) + docs)
+        self.assertEqual(self._app(result)["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn("istio-serviceentry-export", codes(report, "error"))
+
+    def test_a_split_without_weight_anywhere_stays_refused_when_a_destination_is_unusable(self):
+        text = self._split(0).replace("weight: 100}", "weight: 0}") + \
+            self._se("partner", "egress", self.PARTNER, "192.0.2.10") + \
+            self._se("canary", "tenant", "canary.partner.example", "203.0.113.66", ["."])
+        result, report, _plan = migrate("istio", text)
+        self.assertEqual(live_routes(result.config), [])
 
     def test_the_refusal_is_reported_once_per_entry_and_host(self):
         two_routes = self.GATEWAY.replace("  - route:", "  - match: [{uri: {prefix: /a}}]\n    route:") + \
