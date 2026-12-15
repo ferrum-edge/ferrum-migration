@@ -178,6 +178,16 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   backend only for native gRPC requests. Every other request goes over HTTP/1.1, which an
   HTTP/2-only backend answers with an error, so Ferrum returns 502.
 
+- Envoy endpoints marked `health_status: UNHEALTHY`, `TIMEOUT`, `DRAINING` or `DEGRADED` are no longer
+  migrated as live targets. Envoy sends them no traffic while the healthy endpoints carry the load, but
+  the converter ignored the field, so a drained host received an equal share of requests. They are now
+  left out (info `envoy-endpoint-health`). The route is refused where Envoy would send part of the load
+  elsewhere (DEGRADED fallback, failover priorities, panic routing below `healthy_panic_threshold`, a
+  runtime-overridable threshold) or no endpoint is eligible, for an unreadable status, and for a
+  `STRICT_DNS` priority mixing healthy and unhealthy names. A priority-0 tier that is all healthy but has
+  `overprovisioning_factor` below 100 now also refuses, since Envoy spills part of its load to the
+  failover tier.
+
 - Traefik `weighted` services no longer drop children that omit `weight`. Traefik gives such a
   child weight 1, but the converter treated it as 0 and silently left it out of the merged upstream
   (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight

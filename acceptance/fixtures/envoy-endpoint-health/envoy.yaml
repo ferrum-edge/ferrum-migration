@@ -1,0 +1,42 @@
+# Synthetic Envoy v3 static bootstrap. Loopback only; the harness fills its upper-case placeholders.
+# One round-robin cluster of two hosts; the second is DRAINING, so Envoy sends it no traffic.
+static_resources:
+  listeners:
+    - name: health
+      address:
+        socket_address: {address: 127.0.0.1, port_value: ${LISTEN_PORT}}
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: health
+                route_config:
+                  name: health
+                  virtual_hosts:
+                    - name: app
+                      domains: ["app.example.test"]
+                      routes:
+                        - name: drained
+                          match: {prefix: "/"}
+                          route: {cluster: pool}
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+  clusters:
+    - name: pool
+      type: STATIC
+      connect_timeout: 1s
+      lb_policy: ROUND_ROBIN
+      load_assignment:
+        cluster_name: pool
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: {address: 127.0.0.1, port_value: ${ECHO_A_PORT}}
+              - endpoint:
+                  address:
+                    socket_address: {address: 127.0.0.1, port_value: ${ECHO_B_PORT}}
+                health_status: DRAINING
