@@ -1146,17 +1146,24 @@ class _Envoy:
         if timeout_ms == 0:
             timeout_ms = util.MAX_TIMEOUT_MS + 1
         spec.read_timeout_ms = timeout_ms
-        retry = action.get("retry_policy") or vhost.get("retry_policy")
+        # A route's own retry_policy replaces the virtual host's whenever it is set, even when it is empty; a JSON
+        # null leaves the field unset.
+        retry = action.get("retry_policy")
+        if retry is None:
+            retry = vhost.get("retry_policy")
         if isinstance(retry, dict):
             raw_retries = retry.get("num_retries")
             num_retries = 1 if raw_retries is None else _proto_uint32(raw_retries)
+            # Without retry_on Envoy's policy retries nothing (router/retry_state_impl.cc), only request headers can.
+            envoy_retries = bool(retry.get("retry_on")) and bool(num_retries)
             if num_retries is None:
                 self.report.warning("envoy-retry", ref, "retry_policy.num_retries is invalid; retry policy omitted.")
-            else:
+            elif retry.get("retry_on"):
                 config, notes = retry_from_policy(retry.get("retry_on"), num_retries)
                 spec.retry = config
                 for note in notes:
                     self.report.warning("envoy-retry", ref, note)
+            self._retry_unmapped(retry, envoy_retries, spec.retry is not None, ref)
         # Envoy resolves request_mirror_policies by most-specific non-empty list across route, vhost, route_config.
         raw_mirrors = (seq(action.get("request_mirror_policies"))
                        or seq(vhost.get("request_mirror_policies"))
@@ -1164,6 +1171,49 @@ class _Envoy:
                        or [])
         if raw_mirrors:
             self._mirror_policies(spec, raw_mirrors, ref)
+
+    def _retry_unmapped(self, retry: dict, envoy_retries: bool, ferrum_retries: bool, ref: str) -> None:
+        """Warn for each Envoy retry_policy setting the Ferrum retry config cannot carry."""
+        # A per-attempt limit bounds the first attempt too, so it matters even when nothing is retried. A per-try
+        # deadline at or above the route timeout is not skipped: a client's x-envoy-upstream-rq-timeout-ms header or a
+        # gRPC timeout can raise Envoy's overall deadline above it (router/router.cc, finalTimeout).
+        for key, label in (("per_try_timeout", "deadline"), ("per_try_idle_timeout", "idle timeout")):
+            if retry.get(key) is None:
+                continue
+            limit_ms = util.proto_duration_ms(retry.get(key))
+            if limit_ms is None:
+                self.report.warning("envoy-retry", ref, f"retry_policy.{key} is invalid and is not carried over; "
+                                    f"Ferrum has no per-attempt {label}.")
+            elif limit_ms > 0:  # zero disables the limit
+                self.report.warning("envoy-retry", ref, f"retry_policy.{key} of {limit_ms} ms is not carried "
+                                    f"over; Ferrum has no per-attempt {label}, so an attempt that Envoy would end "
+                                    "early keeps running until a route timeout ends it.")
+        if not envoy_retries:
+            return
+        back_off = retry.get("retry_back_off")
+        if back_off is not None:
+            base_ms = util.proto_duration_ms(mapping(back_off).get("base_interval"))
+            raw_max = mapping(back_off).get("max_interval")
+            max_ms = (base_ms * 10 if base_ms is not None else None) if raw_max is None \
+                else util.proto_duration_ms(raw_max)
+            interval = f" ({base_ms} ms base, {max_ms} ms cap)" if base_ms and max_ms else ""
+            effect = ("Ferrum waits a fixed 100 ms between attempts instead of Envoy's jittered exponential backoff."
+                      if ferrum_retries else "the route is not retried in Ferrum.")
+            self.report.warning("envoy-retry", ref, f"retry_policy.retry_back_off{interval} is not carried over; "
+                                f"{effect}")
+        handled = {"retry_on", "num_retries", "retriable_status_codes", "per_try_timeout",
+                   "per_try_idle_timeout", "retry_back_off"}
+        others = []
+        for key, value in retry.items():
+            if key in handled or value is None or value == [] or value == {}:
+                continue
+            if key == "host_selection_retry_max_attempts" and (util.as_int(value) or 0) <= 1:
+                continue
+            others.append(safe_label(key, 48))
+        if others:
+            effect = "Ferrum retries without them." if ferrum_retries else "the route is not retried in Ferrum."
+            self.report.warning("envoy-retry", ref, f"retry_policy field(s) {', '.join(sorted(others))} are not "
+                                f"carried over; {effect}")
 
     def _mirror_policies(self, spec: RouteSpec, policies: list, ref: str) -> None:
         # Envoy mirrors rewrite :authority (appending '-shadow' by default, or keeping client :authority when

@@ -57,6 +57,169 @@ class EnvoyFixtureTest(unittest.TestCase):
         self.assertNotIn("prefix-divergence", codes(self.report))
 
 
+class EnvoyRetryTimingTest(unittest.TestCase):
+    # #45: retry_policy timing settings and capped retry counts were dropped without a word. Ferrum's RetryConfig
+    # carries only a count, conditions and a backoff strategy, so each lost setting gets its own envoy-retry warning.
+    @staticmethod
+    def _convert(retry_policy, timeout=None):
+        doc = minimal_bootstrap({"path": "/items"})
+        route = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]["routes"][0]["route"]
+        route["retry_policy"] = retry_policy
+        if timeout is not None:
+            route["timeout"] = timeout
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        messages = [c.message for c in report.caveats if c.code == "envoy-retry"]
+        return result, messages
+
+    def _retry(self, retry_policy, timeout=None):
+        result, messages = self._convert(retry_policy, timeout)
+        proxy = one_proxy(self, result.config, "=/items")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return proxy, messages
+
+    CONTROL = {"retry_on": "5xx", "num_retries": 1}
+
+    def test_control_policy_has_no_retry_warning(self):
+        proxy, messages = self._retry(dict(self.CONTROL))
+        self.assertEqual(proxy["retry"]["max_retries"], 1)
+        self.assertEqual(messages, [])
+
+    def test_per_try_timeout_warns_with_its_value(self):
+        for raw in ("0.100s", {"seconds": 0, "nanos": 100_000_000}):
+            with self.subTest(raw=raw):
+                proxy, messages = self._retry({**self.CONTROL, "per_try_timeout": raw})
+                self.assertEqual(proxy["retry"]["max_retries"], 1)
+                self.assertEqual(len(messages), 1)
+                self.assertIn("per_try_timeout of 100 ms", messages[0])
+
+    def test_per_try_timeout_warns_even_without_retries(self):
+        # Envoy bounds the only attempt with it, so the deadline is lost even when nothing is retried.
+        proxy, messages = self._retry({"retry_on": "5xx", "num_retries": 0, "per_try_timeout": "0.1s"})
+        self.assertNotIn("retry", proxy)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("per_try_timeout", messages[0])
+
+    def test_zero_per_try_timeout_is_silent(self):
+        for raw in ("0s", {"seconds": 0}):
+            with self.subTest(raw=raw):
+                _proxy, messages = self._retry({**self.CONTROL, "per_try_timeout": raw})
+                self.assertEqual(messages, [])
+
+    def test_per_try_timeout_warns_whatever_the_route_timeout(self):
+        # A per-try deadline at or above the configured route timeout still warns: a client's
+        # x-envoy-upstream-rq-timeout-ms header or a gRPC timeout can lift Envoy's overall deadline above it.
+        for per_try, timeout in (("15s", None), ("20s", "5s"), ("20s", "0s"), ("2s", "5s")):
+            with self.subTest(per_try=per_try, timeout=timeout):
+                _proxy, messages = self._retry({**self.CONTROL, "per_try_timeout": per_try}, timeout)
+                self.assertEqual(len(messages), 1)
+                self.assertIn("per_try_timeout", messages[0])
+
+    def test_invalid_per_try_timeout_warns(self):
+        _proxy, messages = self._retry({**self.CONTROL, "per_try_timeout": "soon"})
+        self.assertEqual(len(messages), 1)
+        self.assertIn("per_try_timeout is invalid", messages[0])
+        self.assertNotIn("soon", messages[0])
+
+    def test_per_try_idle_timeout_warns(self):
+        _proxy, messages = self._retry({**self.CONTROL, "per_try_idle_timeout": "0.25s"})
+        self.assertEqual(len(messages), 1)
+        self.assertIn("per_try_idle_timeout of 250 ms", messages[0])
+        _proxy, messages = self._retry({**self.CONTROL, "per_try_idle_timeout": "0s"})
+        self.assertEqual(messages, [])
+
+    def test_retry_back_off_warns_and_keeps_ferrum_default(self):
+        for back_off, expected in (({"base_interval": "1s"}, "1000 ms base, 10000 ms cap"),
+                                   ({"base_interval": "0.2s", "max_interval": "3s"}, "200 ms base, 3000 ms cap")):
+            with self.subTest(back_off=back_off):
+                proxy, messages = self._retry({**self.CONTROL, "retry_back_off": back_off})
+                self.assertNotIn("backoff", proxy["retry"])
+                self.assertEqual(len(messages), 1)
+                self.assertIn("retry_back_off", messages[0])
+                self.assertIn(expected, messages[0])
+
+    def test_back_off_and_retry_fields_are_moot_without_retries(self):
+        proxy, messages = self._retry({"retry_on": "5xx", "num_retries": 0, "retry_back_off": {"base_interval": "1s"},
+                                       "retry_host_predicate": [{"name": "envoy.retry_host_predicates.previous_hosts"}]})
+        self.assertNotIn("retry", proxy)
+        self.assertEqual(messages, [])
+
+    def test_fields_still_warn_when_ferrum_cannot_retry_the_condition(self):
+        # Envoy retries on retriable-headers; Ferrum emits no retry, and the settings that shaped it are named too.
+        proxy, messages = self._retry({"retry_on": "retriable-headers", "num_retries": 2,
+                                       "retriable_headers": [{"name": "x-retry", "present_match": True}],
+                                       "retry_back_off": {"base_interval": "1s"}})
+        self.assertNotIn("retry", proxy)
+        self.assertTrue(any("retriable-headers" in m and "no Ferrum equivalent" in m for m in messages))
+        self.assertTrue(any("retry_back_off" in m and "not retried in Ferrum" in m for m in messages))
+        self.assertTrue(any("retriable_headers" in m and "not retried in Ferrum" in m for m in messages))
+
+    def test_route_policy_replaces_virtual_host_policy_even_when_empty(self):
+        doc = minimal_bootstrap({"path": "/items"})
+        vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]
+        vhost["retry_policy"] = {"retry_on": "5xx", "num_retries": 101, "per_try_timeout": "1s"}
+        vhost["routes"][0]["route"]["retry_policy"] = {}
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertNotIn("retry", one_proxy(self, result.config, "=/items"))
+        self.assertNotIn("envoy-retry", codes(report))
+        vhost["routes"][0]["route"]["retry_policy"] = None  # null is unset, so the virtual host's policy applies
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertEqual(one_proxy(self, result.config, "=/items")["retry"]["max_retries"], 100)
+        messages = [c.message for c in report.caveats if c.code == "envoy-retry"]
+        self.assertTrue(any("capped at 100" in m for m in messages))
+        self.assertTrue(any("per_try_timeout" in m for m in messages))
+
+    def test_policy_without_retry_on_retries_nothing(self):
+        # Envoy only retries for request headers then, so no Ferrum retry, but a per-try deadline still applies.
+        proxy, messages = self._retry({"num_retries": 3, "retry_back_off": {"base_interval": "1s"}})
+        self.assertNotIn("retry", proxy)
+        self.assertEqual(messages, [])
+        proxy, messages = self._retry({"num_retries": 3, "per_try_timeout": "0.5s"})
+        self.assertNotIn("retry", proxy)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("per_try_timeout of 500 ms", messages[0])
+
+    def test_other_retry_fields_are_named(self):
+        policy = {**self.CONTROL,
+                  "retry_host_predicate": [{"name": "envoy.retry_host_predicates.previous_hosts"}],
+                  "host_selection_retry_max_attempts": 3,
+                  "retriable_request_headers": [{"name": ":method", "string_match": {"exact": "GET"}}],
+                  "rate_limited_retry_back_off": {"reset_headers": [{"name": "Retry-After"}],
+                                                   "max_interval": "60s"}}
+        _proxy, messages = self._retry(policy)
+        self.assertEqual(len(messages), 1)
+        for name in ("host_selection_retry_max_attempts", "rate_limited_retry_back_off",
+                     "retriable_request_headers", "retry_host_predicate"):
+            self.assertIn(name, messages[0])
+        self.assertNotIn("Retry-After", messages[0])
+
+    def test_inert_retry_fields_are_silent(self):
+        policy = {**self.CONTROL, "host_selection_retry_max_attempts": 1, "retriable_headers": [],
+                  "retriable_status_codes": [503]}
+        _proxy, messages = self._retry(policy)
+        self.assertEqual(messages, [])
+
+    def test_retry_count_above_ferrum_maximum_warns(self):
+        proxy, messages = self._retry({"retry_on": "5xx", "num_retries": 101})
+        self.assertEqual(proxy["retry"]["max_retries"], 100)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("retry count 101", messages[0])
+        self.assertIn("capped at 100", messages[0])
+        proxy, messages = self._retry({"retry_on": "5xx", "num_retries": 100})
+        self.assertEqual(proxy["retry"]["max_retries"], 100)
+        self.assertEqual(messages, [])
+
+    def test_virtual_host_policy_warns_too(self):
+        doc = minimal_bootstrap({"path": "/items"})
+        vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]
+        vhost["retry_policy"] = {**self.CONTROL, "perTryTimeout": "0.1s"}
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertEqual(one_proxy(self, result.config, "=/items")["retry"]["max_retries"], 1)
+        self.assertTrue(any("per_try_timeout" in c.message for c in report.caveats if c.code == "envoy-retry"))
+
+
 class EnvoySemanticsTest(unittest.TestCase):
     def setUp(self):
         self.base = yaml.safe_load(read_fixture("envoy", "envoy.yaml"))
