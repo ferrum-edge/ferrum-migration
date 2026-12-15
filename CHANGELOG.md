@@ -95,6 +95,15 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `--assert-traefik-input-includes-effective-controls`) must be spelled out in full: an abbreviation is
   refused (exit 2).
 
+- **Kong: `ip-restriction` entries written as IPv4-mapped IPv6 networks are translated as Kong matches
+  them.** Kong compares IPv4 clients with IPv4 entries only, whereas Ferrum's `ip_restriction` reads a
+  mapped entry (`::ffff:a.b.c.d/96` or longer) as its IPv4 network. A mapped `allow` entry is now left
+  out with a warning (`kong-ip-restriction-mapped`); when every allow entry is mapped, the plugin denies
+  every client, as Kong does for IPv4 clients. A mapped `deny` entry is kept with a warning (stricter in
+  Ferrum). A wider IPv6 `deny` entry holding mapped addresses (such as `::/0`) in a plugin with no IPv4
+  entry and no allow list refuses the routes it applies to (error `kong-ip-restriction-ipv6-deny`, exit
+  4): state what IPv4 clients get with an IPv4 entry in that plugin.
+
 - **Istio: `VirtualService.spec.exportTo` was ignored, so routes the ingress gateway never served became live.** A
   VirtualService is visible to a gateway only when it is exported to the namespace the gateway pods run in; one
   exported only to its own namespace (`exportTo: ["."]`) or to other namespaces answered 404 at a shared ingress
@@ -113,10 +122,24 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- An NGINX `return` text response now carries the effective `default_type` as its media type,
+  instead of always `text/plain`. A `location = /health { default_type application/json; return 200
+  '{}'; }` used to answer as `text/plain`. The type is inherited from `http`/`server`, and an exact
+  location ending in `.html`, `.gif` or `.jpg` gets NGINX's built-in type. An inline `types` block
+  is read; with an included types file (`include mime.types`), which is not read, a response whose
+  type depends on the URI's extension is reported (`nginx-return-content-type`).
+
 - An Envoy route matching on an empty `grpc: {}` message is now refused like any other gRPC matcher. The
   empty message still restricts the route to gRPC requests in Envoy, but the converter read it as absent
   and migrated the route for every request, so ordinary HTTP requests reached the gRPC backend instead of
   the HTTP fallback route. Empty repeated matchers (`headers: []`) still add no condition.
+
+- Istio destination hosts with exactly two labels (`httpbin.org`, `legacy.corp`) are no longer rewritten to
+  `<host>.svc.cluster.local`. Istio expands only a host without a dot, so a ServiceEntry declaring such a
+  host was never matched: its endpoints were dropped and the route pointed at a name that does not resolve
+  (502), with exit 0. Such hosts are now taken as written, and a two-label host that no ServiceEntry
+  declares gets warning `istio-destination-host` instead of being read as `<service>.<namespace>`. An IPv6
+  destination address is no longer expanded either.
 
 - Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
   Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
@@ -128,6 +151,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   (`http://pool` for `upstream Pool`) now uses that upstream block, as NGINX does. Before, it became a
   direct proxy to a host named `pool` on port 80, losing every server in the pool, with no report.
   Two `upstream` blocks whose names differ only in case are now rejected, as NGINX rejects them.
+
+- With `--kubernetes-service-discovery`, an Istio destination whose Service port is only UDP (or SCTP) is
+  now refused whatever else applies. The protocol check ran only on the discovery path, so a Service that
+  kept its DNS name (`internalTrafficPolicy: Local`, `publishNotReadyAddresses`, ExternalName, or a
+  weighted split) migrated with an HTTP upstream to a port Istio never serves over HTTP.
 
 - Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
   enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
@@ -150,11 +178,67 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
   - The Kong, Traefik and Envoy warnings also say when the limit exceeds Ferrum's 10 MiB default
     `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies on top of a route limit.
+
+- NGINX and Kong inputs that omit upstream timeouts or retries now get the source's defaults instead
+  of Ferrum's. Before, a pool with one dead server answered about half its requests with 502, and a
+  response taking 30-60 s ended in 504, with exit 0 and no caveat.
+  - **NGINX.** An omitted `proxy_`/`grpc_` connect, read or send timeout is written as NGINX's 60s
+    default.
+  - **NGINX `proxy_next_upstream`/`grpc_next_upstream`** are now migrated instead of being ignored
+    as cosmetic (or, for `grpc_next_upstream`, refused). A `proxy_pass` to an `upstream` block with
+    more than one server gets a `retry` block:
+    - connection failures are retried on another server, as with NGINX's default `error timeout`;
+    - `max_retries` is the number of servers minus one, capped by `*_next_upstream_tries`;
+    - `http_5xx`/`403`/`404`/`429` conditions become status retries for idempotent methods;
+    - `off` emits no retry;
+    - `non_idempotent`, `invalid_header` and `*_next_upstream_timeout` are reported as not
+      reproduced (`nginx-next-upstream`).
+    - Failures after the connection (a reset, a response-header timeout), which NGINX and Kong also
+      pass to the next server, are reported once per conversion (`nginx-next-upstream-post-connect`,
+      `kong-retries-post-connect`).
+    - A Ferrum `retry` block makes Ferrum buffer the whole request first, so `grpc_pass` routes and
+      routes with `proxy_request_buffering off`, which NGINX streams, get no retry and a warning.
+    - A route whose effective `client_max_body_size` is `0` (unlimited) or above 256 MiB gets no
+      default `retry` block, with a warning naming the route (`nginx-next-upstream-body-size`): the
+      buffered body could never fit Ferrum's request buffer budget. An explicit
+      `proxy_next_upstream`/`proxy_next_upstream_tries` still gets one.
+  - **Request buffering.** Routes that get a `retry` block covering connection failures (every
+    default one) are no longer streamed: Ferrum holds the whole request body in memory before the
+    first attempt (a status-only `retry` does so only for the methods it retries). Before, a `proxy_pass` route to a
+    multi-server `upstream` block, and a Kong route whose service omits `retries`, streamed its
+    body; now the whole upload must arrive within the
+    route's `backend_read_timeout_ms` (else 408), and buffered bodies share
+    `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` (256 MiB by default, across all requests), so a single
+    larger upload is always refused. NGINX and Kong spool large bodies to disk. This is reported
+    once per conversion (`nginx-next-upstream-buffering`, `kong-retries-buffering`), counting only
+    the routes that reach the output, and `nginx-body-size-streaming` no longer claims those routes
+    stream their body.
+  - **NGINX implicit passive health.** NGINX's implicit `max_fails=1 fail_timeout=10s` is reported as
+    not reproduced (`nginx-passive-health-default`). It is a warning when a route to the group carries
+    the default 60s connect timeout, since a server that drops connection attempts then costs every
+    request sent to it up to 60s; otherwise it is info.
+  - **Kong.** An omitted service `connect_timeout`, `read_timeout` or `write_timeout` is written as
+    60000 ms, and an omitted `retries` as 5. `retries: 0` still emits no retry. Kong streams `grpc`/`grpcs`
+    services and routes with `request_buffering: false`, so their retries are no longer emitted (they
+    would make Ferrum buffer the request) and are reported instead (`kong-grpc-retries`,
+    `kong-request-buffering-retries`).
+  - **`--strict`.** Because every forwarding Kong route now carries timeouts, Kong conversions
+    report the `timeout-approximate` warning like the other sources, so `--strict` exits 4 for them.
+
 - A Traefik router with a negative `priority` no longer ranks by its rule length. Traefik keeps an
   explicit negative priority, so a `priority: -1` catch-all loses to every other router. The
   converter replaced it with the rule length and deleted a higher-priority exact route as
   `route-shadowed`, sending its requests to the catch-all's backend. Only an omitted or zero priority
   now falls back to the rule length.
+
+- Envoy `retry_policy` settings that Ferrum's retry config cannot carry now each raise an
+  `envoy-retry` warning instead of disappearing: `per_try_timeout` and `per_try_idle_timeout`
+  (with the parsed millisecond value), `retry_back_off` (Ferrum keeps its fixed 100 ms delay), and
+  any other set field such as `retry_host_predicate` or `retriable_request_headers`. A retry count
+  above Ferrum's maximum of 100 is now reported when it is capped, for Envoy and Istio alike
+  (`envoy-retry`, `istio-retry`). A route's own `retry_policy` now replaces the virtual host's even
+  when it is empty, and a policy without `retry_on` no longer becomes a connect-failure retry, since
+  Envoy retries nothing for it.
 
 - Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,
   `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
@@ -166,6 +250,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   a fallback header) are now reported (warning `kong-hash-fallback`). Ferrum hashes on one key and
   uses the client IP when the primary header or cookie is missing, so requests without it can be
   balanced differently than in Kong. Before, the fallback was dropped without a caveat.
+
+- Envoy and Istio routes with a weighted split no longer share another route's weighted pool when an
+  unnamed route's generated name (`<virtual host>-route-1`, `<VirtualService>-http-1`) equals another
+  route's explicit name. The second pool overwrote the first, so the first route silently sent all of its
+  traffic to the second route's backends. Weighted pools are now keyed by their content (targets, TLS
+  and policy), so routes with identical splits share one upstream and different splits never collide.
 
 - Upstream target weights above Ferrum's 65535 limit are no longer clipped one by one, which
   flattened a 900000/100000 split to 65535/65535 (50/50, plain round robin) without a report.

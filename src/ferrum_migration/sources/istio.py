@@ -1168,17 +1168,26 @@ class _Istio:
                 spec.refuse("subset routing needs pod labels; use Ferrum's native Istio support in Kubernetes")
                 return
             fqdn = _fqdn(host.lower(), namespace)
+            if fqdn.count(".") == 1 and not _is_ip(fqdn) and not self._has_service_entry(fqdn):
+                self.report.warning("istio-destination-host", spec.ref,
+                                    f"Destination host {safe_label(fqdn)} contains a dot, so Istio does not expand it "
+                                    "as a short name, and no ServiceEntry in the input declares it; it is used as "
+                                    "written. If it names a Kubernetes Service in another namespace, write the full "
+                                    "<service>.<namespace>.svc.cluster.local name.")
             raw_port = mapping(destination.get("port")).get("number")
             port = util.parse_port(raw_port)
             if raw_port is not None and port is None:
                 spec.refuse("destination port is not a valid port number")
                 return
-            result = self._backend(fqdn, port, gw_ns, spec.ref, allow_discovery=live_count <= 1)
+            weight = util.as_int(raw.get("weight"))
+            weight = 100 if weight is None and len(destinations) == 1 else (weight or 0)
+            # A sole destination takes all the traffic whatever its weight; in a split, a zero weight takes none.
+            result = self._backend(fqdn, port, gw_ns, spec.ref, allow_discovery=live_count <= 1,
+                                   serves_traffic=weight > 0 or len(destinations) == 1)
             if result.get("problem"):
                 spec.refuse(result["problem"])
                 return
-            weight = util.as_int(raw.get("weight"))
-            resolved.append((100 if weight is None and len(destinations) == 1 else (weight or 0), result))
+            resolved.append((weight, result))
         live = [item for item in resolved if item[0] > 0]
         if len(resolved) == 1 or len(live) == 1:
             # One destination receives all the traffic: route to it as it is, with its own policy.
@@ -1210,16 +1219,21 @@ class _Istio:
             self.report.warning("istio-outlier-weighted", spec.ref,
                                 "Each weighted destination's outlierDetection applies to its own endpoints; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
-        key = f"weighted:{spec.ref}"
-        self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref, targets=targets,
-                                                tls=first.tls, algorithm="weighted_round_robin",
-                                                health_checks=dict(health) if health else None,
-                                                proxy_settings=dict(settings),
-                                                source_destinations=set().union(*(m.source_destinations
-                                                                                  for m in members)))
+        destinations = set().union(*(m.source_destinations for m in members))
+        # Keyed by the pool's content, not the route's ref: refs come from route names, which can repeat (a generated
+        # name can equal another route's explicit one) and then one route's pool replaced the other's. Routes with
+        # identical pools share one upstream.
+        key = "weighted:" + json.dumps([sorted([t.host, t.port, t.weight] for t in targets), first.tls.key(), health,
+                                        settings, sorted(destinations)], sort_keys=True)
+        if key not in self.plan.upstreams:
+            self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
+                                                    targets=targets, tls=first.tls, algorithm="weighted_round_robin",
+                                                    health_checks=dict(health) if health else None,
+                                                    proxy_settings=dict(settings), source_destinations=destinations)
         spec.backend = BackendRef(scheme=resolved[0][1]["backend"].scheme, upstream_key=key)
 
-    def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True) -> dict:
+    def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True,
+                 serves_traffic: bool = True) -> dict:
         if port is None and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
                 and not self._has_service_entry(fqdn):
             # Istio takes the port of a single-port Service; the Service object in the input supplies it.
@@ -1232,8 +1246,14 @@ class _Istio:
         if problem:
             return {"problem": problem}
         discovery = None
-        if self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
+        # A destination that receives no traffic (zero weight in a split) is neither checked nor discovered.
+        if serves_traffic and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
                 and not self._has_service_entry(fqdn):
+            # A known Service port that is not TCP is never served over HTTP, whether the destination then uses
+            # discovery or keeps its DNS name (and for every destination of a weighted split that gets traffic).
+            problem = self._service_port_protocol_problem(fqdn, port)
+            if problem:
+                return {"problem": problem}
             if allow_discovery:
                 discovery, port, problem = self._kubernetes_discovery(fqdn, port, ref)
                 if problem:
@@ -1282,6 +1302,21 @@ class _Istio:
                                                     source_destinations={f"istio:{fqdn}:{port}"})
         return {"backend": BackendRef(scheme=scheme, upstream_key=key), "targets": targets,
                 "tls_key": scheme + tls.key()}
+
+    def _service_port_protocol_problem(self, fqdn: str, port: int | None) -> str | None:
+        """The refusal for a destination whose port in the input's Service object only exists as UDP or SCTP.
+        Istio builds no outbound HTTP cluster for a non-TCP Service port, so the route is never served; Ferrum would
+        send HTTP to it. A port listed for both TCP and another protocol is served over TCP."""
+        labels = fqdn.split(".")
+        service = self.services.get((labels[1], labels[0])) if len(labels) == 5 else None
+        if service is None or port is None:
+            return None
+        matched = [mapping(p) for p in seq(mapping(service.get("spec")).get("ports"))
+                   if util.parse_port(mapping(p).get("port")) == port]
+        protocols = {str(p.get("protocol") or "TCP").upper() for p in matched}
+        if matched and "TCP" not in protocols:
+            return f"destination Service port {port} uses {safe_label('/'.join(sorted(protocols)), 16)}, not TCP"
+        return None
 
     def _has_service_entry(self, fqdn: str) -> bool:
         return any(matching.host_cover(h, fqdn) for entry in self.service_entries
@@ -1861,14 +1896,20 @@ _PORT_NAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,13}[a-z0-9])?")
 
 
 def _fqdn(host: str, namespace: str) -> str:
-    if host.endswith(".svc.cluster.local") or "*" in host:
+    """Resolve a rule's host as Istio does (pilot ``ResolveShortnameToFQDN``): only a short name without a dot is
+    expanded to ``<name>.<rule namespace>.svc.cluster.local``. A host with a dot (``httpbin.org``,
+    ``reviews.prod``), an IP address and ``*`` are taken as written; ``reviews.prod`` is not a Service shorthand."""
+    if "." in host or "*" in host or _is_ip(host):
         return host
-    parts = host.split(".")
-    if len(parts) == 1:
-        return f"{host}.{namespace}.svc.cluster.local"
-    if len(parts) == 2:
-        return f"{host}.svc.cluster.local"
-    return host
+    return f"{host}.{namespace}.svc.cluster.local"
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 def _bind_hosts(vs_hosts: list[str], vs_ns: str, gw_ns: str, server_hosts: list[str]) -> list[str] | None:

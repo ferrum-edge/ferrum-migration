@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 
@@ -326,3 +327,6 @@ class Plan:
     #: tuples of ``(ref, fallback_proto, named_proto, server_index, has_fallback_projection)``.
     deferred_listener_defaults: list[tuple[str, str, str, int, bool]] = field(default_factory=list)
     settings: SettingsHints = field(default_factory=SettingsHints)
+    #: Source callbacks the emitter runs once every route is final (after its own refusals), for per-conversion
+    #: caveats that must describe only the routes that reach the output.
+    final_route_reports: list[Callable[[], None]] = field(default_factory=list)

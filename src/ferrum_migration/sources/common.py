@@ -46,6 +46,30 @@ class SourceContext:
 #: ``src/proxy/mod.rs::effective_request_body_limit``), so a route limit cannot raise it.
 FERRUM_DEFAULT_MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
 STREAMING_BODY_LIMIT_ACTION = "Review upload handlers that must not see partial bodies of oversized chunked requests."
+#: Ferrum Edge's default ``FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES`` (ferrum-edge docs/configuration.md): the memory budget
+#: shared by every request body Ferrum holds at once, including a body kept for retry replay. A single body larger
+#: than the budget can never be admitted.
+FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES = 256 * 1024 * 1024
+
+
+def retry_buffering_message(source: str, count: int) -> str:
+    """Caveat for routes that get a Ferrum ``retry`` block: Ferrum then buffers the request body in memory.
+
+    ferrum-edge ``src/proxy/mod.rs``: ``stream_request_body = !has_retry && ...``, so a request an effective retry
+    applies to is collected before the first attempt. The collection is bounded by ``backend_read_timeout_ms`` as a
+    total deadline (408 when it expires) and charged to ``FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES`` (503 when the
+    budget cannot cover it; docs/configuration.md).
+    """
+    return (f"{count} route(s) get a Ferrum retry block. Ferrum holds the whole request body of a request a retry "
+            "applies to in memory before the first attempt, instead of streaming it, so that it can resend it: the "
+            "whole upload must arrive within the route's backend_read_timeout_ms or Ferrum answers 408, and buffered "
+            "bodies share the FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES budget (256 MiB by default, across all "
+            "requests), so uploads are refused with 503 while it is exhausted and a single upload larger than the "
+            "budget (and any body above 4 GiB - 1 byte, whatever the budget) is always refused. "
+            f"{source} spools large bodies to disk and bounds only the idle time between two reads. For the requests "
+            "a retry applies to, Ferrum checks the body limit on the collected body, so an oversized upload is "
+            "refused with 413 before the backend sees any of it; a body-size streaming caveat in this report applies "
+            "to the other requests.")
 
 
 def streaming_body_limit_message(source: str, max_bytes: int) -> str:
@@ -1762,6 +1786,8 @@ def retry_from_policy(retry_on: Any, attempts: Any) -> tuple[dict | None, list[s
             notes.append(f"retry condition {safe_label(condition, 40)} has no Ferrum equivalent")
     if not connect and not statuses:
         return None, notes
+    if count > util.MAX_RETRIES:
+        notes.append(f"retry count {count} exceeds Ferrum's maximum and is capped at {util.MAX_RETRIES}")
     return {
         "max_retries": min(count, util.MAX_RETRIES),
         "retry_on_connect_failure": connect,

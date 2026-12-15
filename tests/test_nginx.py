@@ -4065,6 +4065,352 @@ class NginxFrontendScopeTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+class NginxSourceDefaultsTest(unittest.TestCase):
+    # #48: NGINX applies 60s proxy timeouts and passes a failed request to the next server of an upstream block
+    # (proxy_next_upstream error timeout) even when nothing is written; Ferrum's defaults are 5s/30s/30s and no retry.
+    @staticmethod
+    def _convert(location: str, servers: str = "server 127.0.0.1:18081; server 127.0.0.1:18082;", extra: str = ""):
+        return nginx("""\
+            events {}
+            http {
+              upstream pool { %s }
+              server {
+                listen 8000;
+                %s
+                location / { %s }
+              }
+            }
+            """ % (servers, extra, location))
+
+    def _proxy(self, result):
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return proxy
+
+    def test_omitted_timeouts_and_next_upstream_use_nginx_defaults(self):
+        result, report, _ = self._convert("proxy_pass http://pool;")
+        proxy = self._proxy(result)
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"],
+                          proxy["backend_write_timeout_ms"]), (60000, 60000, 60000))
+        self.assertEqual(proxy["retry"], {"max_retries": 1, "retry_on_connect_failure": True,
+                                          "retryable_status_codes": []})
+        # With the default 60s connect timeout, a server that drops connection attempts costs every request sent to
+        # it up to 60s, where NGINX skips it for 10s after one failure: a warning, not a note.
+        self.assertIn("nginx-passive-health-default", codes(report, "warning"))
+
+    def test_passive_health_default_is_info_with_explicit_connect_timeout(self):
+        _, report, _ = self._convert("proxy_pass http://pool;", extra="proxy_connect_timeout 2s;")
+        self.assertIn("nginx-passive-health-default", codes(report, "info"))
+        self.assertNotIn("nginx-passive-health-default", codes(report, "warning"))
+
+    def test_explicit_timeout_is_kept(self):
+        result, _, _ = self._convert("proxy_pass http://pool;", extra="proxy_read_timeout 5s;")
+        proxy = self._proxy(result)
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"]), (60000, 5000))
+
+    def test_next_upstream_off_disables_retry(self):
+        for directive in ("proxy_next_upstream off;", "proxy_next_upstream_tries 1;"):
+            with self.subTest(directive=directive):
+                result, report, _ = self._convert("proxy_pass http://pool; " + directive)
+                self.assertNotIn("retry", self._proxy(result))
+                self.assertNotIn("nginx-directive-omitted", codes(report))
+
+    def test_tries_caps_the_retries(self):
+        four = " ".join(f"server 127.0.0.1:1808{i};" for i in range(1, 5))
+        result, _, _ = self._convert("proxy_pass http://pool;", servers=four)
+        self.assertEqual(self._proxy(result)["retry"]["max_retries"], 3)
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream_tries 2;", servers=four)
+        self.assertEqual(self._proxy(result)["retry"]["max_retries"], 1)
+
+    def test_status_conditions_become_status_retries(self):
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error http_503 http_502;")
+        retry = self._proxy(result)["retry"]
+        self.assertEqual(retry["retryable_status_codes"], [502, 503])
+        self.assertTrue(retry["retry_on_connect_failure"])
+        self.assertNotIn("POST", retry["retryable_methods"])
+        # non_idempotent is not reproduced (stricter): POST/PATCH are never status-retried, so a request the backend
+        # may already have processed is not replayed (also not after Ferrum's own 504 on a read timeout).
+        result, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream http_504 non_idempotent;")
+        retry = self._proxy(result)["retry"]
+        self.assertFalse(retry["retry_on_connect_failure"])
+        self.assertNotIn("POST", retry["retryable_methods"])
+        self.assertIn("nginx-next-upstream", codes(report, "warning"))
+
+    def test_invalid_header_is_reported(self):
+        result, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout invalid_header;")
+        self.assertTrue(self._proxy(result)["retry"]["retry_on_connect_failure"])
+        self.assertIn("nginx-next-upstream", codes(report, "warning"))
+        # invalid_header alone gives no retry block, but the lost failover is still reported.
+        result, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream invalid_header;")
+        self.assertNotIn("retry", self._proxy(result))
+        self.assertIn("nginx-next-upstream", codes(report, "warning"))
+
+    def test_conditions_are_case_insensitive(self):
+        # NGINX parses the flags case-insensitively: OFF in the location overrides the server's policy.
+        result, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream OFF;",
+                                          extra="proxy_next_upstream error timeout http_503;")
+        self.assertNotIn("retry", self._proxy(result))
+        self.assertNotIn("nginx-next-upstream", codes(report))
+
+    def test_repeated_directives_combine(self):
+        # NGINX ORs the flags of repeated directives in one context, and off wins.
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream off; "
+                                     "proxy_next_upstream error timeout;")
+        self.assertNotIn("retry", self._proxy(result))
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout; "
+                                     "proxy_next_upstream http_502;")
+        retry = self._proxy(result)["retry"]
+        self.assertTrue(retry["retry_on_connect_failure"])
+        self.assertEqual(retry["retryable_status_codes"], [502])
+
+    def test_http_504_without_timeout_is_reported(self):
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error http_504;")
+        msgs = [c.message for c in report.caveats if c.code == "nginx-next-upstream"]
+        self.assertTrue(any("http_504" in m for m in msgs))
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout http_504;")
+        self.assertNotIn("nginx-next-upstream", codes(report))
+
+    def test_http_502_without_error_is_reported(self):
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream timeout http_502;")
+        msgs = [c.message for c in report.caveats if c.code == "nginx-next-upstream"]
+        self.assertTrue(any("http_502" in m for m in msgs))
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout http_502;")
+        self.assertNotIn("nginx-next-upstream", codes(report))
+
+    def test_repeated_status_conditions_are_deduplicated(self):
+        result, _, _ = self._convert("proxy_pass http://pool; proxy_next_upstream error timeout http_503; "
+                                     "proxy_next_upstream http_503;")
+        self.assertEqual(self._proxy(result)["retry"]["retryable_status_codes"], [503])
+
+    def test_post_connect_failover_is_reported_once(self):
+        result, report, _ = nginx("""\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server {
+                listen 8000;
+                location /a/ { proxy_pass http://pool; }
+                location /b/ { proxy_pass http://pool; }
+              }
+            }
+            """)
+        self.assertEqual(sum(1 for c in report.caveats if c.code == "nginx-next-upstream-post-connect"), 1)
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream off;")
+        self.assertNotIn("nginx-next-upstream-post-connect", codes(report))
+
+    def test_unrepresentable_condition_details_are_reported(self):
+        for directive in ("proxy_next_upstream timeout;", "proxy_next_upstream error;",
+                          "proxy_next_upstream_timeout 1s;"):
+            with self.subTest(directive=directive):
+                result, report, _ = self._convert("proxy_pass http://pool; " + directive)
+                self.assertTrue(self._proxy(result)["retry"]["retry_on_connect_failure"])
+                self.assertIn("nginx-next-upstream", codes(report, "warning"))
+        result, report, _ = self._convert("proxy_pass http://pool;")
+        self.assertNotIn("nginx-next-upstream", codes(report))
+
+    def test_streamed_request_bodies_get_no_retry(self):
+        # A Ferrum retry block buffers the whole request before dispatch; NGINX streams with
+        # proxy_request_buffering off, so the failover is reported instead of emitted.
+        result, report, _ = self._convert("proxy_pass http://pool; proxy_request_buffering off;")
+        self.assertNotIn("retry", self._proxy(result))
+        self.assertIn("nginx-next-upstream", codes(report, "warning"))
+
+    def test_proxy_and_grpc_timeouts_are_separate(self):
+        result, _, _ = self._convert("grpc_pass grpc://pool;", extra="proxy_read_timeout 5s;")
+        self.assertEqual(self._proxy(result)["backend_read_timeout_ms"], 60000)
+        result, _, _ = self._convert("grpc_pass grpc://pool;", extra="grpc_read_timeout 5s;")
+        self.assertEqual(self._proxy(result)["backend_read_timeout_ms"], 5000)
+        result, _, _ = self._convert("proxy_pass http://pool;", extra="grpc_read_timeout 5s;")
+        self.assertEqual(self._proxy(result)["backend_read_timeout_ms"], 60000)
+
+    def test_single_server_backup_and_direct_backends_get_no_retry(self):
+        cases = [("proxy_pass http://pool;", "server 127.0.0.1:18081;"),
+                 ("proxy_pass http://pool;", "server 127.0.0.1:18081; server 127.0.0.1:18082 backup;"),
+                 ("proxy_pass http://127.0.0.1:18081;", "server 127.0.0.1:18081; server 127.0.0.1:18082;")]
+        for location, servers in cases:
+            with self.subTest(location=location, servers=servers):
+                result, _, _ = self._convert(location, servers=servers)
+                proxy = self._proxy(result)
+                self.assertNotIn("retry", proxy)
+                self.assertEqual(proxy["backend_read_timeout_ms"], 60000)
+
+    def test_grpc_next_upstream(self):
+        # grpc_pass streams the request; a Ferrum retry block would buffer it and break streaming RPCs, so NGINX's
+        # default failover is reported, not emitted.
+        result, report, _ = self._convert("grpc_pass grpc://pool;")
+        self.assertNotIn("retry", self._proxy(result))
+        self.assertIn("nginx-next-upstream", codes(report, "warning"))
+        result, report, _ = self._convert("grpc_pass grpc://pool; grpc_next_upstream off;")
+        self.assertNotIn("retry", self._proxy(result))
+        self.assertNotIn("nginx-next-upstream", codes(report))
+
+    def test_explicit_passive_health_has_no_default_note(self):
+        result, report, _ = self._convert(
+            "proxy_pass http://pool;", servers="server 127.0.0.1:18081 max_fails=2; server 127.0.0.1:18082 max_fails=2;")
+        self.assertNotIn("nginx-passive-health-default", codes(report))
+
+    # A Ferrum retry block makes Ferrum hold the request body in memory before the first attempt (ferrum-edge
+    # src/proxy/mod.rs: stream_request_body = !has_retry && ...), within backend_read_timeout_ms (408) and the shared
+    # FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES budget (256 MiB by default).
+    @staticmethod
+    def _two_locations(first: str, second: str, extra: str = ""):
+        return nginx("""\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server {
+                listen 8000;
+                %s
+                location /a/ { %s }
+                location /b/ { %s }
+              }
+            }
+            """ % (extra, first, second))
+
+    def _buffering(self, report):
+        return [c for c in report.caveats if c.code == "nginx-next-upstream-buffering"]
+
+    def test_retry_buffering_is_reported_once(self):
+        result, report, _ = self._two_locations("proxy_pass http://pool;", "proxy_pass http://pool;")
+        self.assertIn("retry", one_proxy(self, result.config, "/a"))
+        self.assertIn("retry", one_proxy(self, result.config, "/b"))
+        buffering = self._buffering(report)
+        self.assertEqual(len(buffering), 1)
+        self.assertEqual(buffering[0].severity, "warning")
+        for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", "256 MiB"):
+            self.assertIn(text, buffering[0].message)
+        self.assertIn("proxy_next_upstream off", buffering[0].action)
+
+    def test_no_buffering_warning_without_a_retry(self):
+        for location in ("proxy_pass http://pool; proxy_next_upstream off;", "proxy_pass http://127.0.0.1:18081;",
+                         "grpc_pass grpc://pool;"):
+            with self.subTest(location=location):
+                result, report, _ = self._convert(location)
+                self.assertNotIn("retry", self._proxy(result))
+                self.assertNotIn("nginx-next-upstream-buffering", codes(report))
+
+    def test_large_body_route_gets_no_default_retry(self):
+        # A buffered upload above the 256 MiB budget is always refused; NGINX spools it to disk. Where only NGINX's
+        # implicit default asks for the failover, it is left off and reported for the route.
+        for size in ("0", "2g", "257m"):
+            with self.subTest(size=size):
+                result, report, _ = self._two_locations(f"client_max_body_size {size}; proxy_pass http://pool;",
+                                                        "proxy_pass http://127.0.0.1:18081;")
+                self.assertNotIn("retry", one_proxy(self, result.config, "/a"))
+                skipped = [c for c in report.caveats if c.code == "nginx-next-upstream-body-size"]
+                self.assertEqual(len(skipped), 1)
+                self.assertEqual(skipped[0].severity, "warning")
+                self.assertIn("/a/", skipped[0].ref)
+                self.assertIn("FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", skipped[0].message)
+                self.assertNotIn("nginx-next-upstream-buffering", codes(report))
+        # At the budget the default failover is kept.
+        result, report, _ = self._convert("client_max_body_size 256m; proxy_pass http://pool;")
+        self.assertIn("retry", self._proxy(result))
+        self.assertNotIn("nginx-next-upstream-body-size", codes(report))
+
+    def test_explicit_next_upstream_keeps_the_retry_for_large_bodies(self):
+        for directive in ("proxy_next_upstream error timeout;", "proxy_next_upstream_tries 0;"):
+            with self.subTest(directive=directive):
+                result, report, _ = self._convert(f"client_max_body_size 2g; proxy_pass http://pool; {directive}")
+                self.assertEqual(self._proxy(result)["retry"]["max_retries"], 1)
+                self.assertNotIn("nginx-next-upstream-body-size", codes(report))
+                self.assertEqual(len(self._buffering(report)), 1)
+        # An explicit setting at the server level counts too.
+        result, report, _ = self._convert("client_max_body_size 2g; proxy_pass http://pool;",
+                                          extra="proxy_next_upstream error timeout;")
+        self.assertIn("retry", self._proxy(result))
+        self.assertNotIn("nginx-next-upstream-body-size", codes(report))
+
+    def test_body_size_streaming_caveat_skips_retry_routes(self):
+        # A route with a retry block collects the body first, so the streaming caveat must not claim it streams.
+        _, report, _ = self._convert("proxy_pass http://pool;")
+        self.assertNotIn("nginx-body-size-streaming", codes(report))
+        _, report, _ = self._two_locations("proxy_pass http://pool;", "proxy_pass http://127.0.0.1:18081;")
+        streaming = [c for c in report.caveats if c.code == "nginx-body-size-streaming"]
+        self.assertEqual(len(streaming), 1)
+        self.assertIn("1 of 2 route(s)", streaming[0].message)
+        # A status-only retry applies to NGINX's idempotent methods only, so a POST on that route still streams.
+        _, report, _ = self._convert("proxy_pass http://pool; proxy_next_upstream http_503;")
+        streaming = [c for c in report.caveats if c.code == "nginx-body-size-streaming"]
+        self.assertEqual(len(streaming), 1)
+        self.assertNotIn("route(s): routes", streaming[0].message)
+
+    def test_caveats_count_only_routes_the_emitter_keeps(self):
+        # The port 8080 server is an extra listener the emitter refuses: its default retry and 60s connect timeout
+        # never reach the output, so neither the buffering warning nor the passive-health warning may count it.
+        result, report, _ = nginx("""\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server { listen 80; location / { proxy_pass http://pool; proxy_next_upstream off;
+                                                proxy_connect_timeout 2s; } }
+              server { listen 8080; location / { proxy_pass http://pool; } }
+            }
+            """)
+        self.assertIn("extra-listener-refused", codes(report))
+        self.assertNotIn("retry", one_proxy(self, result.config, "/"))
+        self.assertFalse(codes(report) & {"nginx-next-upstream-buffering", "nginx-next-upstream-post-connect"})
+        self.assertIn("nginx-passive-health-default", codes(report, "info"))
+        self.assertNotIn("nginx-passive-health-default", codes(report, "warning"))
+
+    def test_emitter_refusals_drop_body_size_and_passive_health_caveats(self):
+        # Only the port 80 server is emitted. When it is a direct backend, the pool on the refused port 8080 is not
+        # in the output, so no passive-health caveat describes it. When it uses the pool's default retry, every
+        # emitted route collects its body, so the streaming caveat must not claim "1 of 2 route(s)" stream.
+        text = """\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server { listen 80; location / { proxy_pass %s; } }
+              server { listen 8080; location / { proxy_pass %s; } }
+            }
+            """
+        _, report, _ = nginx(text % ("http://127.0.0.1:18089", "http://pool"))
+        self.assertIn("extra-listener-refused", codes(report))
+        self.assertNotIn("nginx-passive-health-default", codes(report))
+        self.assertIn("nginx-body-size-streaming", codes(report))
+        _, report, _ = nginx(text % ("http://pool", "http://127.0.0.1:18089"))
+        self.assertIn("extra-listener-refused", codes(report))
+        self.assertNotIn("nginx-body-size-streaming", codes(report))
+        self.assertIn("nginx-next-upstream-buffering", codes(report))
+
+    def test_passive_health_names_both_directives_for_a_shared_upstream(self):
+        # One upstream block used by proxy_pass https:// and grpc_pass grpcs:// with different TLS names becomes two
+        # Ferrum upstreams with one source ref; the single caveat names both connect timeout directives.
+        _, report, plan = nginx("""\
+            events {}
+            http {
+              upstream pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server {
+                listen 8000;
+                location /a/ { proxy_pass https://pool; proxy_ssl_verify on; proxy_ssl_name a.test;
+                               proxy_ssl_server_name on; proxy_ssl_trusted_certificate /etc/ca.pem; }
+                location /b/ { grpc_pass grpcs://pool; grpc_ssl_verify on; grpc_ssl_name b.test;
+                               grpc_ssl_server_name on; grpc_ssl_trusted_certificate /etc/ca.pem; }
+              }
+            }
+            """)
+        self.assertEqual(len(plan.upstreams), 2)
+        notes = [c for c in report.caveats if c.code == "nginx-passive-health-default"]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("grpc_connect_timeout", notes[0].action)
+        self.assertIn("proxy_connect_timeout", notes[0].action)
+
+    def test_passive_health_warning_names_the_grpc_directive(self):
+        _, report, _ = self._convert("grpc_pass grpc://pool;")
+        note = next(c for c in report.caveats if c.code == "nginx-passive-health-default")
+        self.assertEqual(note.severity, "warning")
+        self.assertIn("grpc_connect_timeout", note.action)
+        self.assertNotIn("proxy_connect_timeout", note.action)
+
+    def test_passive_health_note_does_not_promise_a_skipped_failover(self):
+        _, report, _ = self._convert("client_max_body_size 512m; proxy_pass http://pool;")
+        self.assertIn("nginx-next-upstream-body-size", codes(report))
+        note = next(c for c in report.caveats if c.code == "nginx-passive-health-default")
+        self.assertNotIn("unless next_upstream is off", note.message)
+        self.assertIn("only on routes that got a retry block", note.message)
+
+
 class NginxLargeWeightTest(unittest.TestCase):
     """Weights above Ferrum's 65535 limit are fitted for the whole upstream, never clipped one by one."""
 
@@ -4245,6 +4591,128 @@ class NginxWeightBlindAlgorithmTest(unittest.TestCase):
         self.assertEqual(upstream["algorithm"], "weighted_round_robin")
         self.assertNotIn("upstream-weights-ignored", codes(report))
 
+
+
+class NginxReturnContentTypeTest(unittest.TestCase):
+    # #40: NGINX gives a `return` text response the types-map type of the URI's extension, else default_type
+    # (inherited; built-in default text/plain). The converter always answered text/plain.
+    @staticmethod
+    def _convert(http_extra: str, server_extra: str, location: str):
+        return nginx("""\
+            events {}
+            http {
+              %s
+              server {
+                listen 8000;
+                %s
+                %s
+              }
+            }
+            """ % (http_extra, server_extra, location))
+
+    def _content_type(self, result, path):
+        proxy = one_proxy(self, result.config, path)
+        return plugin(self, result.config, proxy, "request_termination")["config"]["content_type"]
+
+    def test_local_default_type(self):
+        result, report, _ = self._convert("", "", "location = /health { default_type application/json; "
+                                                  "return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/health"), "application/json")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_inherited_default_type(self):
+        for http_extra, server_extra in (("default_type application/json;", ""),
+                                         ("default_type text/html;", "default_type application/json;")):
+            with self.subTest(http=http_extra, server=server_extra):
+                result, _, _ = self._convert(http_extra, server_extra, "location = /health { return 200 '{}'; }")
+                self.assertEqual(self._content_type(result, "=/health"), "application/json")
+
+    def test_server_level_return(self):
+        result, _, _ = self._convert("", "default_type application/json; return 200 '{}';", "")
+        self.assertEqual(self._content_type(result, "/"), "application/json")
+
+    def test_plain_text_control(self):
+        result, report, _ = self._convert("", "", "location = /health { return 200 'ok'; }")
+        self.assertEqual(self._content_type(result, "=/health"), "text/plain")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_builtin_types_for_an_exact_extension(self):
+        result, _, _ = self._convert("", "", "location = /index.html { return 200 'hi'; }")
+        self.assertEqual(self._content_type(result, "=/index.html"), "text/html")
+
+    def test_types_map_dependence_is_reported(self):
+        # mime.types is not read: an exact location with an extension, or any non-exact location, can get a type
+        # from the map that Ferrum does not reproduce.
+        result, report, _ = self._convert("include mime.types; default_type application/octet-stream;", "",
+                                          "location = /data.json { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/data.json"), "application/octet-stream")
+        self.assertIn("nginx-return-content-type", codes(report, "warning"))
+        result, report, _ = self._convert("include mime.types; default_type application/json;", "",
+                                          "location /api/ { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "/api"), "application/json")
+        self.assertIn("nginx-return-content-type", codes(report, "info"))
+        result, report, _ = self._convert("include mime.types; default_type application/json;", "",
+                                          "location = /health { return 200 '{}'; }")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_empty_default_type_only_affects_return_responses(self):
+        # NGINX accepts any string; an unrepresentable one refuses only a return response that uses it.
+        result, _, _ = self._convert('default_type "";', "",
+                                     "location /api/ { proxy_pass http://127.0.0.1:8080; } "
+                                     "location = /json { default_type application/json; return 200 '{}'; } "
+                                     "location = /bare { return 200 'x'; }")
+        status = {p.get("listen_path"): p["labels"]["ferrum-migration/status"] for p in result.config["proxies"]}
+        self.assertEqual(status["/api"], "migrated")
+        self.assertEqual(self._content_type(result, "=/json"), "application/json")
+        self.assertEqual(status["=/bare"], "refused")
+
+    def test_default_type_whitespace_and_escapes(self):
+        # Ferrum accepts surrounding whitespace in content_type; escapes are not decoded, so they fail closed.
+        result, _, _ = self._convert("", "", "location = /a { default_type 'application/json '; return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/a").strip(), "application/json")
+        result, _, _ = self._convert("", "", "location = /b { default_type 'application/json; profile=\\\"x\\\"'; "
+                                             "return 200 '{}'; }")
+        self.assertEqual(one_proxy(self, result.config, "=/b")["labels"]["ferrum-migration/status"], "refused")
+
+    def test_inline_and_empty_types_blocks(self):
+        # An inline types block is read; an empty one turns extension mapping off (no caveat).
+        result, report, _ = self._convert("include mime.types;", "types { application/json json; }",
+                                          "location = /data.json { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/data.json"), "application/json")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+        result, report, _ = self._convert("include mime.types;", "",
+                                          "location = /file.jpg { types {} default_type application/octet-stream; "
+                                          "return 200 'test'; }")
+        self.assertEqual(self._content_type(result, "=/file.jpg"), "application/octet-stream")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_status_only_return_does_not_consult_types(self):
+        for location in ("location = /error.json { return 404; }",
+                         'location = /error.json { default_type ""; return 404 ""; }'):
+            with self.subTest(location=location):
+                result, report, _ = self._convert("include mime.types;", "", location)
+                self.assertEqual(self._content_type(result, "=/error.json"), "text/plain")
+                self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_unread_types_files_are_reported(self):
+        # An include inside a types block, or mime.types next to an inline block, may map the extension.
+        for http_extra, server_extra in (("", "types { include custom.types; }"),
+                                         ("", "types { text/plain json; } include mime.types;")):
+            with self.subTest(http=http_extra, server=server_extra):
+                _, report, _ = self._convert(http_extra, server_extra, "location = /data.json { return 200 '{}'; }")
+                self.assertIn("nginx-return-content-type", codes(report, "warning"))
+
+    def test_builtin_types_on_a_non_exact_location_are_noted(self):
+        _, report, _ = self._convert("", "", "location ~ [.]html$ { default_type application/json; "
+                                             "return 200 '{}'; }")
+        self.assertIn("nginx-return-content-type", codes(report, "info"))
+
+    def test_leading_dot_is_not_an_extension(self):
+        result, _, _ = self._convert("", "", "location = /.html { default_type application/json; "
+                                             "return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/.html"), "application/json")
+        _, report, _ = self._convert("include mime.types;", "", "location = /.env { return 200 'x'; }")
+        self.assertNotIn("nginx-return-content-type", codes(report))
 
 
 class NginxBodySizeStreamingTest(unittest.TestCase):

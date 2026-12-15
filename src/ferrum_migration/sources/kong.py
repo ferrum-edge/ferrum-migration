@@ -9,6 +9,7 @@ first.
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
 from collections import Counter
@@ -23,11 +24,14 @@ from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, check_route_bud
                      correlation_id_header_ok, cors_config, hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
                      is_canonical_http_origin, mapping, query_rule, request_header_rule, response_header_rule, seq,
-                     str_list, streaming_body_limit_message)
+                     retry_buffering_message, str_list, streaming_body_limit_message)
 
 PLATFORM = "kong"
 HTTP_PROTOCOLS = {"http", "https", "grpc", "grpcs", "ws", "wss"}
 STREAM_PROTOCOLS = {"tcp", "tls", "udp", "tls_passthrough"}
+#: Kong service schema defaults (kong/db/schema/entities/services.lua).
+KONG_DEFAULT_TIMEOUT_MS = 60_000
+KONG_DEFAULT_RETRIES = 5
 TLS_PROTOCOLS = {"https", "grpcs", "wss"}
 SERVICE_SCHEMES = {"http": "http", "grpc": "http", "ws": "http", "https": "https", "grpcs": "https", "wss": "https"}
 OBSERVABILITY_PLUGINS = {
@@ -249,6 +253,8 @@ class _Kong:
         self._check_regex_overlaps()
         self._build_consumers(consumers)
         self._note_certificates()
+        # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
+        self.plan.final_route_reports.append(self._report_retries)
         if self.client_ip_asserted_used:
             self.report.warning(
                 "kong-trusted-ips-asserted", "kong client address",
@@ -1345,12 +1351,26 @@ class _Kong:
         else:
             result["backend"] = BackendRef(scheme=scheme, host=host, port=port, tls=tls)
         result["path"] = path if isinstance(path, str) and path not in ("", "/") else None
+        # Kong's service schema defaults the three timeouts to 60000 ms and retries to 5. Ferrum's defaults differ
+        # (5s connect, 30s read/write, no retry), so an omitted Kong field is written out with Kong's default.
         for field_name, attr in (("connect_timeout", "connect"), ("read_timeout", "read"), ("write_timeout", "write")):
-            value = util.as_int(service.get(field_name))
+            raw_value = service.get(field_name)
+            value = KONG_DEFAULT_TIMEOUT_MS if raw_value is None else util.as_int(raw_value)
             if value is not None:
                 result[attr] = value
-        retries = util.as_int(service.get("retries"))
-        if retries:
+        raw_retries = service.get("retries")
+        retries = KONG_DEFAULT_RETRIES if raw_retries is None else util.as_int(raw_retries)
+        if retries and protocol in ("grpc", "grpcs"):
+            # An effective Ferrum retry block makes Ferrum collect the whole request before the first attempt
+            # (ferrum-edge docs/retry.md, Request Body Handling), while Kong streams gRPC: emitting it would stall
+            # client- and bidirectional-streaming RPCs.
+            self.report.warning("kong-grpc-retries", ref,
+                                "Service retries are not migrated for this gRPC service: a Ferrum retry block makes "
+                                "Ferrum collect the whole request before contacting the backend, which breaks "
+                                "client- and bidirectional-streaming RPCs that Kong streams. A request to a failed "
+                                "target fails instead of moving to another target.",
+                                "Add health checks to the Ferrum upstream so failed targets leave the rotation.")
+        elif retries:
             result["retry"] = {"max_retries": min(retries, util.MAX_RETRIES), "retry_on_connect_failure": True,
                                "retryable_status_codes": []}
         return result
@@ -1706,8 +1726,35 @@ class _Kong:
                 spec.read_timeout_ms = backend_info.get("read")
                 spec.write_timeout_ms = backend_info.get("write")
                 spec.retry = backend_info.get("retry")
+                if spec.retry and route.get("request_buffering") is False:
+                    # Kong streams this route's request body; a Ferrum retry block would buffer it first.
+                    spec.retry = None
+                    self.report.warning("kong-request-buffering-retries", ref,
+                                        "Service retries are not migrated for this route: it sets request_buffering: "
+                                        "false, so Kong streams the request body, while a Ferrum retry block makes "
+                                        "Ferrum collect the whole request before contacting the backend.",
+                                        "Add health checks to the Ferrum upstream so failed targets leave the "
+                                        "rotation.")
                 spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in plugins]
             self.plan.routes.append(spec)
+
+    def _report_retries(self) -> None:
+        """Once per conversion, report what the migrated service retries do not reproduce."""
+        retry_routes = sum(1 for spec in self.plan.routes if spec.retry and not spec.skip and not spec.refusals)
+        if not retry_routes:
+            return
+        self.report.warning("kong-retries-post-connect", "kong services retries",
+                            f"{retry_routes} route(s) get their service's retries (5 when the service omits "
+                            "retries) as Ferrum retry_on_connect_failure, which only retries failures before the "
+                            "request reached the backend. Kong also retries after a connection reset or a timeout "
+                            "once the request was sent; those requests fail in Ferrum (502/504) instead.",
+                            "Add 502/504 to retryable_status_codes in Ferrum only if the backends may receive such "
+                            "requests twice.")
+        self.report.warning("kong-retries-buffering", "kong services retries",
+                            retry_buffering_message("Kong", retry_routes),
+                            "Remove retry from upload routes in the generated config, or set retries: 0 on the "
+                            "service (or request_buffering: false on the route) in the source, or raise "
+                            "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
 
     def _check_disabled_service_interactions(self) -> None:
         """Fail closed when omitting disabled-service routes interacts with regex routes or mixed router flavors."""
@@ -2067,7 +2114,96 @@ def _kong_ip_restriction(self: _Kong, config: dict, ref: str) -> tuple:
     gated = self._client_ip_control(ref, "ip-restriction")
     if gated is not None:
         return gated
-    return ("plugin", PluginSpec("ip_restriction", plugin_config, ref))
+    translated = _kong_ipv4_mapped_entries(self, plugin_config, ref)
+    if translated[0] == "refuse":
+        return translated
+    return ("plugin", PluginSpec("ip_restriction", translated[1], ref))
+
+
+#: IPv4-mapped IPv6 addresses (``::ffff:a.b.c.d``).
+_IPV4_MAPPED = ipaddress.IPv6Network("::ffff:0:0/96")
+#: An ``ip_restriction`` that denies every client: each family's whole range.
+_DENY_EVERY_CLIENT = ["0.0.0.0/0", "::/0"]
+
+
+def _is_ipv4_mapped(network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    return isinstance(network, ipaddress.IPv6Network) and network.subnet_of(_IPV4_MAPPED)
+
+
+def _mapped_entry_label(entry: str, network: ipaddress.IPv6Network) -> str:
+    """An IPv4-mapped entry with its dotted IPv4 part, the same on every supported Python version."""
+    address = f"::ffff:{network.network_address.ipv4_mapped}"
+    return f"{address}/{network.prefixlen}" if "/" in entry else address
+
+
+def _kong_ipv4_mapped_entries(self: _Kong, plugin_config: dict[str, list[str]], ref: str) -> tuple:
+    """Translate ip-restriction entries written as IPv4-mapped IPv6 networks as Kong matches them.
+
+    Kong's matcher (lua-resty-ipmatcher, pinned by Kong) stores an IPv4-mapped entry (``::ffff:a.b.c.d``) as an IPv6
+    rule and compares a 4-byte client address with IPv4 rules only, so an IPv4 client never matches a mapped entry,
+    and a mapped client (``::ffff:a.b.c.d`` on a dual-stack listener) is compared with IPv6 rules only. Ferrum's
+    ``ip_restriction`` reads a mapped entry of /96 or longer as its IPv4 network and compares a mapped client as its
+    IPv4 address (ferrum-edge ``src/plugins/ip_restriction.rs``), so a wider IPv6 entry such as ``::/0`` never
+    matches it. Never looser than Kong:
+
+    * a mapped ``allow`` entry is left out (Ferrum would admit its IPv4 addresses, which Kong does not); when every
+      allow entry is mapped, Kong admits no IPv4 client and the plugin denies every client;
+    * a mapped ``deny`` entry is kept: Ferrum then also denies those IPv4 clients, which is stricter;
+    * a wider IPv6 ``deny`` entry holding mapped addresses, with no IPv4 entry and no allow list, denies mapped
+      clients in Kong but not in Ferrum: refused.
+
+    Returns ``("plugin", config)`` or a refusal outcome.
+    """
+    allow = plugin_config.get("allow", [])
+    deny = plugin_config.get("deny", [])
+    networks = {entry: ipaddress.ip_network(entry) for entry in allow + deny}
+    has_ipv4_entry = any(network.version == 4 for network in networks.values())
+    wide_deny = any(isinstance(networks[entry], ipaddress.IPv6Network) and networks[entry].prefixlen < 96
+                    and _IPV4_MAPPED.subnet_of(networks[entry]) for entry in deny)
+    every_ipv4_denied = any(networks[entry] == _IPV4_MAPPED for entry in deny)
+    if wide_deny and not has_ipv4_entry and not allow and not every_ipv4_denied:
+        self.report.error(
+            "kong-ip-restriction-ipv6-deny", ref,
+            "A deny entry is an IPv6 network holding IPv4-mapped addresses (such as ::/0) and the plugin has no IPv4 "
+            "entry: Kong applies it to IPv4-mapped clients (a dual-stack listener) whereas Ferrum compares them as "
+            "IPv4 addresses, so the routes this plugin applies to were refused (fail closed).",
+            "State what IPv4 clients get with an IPv4 entry in the plugin's allow or deny list, then convert again.")
+        return ("refuse", "a deny entry is an IPv6 network holding IPv4-mapped addresses and no entry is IPv4: Kong "
+                          "applies it to IPv4-mapped clients whereas Ferrum compares them as IPv4 addresses")
+    translated: dict[str, list[str]] = {}
+    mapped_allow = [entry for entry in allow if _is_ipv4_mapped(networks[entry])]
+    kept_allow = [entry for entry in allow if entry not in mapped_allow]
+    if mapped_allow:
+        labels = ", ".join(_mapped_entry_label(entry, networks[entry]) for entry in mapped_allow)
+        if not kept_allow:
+            self.report.warning(
+                "kong-ip-restriction-mapped", ref,
+                f"Every allow entry is an IPv4-mapped IPv6 network ({labels}). Kong compares IPv4 clients with IPv4 "
+                "entries only, so it admits no IPv4 client here, whereas Ferrum would admit those IPv4 addresses; "
+                "the plugin denies every client (stricter for IPv4-mapped clients of a dual-stack listener).",
+                "Write the entries as IPv4 networks if IPv4 clients were meant.")
+            return ("plugin", {"deny": list(_DENY_EVERY_CLIENT)})
+        self.report.warning(
+            "kong-ip-restriction-mapped", ref,
+            f"IPv4-mapped allow entries left out ({labels}): Kong compares IPv4 clients with IPv4 entries only, "
+            "whereas Ferrum would admit those IPv4 addresses (stricter for IPv4-mapped clients of a dual-stack "
+            "listener).",
+            "Write the entries as IPv4 networks if IPv4 clients were meant.")
+        translated["allow"] = kept_allow
+    elif allow:
+        translated["allow"] = allow
+    mapped_deny = [entry for entry in deny if _is_ipv4_mapped(networks[entry])]
+    if mapped_deny:
+        labels = ", ".join(_mapped_entry_label(entry, networks[entry]) for entry in mapped_deny)
+        self.report.warning(
+            "kong-ip-restriction-mapped", ref,
+            f"IPv4-mapped deny entries kept ({labels}): Kong applies them to IPv4-mapped clients only, whereas "
+            "Ferrum also denies those IPv4 addresses (stricter).",
+            "Write the entries as IPv4 networks if IPv4 clients were meant, or remove them.")
+    if deny:
+        translated["deny"] = [_mapped_entry_label(entry, networks[entry]) if entry in mapped_deny else entry
+                              for entry in deny]
+    return ("plugin", translated)
 
 
 def _kong_request_size(self: _Kong, config: dict, ref: str) -> tuple:

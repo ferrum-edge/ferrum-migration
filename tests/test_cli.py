@@ -481,7 +481,8 @@ class CliTest(unittest.TestCase):
 
     def test_strict_turns_body_size_streaming_warning_into_review(self):
         # #33: a body limit migrated as a Ferrum streaming limit exits 0 with a warning, and 4 under --strict.
-        # The same input without the limit has no warning at all, so the limit is what trips --strict.
+        # The same input without the limit has no streaming warning. (Since #48 every forwarding Kong route also
+        # carries Kong's default timeouts and therefore the timeout-approximate warning, so --strict exits 4 for both.)
         def kong_file(name, plugins):
             path = os.path.join(self.temp.name, name)
             with open(path, "w", encoding="utf-8") as handle:
@@ -491,7 +492,9 @@ class CliTest(unittest.TestCase):
             return path
 
         baseline = kong_file("plain.yaml", [])
-        self.assertEqual(run_cli("check", baseline, "--from", "kong", "--strict")[0], 0)
+        code, out, _err = run_cli("check", baseline, "--from", "kong", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("kong-request-size-streaming", [c["code"] for c in json.loads(out)["caveats"]])
         limited = kong_file("limited.yaml", [{"name": "request-size-limiting",
                                                "config": {"allowed_payload_size": 64, "size_unit": "kilobytes"}}])
         code, out, _err = run_cli("check", limited, "--from", "kong", "--json")
