@@ -132,7 +132,7 @@ configure `FERRUM_TRUSTED_PROXIES` (and `FERRUM_REAL_IP_HEADER`) by hand and rec
 | `upstream` servers/weights, `least_conn`, `ip_hash`, `hash $remote_addr`, `random`, `max_fails`/`fail_timeout` | upstream targets, algorithms, passive health (approximate) | `backup`/`down` servers dropped; unequal `weight=` with `random`, `least_conn` or `ip_hash` has no effect in Ferrum (warning `upstream-weights-ignored`) |
 | `proxy_set_header Host $host` | `preserve_host_header: true` | other static headers → `request_transformer` update; `$remote_addr`/`$request_id`/`$http_x` → templates; a custom `Host` value is not representable (warning `nginx-host-override`). A `proxy_pass` to an `upstream` block with no `Host` rule (or `Host $proxy_host`) sends the block's name in NGINX but the selected target's address and port in Ferrum, which has no per-proxy upstream Host override (warning `nginx-upstream-host`, unless every server is that name on the scheme's default port). A direct `proxy_pass http://host:port` sends the same authority in both. `grpc_pass` is not checked |
 | `add_header`, `proxy_hide_header` | `response_transformer` update/remove | variables dropped (warning) |
-| `allow`/`deny` (first match wins) | `ip_restriction` (never looser; warnings when stricter) | location with only `deny all` → 403 termination |
+| `allow`/`deny` (first match wins) | `ip_restriction` (never looser; warnings when stricter) | location with only `deny all` → 403 termination. IPv4-mapped IPv6 entries (`::ffff:a.b.c.d/96` or longer) are IPv4 networks in Ferrum, which also compares an IPv4-mapped client as its IPv4 address (`src/plugins/ip_restriction.rs`); NGINX keeps IPv4 and IPv6 rules apart and compares IPv4 clients, and IPv4-mapped clients whenever the level has an IPv4 rule (`all` is one), with the IPv4 rules only. So a mapped `allow` entry is left out (warning `nginx-access-rules` naming it; NGINX never matches it where allow entries are migrated), a mapped `deny` entry is kept (Ferrum also denies those IPv4 clients: stricter, warning), and a `deny` entry that is a wider IPv6 network holding mapped addresses (`::/0`, `::/80`) at a level without an IPv4 rule refuses the route, because NGINX applies it to IPv4-mapped clients and Ferrum does not |
 | `return` (static) | `request_termination` | 444 → 403; a text response's `content_type` is the effective (inherited) `default_type`, `text/plain` when none is set, as in NGINX. NGINX first looks the request URI's extension up in its types map: without a `types` block or `include mime.types`, only the built-in `html`/`gif`/`jpg` are known and an exact location with one of those extensions gets that type. An inline `types` block is read (an empty `types {}` turns extension mapping off). With an included types file (`include mime.types`, or an `include` inside a `types` block), which is not read, an exact location with an extension is reported (warning `nginx-return-content-type`). Any other location under a non-empty map, the built-in one included, is noted (info `nginx-return-content-type`), since Ferrum answers with `default_type` for every URI. A dot that starts the last path segment (`/.env`) is not an extension. A status-only `return 404;` (or an empty text) does not consult the map. A `default_type` that is not a representable header value refuses only the return routes that use it. The `charset` directive is not reflected in the media type |
 | `auth_basic` | `basic_auth` without credentials (fail closed) | htpasswd never read |
 | `limit_req` + `limit_req_zone` (`$binary_remote_addr`, `$server_name`) | `rate_limiting` (shared per zone) | burst/delay differ (warning) |
@@ -212,7 +212,7 @@ not exercise it.
 |---|---|---|
 | `Gateway` servers (HTTP, HTTPS SIMPLE/MUTUAL with file paths) | ports, TLS-only, frontend cert/client CA | `credentialName` Secrets are never read (warning). `httpsRedirect: true` servers fold into TLS-only only when at least one live (unrefused) HTTPS route exists and no other main-port plaintext routes exist; otherwise a refused placeholder is emitted for the redirect server's host scope and overlapping main-port projections are refused (`istio-frontend-scope-conflict`). PASSTHROUGH/AUTO_PASSTHROUGH/ISTIO_MUTUAL, and MUTUAL without a `caCertificates` file path, cannot be projected: on the main TLS port the routes bound to such a server are refused (placeholders), elsewhere the server is skipped. MUTUAL servers with different `caCertificates` → affected routes refused (`frontend-client-ca-scope`), never concatenated. MUTUAL/OPTIONAL_MUTUAL with `subjectAltNames`, `verifyCertificateSpki`, `verifyCertificateHash` or `caCrl` → refused (`istio-client-ca`). A host bound by both a plaintext and an HTTPS server gets one route set that keeps the HTTPS server's client CA or refusal (`istio-shared-host-tls`); `match.port` routes in that shared set are refused. Host scopes that overlap through different names (a wildcard and a host it covers) with a stricter HTTPS server or `match.port` routes refuse both projections (`istio-shared-host-scope`). Across separate bindings (other VirtualServices or Gateways), overlapping hosts with a different frontend (plaintext vs HTTPS, client CA, refused frontend) refuse every projection involved (`istio-frontend-scope-conflict`). HTTP servers on a non-main port are **not migrated** (`extra-listener-refused`) |
 | `Server.bind` | `FERRUM_PROXY_BIND_ADDRESS` | only when every HTTP(S) server binds the same IP address; otherwise servers with a specific address or Unix socket are skipped (`istio-server-bind`), never exposed on Ferrum's shared address |
-| `VirtualService` bound to a Gateway; `gateways: [mesh]` | edge routes; mesh routes reported only | not translated |
+| `VirtualService` bound to a Gateway; `gateways: [mesh]` | edge routes; mesh routes reported only | not translated. `spec.exportTo`: Istio serves a VirtualService on a gateway only when it is exported to the gateway *pods'* namespace (`PushContext.VirtualServicesForGateway`), which is not in the input. Omitted, empty or containing `*` (Istio's default `meshConfig.defaultVirtualServiceExportTo: "*"` is assumed when omitted) → bound as before; any other export list → the routes bound to a Gateway are refused (error `istio-virtualservice-export`, exit 4: placeholders, never forwarded); `["~"]` only → not migrated (warning; no gateway served it); malformed → not migrated (error) |
 | `http[].match` uri exact/prefix/regex, method exact | exact/prefix/regex, `allowed_methods` | headers/query/authority/... refused + poisoning. A VirtualService `uri.prefix` is a string prefix (`/api` also matched `/apix`): never widened, `prefix-string-siblings` error when such siblings do not reach an equivalent route. In VirtualServices marked `internal.istio.io/route-semantics: ingress|gateway` it is a path-separated prefix instead (see "Resolved from Ferrum Edge source"), so `/api` and `/apix` are disjoint routes. `ignoreUriCase` (exact/prefix) keeps the exact-case path only; routes that could receive the case variants are refused |
 | ordered `http[]` | first-match analysis | |
 | destinations, weights, ports | upstream / merged weighted upstream | subsets refused (need pod labels) |
@@ -312,18 +312,76 @@ Checked at Ferrum Edge `v1.1.0` (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`):
   which is what the prefix-sibling guards rely on.
 * `backend_path` composition: see "Forwarded path composition" above. An exact listen path forwards
   `backend_path` with an empty remainder, so exact-match rewrites are exact (no warning).
-* `FERRUM_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDRs, parsed strictly: one
-  invalid or empty entry fails `ferrum-edge validate` and startup (`docs/configuration.md`). The NGINX
-  translation suggests only IP/CIDR `set_real_ip_from` entries (normalized to their network) and reports
-  `unix:` and host names (`nginx-real-ip-source`). Ferrum reads `FERRUM_REAL_IP_HEADER` (one field-line with
-  one IP) from trusted peers and otherwise walks `X-Forwarded-For` right to left skipping trusted addresses
-  (`docs/client_ip_resolution.md`). NGINX `real_ip_header X-Forwarded-For` therefore translates only with
-  `real_ip_recursive on`; with the default `off` NGINX takes the last address even when it is trusted, so
-  nothing is suggested (`nginx-real-ip-recursive`). Another header (NGINX's default is `X-Real-IP`) is
-  suggested as `FERRUM_REAL_IP_HEADER`, reporting that Ferrum falls back to the `X-Forwarded-For` walk when
-  it is absent where NGINX keeps the connection address (`nginx-real-ip-fallback`).
-  `real_ip_header proxy_protocol` suggests the PROXY protocol settings, with the `set_real_ip_from`
-  addresses as `FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS`.
+* `FERRUM_TRUSTED_PROXIES` is a comma-separated list of IP addresses or CIDRs, parsed strictly: one invalid
+  or empty entry fails `ferrum-edge validate` and startup (`docs/configuration.md`). The NGINX translation
+  suggests only IP/CIDR `set_real_ip_from` entries (normalized to their network) and leaves out, with the
+  warning `nginx-real-ip-source`, `unix:`, host names, IPv6 zone indexes, and IPv6 networks that cover
+  IPv4-mapped addresses the scope's IPv4 entries do not already trust: NGINX matches an IPv4 or IPv4-mapped
+  peer against the IPv4 entries only, so such an entry trusts no such peer there, and the converter does not
+  let Ferrum (`src/util/cidr.rs`) trust it either. `::/0` next to `0.0.0.0/0` is kept. Ferrum reads
+  `FERRUM_REAL_IP_HEADER` (one field-line with one IP) from trusted peers and otherwise walks
+  `X-Forwarded-For` right to left skipping trusted addresses (`docs/client_ip_resolution.md`), keeping the
+  connecting proxy's address when every address in it is trusted (`src/proxy/client_ip.rs`). NGINX
+  `real_ip_header X-Forwarded-For` therefore never translates with the default `real_ip_recursive off`,
+  where NGINX takes the last address even when it is trusted, so nothing is suggested
+  (`nginx-real-ip-recursive`). With `real_ip_recursive on` the two walks agree except when every address is
+  trusted: NGINX then takes the leftmost one, Ferrum the connecting proxy's, both of them trusted addresses.
+  Another header (NGINX's default is `X-Real-IP`) is suggested as `FERRUM_REAL_IP_HEADER`, reporting that
+  Ferrum falls back to the `X-Forwarded-For` walk when it is absent where NGINX keeps the connection
+  address, and that Ferrum accepts only one field line holding one address where NGINX also reads an address
+  list, separated by commas or spaces (`nginx-real-ip-fallback`). A route whose controls admit a trusted
+  address or key on the client address (the per-route test described for `X-Forwarded-For` below) gets that
+  code as an error (exit 4): behind a proxy that writes a list, a bracketed IPv6 address or an IPv4 address
+  with leading zeros into the header, Ferrum would evaluate the proxy's address where NGINX evaluates the
+  client's. NGINX never reads a header whose name holds characters other than
+  letters, digits and hyphens (it drops such request headers by default: `ignore_invalid_headers`,
+  `underscores_in_headers`), nor one with an explicit empty name (unless an enclosing level named an ordinary
+  header, whose name NGINX's merge then keeps), so it never replaces the address there: such a scope migrates
+  as one without trusted proxies, or for a location as its server resolves the address, which Ferrum
+  reproduces (`nginx-real-ip-source`, warning). Where the input relaxes those defaults in any block, such a
+  name is not translated.
+  `real_ip_header proxy_protocol` suggests the PROXY protocol settings for the listeners the source had, with
+  the `set_real_ip_from` addresses as `FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS`.
+  The realip directives are read in every scope with NGINX inheritance (`set_real_ip_from` is
+  replaced by the innermost level that declares it; `real_ip_header`/`real_ip_recursive` are inherited)
+  and server/location occurrences are reported (`nginx-real-ip-scope`), because Ferrum's setting is
+  global. NGINX evaluates `allow`/`deny` and `limit_req` keyed by `$remote_addr`/`$binary_remote_addr`
+  against the resolved address, whereas Ferrum's `ip_restriction` and `limit_by: ip` use the socket
+  peer unless `FERRUM_TRUSTED_PROXIES` is set. When migrated routes carry such controls behind
+  `set_real_ip_from`: if all of them resolve the address the same way and the translation above is
+  exact (IP/CIDR sources only, no `proxy_protocol`, `X-Forwarded-For` only with recursion, values that
+  `ferrum.env` can carry; sources compare as a set, the header case-insensitively, and routes the
+  emitter drops, such as extra-listener routes, do not take part; a location whose realip
+  configuration differs from its server's is not exact, because NGINX applies the server's first and
+  skips the location's once that replaced the address), the
+  settings are written as active settings (`ferrum.conf` and `ferrum.env`). A `cp` profile writes
+  `FERRUM_REAL_IP_HEADER` as an active setting, because Ferrum's control plane refuses a data plane whose
+  header differs from its own (`src/grpc/cp_server.rs`), and lists `FERRUM_TRUSTED_PROXIES` as required on
+  data planes. Otherwise those routes are refused (`nginx-real-ip-ip-controls`, error), since Ferrum
+  would evaluate the proxy's address; with `proxy_protocol` the action names Ferrum's frontend PROXY protocol
+  settings, which stay commented suggestions. For `X-Forwarded-For` with recursion the result must not depend on
+  which trusted address is used: trusted networks that hold every IPv4 or IPv6 address (`0.0.0.0/0`, `::/0`,
+  or a union such as `0.0.0.0/1` plus `128.0.0.0/1`) refuse every such route, and a route whose migrated
+  allow/deny lists admit some trusted addresses and reject others is refused (Ferrum's `ip_restriction`
+  rejects an address outside a non-empty allow list or on the deny list, `src/plugins/ip_restriction.rs`).
+  A per-IP `limit_req` behind a trusted network wider than one address stays migrated with the error
+  `nginx-real-ip-limit-req`: a client whose own address is trusted is keyed by the proxy in Ferrum. Trusted
+  networks compare as Ferrum matches them: a trusted IPv4-mapped IPv6 network (`::ffff:a.b.c.d/96` or longer)
+  is its IPv4 network (`src/util/cidr.rs`). NGINX recognizes the list header only when spelled exactly `X-Forwarded-For`
+  (another letter case is an ordinary header, read from its first field line), so other spellings are not
+  translated. Ferrum splits `X-Forwarded-For` at commas, reads each entry as a bare address and otherwise
+  keeps the connecting proxy's address, where NGINX also splits at spaces and reads `address:port`,
+  `[IPv6]:port`, `[IPv6]` and leading-zero entries, evaluating the address. The result is therefore
+  exact only when every trusted proxy appends bare addresses, which the input cannot show. A route whose controls admit the trusted addresses or key on the client address (an
+  allow list that holds the proxies, a deny list, a per-IP `limit_req`) stays migrated with the active
+  settings and the error `nginx-real-ip-forwarded-for` (exit 4): behind a proxy that appends a port it would
+  admit, never deny, or share one limit for every client. Once every trusted proxy is known to write bare
+  addresses (each appended `X-Forwarded-For` entry, or the whole value of a named header, one plain IP
+  address), `--assert-nginx-trusted-proxies-write-bare-addresses` states it: the operator's statement, not
+  verified, which turns these errors (`nginx-real-ip-forwarded-for`, `nginx-real-ip-fallback`) into one
+  warning `nginx-real-ip-asserted` and lifts nothing else (refused with exit 2 for other sources). A
+  route whose allow/deny lists reject every trusted address denies such a request in Ferrum (stricter),
+  which is reported as a warning. Without such controls the settings stay suggestions.
   `FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP` / `_HTTPS` accept `off`, `v1`, `v2` or `auto` and always require the
   header. The suggestion is `auto` for NGINX (both versions, header required) and Envoy, or `v1`/`v2` when an
   Envoy listener disallows the other version; an Envoy listener with

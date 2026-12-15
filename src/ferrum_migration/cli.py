@@ -33,6 +33,7 @@ from .safe_load import read_input
 from .sources import DESCRIPTIONS, SOURCES
 from .sources.common import SourceContext
 from .sources.kong import REAL_IP_ASSERTION_FLAG
+from .sources.nginx import BARE_ADDRESSES_ASSERTION_FLAG
 from .sources.traefik import CONTROLS_ASSERTION_FLAG
 from .writer import write_output_files
 
@@ -93,6 +94,16 @@ def build_parser() -> argparse.ArgumentParser:
                                   "ip-restriction, rate-limiting by IP and hash_on: ip against the connection's "
                                   "address. The tool does not verify it. Without it, ip-restriction and rate-limiting "
                                   "limit_by: ip are refused (fail closed)")
+        command.add_argument(BARE_ADDRESSES_ASSERTION_FLAG, dest="nginx_bare_addresses_asserted",
+                             action="store_true",
+                             help="NGINX only. Your statement, made after checking the proxies listed in "
+                                  "set_real_ip_from, that every one of them writes the client address as one bare IP "
+                                  "address on every request: alone in a named real_ip_header (no list, no brackets "
+                                  "around an IPv6 address, no leading zeros), or appended to X-Forwarded-For as its "
+                                  "own comma-separated entry (no port, no brackets, no leading zeros). The tool does "
+                                  "not verify it. Without it, routes whose allow/deny rules admit the trusted proxies "
+                                  "or whose controls key on the client address report an error (exit 4); with it they "
+                                  "report one warning")
         # Removed option, kept only to refuse it explicitly: insecure backend TLS is never emitted.
         command.add_argument("--allow-insecure-backend-tls", action="store_true", help=argparse.SUPPRESS)
         command.add_argument("--strict", action="store_true", help="exit 4 on warnings too")
@@ -184,6 +195,9 @@ K8S_SD_SCOPE = (f"ferrum-migrate: {K8S_SD_FLAG} applies only to --from istio. No
 REAL_IP_ASSERTION_SCOPE = (f"ferrum-migrate: {REAL_IP_ASSERTION_FLAG} applies only to --from kong (Kong's "
                            "client-address configuration); it changes nothing for other sources. Nothing was "
                            "written.")
+BARE_ADDRESSES_ASSERTION_SCOPE = (f"ferrum-migrate: {BARE_ADDRESSES_ASSERTION_FLAG} applies only to --from nginx "
+                                  "(NGINX's set_real_ip_from proxies); it changes nothing for other sources. Nothing "
+                                  "was written.")
 CONTROLS_ASSERTION_SCOPE = (f"ferrum-migrate: {CONTROLS_ASSERTION_FLAG} applies only to --from traefik "
                             "(controls outside Traefik dynamic configuration); it changes nothing for other sources. "
                             "Nothing was written.")
@@ -237,6 +251,9 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     if args.kong_trusted_ips_empty and args.platform != "kong":
         print(REAL_IP_ASSERTION_SCOPE, file=sys.stderr)
         return EXIT_USAGE
+    if args.nginx_bare_addresses_asserted and args.platform != "nginx":
+        print(BARE_ADDRESSES_ASSERTION_SCOPE, file=sys.stderr)
+        return EXIT_USAGE
     if args.kubernetes_service_discovery and args.platform != "istio":
         print(K8S_SD_SCOPE, file=sys.stderr)
         return EXIT_USAGE
@@ -252,6 +269,7 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     context = SourceContext(report=report, limits=limits, include_secrets=include_secrets,
                             traefik_controls_asserted=args.traefik_controls_asserted,
                             kong_trusted_ips_empty=args.kong_trusted_ips_empty,
+                            nginx_bare_addresses_asserted=args.nginx_bare_addresses_asserted,
                             kubernetes_service_discovery=args.kubernetes_service_discovery)
     plan = SOURCES[args.platform].translate(text, fmt, context)
     options = EmitOptions(include_secrets=include_secrets, tls_only=args.tls_only)
@@ -316,8 +334,9 @@ def _print_text(report: Report, summary: dict, details: bool = True) -> None:
 
 
 #: Operator statements the tool cannot verify: accepted only when spelled out in full, never as an argparse
-#: abbreviation (``--assert-kong-trusted-ips`` would otherwise state that trusted_ips is empty).
-STATEMENT_FLAGS = (REAL_IP_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG)
+#: abbreviation (``--assert-kong-trusted-ips`` or ``--assert-nginx-trusted-proxies`` would otherwise make the
+#: statement).
+STATEMENT_FLAGS = (REAL_IP_ASSERTION_FLAG, BARE_ADDRESSES_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG)
 
 
 def _abbreviated_statement(tokens: Sequence[str]) -> str | None:

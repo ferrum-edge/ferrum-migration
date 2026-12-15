@@ -1,5 +1,6 @@
 import contextlib
 import io
+import ipaddress
 import json
 import os
 import tempfile
@@ -298,6 +299,108 @@ class NginxSemanticsTest(unittest.TestCase):
         proxy = one_proxy(self, result.config, "/a")
         self.assertEqual(plugin(self, result.config, proxy, "ip_restriction")["config"], {"deny": ["10.0.0.0/8"]})
         self.assertIn("nginx-access-rules", codes(report, "warning"))
+
+    def access(self, rules):
+        """The /a location's migrated access rules: ("rules", config), ("deny-all", None) or ("refused", reasons),
+        with the nginx-access-rules warnings."""
+        result, report, plan = nginx(f"""
+            server {{
+                listen 80;
+                location /a {{ {rules} proxy_pass http://x.internal:1; }}
+            }}
+        """)
+        route = next(route for route in plan.routes if route.path == "/a")
+        notes = [item.message for item in report.caveats if item.code == "nginx-access-rules"]
+        if route.refusals:
+            self.assertIn("route-refused", codes(report, "error"))
+            self.assertEqual(one_proxy(self, result.config, "/a")["labels"]["ferrum-migration/status"], "refused")
+            return ("refused", route.refusals), notes
+        if route.termination:
+            self.assertEqual(route.termination["status_code"], 403)
+            return ("deny-all", None), notes
+        configs = [p.config for p in route.plugins if p.name == "ip_restriction"]
+        return ("rules", configs[0] if configs else None), notes
+
+    def test_ipv4_mapped_allow_entries_nginx_never_matches_are_left_out(self):
+        # ngx_http_access_module compares IPv4 clients, and IPv4-mapped clients at a level with an IPv4 rule ('all'
+        # is one), with the IPv4 rules only, so a mapped allow entry next to 'deny all' admits nobody. Ferrum folds
+        # it into its IPv4 network (src/plugins/ip_restriction.rs) and would admit 10.0.0.0/8.
+        outcome, notes = self.access("allow ::ffff:10.0.0.0/104; deny all;")
+        self.assertEqual(outcome, ("deny-all", None))
+        self.assertEqual(len(notes), 1)
+        self.assertIn("::ffff:10.0.0.0/104", notes[0])
+        self.assertIn("left out", notes[0])
+        # Next to other entries only the mapped one goes; IPv6 entries, also wide ones, apply to IPv6 clients alike.
+        outcome, notes = self.access("allow ::ffff:10.0.0.1; allow 192.0.2.0/24; allow 2001:db8::/32; allow ::/80; "
+                                     "deny all;")
+        self.assertEqual(outcome, ("rules", {"allow": ["192.0.2.0/24", "2001:db8::/32", "::/80"]}))
+        self.assertEqual(len(notes), 1)
+        self.assertIn("::ffff:10.0.0.1/128", notes[0])
+        for rules in ("allow ::ffff:0:0/96; deny all;", "allow ::ffff:0.0.0.0/96; allow 2001:db8::/32; deny all;"):
+            with self.subTest(rules=rules):
+                outcome, notes = self.access(rules)
+                self.assertNotIn("::ffff", str(outcome))
+                self.assertEqual(len(notes), 1)
+
+    def test_ipv4_mapped_deny_entries_are_kept_as_stricter(self):
+        # Ferrum also denies their IPv4 addresses to IPv4 clients; NGINX matches at most IPv4-mapped clients.
+        for rules, config in (("deny ::ffff:192.0.2.0/120; allow all;", {"deny": ["::ffff:c000:200/120"]}),
+                              ("deny ::ffff:192.0.2.0/120;", {"deny": ["::ffff:c000:200/120"]}),
+                              ("deny ::ffff:0:0/96; deny 2001:db8::/32;",
+                               {"deny": ["::ffff:0:0/96", "2001:db8::/32"]}),
+                              ("deny ::ffff:192.0.2.0/120; allow 10.0.0.0/8; deny all;",
+                               {"allow": ["10.0.0.0/8"], "deny": ["::ffff:c000:200/120"]})):
+            with self.subTest(rules=rules):
+                outcome, notes = self.access(rules)
+                self.assertEqual(outcome[0], "rules")
+                # Compared as networks: Python versions render IPv4-mapped addresses differently.
+                self.assertEqual({key: [ipaddress.ip_network(value) for value in values]
+                                  for key, values in outcome[1].items()},
+                                 {key: [ipaddress.ip_network(value) for value in values]
+                                  for key, values in config.items()})
+                self.assertTrue(any("stricter" in note and "IPv4-mapped" in note for note in notes), notes)
+
+    def test_wide_ipv6_deny_without_ipv4_rules_is_refused(self):
+        # At a level without an IPv4 rule NGINX compares IPv4-mapped clients (a dual-stack listener, a forwarded
+        # mapped address) with the IPv6 rules, so these deny them; Ferrum compares them as IPv4 addresses, which no
+        # IPv6 entry matches.
+        for rules in ("deny ::/0;", "deny ::/80;", "deny ::ffc0:0:0/90;",
+                      "allow ::ffff:10.0.0.0/104; deny ::/0;", "allow 2001:db8::/32; deny ::/0;"):
+            with self.subTest(rules=rules):
+                outcome, _notes = self.access(rules)
+                self.assertEqual(outcome[0], "refused")
+                self.assertTrue(any("IPv4-mapped" in reason for reason in outcome[1]), outcome)
+        # NGINX answers 'return' before the access phase: such a location under the same rules is not refused.
+        result, report, plan = nginx("""
+            server {
+                listen 80;
+                deny ::/0;
+                location = /health { return 200 ok; }
+                location /a { proxy_pass http://x.internal:1; }
+            }
+        """)
+        health = next(route for route in plan.routes if route.path == "/health")
+        self.assertEqual(health.refusals, [])
+        self.assertTrue(next(route for route in plan.routes if route.path == "/a").refusals)
+        # An entry NGINX rejects outright still refuses it, in either order (the source would not load).
+        for rules in ("deny ::/0; allow 192.0.2.0/33;", "allow 192.0.2.0/33; deny ::/0;"):
+            with self.subTest(rules=rules):
+                _result, _report, plan = nginx(f"""
+                    server {{
+                        listen 80;
+                        location = /health {{ {rules} return 200 ok; }}
+                    }}
+                """)
+                self.assertTrue(next(route for route in plan.routes if route.path == "/health").refusals)
+        # With an IPv4 rule at the level, mapped clients are compared with the IPv4 rules in both: kept as before.
+        for rules, config in (("deny ::/0; allow all;", {"deny": ["::/0"]}),
+                              ("deny ::/80; deny 192.0.2.1;", {"deny": ["::/80", "192.0.2.1"]}),
+                              ("deny ::/0; allow 10.0.0.0/8; deny all;", {"allow": ["10.0.0.0/8"], "deny": ["::/0"]}),
+                              ("deny 2001:db8::/32;", {"deny": ["2001:db8::/32"]})):
+            with self.subTest(rules=rules):
+                outcome, notes = self.access(rules)
+                self.assertEqual(outcome, ("rules", config))
+                self.assertFalse(any("IPv4-mapped" in note for note in notes), notes)
 
     def test_basic_auth_is_fail_closed(self):
         result, report, _ = nginx("""
