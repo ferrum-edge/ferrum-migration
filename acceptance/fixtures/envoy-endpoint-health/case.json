@@ -1,0 +1,82 @@
+{
+  "id": "envoy-endpoint-health",
+  "adapter": "envoy",
+  "title": "Envoy endpoint health_status: a DRAINING endpoint receives no traffic",
+  "source": "envoy.yaml",
+  "allow_rejection": false,
+  "claims": [
+    "a round-robin STATIC cluster whose second endpoint has health_status DRAINING sends every request to the first endpoint"
+  ],
+  "not_claimed": [
+    "Envoy's degraded, failover-priority and panic routing (the converter refuses those cases)"
+  ],
+  "source_semantics": "Envoy upstream_impl.cc: a DRAINING endpoint is marked unhealthy and excluded from the host count, so with one healthy host the healthy share is 100% and the drained host gets no requests. Source-code-inferred unless the upstream differential runs.",
+  "probes": [
+    {
+      "id": "healthy-only-1",
+      "host": "app.example.test",
+      "path": "/orders/1",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/orders/1"
+        }
+      }
+    },
+    {
+      "id": "healthy-only-2",
+      "host": "app.example.test",
+      "path": "/orders/2",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/orders/2"
+        }
+      }
+    },
+    {
+      "id": "healthy-only-3",
+      "host": "app.example.test",
+      "path": "/orders/3",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/orders/3"
+        }
+      }
+    },
+    {
+      "id": "healthy-only-4",
+      "host": "app.example.test",
+      "path": "/orders/4",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/orders/4"
+        }
+      }
+    },
+    {
+      "id": "healthy-only-5",
+      "host": "app.example.test",
+      "path": "/orders/5",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/orders/5"
+        }
+      }
+    },
+    {
+      "id": "healthy-only-6",
+      "host": "app.example.test",
+      "path": "/orders/6",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/orders/6"
+        }
+      }
+    }
+  ]
+}
