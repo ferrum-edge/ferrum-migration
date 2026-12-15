@@ -1297,6 +1297,90 @@ class IstioCaseAndNamesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+class IstioDottedDestinationHostTest(unittest.TestCase):
+    """#47: Istio expands only a destination host without a dot (pilot ResolveShortnameToFQDN). A two-label host
+    such as `legacy.corp` is taken as written, so a ServiceEntry declaring it must be used."""
+
+    GATEWAY_AND_ROUTE = textwrap.dedent("""\
+        apiVersion: networking.istio.io/v1
+        kind: Gateway
+        metadata: {name: gw, namespace: istio-system}
+        spec:
+          selector: {istio: ingressgateway}
+          servers:
+          - port: {number: 8080, name: http, protocol: HTTP}
+            hosts: ["*"]
+        ---
+        apiVersion: networking.istio.io/v1
+        kind: VirtualService
+        metadata: {name: legacy, namespace: apps}
+        spec:
+          hosts: ["legacy.example.com"]
+          gateways: ["istio-system/gw"]
+          http:
+          - route: [{destination: {host: HOST, port: {number: 19000}}}]
+        """)
+
+    @staticmethod
+    def service_entry(host, resolution, endpoints=True):
+        text = textwrap.dedent(f"""\
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: ServiceEntry
+            metadata: {{name: legacy, namespace: apps}}
+            spec:
+              hosts: ["{host}"]
+              location: MESH_EXTERNAL
+              resolution: {resolution}
+              ports: [{{number: 19000, name: http, protocol: HTTP}}]
+            """)
+        if endpoints:
+            text += "  endpoints: [{address: 10.20.30.40}]\n"
+        return text
+
+    def _convert(self, host, extra=""):
+        result, report, _ = migrate("istio", self.GATEWAY_AND_ROUTE.replace("HOST", host) + extra)
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return upstream_of(result.config, proxy), report
+
+    def test_two_label_service_entry_host_uses_its_endpoints(self):
+        for host in ("legacy.corp", "legacy.corp.example"):
+            with self.subTest(host=host):
+                upstream, report = self._convert(host, self.service_entry(host, "STATIC"))
+                self.assertEqual([(t["host"], t["port"]) for t in upstream["targets"]], [("10.20.30.40", 19000)])
+                self.assertNotIn("istio-destination-host", codes(report))
+
+    def test_two_label_dns_service_entry_host_is_used_as_written(self):
+        upstream, _report = self._convert("httpbin.org", self.service_entry("httpbin.org", "DNS", endpoints=False))
+        self.assertEqual([(t["host"], t["port"]) for t in upstream["targets"]], [("httpbin.org", 19000)])
+
+    def test_destination_rule_for_a_two_label_service_entry_host_still_applies(self):
+        rule = textwrap.dedent("""\
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: DestinationRule
+            metadata: {name: legacy, namespace: apps}
+            spec:
+              host: legacy.corp
+              trafficPolicy:
+                loadBalancer: {simple: LEAST_REQUEST}
+            """)
+        upstream, _report = self._convert("legacy.corp", self.service_entry("legacy.corp", "STATIC") + rule)
+        self.assertEqual(upstream["algorithm"], "least_connections")
+        self.assertEqual([t["host"] for t in upstream["targets"]], ["10.20.30.40"])
+
+    def test_two_label_host_without_service_entry_is_used_as_written_and_reported(self):
+        upstream, report = self._convert("reviews.prod")
+        self.assertEqual([t["host"] for t in upstream["targets"]], ["reviews.prod"])
+        self.assertIn("istio-destination-host", codes(report, "warning"))
+
+    def test_short_name_is_still_expanded_in_the_rule_namespace(self):
+        upstream, report = self._convert("reviews")
+        self.assertEqual([t["host"] for t in upstream["targets"]], ["reviews.apps.svc.cluster.local"])
+        self.assertNotIn("istio-destination-host", codes(report))
+
+
 class IstioAuditFixesTest(unittest.TestCase):
     def test_destination_rule_export_to_scope_and_wildcard_specificity(self):
         # GHSA-5q4p-62jq-x2rm live repro: narrower wildcard (*.prod.svc.cluster.local) beats broader wildcard
@@ -1765,89 +1849,102 @@ class IstioAuditFixesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+class IstioVirtualServiceExportTest(unittest.TestCase):
+    # A VirtualService is only visible to gateway proxies in namespaces it is exported to; the gateway pods'
+    # namespace is not in the input, so a restricted exportTo cannot be proven to reach the ingress gateway.
+    GATEWAY = """
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: public-gw, namespace: istio-system}
+spec:
+  selector: {istio: ingressgateway}
+  servers:
+  - port: {number: 80, name: http, protocol: HTTP}
+    hosts: ["*.example.com"]
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata: {name: backend, namespace: team-a}
+spec:
+  hosts: ["backend.team-a.internal"]
+  location: MESH_INTERNAL
+  resolution: STATIC
+  ports: [{number: 19000, name: http, protocol: HTTP}]
+  endpoints: [{address: 192.0.2.10}]
+"""
 
-class IstioDottedDestinationHostTest(unittest.TestCase):
-    """#47: Istio expands only a destination host without a dot (pilot ResolveShortnameToFQDN). A two-label host
-    such as `legacy.corp` is taken as written, so a ServiceEntry declaring it must be used."""
+    def _vs(self, name, export_to=None):
+        export = "" if export_to is None else f"\n  exportTo: {json.dumps(export_to)}"
+        return f"""
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: {{name: {name}, namespace: team-a}}
+spec:
+  hosts: ["{name}.example.com"]
+  gateways: ["istio-system/public-gw"]{export}
+  http:
+  - route: [{{destination: {{host: backend.team-a.internal, port: {{number: 19000}}}}}}]
+"""
 
-    GATEWAY_AND_ROUTE = textwrap.dedent("""\
-        apiVersion: networking.istio.io/v1
-        kind: Gateway
-        metadata: {name: gw, namespace: istio-system}
-        spec:
-          selector: {istio: ingressgateway}
-          servers:
-          - port: {number: 8080, name: http, protocol: HTTP}
-            hosts: ["*"]
-        ---
-        apiVersion: networking.istio.io/v1
-        kind: VirtualService
-        metadata: {name: legacy, namespace: apps}
-        spec:
-          hosts: ["legacy.example.com"]
-          gateways: ["istio-system/gw"]
-          http:
-          - route: [{destination: {host: HOST, port: {number: 19000}}}]
-        """)
+    def _convert(self, *docs):
+        result, report, _plan = migrate("istio", self.GATEWAY + "".join(docs))
+        assert_structurally_valid(self, result.config)
+        return result, report
 
-    @staticmethod
-    def service_entry(host, resolution, endpoints=True):
-        text = textwrap.dedent(f"""\
-            ---
-            apiVersion: networking.istio.io/v1
-            kind: ServiceEntry
-            metadata: {{name: legacy, namespace: apps}}
-            spec:
-              hosts: ["{host}"]
-              location: MESH_EXTERNAL
-              resolution: {resolution}
-              ports: [{{number: 19000, name: http, protocol: HTTP}}]
-            """)
-        if endpoints:
-            text += "  endpoints: [{address: 10.20.30.40}]\n"
-        return text
+    def _status(self, result, host):
+        found = proxies(result.config, host=host)
+        return [p["labels"]["ferrum-migration/status"] for p in found]
 
-    def _convert(self, host, extra=""):
-        result, report, _ = migrate("istio", self.GATEWAY_AND_ROUTE.replace("HOST", host) + extra)
-        proxy = one_proxy(self, result.config, "/")
-        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
-        return upstream_of(result.config, proxy), report
+    def test_restricted_export_is_not_served_live(self):
+        for export_to in (["."], ["team-b"], ["istio-system"], [".", "istio-system"], ["~", "team-a"]):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("shop"), self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "shop.example.com"), ["migrated"])
+                self.assertEqual(set(self._status(result, "admin.example.com")), {"refused"})
+                self.assertIn("istio-virtualservice-export", codes(report, "error"))
+                self.assertNotIn(("/", ["admin.example.com"]), live_routes(result.config))
 
-    def test_two_label_service_entry_host_uses_its_endpoints(self):
-        for host in ("legacy.corp", "legacy.corp.example"):
-            with self.subTest(host=host):
-                upstream, report = self._convert(host, self.service_entry(host, "STATIC"))
-                self.assertEqual([(t["host"], t["port"]) for t in upstream["targets"]], [("10.20.30.40", 19000)])
-                self.assertNotIn("istio-destination-host", codes(report))
+    def test_restricted_export_does_not_refuse_another_virtualservice_on_the_same_host(self):
+        public = self._vs("app").replace("  - route:", "  - match: [{uri: {exact: /public}}]\n    route:")
+        private = self._vs("app", ["."]).replace("name: app,", "name: app-private,").replace(
+            "  - route:", "  - match: [{uri: {exact: /private}}]\n    route:")
+        result, report = self._convert(public, private)
+        self.assertEqual(one_proxy(self, result.config, "=/public", "app.example.com")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertEqual(one_proxy(self, result.config, "=/private", "app.example.com")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("istio-virtualservice-export", codes(report, "error"))
 
-    def test_two_label_dns_service_entry_host_is_used_as_written(self):
-        upstream, _report = self._convert("httpbin.org", self.service_entry("httpbin.org", "DNS", endpoints=False))
-        self.assertEqual([(t["host"], t["port"]) for t in upstream["targets"]], [("httpbin.org", 19000)])
+    def test_restricted_export_without_gateway_routes_is_not_reported(self):
+        mesh_only = self._vs("admin", ["."]).replace(
+            'gateways: ["istio-system/public-gw"]', 'gateways: ["mesh", "istio-system/public-gw"]').replace(
+            "  - route:", "  - match: [{gateways: [mesh]}]\n    route:")
+        result, report = self._convert(self._vs("shop"), mesh_only)
+        statuses = self._status(result, "admin.example.com")
+        self.assertNotIn("migrated", statuses)
+        self.assertNotIn("refused", statuses)
+        self.assertNotIn("istio-virtualservice-export", codes(report))
 
-    def test_destination_rule_for_a_two_label_service_entry_host_still_applies(self):
-        rule = textwrap.dedent("""\
-            ---
-            apiVersion: networking.istio.io/v1
-            kind: DestinationRule
-            metadata: {name: legacy, namespace: apps}
-            spec:
-              host: legacy.corp
-              trafficPolicy:
-                loadBalancer: {simple: LEAST_REQUEST}
-            """)
-        upstream, _report = self._convert("legacy.corp", self.service_entry("legacy.corp", "STATIC") + rule)
-        self.assertEqual(upstream["algorithm"], "least_connections")
-        self.assertEqual([t["host"] for t in upstream["targets"]], ["10.20.30.40"])
+    def test_public_export_stays_live(self):
+        for export_to in (None, [], ["*"], [".", "*"]):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "admin.example.com"), ["migrated"])
+                self.assertNotIn("istio-virtualservice-export", codes(report))
 
-    def test_two_label_host_without_service_entry_is_used_as_written_and_reported(self):
-        upstream, report = self._convert("reviews.prod")
-        self.assertEqual([t["host"] for t in upstream["targets"]], ["reviews.prod"])
-        self.assertIn("istio-destination-host", codes(report, "warning"))
+    def test_export_to_no_namespace_is_not_migrated(self):
+        result, report = self._convert(self._vs("shop"), self._vs("admin", ["~"]))
+        self.assertEqual(self._status(result, "admin.example.com"), [])
+        self.assertIn("istio-virtualservice-export", codes(report, "warning"))
+        self.assertEqual(self._status(result, "shop.example.com"), ["migrated"])
 
-    def test_short_name_is_still_expanded_in_the_rule_namespace(self):
-        upstream, report = self._convert("reviews")
-        self.assertEqual([t["host"] for t in upstream["targets"]], ["reviews.apps.svc.cluster.local"])
-        self.assertNotIn("istio-destination-host", codes(report))
+    def test_malformed_export_is_not_migrated(self):
+        for export_to in (".", [7], {"ns": "."}):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "admin.example.com"), [])
+                self.assertIn("istio-virtualservice-export", codes(report, "error"))
 
 
 if __name__ == "__main__":

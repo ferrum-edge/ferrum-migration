@@ -33,18 +33,21 @@ def read_fixture(*parts: str) -> str:
 
 def migrate(platform: str, text: str, fmt: str = "yaml", include_secrets: bool = False, tls_only: bool = False,
             limits: Limits | None = None, traefik_controls_asserted: bool = False,
-            kubernetes_service_discovery: bool = False, kong_trusted_ips_empty: bool = False):
+            kubernetes_service_discovery: bool = False, kong_trusted_ips_empty: bool = False,
+            nginx_bare_addresses_asserted: bool = False):
     """Translate and emit like the CLI. ``traefik_controls_asserted`` mirrors
     ``--assert-traefik-input-includes-effective-controls``: pass it only for synthetic Traefik inputs that stand for a
     (notional) deployment whose every effective routing, TLS and access control within the converted scope is in the
     input (no static entryPoint controls, TLS options including a 'default', SNI option conflicts or competing routers
     outside it); by default Traefik routes that would forward are refused. ``kong_trusted_ips_empty`` mirrors
-    ``--assert-kong-trusted-ips-empty``: by default Kong ip-restriction and rate-limiting by IP are refused."""
+    ``--assert-kong-trusted-ips-empty``: by default Kong ip-restriction and rate-limiting by IP are refused.
+    ``nginx_bare_addresses_asserted`` mirrors ``--assert-nginx-trusted-proxies-write-bare-addresses``."""
     report = Report(platform, "test-input")
     context = SourceContext(report=report, limits=limits or Limits(), include_secrets=include_secrets,
                             traefik_controls_asserted=traefik_controls_asserted,
                             kubernetes_service_discovery=kubernetes_service_discovery,
-                            kong_trusted_ips_empty=kong_trusted_ips_empty)
+                            kong_trusted_ips_empty=kong_trusted_ips_empty,
+                            nginx_bare_addresses_asserted=nginx_bare_addresses_asserted)
     plan = SOURCES[platform].translate(text, fmt, context)
     result = emit(plan, EmitOptions(include_secrets=include_secrets, tls_only=tls_only), report)
     return result, report, plan

@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 from .. import matching, util
+from ..envprofile import writable_setting
 from ..errors import InputError
 from ..limits import Limits
 from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
@@ -163,7 +164,7 @@ SAFE_IGNORED = {
     "server_name_in_redirect", "chunked_transfer_encoding", "proxy_ignore_client_abort",
     "proxy_socket_keepalive", "keepalive_disable", "lingering_close", "lingering_time", "lingering_timeout",
     "output_buffers", "postpone_output", "aio", "directio", "proxy_next_upstream_tries",
-    "proxy_next_upstream_timeout", "real_ip_recursive", "variables_hash_max_size", "variables_hash_bucket_size",
+    "proxy_next_upstream_timeout", "variables_hash_max_size", "variables_hash_bucket_size",
     "map_hash_max_size", "map_hash_bucket_size", "status_zone", "http2_push_preload", "ssl_early_data",
     "grpc_buffer_size", "proxy_headers_hash_max_size", "proxy_headers_hash_bucket_size",
     "client_body_temp_path", "fastcgi_temp_path", "uwsgi_temp_path", "scgi_temp_path", "sendfile_max_chunk",
@@ -202,6 +203,17 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
 # rustls-webpki builds paths with at most this many intermediate CAs (MAX_SUB_CA_COUNT, src/verify_cert.rs, 0.103.16
 # in Ferrum Edge v1.1.1). There is no setting to lower it.
 FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES = 6
+HTTP_REF = "nginx http"
+#: The operator's statement, made after checking the proxies, that every ``set_real_ip_from`` proxy writes the client
+#: address as one bare IP address: alone in a named ``real_ip_header``, or appended to ``X-Forwarded-For`` as its own
+#: comma-separated entry. The converter cannot check it and never treats it as a validation.
+BARE_ADDRESSES_ASSERTION_FLAG = "--assert-nginx-trusted-proxies-write-bare-addresses"
+#: What the operator checks before giving that statement (shared by the error actions and the warning).
+BARE_ADDRESSES_CHECK = (
+    "every proxy in set_real_ip_from writes the client address as one bare IP address on every request: in a named "
+    "real_ip_header the header holds that address alone (no list, no brackets around an IPv6 address, no leading "
+    "zeros), and in X-Forwarded-For the proxy appends it as its own comma-separated entry (no port, no brackets, no "
+    "leading zeros, no space-separated list)")
 PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
                 ("X-Forwarded-For", "$proxy_add_x_forwarded_for"), ("X-Forwarded-Proto", "$scheme")]
 
@@ -222,6 +234,19 @@ class _Scope:
     gzip_proxied: list[str] | None = None
     gzip_disable: list[str] = field(default_factory=list)
     gzip_http_version: str | None = None
+    #: ngx_http_realip_module, merged like NGINX: ``set_real_ip_from`` is an array replaced by the innermost level
+    #: that declares it (``None``: no trusted proxies, the client address is never replaced), ``real_ip_header``
+    #: and ``real_ip_recursive`` are inherited until a level sets them.
+    real_ip_from: tuple[str, ...] | None = None
+    real_ip_header: str | None = None
+    real_ip_recursive: bool = False
+    #: The ordinary header name NGINX keeps in the merged configuration (``real_ip_header`` naming anything but
+    #: ``X-Real-IP``, ``X-Forwarded-For`` or ``proxy_protocol``). Inherited on its own, so an explicit empty
+    #: ``real_ip_header ""`` reads the nearest such name set above it.
+    real_ip_custom_header: str | None = None
+    #: For a location: how its server resolves the client address. NGINX runs realip first in the post-read phase
+    #: with the server's configuration and, when that replaced the address, skips the location's.
+    real_ip_post_read: tuple | None = None
     problems: list[str] = field(default_factory=list)
 
 
@@ -252,6 +277,17 @@ class _Nginx:
         self.https_scope_hosts_by_server: dict[int, list[str]] = {}
         self.effective_bind_family: str = "v4"
         self.effective_listener_keys: set[tuple[int, bool]] = set()
+        #: Routes whose migrated plugins act on the client address (ip_restriction, limit_by ip), with the scope's
+        #: client-address resolution (see :meth:`_resolve_client_ip`).
+        self.ip_controlled: list[tuple[RouteSpec, tuple]] = []
+        #: server/location blocks that set ngx_http_realip_module directives.
+        self.real_ip_scope_refs: list[str] = []
+        self.listener_proxy_protocol = False
+        self.ip_controlled_ids: set[int] = set()
+        self.resolution_cache: dict[tuple, tuple] = {}
+        self.header_names_relaxed = False
+        #: Whether the operator's statement (``BARE_ADDRESSES_ASSERTION_FLAG``) lifted an error.
+        self.bare_addresses_relied = False
 
     # --------------------------------------------------------- scope merge
 
@@ -265,10 +301,28 @@ class _Nginx:
                        gzip_proxied=list(parent.gzip_proxied) if parent.gzip_proxied is not None else None,
                        gzip_disable=list(parent.gzip_disable),
                        gzip_http_version=parent.gzip_http_version,
+                       real_ip_from=parent.real_ip_from, real_ip_header=parent.real_ip_header,
+                       real_ip_recursive=parent.real_ip_recursive,
+                       real_ip_custom_header=parent.real_ip_custom_header,
                        problems=list(parent.problems))
         level: dict[str, list[list[str]]] = {}
+        real_ip_from: list[str] = []
+        level_header: str | None = None
+        level_custom: str | None = None
         for directive in directives:
             name, args = directive.name, directive.args
+            if name in ("set_real_ip_from", "real_ip_header", "real_ip_recursive"):
+                if name == "set_real_ip_from" and args:
+                    real_ip_from.append(args[0])
+                elif name == "real_ip_header" and args:
+                    level_header = args[0]
+                    if args[0] not in ("X-Real-IP", "X-Forwarded-For", "proxy_protocol"):  # NGINX: case-sensitive
+                        level_custom = args[0]
+                elif name == "real_ip_recursive" and args:
+                    child.real_ip_recursive = args[0].lower() == "on"
+                if ref != HTTP_REF:
+                    self.real_ip_scope_refs.append(ref)
+                continue
             if name in ("allow", "deny"):
                 # ngx_http_access_module keeps allow and deny in ONE ordered array.
                 level.setdefault("access", []).append([name] + list(args))
@@ -342,6 +396,13 @@ class _Nginx:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
             child.arrays[name] = entries
+        if real_ip_from:
+            child.real_ip_from = tuple(real_ip_from)
+        if level_custom:
+            child.real_ip_custom_header = level_custom
+        if level_header is not None:
+            # An empty name keeps the header name merged from the levels above (ngx_http_realip_merge_loc_conf), if any.
+            child.real_ip_header = level_header or child.real_ip_custom_header or ""
         return child
 
     # ----------------------------------------------------------------- run
@@ -380,10 +441,11 @@ class _Nginx:
                     self.http_http3_enabled = False
             elif directive.name == "ssl_conf_command":
                 self.http_has_ssl_conf_cmd = True
-        self.http_scope = self.apply(_Scope(), [d for d in http if d.name not in ("server",)], "nginx http")
+        # NGINX drops request headers whose names hold anything but letters, digits and hyphens unless a block
+        # relaxes that (ignore_invalid_headers off, underscores_in_headers on): see _never_matching_header.
+        self.header_names_relaxed = _relaxes_header_names(http)
+        self.http_scope = self.apply(_Scope(), [d for d in http if d.name not in ("server",)], HTTP_REF)
         servers = []
-        real_ip_header: str | None = None
-        real_ip_recursive = False  # NGINX default: off
         for directive in http:
             if directive.name == "upstream" and directive.args and directive.block is not None:
                 # NGINX looks upstream groups up by ASCII case-insensitive name (ngx_http_upstream_add compares
@@ -397,17 +459,6 @@ class _Nginx:
                 self._zone(directive)
             elif directive.name == "server" and directive.block is not None:
                 servers.append(directive)
-            elif directive.name == "set_real_ip_from" and directive.args:
-                self._trusted_proxy(directive.args[0])
-            elif directive.name == "real_ip_header" and directive.args:
-                real_ip_header = directive.args[0]
-            elif directive.name == "real_ip_recursive" and directive.args:
-                real_ip_recursive = directive.args[0].lower() == "on"
-        self._real_ip(real_ip_header, real_ip_recursive)
-        if self.plan.settings.trusted_proxies or self.plan.settings.real_ip_header:
-            self.report.warning("nginx-real-ip", "nginx http", "Client-IP resolution behind trusted proxies is only "
-                                "suggested in ferrum.conf; ip_restriction and rate limits use the socket peer until "
-                                "FERRUM_TRUSTED_PROXIES is set.")
         infos = [self._server_info(server, index) for index, server in enumerate(servers)]
         self._merge_shared_tls_sockets(infos)
         self.infos = infos
@@ -421,6 +472,13 @@ class _Nginx:
             self.report.warning("nginx-ssl-conf-command", "nginx http",
                                 "ssl_conf_command is not migrated (no TLS server uses it in this input).")
         self._apply_ssl_reject_handshake(infos)
+        # After the refusals that drop routes outright, before the passes that read refusals (HTTPS redirects,
+        # conflicting defaults).
+        self._resolve_client_ip()
+        if self.ctx.nginx_bare_addresses_asserted and not self.bare_addresses_relied:
+            self.report.info("nginx-real-ip-asserted", HTTP_REF,
+                             f"{BARE_ADDRESSES_ASSERTION_FLAG} was given, but no migrated route depended on the form "
+                             "of the addresses the trusted proxies write; it changed nothing.")
         self._resolve_https_redirects()
         self._refuse_conflicting_defaults()
         self._finalize_http3_suggestion(infos)
@@ -430,28 +488,372 @@ class _Nginx:
         self._finish_body_sizes()
         return self.plan
 
-    def _trusted_proxy(self, value: str) -> None:
+    def _client_ip_key(self, scope: _Scope) -> tuple:
+        """How NGINX resolves the client address in ``scope``: ``(sources, header, recursive, two_pass)``, sources
+        ``None`` when the address is never replaced. ``two_pass`` marks a location whose own realip configuration
+        differs from its server's: NGINX applies the server's first and the location's only when that did not
+        replace the address, which one Ferrum setting cannot reproduce."""
+        if scope.real_ip_from is None:
+            own: tuple = (None, None, False)
+        else:
+            # An explicit empty real_ip_header was resolved by apply() to the name merged from above, or stays empty
+            # (matching no header); only an unset one is X-Real-IP.
+            header = scope.real_ip_header if scope.real_ip_header is not None else "X-Real-IP"
+            post_read = scope.real_ip_post_read
+            if self._never_matching_header(header):
+                if post_read is not None and post_read[0] is not None:
+                    # This location's own configuration never replaces the address, so its server's, which NGINX
+                    # applies first, alone decides.
+                    return tuple(post_read[:3]) + (False,)
+                own = (None, None, False)
+            else:
+                own = (scope.real_ip_from, header, scope.real_ip_recursive)
+        post_read = scope.real_ip_post_read
+        two_pass = (post_read is not None and post_read[0] is not None
+                    and self._same_resolution(post_read[:3]) != self._same_resolution(own))
+        return own + (two_pass,)
+
+    def _never_matching_header(self, header: str) -> bool:
+        """Whether NGINX never finds ``real_ip_header`` in a request, so it never replaces the client address.
+
+        An explicit empty name matches no header. Under NGINX's defaults (``ignore_invalid_headers on``,
+        ``underscores_in_headers off``) request headers whose names hold anything but letters, digits and hyphens are
+        dropped before any module reads them, so such a name never matches either; the controls then evaluate the
+        connection's address, which Ferrum reproduces without trusted proxies. When the input relaxes those defaults
+        anywhere, the name is left to ``_real_ip`` (not translated). NGINX recognizes ``proxy_protocol`` only in
+        that spelling; another letter case is an ordinary header name with an underscore.
+        """
+        if header == "proxy_protocol" or header.lower() == "x-forwarded-for":
+            return False
+        if header and (self.header_names_relaxed or re.fullmatch(r"[A-Za-z0-9-]+", header)):
+            return False
+        self.report.warning("nginx-real-ip-source", HTTP_REF,
+                            "real_ip_header names no header NGINX reads (an empty name, or one with characters other "
+                            "than letters, digits and hyphens, which NGINX drops from requests by default: "
+                            "ignore_invalid_headers, underscores_in_headers), so NGINX never replaces the client "
+                            "address there. The migrated controls evaluate the connection's address, as NGINX does, "
+                            "and no trusted proxies are configured for it.",
+                            "If the proxies were meant to report the client address, correct real_ip_header in the "
+                            "source and convert again.")
+        return True
+
+    def _same_resolution(self, key: tuple) -> tuple:
+        """``key`` for comparison: the trusted sources as a set of networks (``192.0.2.1`` is ``192.0.2.1/32``), the
+        header name case-insensitively (except NGINX's case-sensitive special names). Cached: many routes share one
+        inherited configuration."""
+        cached = self.resolution_cache.get(key)
+        if cached is not None:
+            return cached
+        sources, header, recursive = key[:3]
+
+        def network(value: str) -> str:
+            try:
+                return str(ipaddress.ip_network(value, strict=False))
+            except ValueError:
+                return value
+
+        normalized = tuple(sorted({network(value) for value in sources})) if sources is not None else None
+        # NGINX recognizes exactly "X-Forwarded-For" and "proxy_protocol" (case-sensitive); other spellings name an
+        # ordinary header, so they stay distinct. Other header names compare case-insensitively.
+        if header and header.lower() != "x-forwarded-for" and header != "proxy_protocol":
+            header = header.lower()
+        result = (normalized, header, recursive) + tuple(key[3:])
+        self.resolution_cache[key] = result
+        return result
+
+    def _ip_control(self, route: RouteSpec, scope: _Scope) -> None:
+        """Record that ``route`` carries a plugin acting on the client address (ip_restriction, limit_by ip)."""
+        if id(route) not in self.ip_controlled_ids:
+            self.ip_controlled_ids.add(id(route))
+            self.ip_controlled.append((route, self._client_ip_key(scope)))
+
+    def _resolve_client_ip(self) -> None:
+        """Carry NGINX client-address resolution (ngx_http_realip_module) over to the routes that depend on it.
+
+        NGINX replaces the client address with the one a ``set_real_ip_from`` proxy reports before its access
+        (``allow``/``deny``) and ``limit_req`` phases. Ferrum's ``ip_restriction`` and IP rate limits use the socket
+        peer unless ``FERRUM_TRUSTED_PROXIES`` is set, and that setting is global. So when the migrated routes with
+        client-IP based plugins all resolve the address the same way, and Ferrum can reproduce it for their controls,
+        the settings are written as active settings. Otherwise those routes would evaluate the proxy's address
+        instead of the client's (an allow-list admitting everyone behind an internal load balancer, a deny-list never
+        matching): the routes behind trusted proxies are refused. server/location scoped directives are always
+        reported.
+        """
+        settings = self.plan.settings
+        self.listener_proxy_protocol = settings.proxy_protocol  # from `listen ... proxy_protocol` only
+        for ref in self.real_ip_scope_refs:
+            self.report.warning("nginx-real-ip-scope", ref,
+                                "set_real_ip_from/real_ip_header in a server or location block applies only there in "
+                                "NGINX; Ferrum resolves the client address with one global setting "
+                                "(FERRUM_TRUSTED_PROXIES).")
+        # Routes the emitter drops anyway (extra plaintext listeners, skipped routes) do not take part.
+        controlled = [(route, key) for route, key in self.ip_controlled
+                      if not route.refusals and not route.skip and route.listen_port is None]
+        behind = [(route, key) for route, key in controlled if key[0] is not None]
+        if not behind:
+            # Nothing migrated depends on the resolved address: only suggest the http-level settings.
+            key = self._client_ip_key(self.http_scope)
+            if key[0] is not None:
+                self._client_ip_settings(key)
+                if settings.trusted_proxies or settings.real_ip_header:
+                    self.report.warning("nginx-real-ip", HTTP_REF,
+                                        "Client-IP resolution behind trusted proxies is only suggested in ferrum.conf "
+                                        "(no migrated route has a client-IP based plugin); Ferrum uses the socket "
+                                        "peer until FERRUM_TRUSTED_PROXIES is set.")
+            return
+        keys = {self._same_resolution(key) for _, key in controlled}
+        action = ("Configure FERRUM_TRUSTED_PROXIES (and FERRUM_REAL_IP_HEADER) for this traffic, then recreate the "
+                  "route's ip_restriction or rate_limiting manually.")
+        keep_proxy_protocol = False
+        behind_keys = {self._same_resolution(key) for _, key in behind}
+        if all(key[1] == "proxy_protocol" for _, key in behind):
+            # Also when other routes use the socket peer: the routes behind the PROXY header are refused either way.
+            # The source's addresses stay as the commented suggestion when all of these routes share them.
+            if len(behind_keys) == 1 and not behind[0][1][3]:
+                self._client_ip_settings(behind[0][1])
+                keep_proxy_protocol = True
+            reason = ("the client address comes from the PROXY protocol header, and the converter does not enable "
+                      "Ferrum's frontend PROXY protocol")
+            listed = "; ferrum.conf lists the source's values as comments" if keep_proxy_protocol else ""
+            action = ("Enable Ferrum's frontend PROXY protocol for the listeners that receive it "
+                      "(FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP / _HTTPS, with the load balancers in "
+                      f"FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS{listed}), check that the route's controls then "
+                      "see the client address, and recreate the route's ip_restriction or rate_limiting manually.")
+        elif len(keys) == 1:
+            if not self._client_ip_settings(behind[0][1]):
+                reason = ("the source's set_real_ip_from/real_ip_header cannot be reproduced by Ferrum's client-IP "
+                          "settings")
+            elif (behind[0][1][1] or "").lower() == "x-forwarded-for" and _spans_a_family(
+                    [_ferrum_network(entry) for entry in settings.trusted_proxies]):
+                reason = ("set_real_ip_from trusts every address, so NGINX takes the leftmost X-Forwarded-For "
+                          "address (chosen by the client) whereas Ferrum keeps the connecting proxy's address")
+            else:
+                if (behind[0][1][1] or "").lower() == "x-forwarded-for":
+                    behind = self._forwarded_for_controls(behind)
+                elif settings.real_ip_header:
+                    self._named_header_controls(behind)
+                if not behind:
+                    return  # every route behind the proxies was refused: the settings stay suggestions
+                settings.client_ip_required = True
+                self.report.warning("nginx-real-ip", HTTP_REF,
+                                    "Migrated ip_restriction or IP rate limits depend on the client address reported "
+                                    "by trusted proxies, so the profile requires FERRUM_TRUSTED_PROXIES (and "
+                                    "FERRUM_REAL_IP_HEADER): active settings in a file, database or dp profile; in a "
+                                    "cp profile FERRUM_REAL_IP_HEADER is active (every CP and DP must agree on it) and "
+                                    "FERRUM_TRUSTED_PROXIES is listed for the data planes. They are global in Ferrum: "
+                                    "every route resolves the client address from these proxies.")
+                return
+        else:
+            reason = ("routes with client-IP based controls resolve the client address differently in the source "
+                      "(set_real_ip_from/real_ip_header per server or location), whereas Ferrum has one global setting")
+        if not keep_proxy_protocol:
+            self._clear_client_ip_settings()
+        for route, _ in behind:
+            route.refuse("a client-IP based control (allow/deny or a per-IP limit_req) depends on set_real_ip_from, "
+                         "which cannot be reproduced")
+            self.report.error("nginx-real-ip-ip-controls", route.ref,
+                              f"NGINX evaluates this route's allow/deny or per-IP limit_req against the client address "
+                              f"reported by trusted proxies, but {reason}. Migrated as is, Ferrum would evaluate the "
+                              "proxy's address (admitting every client behind an allowed proxy).", action)
+
+    def _forwarded_for_controls(self, behind: list[tuple[RouteSpec, tuple]]) -> list[tuple[RouteSpec, tuple]]:
+        """The routes behind ``X-Forwarded-For`` with ``real_ip_recursive on`` whose controls Ferrum reproduces.
+
+        Both walk the list from the right past trusted addresses and agree on the first untrusted one. When every
+        address in it is trusted they part ways: NGINX keeps the leftmost address
+        (``ngx_http_get_forwarded_addr_internal`` replaces the address while it is trusted), Ferrum the connecting
+        proxy's (Edge ``src/proxy/client_ip.rs``). Either result is a trusted address, so the migrated allow/deny
+        lists agree only when they decide alike for every trusted address (``_decision_over``; ``_access_policy`` never
+        emits lists looser than the source's for any client address, IPv4-mapped ones included, so a decision that is
+        the same everywhere in the trusted networks is never looser for the address NGINX would pick either); a route
+        whose lists split the trusted networks is refused.
+        A per-IP rate limit keys a client inside a trusted network wider than one address by the proxy instead of the
+        client: kept, with an error.
+
+        NGINX separates entries by spaces as well as commas and also reads an entry written as ``address:port``,
+        ``[IPv6]:port``, ``[IPv6]`` or with leading zeros and evaluates its address, whereas Ferrum reads only bare
+        addresses between commas and otherwise keeps the connecting proxy's address, so the result is exact only when
+        every trusted proxy appends bare addresses. A route whose controls reject every trusted address fails closed
+        on that fallback (warning); a route whose controls admit the trusted addresses or key on the client address
+        would admit, never deny, or share one limit for every client behind such a proxy, so it is kept with an error
+        the operator clears by checking the proxies (``BARE_ADDRESSES_ASSERTION_FLAG`` then states the result).
+        """
+        trusted = [_ferrum_network(entry) for entry in self.plan.settings.trusted_proxies]
+        wide = any(network.num_addresses > 1 for network in trusted)
+        kept = []
+        admitting: list[RouteSpec] = []
+        fail_closed = False
+        for route, key in behind:
+            decisions = [_decision_over(plugin.config, trusted) for plugin in route.plugins
+                         if plugin.name == "ip_restriction"]
+            if any(decision is None for decision in decisions):
+                route.refuse("allow/deny rules split the set_real_ip_from networks, which cannot be reproduced")
+                self.report.error("nginx-real-ip-ip-controls", route.ref,
+                                  "This route's allow/deny rules admit some addresses of the set_real_ip_from "
+                                  "networks and reject others. When every X-Forwarded-For address is trusted, NGINX "
+                                  "evaluates the leftmost one whereas Ferrum evaluates the connecting proxy's, so the "
+                                  "same request can be allowed by one and denied by the other.",
+                                  "Narrow set_real_ip_from to the proxies' own addresses, or recreate the route's "
+                                  "ip_restriction manually after checking which addresses reach it.")
+                continue
+            if wide and any(plugin.name == "rate_limiting" and plugin.config.get("limit_by") == "ip"
+                            for plugin in route.plugins):
+                self.report.error("nginx-real-ip-limit-req", route.ref,
+                                  "This route's per-IP limit_req is keyed by the client address resolved from "
+                                  "X-Forwarded-For. For a client whose own address is inside the set_real_ip_from "
+                                  "networks, NGINX keys it by the leftmost X-Forwarded-For address whereas Ferrum keys "
+                                  "it by the connecting proxy, so such clients share the proxy's limit.",
+                                  "Narrow set_real_ip_from to the proxies' own addresses, or confirm that no client "
+                                  "address falls inside it.")
+            if False in decisions:
+                fail_closed = True  # Ferrum's fallback to the proxy's address is rejected
+            else:
+                admitting.append(route)
+            kept.append((route, key))
+        self._bare_address_errors(
+            "nginx-real-ip-forwarded-for", admitting,
+            "This route's allow/deny rules admit the set_real_ip_from addresses, or its controls key on the client "
+            "address (a deny list, a per-IP limit_req). NGINX separates X-Forwarded-For entries by spaces as well as "
+            "commas and also reads an entry written as address:port ([IPv6]:port, [IPv6]) or with leading zeros, "
+            "evaluating its address, whereas Ferrum reads only bare addresses between commas and otherwise evaluates "
+            "the connecting proxy's address. Behind a proxy that appends such an entry, every client would be "
+            "evaluated as that proxy: admitted by an allow list that holds it, never matched by a deny list, and "
+            "sharing one per-IP limit.",
+            "Verify that every proxy in set_real_ip_from appends the client's bare address to X-Forwarded-For as its "
+            "own comma-separated entry (no port, no brackets, no leading zeros; some load balancers append "
+            "address:port). If they all do, this difference does not arise: convert again with "
+            f"{BARE_ADDRESSES_ASSERTION_FLAG} (your statement; the tool cannot verify it). If any does not, "
+            "reconfigure it to append bare addresses, or have it send the client address in a single-address header "
+            "and convert again with that header as real_ip_header, before deploying.")
+        if fail_closed:
+            self.report.warning("nginx-real-ip-forwarded-for", HTTP_REF,
+                                "Ferrum reads each comma-separated X-Forwarded-For entry as a bare IP address and "
+                                "keeps the connecting proxy's address when the entry left of the trusted proxies is "
+                                "not one, whereas NGINX also accepts an address with a port or leading zeros and "
+                                "entries separated by spaces. Routes whose allow/deny rules reject every trusted proxy "
+                                "then deny the request (stricter than NGINX); make sure the trusted proxies append "
+                                "bare addresses.")
+        return kept
+
+    def _named_header_controls(self, behind: list[tuple[RouteSpec, tuple]]) -> None:
+        """Report the routes behind a named single-address ``real_ip_header`` whose controls fail open on a value
+        Ferrum does not accept.
+
+        NGINX reads an address list in the header (separated by commas or spaces), a bracketed IPv6 address and an
+        IPv4 address with leading zeros, and evaluates the address it finds there. Ferrum accepts one field line
+        holding one address (or address:port) and otherwise keeps the connecting proxy's address (Edge
+        ``src/proxy/client_ip.rs``), a trusted address. The per-route test is the one of
+        :meth:`_forwarded_for_controls`: a route whose allow/deny rules reject every trusted address fails closed on
+        that fallback (the warning ``nginx-real-ip-fallback`` covers it); a route whose controls admit a trusted
+        address or key on the client address would admit, never deny, or share one limit for every client behind a
+        proxy that writes such a value, so it is kept with an error the operator clears by checking the proxies.
+        """
+        trusted = [_ferrum_network(entry) for entry in self.plan.settings.trusted_proxies]
+        header = safe_label(self.plan.settings.real_ip_header, 40)
+        admitting = [route for route, _ in behind
+                     if False not in [_decision_over(plugin.config, trusted) for plugin in route.plugins
+                                      if plugin.name == "ip_restriction"]]
+        self._bare_address_errors(
+            "nginx-real-ip-fallback", admitting,
+            "This route's allow/deny rules admit set_real_ip_from addresses, or its controls key on the client address "
+            f"(a deny list, a per-IP limit_req). NGINX also reads an address list in {header} (separated by commas or "
+            "spaces), a bracketed IPv6 address and an IPv4 address with leading zeros, and evaluates the address it "
+            "finds, whereas Ferrum accepts exactly one field line holding one address (or address:port) and otherwise "
+            "evaluates the connecting proxy's address. Behind a proxy that writes such a value, every client would be "
+            "evaluated as that proxy: admitted by an allow list that holds it, never matched by a deny list, and "
+            "sharing one per-IP limit.",
+            f"Verify that every proxy in set_real_ip_from overwrites {header} with the client's address alone, as one "
+            "bare IP address (no list, no brackets around an IPv6 address, no leading zeros). If they all do, this "
+            f"difference does not arise: convert again with {BARE_ADDRESSES_ASSERTION_FLAG} (your statement; the "
+            "tool cannot verify it). If any does not, reconfigure it before deploying.")
+
+    def _bare_address_errors(self, code: str, routes: list[RouteSpec], message: str, action: str) -> None:
+        """One error per route that is exact only if the trusted proxies write bare addresses, or, on the operator's
+        statement (``BARE_ADDRESSES_ASSERTION_FLAG``), one warning instead."""
+        if not routes:
+            return
+        if not self.ctx.nginx_bare_addresses_asserted:
+            for route in routes:
+                self.report.error(code, route.ref, message, action)
+            return
+        self.bare_addresses_relied = True
+        self.report.warning("nginx-real-ip-asserted", HTTP_REF,
+                            f"Translated on the operator's statement ({BARE_ADDRESSES_ASSERTION_FLAG}) that "
+                            f"{BARE_ADDRESSES_CHECK}. The tool did not and cannot verify it. {len(routes)} route(s) "
+                            "whose allow/deny rules admit the trusted proxies, or whose controls key on the client "
+                            "address, rely on it: behind a proxy that writes another form, Ferrum evaluates that "
+                            "proxy's address where NGINX evaluates the client's.",
+                            "Re-verify whenever a trusted proxy or its configuration changes; a wrong statement can "
+                            "admit every client behind such a proxy.")
+
+    def _clear_client_ip_settings(self) -> None:
+        settings = self.plan.settings
+        settings.trusted_proxies = []
+        settings.real_ip_header = None
+        settings.proxy_protocol = self.listener_proxy_protocol
+        settings.proxy_protocol_trusted = []
+        settings.client_ip_required = False
+
+    def _client_ip_settings(self, key: tuple) -> bool:
+        """Fill the client-IP settings from one scope's resolution; True when Ferrum reproduces it as written."""
+        self._clear_client_ip_settings()
+        sources, header, recursive, two_pass = key
+        if two_pass:
+            return False
+        ipv4 = [network for network in (_ip_network_or_none(value) for value in sources or ())
+                if network is not None and network.version == 4]
+        exact = all([self._trusted_proxy(value, ipv4) for value in sources or ()])
+        self._real_ip(header, recursive)
+        settings = self.plan.settings
+        if not exact or not settings.trusted_proxies or header == "proxy_protocol":
+            return False
+        # Active settings must be written verbatim in ferrum.conf and ferrum.env.
+        return writable_setting("FERRUM_TRUSTED_PROXIES", ",".join(settings.trusted_proxies)) and (
+            settings.real_ip_header is None or writable_setting("FERRUM_REAL_IP_HEADER", settings.real_ip_header))
+
+    def _trusted_proxy(self, value: str, ipv4: list | None = None) -> bool:
         """``set_real_ip_from`` into a ``FERRUM_TRUSTED_PROXIES`` entry.
 
         Ferrum parses that comma-separated list strictly: every entry must be an IP address or CIDR, and one
         bad entry fails ``ferrum-edge validate`` and startup (Edge ``docs/configuration.md``). NGINX also
         accepts ``unix:`` (trust connections on UNIX sockets) and host names; neither has a Ferrum entry.
+        ``ipv4`` holds the same scope's IPv4 entries (see the IPv4-mapped case below).
         """
         settings = self.plan.settings
         if value.startswith("unix:"):
             self.report.warning("nginx-real-ip-source", "nginx http", "set_real_ip_from unix: has no Ferrum "
                                 "equivalent (Ferrum's proxy listeners are TCP only); it was left out of the "
                                 "suggested FERRUM_TRUSTED_PROXIES.")
-            return
+            return False
         try:
             network = ipaddress.ip_network(value, strict=False)
         except ValueError:
             self.report.warning("nginx-real-ip-source", "nginx http", "A set_real_ip_from entry is not an IP address "
                                 "or CIDR; it was left out of the suggested FERRUM_TRUSTED_PROXIES.")
-            return
-        entry = str(network.network_address) if network.num_addresses == 1 and "/" not in value else str(network)
+            return False
+        if "%" in value:
+            # Ferrum parses entries as plain addresses: a zone index fails validation and startup.
+            self.report.warning("nginx-real-ip-source", "nginx http", "A set_real_ip_from entry carries an IPv6 zone "
+                                "index, which FERRUM_TRUSTED_PROXIES cannot hold; it was left out.")
+            return False
+        if network.version == 6 and network.overlaps(IPV4_MAPPED_NETWORK) and not any(
+                _mapped_part(network).subnet_of(entry) for entry in ipaddress.collapse_addresses(ipv4 or ())):
+            # NGINX compares IPv4 peers and IPv4-mapped addresses with IPv4 entries only. Ferrum folds a mapped network
+            # into IPv4 and matches a mapped X-Forwarded-For entry against a wider IPv6 network such as ::/80
+            # (Edge src/util/cidr.rs), so it would trust addresses NGINX does not, unless the scope's IPv4 entries
+            # already trust every IPv4 address the entry covers (``0.0.0.0/0`` next to ``::/0``).
+            self.report.warning("nginx-real-ip-source", "nginx http", "A set_real_ip_from IPv6 entry covers "
+                                "IPv4-mapped addresses, which NGINX matches against IPv4 entries only and Ferrum "
+                                "against this entry; it was left out.")
+            return False
+        # One spelling per network (a single address without a prefix length), so equivalent inputs render alike. An
+        # IPv4-mapped network is spelled with its dotted IPv4 part on every Python version.
+        mapped = network.network_address.ipv4_mapped if network.version == 6 else None
+        address = f"::ffff:{mapped}" if mapped is not None else str(network.network_address)
+        entry = address if network.num_addresses == 1 else f"{address}/{network.prefixlen}"
         if entry not in settings.trusted_proxies:
             settings.trusted_proxies.append(entry)
+        return True
 
     def _real_ip(self, header: str | None, recursive: bool) -> None:
         """``real_ip_header`` / ``real_ip_recursive`` into Ferrum's client-IP settings, only where they agree.
@@ -459,19 +861,30 @@ class _Nginx:
         NGINX (ngx_http_realip_module) replaces the client address only for connections from a
         ``set_real_ip_from`` address, from ``real_ip_header`` (default ``X-Real-IP``). With
         ``real_ip_recursive off`` (the default) it takes the last address of the header, even a trusted
-        one; with ``on`` the last address that is not trusted.
+        one; with ``on`` the last address that is not trusted, or the leftmost when every address is trusted.
 
         Ferrum (``docs/client_ip_resolution.md``) reads ``FERRUM_REAL_IP_HEADER`` (one field-line holding one
         address) from a trusted peer and, when that header is absent, walks ``X-Forwarded-For`` right to left
-        skipping trusted addresses. So ``X-Forwarded-For`` translates only with ``real_ip_recursive on``, and a
-        single-address header translates with a reported difference when it is missing.
+        skipping trusted addresses, keeping the connecting proxy's address when every one is trusted. So
+        ``X-Forwarded-For`` never translates with ``real_ip_recursive off``, and with ``on`` it agrees only while
+        the outcome cannot depend on which trusted address is used: ``_forwarded_for_controls`` and
+        ``_resolve_client_ip`` refuse the rest. A single-address header translates with a reported difference when
+        it is missing.
         """
         settings = self.plan.settings
         if not settings.trusted_proxies:
             return  # without set_real_ip_from NGINX never replaces the client address
-        header = header or "X-Real-IP"
+        header = header if header is not None else "X-Real-IP"
         lowered = header.lower()
         if lowered == "x-forwarded-for":
+            if header != "X-Forwarded-For":
+                settings.trusted_proxies = []
+                self.report.warning("nginx-real-ip-source", "nginx http",
+                                    "real_ip_header names X-Forwarded-For in another letter case: NGINX then reads it "
+                                    "as an ordinary header (its first field line only), whereas Ferrum reads every "
+                                    "X-Forwarded-For line. FERRUM_TRUSTED_PROXIES is not suggested; configure "
+                                    "client-IP resolution manually.")
+                return
             if not recursive:
                 settings.trusted_proxies = []
                 self.report.warning("nginx-real-ip-recursive", "nginx http",
@@ -480,7 +893,7 @@ class _Nginx:
                                     "FERRUM_TRUSTED_PROXIES is not suggested; configure client-IP resolution "
                                     "manually.")
             return
-        if lowered == "proxy_protocol":
+        if header == "proxy_protocol":  # NGINX: this exact spelling only
             # The address comes from the PROXY header of connections from the trusted addresses.
             settings.proxy_protocol = True
             settings.proxy_protocol_trusted = list(settings.trusted_proxies)
@@ -491,12 +904,26 @@ class _Nginx:
             self.report.warning("nginx-real-ip-source", "nginx http", "real_ip_header does not name an HTTP header; "
                                 "client-IP resolution is not suggested.")
             return
+        if not re.fullmatch(r"[A-Za-z0-9-]+", header):
+            # ignore_invalid_headers (and underscores_in_headers off) are NGINX's defaults: request headers whose
+            # names hold anything but letters, digits and hyphens are dropped, so NGINX keeps the connection's
+            # address, whereas Ferrum reads the header.
+            settings.trusted_proxies = []
+            self.report.warning("nginx-real-ip-source", "nginx http", "real_ip_header names a header with characters "
+                                "other than letters, digits and hyphens, which NGINX ignores in requests by default "
+                                "(ignore_invalid_headers, underscores_in_headers); client-IP resolution is not "
+                                "suggested.")
+            return
         settings.real_ip_header = header
+        # Ferrum accepts the header only as one field line holding one address (or address:port) and otherwise keeps
+        # the socket address (Edge src/proxy/client_ip.rs, resolve_real_ip_header_field_lines).
         message = (f"When {safe_label(header, 40)} is absent, NGINX keeps the connection's address whereas Ferrum "
-                   "walks X-Forwarded-For from the trusted peer; have the proxies always send the header.")
-        if recursive:
-            message += (" real_ip_recursive on also lets NGINX read an address list in the header, whereas Ferrum "
-                        "accepts exactly one address.")
+                   "walks X-Forwarded-For from the trusted peer; have the proxies always send the header. NGINX also "
+                   "reads an address list in it, separated by commas or spaces (the last address, or with "
+                   "real_ip_recursive on the last untrusted one), whereas Ferrum accepts exactly one field line "
+                   "holding one address (or address:port, but not a bracketed IPv6 address without a port) and "
+                   "otherwise evaluates the proxy's address: have the proxies overwrite the header with the client's "
+                   "address alone.")
         self.report.warning("nginx-real-ip-fallback", "nginx http", message)
 
     def _zone(self, directive: Directive) -> None:
@@ -2115,6 +2542,7 @@ class _Nginx:
         if any(d.name == "if" for d in block):
             route.refuse("an 'if' block is not supported")
         scope = self.apply(server_scope, block, ref)
+        scope.real_ip_post_read = self._client_ip_key(server_scope)[:3]
         for problem in scope.problems:
             route.refuse(problem)
         returns = [d for d in block if d.name == "return"]
@@ -2130,7 +2558,9 @@ class _Nginx:
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:
             self.report.warning("nginx-access-rules", ref, note)
-        if access_problem:
+        # NGINX answers 'return' in the rewrite phase, before the access phase, so rules it cannot reproduce do not
+        # refuse such a location (an entry NGINX rejects outright still does: the source would not load).
+        if access_problem and not (returns and access_problem == MAPPED_DENY_PROBLEM):
             route.refuse(access_problem)
         if returns:
             if allow_https_redirect and _is_https_redirect(returns[0].args, base["literal_redirect_host"]):
@@ -2147,6 +2577,7 @@ class _Nginx:
         self._apply_proxy(route, proxy, scope, ref)
         if access_config:
             route.plugins.insert(0, PluginSpec("ip_restriction", access_config, ref))
+            self._ip_control(route, scope)
         return route
 
     def _apply_return(self, route: RouteSpec, args: list[str]) -> None:
@@ -2489,6 +2920,8 @@ class _Nginx:
             window = "requests_per_second" if rate.group(2) == "s" else "requests_per_minute"
             config = {"limit_by": limit_by, "limits": [{"scope": "default", window: int(rate.group(1))}]}
             route.plugins.append(PluginSpec("rate_limiting", config, ref, shared_key=f"zone-{zone_name}"))
+            if limit_by == "ip":
+                self._ip_control(route, scope)
             self.report.warning("nginx-limit-req", ref, "limit_req burst/delay semantics differ: Ferrum enforces the "
                                 "same average rate with its own bucket behavior.")
         if scope.gzip == "on":
@@ -2754,6 +3187,97 @@ def _header_value(value: str) -> str | None:
     return None
 
 
+#: IPv4-mapped IPv6 addresses (``::ffff:a.b.c.d``).
+IPV4_MAPPED_NETWORK = ipaddress.ip_network("::ffff:0:0/96")
+
+
+def _ferrum_network(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    """``value`` as Ferrum matches it: an IPv4-mapped IPv6 network of prefix /96 or longer is the embedded IPv4
+    network, and client addresses are compared in their IPv4 form (Edge ``src/util/cidr.rs``)."""
+    network = ipaddress.ip_network(value, strict=False)
+    if isinstance(network, ipaddress.IPv6Network) and network.prefixlen >= 96:
+        mapped = network.network_address.ipv4_mapped
+        if mapped is not None:
+            return ipaddress.ip_network((mapped, network.prefixlen - 96))
+    return network
+
+
+def _ip_network_or_none(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    if value.startswith("unix:") or "%" in value:
+        return None
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+
+
+def _mapped_part(network: ipaddress.IPv6Network) -> ipaddress.IPv4Network:
+    """The IPv4 addresses whose IPv4-mapped form lies in ``network`` (which overlaps ``::ffff:0:0/96``)."""
+    if network.prefixlen <= 96:
+        return ipaddress.IPv4Network("0.0.0.0/0")
+    mapped = network.network_address.ipv4_mapped
+    assert mapped is not None
+    return ipaddress.IPv4Network((mapped, network.prefixlen - 96))
+
+
+def _spans_a_family(networks: list) -> bool:
+    """Whether ``networks`` together hold every IPv4 or every IPv6 address (``0.0.0.0/0``, or a union such as
+    ``0.0.0.0/1`` plus ``128.0.0.0/1``)."""
+    return any(collapsed.prefixlen == 0 for version in (4, 6)
+               for collapsed in ipaddress.collapse_addresses([n for n in networks if n.version == version]))
+
+
+def _decision_over(config: dict, trusted: list) -> bool | None:
+    """Ferrum's ``ip_restriction`` ``config`` decision shared by every address of the ``trusted`` networks: True
+    admits them all, False rejects them all, None when the decision differs between them (or cannot be computed).
+
+    Ferrum rejects an address outside a non-empty allow list and any address on the deny list (Edge
+    ``src/plugins/ip_restriction.rs``). Each trusted network must lie wholly inside or wholly outside each list
+    (adjacent entries merged), and every trusted network must get the same decision.
+    """
+    def merged(values: object) -> dict | None:
+        networks = []
+        for value in values or ():
+            try:
+                networks.append(_ferrum_network(value))
+            except (TypeError, ValueError):
+                return None
+        return {version: list(ipaddress.collapse_addresses([n for n in networks if n.version == version]))
+                for version in (4, 6)}
+
+    def share(network: ipaddress.IPv4Network | ipaddress.IPv6Network, entries: dict) -> str:
+        same = entries[network.version]
+        if any(network.subnet_of(entry) for entry in same):
+            return "all"
+        return "part" if any(network.overlaps(entry) for entry in same) else "none"
+
+    allow, deny = merged(config.get("allow")), merged(config.get("deny"))
+    if allow is None or deny is None:
+        return None
+    rejected = set()
+    for network in trusted:
+        denied = share(network, deny)
+        allowed = share(network, allow) if config.get("allow") else "all"
+        if (denied == "part" and allowed != "none") or (allowed == "part" and denied != "all"):
+            return None  # some addresses of this trusted network are rejected and others are not
+        rejected.add(denied == "all" or allowed == "none")
+    if len(rejected) > 1:
+        return None
+    return rejected != {True}
+
+
+def _relaxes_header_names(directives: list[Directive]) -> bool:
+    """Whether any block sets ``ignore_invalid_headers off`` or ``underscores_in_headers on``."""
+    for directive in directives:
+        value = directive.args[0].lower() if directive.args else ""
+        if (directive.name == "ignore_invalid_headers" and value != "on") or (
+                directive.name == "underscores_in_headers" and value != "off"):
+            return True
+        if directive.block is not None and _relaxes_header_names(directive.block):
+            return True
+    return False
+
+
 def _cidr_overlaps(a: str, b: str) -> bool:
     try:
         net_a = ipaddress.ip_network(a, strict=False)
@@ -2763,9 +3287,45 @@ def _cidr_overlaps(a: str, b: str) -> bool:
     return net_a.version == net_b.version and net_a.overlaps(net_b)
 
 
+def _ipv4_entry(value: str) -> bool:
+    """Whether an ``allow``/``deny`` value is an IPv4 address or network (an IPv4 rule in NGINX)."""
+    cidr = util.canonical_cidr(value)
+    return cidr is not None and ipaddress.ip_network(cidr, strict=False).version == 4
+
+
+def _access_entry_label(network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> str:
+    """An access entry as written in reports: an IPv4-mapped network with its dotted IPv4 part."""
+    mapped = network.network_address.ipv4_mapped if isinstance(network, ipaddress.IPv6Network) else None
+    address = f"::ffff:{mapped}" if mapped is not None else str(network.network_address)
+    return f"{address}/{network.prefixlen}"
+
+
+#: ``_access_policy``'s refusal of a wide IPv6 deny entry at a level without IPv4 rules.
+MAPPED_DENY_PROBLEM = ("a deny entry is an IPv6 network holding IPv4-mapped addresses at a level without IPv4 rules: "
+                       "NGINX applies it to IPv4-mapped clients whereas Ferrum compares them as IPv4 addresses, which "
+                       "cannot be reproduced; state what IPv4 clients get with an IPv4 rule in that block")
+
+
 def _access_policy(entries: list[list[str]]) -> tuple[dict | None, bool, list[str], str | None]:
-    """Translate effective allow/deny rules (first match wins in NGINX) without loosening them."""
+    """Translate effective allow/deny rules (first match wins in NGINX) without loosening them.
+
+    NGINX keeps IPv4 and IPv6 rules apart (``ngx_http_access_module``): every IPv4 entry is an IPv4 rule, ``all`` is
+    both, and an IPv4 client is compared with the IPv4 rules only. An IPv4-mapped IPv6 client (``::ffff:a.b.c.d``,
+    from a dual-stack listener or a forwarded address) is compared with the IPv4 rules as its IPv4 address whenever
+    the level has an IPv4 rule, and with the IPv6 rules only at a level without one. Ferrum's ``ip_restriction``
+    folds an IPv4-mapped entry (``::ffff:a.b.c.d/96`` or longer) into its IPv4 network and an IPv4-mapped client into
+    its IPv4 address, so it never matches a mapped client against a wider IPv6 entry such as ``::/0`` (Edge
+    ``src/plugins/ip_restriction.rs``). Hence:
+
+    * a mapped allow entry is left out where allow entries are emitted (a final ``deny all`` gives the level an IPv4
+      rule, so NGINX never matches it); Ferrum would admit its IPv4 addresses;
+    * a mapped deny entry is kept: Ferrum also denies its IPv4 addresses to IPv4 clients, which is stricter;
+    * at a level without an IPv4 rule, a deny entry that is a wider IPv6 network holding mapped addresses denies
+      mapped clients in NGINX but not in Ferrum: the rules are refused.
+    """
     ordered = [(entry[0], entry[1]) for entry in entries if len(entry) >= 2]
+    ipv4_rules = any(value == "all" or _ipv4_entry(value) for _, value in ordered)
+    mapped_deny = False
     allow: list[str] = []
     deny: list[str] = []
     terminal = None
@@ -2782,12 +3342,29 @@ def _access_policy(entries: list[list[str]]) -> tuple[dict | None, bool, list[st
         cidr = util.canonical_cidr(value)
         if cidr is None:
             return None, False, notes, "an allow/deny entry is not an IP address or CIDR"
+        network = ipaddress.ip_network(cidr, strict=False)
+        mapped = isinstance(network, ipaddress.IPv6Network) and network.subnet_of(IPV4_MAPPED_NETWORK)
         if action == "allow":
+            if mapped and ipv4_rules:
+                notes.append(f"the allow entry {safe_label(_access_entry_label(network))} is an IPv4-mapped IPv6 "
+                             "network, which NGINX never matches at this level (IPv4 and IPv4-mapped clients are "
+                             "compared with the IPv4 rules only) whereas Ferrum would admit its IPv4 addresses; it "
+                             "was left out")
+                continue
             allow.append(cidr)
         else:
+            if mapped:
+                cidr = _access_entry_label(network)  # one spelling on every Python version
+                notes.append(f"the deny entry {safe_label(_access_entry_label(network))} is an IPv4-mapped IPv6 "
+                             "network; Ferrum also denies its IPv4 addresses to IPv4 clients, whereas NGINX matches "
+                             "at most IPv4-mapped clients against it (stricter)")
+            elif network.version == 6 and not ipv4_rules and network.overlaps(IPV4_MAPPED_NETWORK):
+                mapped_deny = True  # refused after the remaining entries are validated
             if any(_cidr_overlaps(cidr, existing) for existing in allow):
                 notes.append("an allow rule precedes an overlapping deny rule; Ferrum lets the deny rule win (stricter)")
             deny.append(cidr)
+    if mapped_deny:
+        return None, False, notes, MAPPED_DENY_PROBLEM
     if terminal == "deny":
         if not allow:
             return None, True, notes, None
