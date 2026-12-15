@@ -122,6 +122,22 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Istio: a `ServiceEntry` the ingress gateway cannot see no longer shapes the migrated destination. The translator
+  used the first `ServiceEntry` in input order whose `hosts` covered a destination host, without reading
+  `spec.exportTo`, so an entry exported only to its own or other namespaces, or to none (`["~"]`), could supply the
+  upstream targets, port, `subjectAltNames` and DestinationRule namespace, and turn off Kubernetes service discovery,
+  for a host the Istio gateway resolved elsewhere. Istio only uses entries exported to the gateway pods' namespace,
+  which is not in the input. **Routes to a host declared by an entry with a restricted or malformed `exportTo` are now
+  refused** (error `istio-serviceentry-export`, exit 4; `*` or `~` combined with other entries is malformed, as Istio's
+  validation rejects it); an entry exported to `["~"]` is ignored (warning); several entries declaring the same host
+  refuse the routes (error `istio-serviceentry-ambiguous`), except that an exact host takes precedence over wildcard
+  hosts. A destination port the selected entry does not declare now refuses the route instead of reaching the entry's
+  endpoints on that port. A destination without weight in a split is left out of the route, as Istio does: its
+  ServiceEntry, port, DestinationRule and TLS settings no longer refuse the route. Upgrading: inputs that converted
+  with exit 0 may now exit 4. If the gateway pods run in a namespace a restricted entry is exported to, set its
+  `exportTo` to `["*"]` in a copy of the input; otherwise remove the entry. For an ambiguity, keep the one entry the
+  gateway uses.
+
 - An NGINX `return` text response now carries the effective `default_type` as its media type,
   instead of always `text/plain`. A `location = /health { default_type application/json; return 200
   '{}'; }` used to answer as `text/plain`. The type is inherited from `http`/`server`, and an exact
