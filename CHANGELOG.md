@@ -178,6 +178,53 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
   - The Kong, Traefik and Envoy warnings also say when the limit exceeds Ferrum's 10 MiB default
     `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies on top of a route limit.
+
+- NGINX and Kong inputs that omit upstream timeouts or retries now get the source's defaults instead
+  of Ferrum's. Before, a pool with one dead server answered about half its requests with 502, and a
+  response taking 30-60 s ended in 504, with exit 0 and no caveat.
+  - **NGINX.** An omitted `proxy_`/`grpc_` connect, read or send timeout is written as NGINX's 60s
+    default.
+  - **NGINX `proxy_next_upstream`/`grpc_next_upstream`** are now migrated instead of being ignored
+    as cosmetic (or, for `grpc_next_upstream`, refused). A `proxy_pass` to an `upstream` block with
+    more than one server gets a `retry` block:
+    - connection failures are retried on another server, as with NGINX's default `error timeout`;
+    - `max_retries` is the number of servers minus one, capped by `*_next_upstream_tries`;
+    - `http_5xx`/`403`/`404`/`429` conditions become status retries for idempotent methods;
+    - `off` emits no retry;
+    - `non_idempotent`, `invalid_header` and `*_next_upstream_timeout` are reported as not
+      reproduced (`nginx-next-upstream`).
+    - Failures after the connection (a reset, a response-header timeout), which NGINX and Kong also
+      pass to the next server, are reported once per conversion (`nginx-next-upstream-post-connect`,
+      `kong-retries-post-connect`).
+    - A Ferrum `retry` block makes Ferrum buffer the whole request first, so `grpc_pass` routes and
+      routes with `proxy_request_buffering off`, which NGINX streams, get no retry and a warning.
+    - A route whose effective `client_max_body_size` is `0` (unlimited) or above 256 MiB gets no
+      default `retry` block, with a warning naming the route (`nginx-next-upstream-body-size`): the
+      buffered body could never fit Ferrum's request buffer budget. An explicit
+      `proxy_next_upstream`/`proxy_next_upstream_tries` still gets one.
+  - **Request buffering.** Routes that get a `retry` block covering connection failures (every
+    default one) are no longer streamed: Ferrum holds the whole request body in memory before the
+    first attempt (a status-only `retry` does so only for the methods it retries). Before, a `proxy_pass` route to a
+    multi-server `upstream` block, and a Kong route whose service omits `retries`, streamed its
+    body; now the whole upload must arrive within the
+    route's `backend_read_timeout_ms` (else 408), and buffered bodies share
+    `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` (256 MiB by default, across all requests), so a single
+    larger upload is always refused. NGINX and Kong spool large bodies to disk. This is reported
+    once per conversion (`nginx-next-upstream-buffering`, `kong-retries-buffering`), counting only
+    the routes that reach the output, and `nginx-body-size-streaming` no longer claims those routes
+    stream their body.
+  - **NGINX implicit passive health.** NGINX's implicit `max_fails=1 fail_timeout=10s` is reported as
+    not reproduced (`nginx-passive-health-default`). It is a warning when a route to the group carries
+    the default 60s connect timeout, since a server that drops connection attempts then costs every
+    request sent to it up to 60s; otherwise it is info.
+  - **Kong.** An omitted service `connect_timeout`, `read_timeout` or `write_timeout` is written as
+    60000 ms, and an omitted `retries` as 5. `retries: 0` still emits no retry. Kong streams `grpc`/`grpcs`
+    services and routes with `request_buffering: false`, so their retries are no longer emitted (they
+    would make Ferrum buffer the request) and are reported instead (`kong-grpc-retries`,
+    `kong-request-buffering-retries`).
+  - **`--strict`.** Because every forwarding Kong route now carries timeouts, Kong conversions
+    report the `timeout-approximate` warning like the other sources, so `--strict` exits 4 for them.
+
 - A Traefik router with a negative `priority` no longer ranks by its rule length. Traefik keeps an
   explicit negative priority, so a `priority: -1` catch-all loses to every other router. The
   converter replaced it with the rule length and deleted a higher-priority exact route as

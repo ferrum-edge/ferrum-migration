@@ -1890,6 +1890,90 @@ class KongRequestSizeStreamingTest(unittest.TestCase):
         self.assertTrue(report.has_errors)
         self.assertEqual(one_proxy(self, result.config, "/up")["labels"]["ferrum-migration/status"], "refused")
 
+class KongSourceDefaultsTest(unittest.TestCase):
+    # #48: Kong's service schema defaults connect/read/write timeouts to 60000 ms and retries to 5. An omitted field
+    # must carry Kong's default, not Ferrum's (5s/30s/30s, no retry).
+    @staticmethod
+    def _convert(**service_fields):
+        service = {"name": "orders", "host": "orders.internal", "routes": [{"name": "r", "paths": ["/"]}]}
+        service.update(service_fields)
+        doc = {"_format_version": "3.0", "services": [service],
+               "upstreams": [{"name": "orders.internal",
+                              "targets": [{"target": "127.0.0.1:8080"}, {"target": "127.0.0.1:8081"}]}]}
+        return migrate("kong", yaml.safe_dump(doc))
+
+    def test_omitted_fields_use_kong_defaults(self):
+        result, _, _ = self._convert()
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"],
+                          proxy["backend_write_timeout_ms"]), (60000, 60000, 60000))
+        self.assertEqual(proxy["retry"], {"max_retries": 5, "retry_on_connect_failure": True,
+                                          "retryable_status_codes": []})
+
+    def test_explicit_values_are_kept(self):
+        result, _, _ = self._convert(retries=0, read_timeout=5000)
+        proxy = one_proxy(self, result.config, "/")
+        self.assertNotIn("retry", proxy)
+        self.assertEqual((proxy["backend_connect_timeout_ms"], proxy["backend_read_timeout_ms"]), (60000, 5000))
+        result, _, _ = self._convert(retries=2)
+        self.assertEqual(one_proxy(self, result.config, "/")["retry"]["max_retries"], 2)
+
+    def test_post_connect_retries_are_reported(self):
+        _, report, _ = self._convert()
+        self.assertIn("kong-retries-post-connect", codes(report, "warning"))
+        _, report, _ = self._convert(retries=0)
+        self.assertNotIn("kong-retries-post-connect", codes(report))
+        # A service whose only route drops its retries (request_buffering: false) has no migrated retries to describe.
+        _, report, _ = self._convert(routes=[{"name": "r", "paths": ["/"], "request_buffering": False}])
+        self.assertNotIn("kong-retries-post-connect", codes(report))
+
+    def test_retry_buffering_is_reported_once(self):
+        # A Ferrum retry block makes Ferrum hold the request body in memory before the first attempt (ferrum-edge
+        # src/proxy/mod.rs: stream_request_body = !has_retry && ...); Kong streams it to the upstream or spools it.
+        result, report, _ = self._convert(routes=[{"name": "r", "paths": ["/"]}, {"name": "s", "paths": ["/s"]}])
+        self.assertIn("retry", one_proxy(self, result.config, "/s"))
+        buffering = [c for c in report.caveats if c.code == "kong-retries-buffering"]
+        self.assertEqual(len(buffering), 1)
+        self.assertEqual(buffering[0].severity, "warning")
+        for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", "256 MiB"):
+            self.assertIn(text, buffering[0].message)
+        self.assertIn("retries: 0", buffering[0].action)
+        self.assertEqual(sum(c.code == "kong-retries-post-connect" for c in report.caveats), 1)
+
+    def test_refused_routes_are_not_counted(self):
+        # Overlapping regex routes with equal precedence are refused after they are built; their retries never reach
+        # the output, so neither retry caveat may describe them.
+        _, report, _ = self._convert(routes=[{"name": "r", "paths": ["~/api/.*"], "strip_path": False},
+                                             {"name": "s", "paths": ["~/api/v[0-9]"], "strip_path": False}])
+        self.assertIn("route-refused", codes(report))
+        self.assertFalse(codes(report) & {"kong-retries-buffering", "kong-retries-post-connect"})
+        # The emitter refuses routes too (here two method-split routes on one path); the caveats are counted after it.
+        _, report, _ = self._convert(routes=[{"name": "r", "paths": ["/"], "methods": ["GET"]},
+                                             {"name": "s", "paths": ["/"], "methods": ["POST"]}])
+        self.assertIn("route-refused", codes(report))
+        self.assertFalse(codes(report) & {"kong-retries-buffering", "kong-retries-post-connect"})
+
+    def test_no_buffering_warning_without_a_retry(self):
+        for fields in ({"retries": 0}, {"protocol": "grpc"},
+                       {"routes": [{"name": "r", "paths": ["/"], "request_buffering": False}]}):
+            with self.subTest(fields=fields):
+                result, report, _ = self._convert(**fields)
+                self.assertNotIn("retry", one_proxy(self, result.config, "/"))
+                self.assertNotIn("kong-retries-buffering", codes(report))
+
+    def test_streamed_requests_get_no_retry(self):
+        # A Ferrum retry block buffers the whole request before dispatch; Kong streams gRPC and routes with
+        # request_buffering: false, so their retries are reported instead of emitted.
+        for fields in ({"protocol": "grpc"}, {"protocol": "grpc", "retries": 3},
+                       {"routes": [{"name": "r", "paths": ["/"], "request_buffering": False}]}):
+            with self.subTest(fields=fields):
+                result, report, _ = self._convert(**fields)
+                proxy = one_proxy(self, result.config, "/")
+                self.assertNotIn("retry", proxy)
+                self.assertEqual(proxy["backend_read_timeout_ms"], 60000)
+                self.assertTrue(codes(report, "warning") & {"kong-grpc-retries", "kong-request-buffering-retries"})
+
+
 class KongConsumerHeadersTest(unittest.TestCase):
     # #34: Kong's auth plugins send X-Consumer-ID / X-Credential-Identifier upstream, and acl sends
     # X-Consumer-Groups unless hide_groups_header is true (default false). Ferrum sends only

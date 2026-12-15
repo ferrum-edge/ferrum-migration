@@ -24,11 +24,14 @@ from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, check_route_bud
                      correlation_id_header_ok, cors_config, hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
                      is_canonical_http_origin, mapping, query_rule, request_header_rule, response_header_rule, seq,
-                     str_list, streaming_body_limit_message)
+                     retry_buffering_message, str_list, streaming_body_limit_message)
 
 PLATFORM = "kong"
 HTTP_PROTOCOLS = {"http", "https", "grpc", "grpcs", "ws", "wss"}
 STREAM_PROTOCOLS = {"tcp", "tls", "udp", "tls_passthrough"}
+#: Kong service schema defaults (kong/db/schema/entities/services.lua).
+KONG_DEFAULT_TIMEOUT_MS = 60_000
+KONG_DEFAULT_RETRIES = 5
 TLS_PROTOCOLS = {"https", "grpcs", "wss"}
 SERVICE_SCHEMES = {"http": "http", "grpc": "http", "ws": "http", "https": "https", "grpcs": "https", "wss": "https"}
 OBSERVABILITY_PLUGINS = {
@@ -250,6 +253,8 @@ class _Kong:
         self._check_regex_overlaps()
         self._build_consumers(consumers)
         self._note_certificates()
+        # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
+        self.plan.final_route_reports.append(self._report_retries)
         if self.client_ip_asserted_used:
             self.report.warning(
                 "kong-trusted-ips-asserted", "kong client address",
@@ -1346,12 +1351,26 @@ class _Kong:
         else:
             result["backend"] = BackendRef(scheme=scheme, host=host, port=port, tls=tls)
         result["path"] = path if isinstance(path, str) and path not in ("", "/") else None
+        # Kong's service schema defaults the three timeouts to 60000 ms and retries to 5. Ferrum's defaults differ
+        # (5s connect, 30s read/write, no retry), so an omitted Kong field is written out with Kong's default.
         for field_name, attr in (("connect_timeout", "connect"), ("read_timeout", "read"), ("write_timeout", "write")):
-            value = util.as_int(service.get(field_name))
+            raw_value = service.get(field_name)
+            value = KONG_DEFAULT_TIMEOUT_MS if raw_value is None else util.as_int(raw_value)
             if value is not None:
                 result[attr] = value
-        retries = util.as_int(service.get("retries"))
-        if retries:
+        raw_retries = service.get("retries")
+        retries = KONG_DEFAULT_RETRIES if raw_retries is None else util.as_int(raw_retries)
+        if retries and protocol in ("grpc", "grpcs"):
+            # An effective Ferrum retry block makes Ferrum collect the whole request before the first attempt
+            # (ferrum-edge docs/retry.md, Request Body Handling), while Kong streams gRPC: emitting it would stall
+            # client- and bidirectional-streaming RPCs.
+            self.report.warning("kong-grpc-retries", ref,
+                                "Service retries are not migrated for this gRPC service: a Ferrum retry block makes "
+                                "Ferrum collect the whole request before contacting the backend, which breaks "
+                                "client- and bidirectional-streaming RPCs that Kong streams. A request to a failed "
+                                "target fails instead of moving to another target.",
+                                "Add health checks to the Ferrum upstream so failed targets leave the rotation.")
+        elif retries:
             result["retry"] = {"max_retries": min(retries, util.MAX_RETRIES), "retry_on_connect_failure": True,
                                "retryable_status_codes": []}
         return result
@@ -1707,8 +1726,35 @@ class _Kong:
                 spec.read_timeout_ms = backend_info.get("read")
                 spec.write_timeout_ms = backend_info.get("write")
                 spec.retry = backend_info.get("retry")
+                if spec.retry and route.get("request_buffering") is False:
+                    # Kong streams this route's request body; a Ferrum retry block would buffer it first.
+                    spec.retry = None
+                    self.report.warning("kong-request-buffering-retries", ref,
+                                        "Service retries are not migrated for this route: it sets request_buffering: "
+                                        "false, so Kong streams the request body, while a Ferrum retry block makes "
+                                        "Ferrum collect the whole request before contacting the backend.",
+                                        "Add health checks to the Ferrum upstream so failed targets leave the "
+                                        "rotation.")
                 spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in plugins]
             self.plan.routes.append(spec)
+
+    def _report_retries(self) -> None:
+        """Once per conversion, report what the migrated service retries do not reproduce."""
+        retry_routes = sum(1 for spec in self.plan.routes if spec.retry and not spec.skip and not spec.refusals)
+        if not retry_routes:
+            return
+        self.report.warning("kong-retries-post-connect", "kong services retries",
+                            f"{retry_routes} route(s) get their service's retries (5 when the service omits "
+                            "retries) as Ferrum retry_on_connect_failure, which only retries failures before the "
+                            "request reached the backend. Kong also retries after a connection reset or a timeout "
+                            "once the request was sent; those requests fail in Ferrum (502/504) instead.",
+                            "Add 502/504 to retryable_status_codes in Ferrum only if the backends may receive such "
+                            "requests twice.")
+        self.report.warning("kong-retries-buffering", "kong services retries",
+                            retry_buffering_message("Kong", retry_routes),
+                            "Remove retry from upload routes in the generated config, or set retries: 0 on the "
+                            "service (or request_buffering: false on the route) in the source, or raise "
+                            "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
 
     def _check_disabled_service_interactions(self) -> None:
         """Fail closed when omitting disabled-service routes interacts with regex routes or mixed router flavors."""
