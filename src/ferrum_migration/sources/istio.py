@@ -1213,12 +1213,15 @@ class _Istio:
             weight = util.as_int(raw.get("weight"))
             weight = 100 if weight is None and len(destinations) == 1 else (weight or 0)
             # A sole destination takes all the traffic whatever its weight; in a split, a zero weight takes none.
+            serves_traffic = weight > 0 or len(destinations) == 1
             result = self._backend(fqdn, port, gw_ns, spec.ref, allow_discovery=live_count <= 1,
-                                   serves_traffic=weight > 0 or len(destinations) == 1)
+                                   serves_traffic=serves_traffic)
             if result.get("problem"):
-                spec.refuse(result["problem"])
-                return
-            if result.get("unused"):
+                if serves_traffic:
+                    spec.refuse(result["problem"])
+                    return
+                # Istio leaves a destination without weight out of the route, so what it would resolve to does not
+                # matter.
                 skipped = True
                 continue
             resolved.append((weight, result))
@@ -1230,7 +1233,8 @@ class _Istio:
             # One destination receives all the traffic: route to it as it is, with its own policy.
             spec.backend = (live or resolved)[0][1]["backend"]
             return
-        keys = {item[1]["tls_key"] for item in resolved}
+        # Only the destinations that receive traffic form the merged pool and its TLS settings.
+        keys = {item[1]["tls_key"] for item in live}
         if len(keys) > 1:
             spec.refuse("weighted destinations differ in TLS settings")
             return
@@ -1241,7 +1245,7 @@ class _Istio:
         targets, approximate = merged
         if approximate:
             self.report.warning("istio-weights", spec.ref, "Weighted split was rounded to integer target weights.")
-        first = self.plan.upstreams[resolved[0][1]["backend"].upstream_key]
+        first = self.plan.upstreams[live[0][1]["backend"].upstream_key]
         members = [self.plan.upstreams[item[1]["backend"].upstream_key] for item in live]
         settings = members[0].proxy_settings
         if any(m.proxy_settings != settings for m in members):
@@ -1267,14 +1271,13 @@ class _Istio:
                                                     targets=targets, tls=first.tls, algorithm="weighted_round_robin",
                                                     health_checks=dict(health) if health else None,
                                                     proxy_settings=dict(settings), source_destinations=destinations)
-        spec.backend = BackendRef(scheme=resolved[0][1]["backend"].scheme, upstream_key=key)
+        spec.backend = BackendRef(scheme=live[0][1]["backend"].scheme, upstream_key=key)
 
     def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True,
                  serves_traffic: bool = True) -> dict:
         entry, problem = self._service_entry_for(fqdn, report=serves_traffic)
         if problem:
-            # Istio skips a destination without weight in a split, so its ServiceEntry does not matter.
-            return {"problem": problem} if serves_traffic else {"unused": True}
+            return {"problem": problem}
         if port is None and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
                 and entry is None:
             # Istio takes the port of a single-port Service; the Service object in the input supplies it.
@@ -1285,7 +1288,7 @@ class _Istio:
                 port = util.parse_port(ports[0].get("port"))
         targets, port, se_sans, se_ns, problem = self._service_entry_targets(entry, fqdn, port)
         if problem:
-            return {"problem": problem} if serves_traffic or entry is None else {"unused": True}
+            return {"problem": problem}
         discovery = None
         # A destination that receives no traffic (zero weight in a split) is neither checked nor discovered.
         if serves_traffic and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \

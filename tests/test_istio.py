@@ -2272,6 +2272,41 @@ spec:
         result, report, _plan = migrate("istio", self._split(10) + docs)
         self.assertEqual(self._app(result)["labels"]["ferrum-migration/status"], "refused")
 
+    def test_a_hidden_entry_for_a_destination_without_weight_does_not_refuse_the_route(self):
+        # Without a port, the canary needs its (hidden, so ignored) entry to name one.
+        portless = self._split(0).replace(
+            "canary.partner.example, port: {number: 19000}}", "canary.partner.example}")
+        docs = self._se("partner", "egress", self.PARTNER, "192.0.2.10") + \
+            self._se("canary", "egress", "canary.partner.example", "192.0.2.20", ["~"])
+        result, _report, _plan = migrate("istio", portless + docs)
+        self.assertEqual(self._targets(result), [("192.0.2.10", 19000)])
+
+    def test_tls_of_a_destination_without_weight_does_not_refuse_the_split(self):
+        # Two live destinations with SIMPLE TLS and ServiceEntry subjectAltNames, and an idle canary whose hidden
+        # entry is ignored, so it would verify a different name.
+        def entry(name, host, address, export_to=None):
+            return self._se(name, "egress", host, address, export_to).replace(
+                "  resolution: STATIC", '  resolution: STATIC\n  subjectAltNames: ["backend.partner.example"]')
+        rule = """
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: {name: tls, namespace: egress}
+spec:
+  host: "*.partner.example"
+  trafficPolicy: {tls: {mode: SIMPLE}}
+"""
+        route = self.GATEWAY.replace(
+            "  - route: [{destination: {host: HOST, port: {number: 19000}}}]\n",
+            "  - route:\n"
+            "    - {destination: {host: api.partner.example, port: {number: 19000}}, weight: 50}\n"
+            "    - {destination: {host: api2.partner.example, port: {number: 19000}}, weight: 50}\n"
+            "    - {destination: {host: canary.partner.example, port: {number: 19000}}, weight: 0}\n")
+        docs = entry("a", self.PARTNER, "192.0.2.10") + entry("b", "api2.partner.example", "192.0.2.11") + \
+            entry("canary", "canary.partner.example", "192.0.2.20", ["~"]) + rule
+        result, _report, _plan = migrate("istio", route + docs)
+        self.assertEqual(sorted(self._targets(result)), [("192.0.2.10", 19000), ("192.0.2.11", 19000)])
+
     def test_a_split_without_weight_anywhere_stays_refused_when_a_destination_is_unusable(self):
         text = self._split(0).replace("weight: 100}", "weight: 0}") + \
             self._se("partner", "egress", self.PARTNER, "192.0.2.10") + \

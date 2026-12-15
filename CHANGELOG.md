@@ -132,7 +132,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   validation rejects it); an entry exported to `["~"]` is ignored (warning); several entries declaring the same host
   refuse the routes (error `istio-serviceentry-ambiguous`), except that an exact host takes precedence over wildcard
   hosts. A destination port the selected entry does not declare now refuses the route instead of reaching the entry's
-  endpoints on that port. A destination without weight in a split is not checked. Upgrading: inputs that converted
+  endpoints on that port. A destination without weight in a split is left out of the route, as Istio does: its
+  ServiceEntry, port, DestinationRule and TLS settings no longer refuse the route. Upgrading: inputs that converted
   with exit 0 may now exit 4. If the gateway pods run in a namespace a restricted entry is exported to, set its
   `exportTo` to `["*"]` in a copy of the input; otherwise remove the entry. For an ambiguity, keep the one entry the
   gateway uses.
