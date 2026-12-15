@@ -118,6 +118,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   and migrated the route for every request, so ordinary HTTP requests reached the gRPC backend instead of
   the HTTP fallback route. Empty repeated matchers (`headers: []`) still add no condition.
 
+- Istio destination hosts with exactly two labels (`httpbin.org`, `legacy.corp`) are no longer rewritten to
+  `<host>.svc.cluster.local`. Istio expands only a host without a dot, so a ServiceEntry declaring such a
+  host was never matched: its endpoints were dropped and the route pointed at a name that does not resolve
+  (502), with exit 0. Such hosts are now taken as written, and a two-label host that no ServiceEntry
+  declares gets warning `istio-destination-host` instead of being read as `<service>.<namespace>`. An IPv6
+  destination address is no longer expanded either.
+
 - Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
   Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
   as ordinary targets, so the standby took its share of traffic while the primary was healthy. They
