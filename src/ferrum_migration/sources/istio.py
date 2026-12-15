@@ -1219,13 +1219,17 @@ class _Istio:
             self.report.warning("istio-outlier-weighted", spec.ref,
                                 "Each weighted destination's outlierDetection applies to its own endpoints; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
-        key = f"weighted:{spec.ref}"
-        self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref, targets=targets,
-                                                tls=first.tls, algorithm="weighted_round_robin",
-                                                health_checks=dict(health) if health else None,
-                                                proxy_settings=dict(settings),
-                                                source_destinations=set().union(*(m.source_destinations
-                                                                                  for m in members)))
+        destinations = set().union(*(m.source_destinations for m in members))
+        # Keyed by the pool's content, not the route's ref: refs come from route names, which can repeat (a generated
+        # name can equal another route's explicit one) and then one route's pool replaced the other's. Routes with
+        # identical pools share one upstream.
+        key = "weighted:" + json.dumps([sorted([t.host, t.port, t.weight] for t in targets), first.tls.key(), health,
+                                        settings, sorted(destinations)], sort_keys=True)
+        if key not in self.plan.upstreams:
+            self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
+                                                    targets=targets, tls=first.tls, algorithm="weighted_round_robin",
+                                                    health_checks=dict(health) if health else None,
+                                                    proxy_settings=dict(settings), source_destinations=destinations)
         spec.backend = BackendRef(scheme=resolved[0][1]["backend"].scheme, upstream_key=key)
 
     def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True,

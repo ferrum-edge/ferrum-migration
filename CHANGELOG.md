@@ -188,6 +188,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   uses the client IP when the primary header or cookie is missing, so requests without it can be
   balanced differently than in Kong. Before, the fallback was dropped without a caveat.
 
+- Envoy and Istio routes with a weighted split no longer share another route's weighted pool when an
+  unnamed route's generated name (`<virtual host>-route-1`, `<VirtualService>-http-1`) equals another
+  route's explicit name. The second pool overwrote the first, so the first route silently sent all of its
+  traffic to the second route's backends. Weighted pools are now keyed by their content (targets, TLS
+  and policy), so routes with identical splits share one upstream and different splits never collide.
+
 - Upstream target weights above Ferrum's 65535 limit are no longer clipped one by one, which
   flattened a 900000/100000 split to 65535/65535 (50/50, plain round robin) without a report.
   The whole upstream is now divided by its common divisor when that is exact (900000/100000 becomes
