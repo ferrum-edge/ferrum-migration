@@ -204,6 +204,9 @@ class SettingsHints:
     client_ca_scope_conflict: bool = False
     trusted_proxies: list[str] = field(default_factory=list)
     real_ip_header: str | None = None
+    #: Migrated client-IP based plugins depend on ``trusted_proxies``/``real_ip_header``: the profile writes them as
+    #: active settings (a data plane must set them) instead of suggestions.
+    client_ip_required: bool = False
     proxy_protocol: bool = False
     #: PROXY protocol versions the source accepts: "auto" (v1 and v2), "v1" or "v2"; None when the source's
     #: listeners disagree (nothing is suggested then).

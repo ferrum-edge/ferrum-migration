@@ -201,6 +201,16 @@ class CliTest(unittest.TestCase):
                                          "--assert-traefik-entrypoints-add-no-controls")
         self.assertEqual(code, 2)
 
+    def test_source_context_keeps_its_positional_fields(self):
+        # New operator statements are appended, so existing positional construction keeps its meaning.
+        from ferrum_migration.limits import Limits
+        from ferrum_migration.report import Report
+        from ferrum_migration.sources.common import SourceContext
+        context = SourceContext(Report("istio", "x"), Limits(), False, False, True)
+        self.assertTrue(context.kubernetes_service_discovery)
+        self.assertFalse(context.kong_trusted_ips_empty)
+        self.assertFalse(context.nginx_bare_addresses_asserted)
+
     def test_traefik_controls_assertion_is_refused_for_other_sources(self):
         for platform, parts in (("nginx", ("nginx", "nginx.conf")), ("kong", ("kong", "kong.yaml"))):
             out = self.out_dir(platform)

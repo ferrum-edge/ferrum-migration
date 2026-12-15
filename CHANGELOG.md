@@ -22,6 +22,50 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   silently: harmless TLS session, cache, stapling and logging settings are listed explicitly, and any other one
   refuses its scope like an unknown directive.
 
+- **NGINX: client-IP controls behind trusted proxies evaluated the proxy's address.** NGINX replaces
+  the client address with the one a `set_real_ip_from` proxy reports before its `allow`/`deny` and
+  `limit_req` phases, but the converter emitted those controls as live `ip_restriction` /
+  `rate_limiting` (`limit_by: ip`) plugins while `FERRUM_TRUSTED_PROXIES` was at most a commented
+  suggestion (http scope, warning `nginx-real-ip`) or absent (server/location scope, silently
+  ignored). Behind a load balancer in an allowed range, an internal-only allow-list admitted every
+  client. The realip directives are now tracked per scope with NGINX inheritance. When every
+  migrated route with a client-IP based control resolves the address the same way and Ferrum
+  reproduces it, `FERRUM_TRUSTED_PROXIES` (and `FERRUM_REAL_IP_HEADER`) are written as active
+  settings in `ferrum.conf` and `ferrum.env`. Otherwise (scopes that disagree, `real_ip_recursive
+  off` with `X-Forwarded-For`, `unix:`, host-name or zone-index sources, IPv6 sources that cover
+  IPv4-mapped addresses the IPv4 sources do not trust, `real_ip_header proxy_protocol`) the routes
+  behind trusted proxies are refused with the error `nginx-real-ip-ip-controls` (exit 4). With
+  `X-Forwarded-For` and `real_ip_recursive on`, NGINX and Ferrum pick different trusted addresses
+  when every forwarded address is trusted, so a catch-all `set_real_ip_from` (`0.0.0.0/0`, `::/0`,
+  or networks that together cover a whole address family) and allow/deny rules that split the
+  trusted networks also refuse the route, `X-Forwarded-For` written in another letter case (which
+  NGINX reads as an ordinary header) is not translated, and a per-IP `limit_req` behind a trusted
+  range reports the error `nginx-real-ip-limit-req`. Ferrum reads only bare addresses in
+  `X-Forwarded-For`, where NGINX also reads `address:port` and splits entries at spaces as well as
+  commas, so a route behind `X-Forwarded-For` whose controls admit the trusted proxies or key on the
+  client address reports the error `nginx-real-ip-forwarded-for`. With a named single-address
+  `real_ip_header` (such as `X-Real-IP`), such a route now reports the error
+  `nginx-real-ip-fallback` (it was a warning), because NGINX also reads an address list, a bracketed
+  IPv6 address or an address with leading zeros in that header where Ferrum evaluates the proxy's
+  address. In both cases the route and the active settings are kept and the conversion exits 4.
+  Check that every trusted proxy writes the client address as one bare IP address (the whole value
+  of a named header, or its own comma-separated `X-Forwarded-For` entry), then convert again with
+  `--assert-nginx-trusted-proxies-write-bare-addresses`: those errors become one warning
+  `nginx-real-ip-asserted` (the statement is not verified, must be spelled out in full, and is
+  refused for other sources). A `real_ip_header` NGINX never reads (an empty name, or one NGINX
+  drops from requests by default) migrates as socket-peer evaluation, as NGINX behaves. A
+  control-plane profile writes `FERRUM_REAL_IP_HEADER` as an active setting (the control plane
+  requires the same value as its data planes). server/location realip directives are always reported
+  (`nginx-real-ip-scope`). Inputs that converted with exit 0 before may now get active global
+  settings, which also decide whose `X-Forwarded-Proto` Ferrum believes, or exit 4. NGINX
+  `allow`/`deny` entries written as IPv4-mapped IPv6 networks (`::ffff:a.b.c.d/96` or longer) are
+  now translated as NGINX matches them: NGINX compares IPv4 clients only with IPv4 rules, whereas
+  Ferrum's `ip_restriction` reads such an entry as its IPv4 network. A mapped `allow` entry is left
+  out with a warning naming it (`nginx-access-rules`), a mapped `deny` entry is kept with a warning
+  (stricter in Ferrum), and a wider IPv6 `deny` entry holding mapped addresses (such as `::/0`) in a
+  block without IPv4 rules refuses the route (exit 4): state what IPv4 clients get with an IPv4 rule
+  in that block. Where a mapped entry meant IPv4 clients, write it as an IPv4 network.
+
 - **Envoy: request-header sanitization was dropped, so clients could send identity headers Envoy removed or
   overwrote.** Envoy's connection manager removes `route_config.internal_only_headers`, a client-supplied
   `x-forwarded-client-cert` (default `forward_client_cert_details: SANITIZE`), `x-envoy-internal` and the other
@@ -51,6 +95,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `--assert-traefik-input-includes-effective-controls`) must be spelled out in full: an abbreviation is
   refused (exit 2).
 
+- **Istio: `VirtualService.spec.exportTo` was ignored, so routes the ingress gateway never served became live.** A
+  VirtualService is visible to a gateway only when it is exported to the namespace the gateway pods run in; one
+  exported only to its own namespace (`exportTo: ["."]`) or to other namespaces answered 404 at a shared ingress
+  gateway, but was migrated as a live Ferrum proxy with exit 0 and no report entry. The gateway pods' namespace is not
+  in the input, so the Gateway-bound routes of a VirtualService with a restricted `exportTo` are now refused (error
+  `istio-virtualservice-export`, exit 4). `exportTo: ["~"]` is not migrated (warning) and a malformed `exportTo` is
+  not migrated (error); an omitted, empty or `*` export is unchanged.
+
 ### Fixed
 
 - Kong `key-auth`, `basic-auth` and `jwt` now report that the backend loses Kong's `X-Consumer-ID`
@@ -60,6 +112,44 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `hide_groups_header` is not `true`, including Kong's default, and is a warning instead of info.
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
+
+- An Envoy route matching on an empty `grpc: {}` message is now refused like any other gRPC matcher. The
+  empty message still restricts the route to gRPC requests in Envoy, but the converter read it as absent
+  and migrated the route for every request, so ordinary HTTP requests reached the gRPC backend instead of
+  the HTTP fallback route. Empty repeated matchers (`headers: []`) still add no condition.
+
+- Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
+  Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
+  as ordinary targets, so the standby took its share of traffic while the primary was healthy. They
+  are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
+  upstream with only failover targets refuses its routes.
+
+- An NGINX `proxy_pass`/`grpc_pass` whose host spells an `upstream` block's name in a different case
+  (`http://pool` for `upstream Pool`) now uses that upstream block, as NGINX does. Before, it became a
+  direct proxy to a host named `pool` on port 80, losing every server in the pool, with no report.
+  Two `upstream` blocks whose names differ only in case are now rejected, as NGINX rejects them.
+
+- Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
+  enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
+  body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
+  forwards an unknown-length body until it passes the limit and then cuts it off. A source control
+  Ferrum cannot enforce at all is refused. `--strict` turns the warnings into exit 4.
+  - Kong `request-size-limiting` and NGINX `client_max_body_size` were migrated without a word and
+    now warn (`kong-request-size-streaming`, `nginx-body-size-streaming`). Kong
+    `require_content_length: true`, which has no Ferrum equivalent and was silently dropped, now
+    refuses the route.
+  - **Traefik `buffering.maxRequestBodyBytes` and the Envoy `buffer` filter (`max_request_bytes`)
+    were refused and are now migrated routes with a warning**
+    (`traefik-buffering-request-streaming`, `envoy-buffer-streaming`), emitting
+    `request_size_limiting` with the same `max_bytes`. Buffering settings Ferrum cannot represent
+    still refuse: an Envoy `buffer` filter with any other field or an unreadable limit, a per-route
+    `BufferPerRoute` override, `direct_response`/static `redirect` routes behind the filter or a
+    fault abort with it, a `buffer` filter alongside `grpc_web`, a
+    Traefik `maxRequestBodyBytes`/`maxResponseBodyBytes` that is not a plain integer (such as
+    `"+2048"`, previously dropped), and the existing Traefik `buffering` refusals. A Kong limit
+    above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
+  - The Kong, Traefik and Envoy warnings also say when the limit exceeds Ferrum's 10 MiB default
+    `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies on top of a route limit.
 
 - NGINX and Kong inputs that omit upstream timeouts or retries now get the source's defaults instead
   of Ferrum's. Before, a pool with one dead server answered about half its requests with 502, and a
@@ -107,38 +197,6 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   - **`--strict`.** Because every forwarding Kong route now carries timeouts, Kong conversions
     report the `timeout-approximate` warning like the other sources, so `--strict` exits 4 for them.
 
-- Kong upstream targets with `failover: true` (Kong 3.12+) are no longer added to the regular pool.
-  Kong sends them traffic only when every regular target is unhealthy, but the converter emitted them
-  as ordinary targets, so the standby took its share of traffic while the primary was healthy. They
-  are now left out with a warning (`kong-upstream-failover`), since Ferrum has no standby targets; an
-  upstream with only failover targets refuses its routes.
-
-- An NGINX `proxy_pass`/`grpc_pass` whose host spells an `upstream` block's name in a different case
-  (`http://pool` for `upstream Pool`) now uses that upstream block, as NGINX does. Before, it became a
-  direct proxy to a host named `pool` on port 80, losing every server in the pool, with no report.
-  Two `upstream` blocks whose names differ only in case are now rejected, as NGINX rejects them.
-
-- Request body-size limits now follow one rule for every source. A source ceiling that Ferrum
-  enforces as a streaming limit is migrated at the same size with a warning: the source buffers the
-  body and refuses an oversized chunked upload with 413 before the backend sees it, while Ferrum
-  forwards an unknown-length body until it passes the limit and then cuts it off. A source control
-  Ferrum cannot enforce at all is refused. `--strict` turns the warnings into exit 4.
-  - Kong `request-size-limiting` and NGINX `client_max_body_size` were migrated without a word and
-    now warn (`kong-request-size-streaming`, `nginx-body-size-streaming`). Kong
-    `require_content_length: true`, which has no Ferrum equivalent and was silently dropped, now
-    refuses the route.
-  - **Traefik `buffering.maxRequestBodyBytes` and the Envoy `buffer` filter (`max_request_bytes`)
-    were refused and are now migrated routes with a warning**
-    (`traefik-buffering-request-streaming`, `envoy-buffer-streaming`), emitting
-    `request_size_limiting` with the same `max_bytes`. Buffering settings Ferrum cannot represent
-    still refuse: an Envoy `buffer` filter with any other field or an unreadable limit, a per-route
-    `BufferPerRoute` override, `direct_response`/static `redirect` routes behind the filter or a
-    fault abort with it, a `buffer` filter alongside `grpc_web`, a
-    Traefik `maxRequestBodyBytes`/`maxResponseBodyBytes` that is not a plain integer (such as
-    `"+2048"`, previously dropped), and the existing Traefik `buffering` refusals. A Kong limit
-    above `u64::MAX` bytes, which Ferrum cannot load, is refused too.
-  - The Kong, Traefik and Envoy warnings also say when the limit exceeds Ferrum's 10 MiB default
-    `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, which still applies on top of a route limit.
 - A Traefik router with a negative `priority` no longer ranks by its rule length. Traefik keeps an
   explicit negative priority, so a `priority: -1` catch-all loses to every other router. The
   converter replaced it with the rule length and deleted a higher-priority exact route as
