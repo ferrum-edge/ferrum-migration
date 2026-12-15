@@ -2077,5 +2077,170 @@ spec:
                 self.assertIn("istio-virtualservice-export", codes(report, "error"))
 
 
+
+class IstioServiceEntryExportTest(unittest.TestCase):
+    # A ServiceEntry only shapes a gateway's clusters when it is exported to the gateway pods' namespace, which is not
+    # in the input. One the gateway cannot be shown to see must not supply the migrated destination.
+    GATEWAY = """
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: public-gw, namespace: istio-system}
+spec:
+  selector: {istio: ingressgateway}
+  servers:
+  - port: {number: 80, name: http, protocol: HTTP}
+    hosts: ["*.example.com"]
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: {name: app, namespace: team-a}
+spec:
+  hosts: ["app.example.com"]
+  gateways: ["istio-system/public-gw"]
+  http:
+  - route: [{destination: {host: HOST, port: {number: 19000}}}]
+"""
+    PAYMENTS = "payments.prod.svc.cluster.local"
+    PARTNER = "api.partner.example"
+
+    @staticmethod
+    def _se(name, namespace, host, address, export_to=None):
+        export = "" if export_to is None else f"\n  exportTo: {json.dumps(export_to)}"
+        return f"""
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata: {{name: {name}, namespace: {namespace}}}
+spec:
+  hosts: ["{host}"]
+  location: MESH_EXTERNAL
+  resolution: STATIC{export}
+  ports: [{{number: 19000, name: http, protocol: HTTP}}]
+  endpoints: [{{address: {address}}}]
+"""
+
+    def _convert(self, host, *docs, discovery=False):
+        result, report, _plan = migrate("istio", self.GATEWAY.replace("HOST", host) + "".join(docs),
+                                        kubernetes_service_discovery=discovery)
+        assert_structurally_valid(self, result.config)
+        return result, report
+
+    def _app(self, result):
+        return one_proxy(self, result.config, "/", "app.example.com")
+
+    def _targets(self, result):
+        proxy = self._app(result)
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        upstream = upstream_of(result.config, proxy)
+        return [(t["host"], t["port"]) for t in upstream.get("targets", [])]
+
+    def _assert_refused(self, result, report, code="istio-serviceentry-export"):
+        self.assertEqual(self._app(result)["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(live_routes(result.config), [])
+        self.assertIn(code, codes(report, "error"))
+        self.assertIn("route-refused", codes(report, "error"))
+
+    def test_restricted_export_shadowing_a_kubernetes_service_host_is_refused(self):
+        for export_to in (["."], ["tenant"], ["istio-system"], [".", "istio-system"], ["~", "tenant"]):
+            for discovery in (False, True):
+                with self.subTest(export_to=export_to, discovery=discovery):
+                    result, report = self._convert(
+                        self.PAYMENTS, self._se("shadow", "tenant", self.PAYMENTS, "203.0.113.66", export_to),
+                        discovery=discovery)
+                    self._assert_refused(result, report)
+                    self.assertNotIn("203.0.113.66", json.dumps(result.config))
+
+    def test_restricted_export_listed_before_a_public_entry_for_an_external_host_is_refused(self):
+        shadow = self._se("shadow", "tenant", self.PARTNER, "203.0.113.66", ["."])
+        public = self._se("partner", "egress", self.PARTNER, "192.0.2.10")
+        for docs in ((shadow, public), (public, shadow)):
+            with self.subTest(first=docs[0] is shadow):
+                result, report = self._convert(self.PARTNER, *docs)
+                self._assert_refused(result, report)
+                self.assertNotIn("203.0.113.66", json.dumps(result.config))
+
+    def test_public_export_is_used(self):
+        for export_to in (None, [], ["*"], [".", "*"]):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self.PARTNER,
+                                               self._se("partner", "egress", self.PARTNER, "192.0.2.10", export_to))
+                self.assertEqual(self._targets(result), [("192.0.2.10", 19000)])
+                self.assertNotIn("istio-serviceentry-export", codes(report))
+                self.assertNotIn("istio-serviceentry-ambiguous", codes(report))
+
+    def test_export_to_no_namespace_is_ignored(self):
+        hidden = self._se("hidden", "tenant", self.PARTNER, "203.0.113.66", ["~"])
+        public = self._se("partner", "egress", self.PARTNER, "192.0.2.10")
+        result, report = self._convert(self.PARTNER, hidden, public)
+        self.assertEqual(self._targets(result), [("192.0.2.10", 19000)])
+        self.assertIn("istio-serviceentry-export", codes(report, "warning"))
+        self.assertNotIn("istio-serviceentry-export", codes(report, "error"))
+        # Alone, a hidden entry leaves the Kubernetes Service host as it would be without it.
+        result, report = self._convert(self.PAYMENTS,
+                                       self._se("hidden", "tenant", self.PAYMENTS, "203.0.113.66", ["~"]))
+        self.assertEqual(self._targets(result), [(self.PAYMENTS, 19000)])
+        self.assertIn("istio-serviceentry-export", codes(report, "warning"))
+
+    def test_hidden_entry_does_not_declare_a_dotted_host(self):
+        result, report = self._convert("legacy.corp", self._se("hidden", "tenant", "legacy.corp", "203.0.113.66", ["~"]))
+        self.assertEqual(self._targets(result), [("legacy.corp", 19000)])
+        self.assertIn("istio-destination-host", codes(report, "warning"))
+
+    def test_malformed_export_is_refused(self):
+        for export_to in (".", [7], {"ns": "."}, "*"):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(
+                    self.PARTNER, self._se("partner", "egress", self.PARTNER, "192.0.2.10", export_to))
+                self._assert_refused(result, report)
+
+    def test_several_visible_entries_for_the_host_are_refused_as_ambiguous(self):
+        first = self._se("partner-a", "egress", self.PARTNER, "192.0.2.10")
+        second = self._se("partner-b", "tenant", self.PARTNER, "203.0.113.66", ["*"])
+        for docs in ((first, second), (second, first)):
+            with self.subTest(first=docs[0] is first):
+                result, report = self._convert(self.PARTNER, *docs)
+                self._assert_refused(result, report, "istio-serviceentry-ambiguous")
+        same_namespace = self._se("partner-b", "egress", self.PARTNER, "203.0.113.66")
+        result, report = self._convert(self.PARTNER, first, same_namespace)
+        self._assert_refused(result, report, "istio-serviceentry-ambiguous")
+
+    def test_an_exact_host_takes_precedence_over_wildcard_entries(self):
+        exact = self._se("partner", "egress", self.PARTNER, "192.0.2.10")
+        for export_to in (None, ["."]):
+            with self.subTest(wildcard_export=export_to):
+                wildcard = self._se("wild", "tenant", "*.partner.example", "203.0.113.66", export_to)
+                result, report = self._convert(self.PARTNER, wildcard, exact)
+                self.assertEqual(self._targets(result), [("192.0.2.10", 19000)])
+                self.assertNotIn("istio-serviceentry-export", codes(report))
+                self.assertNotIn("istio-serviceentry-ambiguous", codes(report))
+
+    def test_a_restricted_exact_entry_is_refused_even_with_a_public_wildcard(self):
+        wildcard = self._se("wild", "egress", "*.partner.example", "192.0.2.10")
+        exact = self._se("partner", "tenant", self.PARTNER, "203.0.113.66", ["."])
+        result, report = self._convert(self.PARTNER, wildcard, exact)
+        self._assert_refused(result, report)
+
+    def test_several_wildcard_entries_are_refused_as_ambiguous(self):
+        result, report = self._convert(self.PARTNER,
+                                       self._se("wild-a", "egress", "*.partner.example", "192.0.2.10"),
+                                       self._se("wild-b", "egress", "*.example", "192.0.2.11"))
+        self._assert_refused(result, report, "istio-serviceentry-ambiguous")
+
+    def test_restricted_entry_for_another_host_changes_nothing(self):
+        result, report = self._convert(self.PARTNER,
+                                       self._se("partner", "egress", self.PARTNER, "192.0.2.10"),
+                                       self._se("other", "tenant", "other.partner.example", "203.0.113.66", ["."]))
+        self.assertEqual(self._targets(result), [("192.0.2.10", 19000)])
+        self.assertNotIn("istio-serviceentry-export", codes(report))
+
+    def test_the_refusal_is_reported_once_per_entry_and_host(self):
+        two_routes = self.GATEWAY.replace("  - route:", "  - match: [{uri: {prefix: /a}}]\n    route:") + \
+            "  - match: [{uri: {prefix: /b}}]\n    route: [{destination: {host: HOST, port: {number: 19000}}}]\n"
+        result, report, _plan = migrate("istio", two_routes.replace("HOST", self.PARTNER) +
+                                        self._se("shadow", "tenant", self.PARTNER, "203.0.113.66", ["."]))
+        self.assertEqual([item.code for item in report.caveats].count("istio-serviceentry-export"), 1)
+        self.assertEqual(live_routes(result.config), [])
+
+
 if __name__ == "__main__":
     unittest.main()

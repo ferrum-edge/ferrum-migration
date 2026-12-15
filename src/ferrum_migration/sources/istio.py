@@ -50,6 +50,34 @@ def _meta(obj: dict) -> tuple[str, str]:
     return str(metadata.get("namespace") or "default"), str(metadata.get("name") or "unnamed")
 
 
+def _se_host_tier(entry: dict, fqdn: str) -> int | None:
+    """0 when the ServiceEntry declares ``fqdn`` exactly, 1 when only a wildcard host covers it, else ``None``."""
+    hosts = [h.lower() for h in (str_list(mapping(entry.get("spec")).get("hosts")) or [])]
+    if fqdn in hosts:
+        return 0
+    return 1 if any(matching.host_cover(h, fqdn) for h in hosts) else None
+
+
+def _se_export(entry: dict) -> tuple[str, list[str]]:
+    """Classify ``ServiceEntry.spec.exportTo`` as ``(visibility, namespaces)``.
+
+    ``"public"``: omitted, empty or containing ``"*"`` (Istio's default ``meshConfig.defaultServiceExportTo: "*"`` is
+    assumed when omitted). ``"none"``: only ``"~"``. ``"restricted"``: any other list, with the namespaces it names
+    (``"."`` is the entry's own namespace). ``"malformed"``: not a list of strings.
+    """
+    raw = mapping(entry.get("spec")).get("exportTo")
+    if raw is None:
+        return "public", []
+    exports = str_list(raw) if isinstance(raw, list) else None
+    if exports is None:
+        return "malformed", []
+    if not exports or "*" in exports:
+        return "public", []
+    namespace, _name = _meta(entry)
+    targets = sorted({namespace if item == "." else item for item in exports if item != "~"})
+    return ("restricted", targets) if targets else ("none", [])
+
+
 class _Istio:
     def __init__(self, objects: list[dict], ctx: SourceContext) -> None:
         self.ctx = ctx
@@ -61,6 +89,7 @@ class _Istio:
         self.service_entries: list[dict] = []
         self.policies: list[dict] = []
         self.no_dr_warned = False
+        self.se_reported: set[tuple[str, str, str]] = set()
         # internal.istio.io/route-semantics of the VirtualService being translated ("ingress", "gateway" or None).
         self.route_semantics: str | None = None
         # Workload selector of the Gateway currently being bound (for DestinationRule workloadSelector checks).
@@ -1234,21 +1263,24 @@ class _Istio:
 
     def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True,
                  serves_traffic: bool = True) -> dict:
+        entry, problem = self._service_entry_for(fqdn)
+        if problem:
+            return {"problem": problem}
         if port is None and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
-                and not self._has_service_entry(fqdn):
+                and entry is None:
             # Istio takes the port of a single-port Service; the Service object in the input supplies it.
             labels = fqdn.split(".")
             service = self.services.get((labels[1], labels[0])) if len(labels) == 5 else None
             ports = [mapping(p) for p in seq(mapping((service or {}).get("spec")).get("ports"))]
             if len(ports) == 1:
                 port = util.parse_port(ports[0].get("port"))
-        targets, port, se_sans, se_ns, problem = self._service_entry_targets(fqdn, port)
+        targets, port, se_sans, se_ns, problem = self._service_entry_targets(entry, fqdn, port)
         if problem:
             return {"problem": problem}
         discovery = None
         # A destination that receives no traffic (zero weight in a split) is neither checked nor discovered.
         if serves_traffic and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
-                and not self._has_service_entry(fqdn):
+                and entry is None:
             # A known Service port that is not TCP is never served over HTTP, whether the destination then uses
             # discovery or keeps its DNS name (and for every destination of a weighted split that gets traffic).
             problem = self._service_port_protocol_problem(fqdn, port)
@@ -1319,8 +1351,76 @@ class _Istio:
         return None
 
     def _has_service_entry(self, fqdn: str) -> bool:
-        return any(matching.host_cover(h, fqdn) for entry in self.service_entries
-                   for h in [h.lower() for h in (str_list(mapping(entry.get("spec")).get("hosts")) or [])])
+        """Whether a ServiceEntry that some proxy can see (not exported to no namespace) declares ``fqdn``."""
+        return any(_se_host_tier(entry, fqdn) is not None and _se_export(entry)[0] != "none"
+                   for entry in self.service_entries)
+
+    def _service_entry_for(self, fqdn: str) -> tuple[dict | None, str | None]:
+        """The ServiceEntry the ingress gateway uses for ``fqdn``, as ``(entry, problem)``.
+
+        Istio builds a gateway's clusters only from the services exported to the gateway *pods'* namespace
+        (``SidecarScope``; ``exportTo`` defaults to ``meshConfig.defaultServiceExportTo: "*"``), and that namespace
+        is not in the input. So:
+
+        - an entry exported to no namespace (``["~"]``) is never used (warning);
+        - a malformed ``exportTo`` refuses the destination;
+        - among the remaining entries, one declaring ``fqdn`` exactly is preferred over wildcard hosts (the cluster is
+          keyed by the exact host name); within that tier, an entry with a restricted ``exportTo`` refuses the
+          destination, because whether the gateway sees it cannot be proven, and several entries refuse it as
+          ambiguous (Istio picks by the proxy's namespace and creation time, neither of which is in the input).
+        """
+        matches = []
+        for entry in self.service_entries:
+            tier = _se_host_tier(entry, fqdn)
+            if tier is None:
+                continue
+            ns, name = _meta(entry)
+            se_ref = f"ServiceEntry {safe_label(ns)}/{safe_label(name)}"
+            visibility, targets = _se_export(entry)
+            if visibility == "malformed":
+                self._report_once("error", "istio-serviceentry-export", se_ref, fqdn,
+                                  f"ServiceEntry spec.exportTo has unexpected types; destination {safe_label(fqdn)} "
+                                  "was refused (fail closed).")
+                return None, "ServiceEntry spec.exportTo has unexpected types"
+            if visibility == "none":
+                self._report_once("warning", "istio-serviceentry-export", se_ref, fqdn,
+                                  "spec.exportTo exports this ServiceEntry to no namespace ('~'), so no Istio gateway "
+                                  f"used it; it is ignored for destination {safe_label(fqdn)}.")
+                continue
+            matches.append((tier, se_ref, visibility, targets, entry))
+        if not matches:
+            return None, None
+        best = min(tier for tier, *_ in matches)
+        candidates = [m for m in matches if m[0] == best]
+        for _tier, se_ref, visibility, targets, _entry in candidates:
+            if visibility == "restricted":
+                self._report_once(
+                    "error", "istio-serviceentry-export", se_ref, fqdn,
+                    "ServiceEntry spec.exportTo is restricted to namespace(s) "
+                    f"{', '.join(safe_label(t, 48) for t in targets[:5])}{' and others' if len(targets) > 5 else ''}, "
+                    "and the gateway pods' namespace is not in the input, so whether the Istio gateway used it for "
+                    f"destination {safe_label(fqdn)} cannot be proven. Routes to that destination were refused "
+                    "(fail closed).",
+                    "If the gateway pods run in an exported namespace, add '*' to spec.exportTo in a copy of the "
+                    "input and convert again; if they do not, remove this ServiceEntry from the input.")
+                return None, "a ServiceEntry for the destination host has a restricted exportTo"
+        if len(candidates) > 1:
+            refs = ", ".join(m[1] for m in candidates[:5]) + (" and others" if len(candidates) > 5 else "")
+            self._report_once("error", "istio-serviceentry-ambiguous", candidates[0][1], fqdn,
+                              f"Several ServiceEntries visible to every namespace declare destination "
+                              f"{safe_label(fqdn)} ({refs}); which one the Istio gateway used depends on its pods' "
+                              "namespace and the objects' creation times, which are not in the input. Routes to that "
+                              "destination were refused (fail closed).",
+                              "Keep exactly one ServiceEntry for the host in a copy of the input and convert again.")
+            return None, "several ServiceEntries declare the destination host"
+        return candidates[0][4], None
+
+    def _report_once(self, level: str, code: str, ref: str, fqdn: str, message: str, action: str | None = None) -> None:
+        key = (code, ref, fqdn)
+        if key in self.se_reported:
+            return
+        self.se_reported.add(key)
+        self.report.add(level, code, ref, message, action)
 
     def _kubernetes_discovery(self, fqdn: str, port: int | None,
                               ref: str) -> tuple[dict | None, int | None, str | None]:
@@ -1386,14 +1486,12 @@ class _Istio:
         return ({"provider": "kubernetes",
                  "kubernetes": {"namespace": namespace, "service_name": name, "port_name": port_name}}, port, None)
 
+    @staticmethod
     def _service_entry_targets(
-        self, fqdn: str, port: int | None
+        entry: dict | None, fqdn: str, port: int | None
     ) -> tuple[list[Target], int | None, list[str] | None, str | None, str | None]:
-        for entry in self.service_entries:
+        if entry is not None:
             spec = mapping(entry.get("spec"))
-            hosts = [h.lower() for h in (str_list(spec.get("hosts")) or [])]
-            if not any(matching.host_cover(h, fqdn) for h in hosts):
-                continue
             se_ns, _se_name = _meta(entry)
             raw_se_sans = spec.get("subjectAltNames")
             se_sans: list[str] | None = [] if raw_se_sans is None else str_list(raw_se_sans)
