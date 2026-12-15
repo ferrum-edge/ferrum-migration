@@ -51,6 +51,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `--assert-traefik-input-includes-effective-controls`) must be spelled out in full: an abbreviation is
   refused (exit 2).
 
+- **Istio: `VirtualService.spec.exportTo` was ignored, so routes the ingress gateway never served became live.** A
+  VirtualService is visible to a gateway only when it is exported to the namespace the gateway pods run in; one
+  exported only to its own namespace (`exportTo: ["."]`) or to other namespaces answered 404 at a shared ingress
+  gateway, but was migrated as a live Ferrum proxy with exit 0 and no report entry. The gateway pods' namespace is not
+  in the input, so the Gateway-bound routes of a VirtualService with a restricted `exportTo` are now refused (error
+  `istio-virtualservice-export`, exit 4). `exportTo: ["~"]` is not migrated (warning) and a malformed `exportTo` is
+  not migrated (error); an omitted, empty or `*` export is unchanged.
+
 ### Fixed
 
 - Kong `key-auth`, `basic-auth` and `jwt` now report that the backend loses Kong's `X-Consumer-ID`
