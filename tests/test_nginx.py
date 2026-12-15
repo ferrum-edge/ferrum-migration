@@ -4247,6 +4247,128 @@ class NginxWeightBlindAlgorithmTest(unittest.TestCase):
 
 
 
+class NginxReturnContentTypeTest(unittest.TestCase):
+    # #40: NGINX gives a `return` text response the types-map type of the URI's extension, else default_type
+    # (inherited; built-in default text/plain). The converter always answered text/plain.
+    @staticmethod
+    def _convert(http_extra: str, server_extra: str, location: str):
+        return nginx("""\
+            events {}
+            http {
+              %s
+              server {
+                listen 8000;
+                %s
+                %s
+              }
+            }
+            """ % (http_extra, server_extra, location))
+
+    def _content_type(self, result, path):
+        proxy = one_proxy(self, result.config, path)
+        return plugin(self, result.config, proxy, "request_termination")["config"]["content_type"]
+
+    def test_local_default_type(self):
+        result, report, _ = self._convert("", "", "location = /health { default_type application/json; "
+                                                  "return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/health"), "application/json")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_inherited_default_type(self):
+        for http_extra, server_extra in (("default_type application/json;", ""),
+                                         ("default_type text/html;", "default_type application/json;")):
+            with self.subTest(http=http_extra, server=server_extra):
+                result, _, _ = self._convert(http_extra, server_extra, "location = /health { return 200 '{}'; }")
+                self.assertEqual(self._content_type(result, "=/health"), "application/json")
+
+    def test_server_level_return(self):
+        result, _, _ = self._convert("", "default_type application/json; return 200 '{}';", "")
+        self.assertEqual(self._content_type(result, "/"), "application/json")
+
+    def test_plain_text_control(self):
+        result, report, _ = self._convert("", "", "location = /health { return 200 'ok'; }")
+        self.assertEqual(self._content_type(result, "=/health"), "text/plain")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_builtin_types_for_an_exact_extension(self):
+        result, _, _ = self._convert("", "", "location = /index.html { return 200 'hi'; }")
+        self.assertEqual(self._content_type(result, "=/index.html"), "text/html")
+
+    def test_types_map_dependence_is_reported(self):
+        # mime.types is not read: an exact location with an extension, or any non-exact location, can get a type
+        # from the map that Ferrum does not reproduce.
+        result, report, _ = self._convert("include mime.types; default_type application/octet-stream;", "",
+                                          "location = /data.json { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/data.json"), "application/octet-stream")
+        self.assertIn("nginx-return-content-type", codes(report, "warning"))
+        result, report, _ = self._convert("include mime.types; default_type application/json;", "",
+                                          "location /api/ { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "/api"), "application/json")
+        self.assertIn("nginx-return-content-type", codes(report, "info"))
+        result, report, _ = self._convert("include mime.types; default_type application/json;", "",
+                                          "location = /health { return 200 '{}'; }")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_empty_default_type_only_affects_return_responses(self):
+        # NGINX accepts any string; an unrepresentable one refuses only a return response that uses it.
+        result, _, _ = self._convert('default_type "";', "",
+                                     "location /api/ { proxy_pass http://127.0.0.1:8080; } "
+                                     "location = /json { default_type application/json; return 200 '{}'; } "
+                                     "location = /bare { return 200 'x'; }")
+        status = {p.get("listen_path"): p["labels"]["ferrum-migration/status"] for p in result.config["proxies"]}
+        self.assertEqual(status["/api"], "migrated")
+        self.assertEqual(self._content_type(result, "=/json"), "application/json")
+        self.assertEqual(status["=/bare"], "refused")
+
+    def test_default_type_whitespace_and_escapes(self):
+        # Ferrum accepts surrounding whitespace in content_type; escapes are not decoded, so they fail closed.
+        result, _, _ = self._convert("", "", "location = /a { default_type 'application/json '; return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/a").strip(), "application/json")
+        result, _, _ = self._convert("", "", "location = /b { default_type 'application/json; profile=\\\"x\\\"'; "
+                                             "return 200 '{}'; }")
+        self.assertEqual(one_proxy(self, result.config, "=/b")["labels"]["ferrum-migration/status"], "refused")
+
+    def test_inline_and_empty_types_blocks(self):
+        # An inline types block is read; an empty one turns extension mapping off (no caveat).
+        result, report, _ = self._convert("include mime.types;", "types { application/json json; }",
+                                          "location = /data.json { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/data.json"), "application/json")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+        result, report, _ = self._convert("include mime.types;", "",
+                                          "location = /file.jpg { types {} default_type application/octet-stream; "
+                                          "return 200 'test'; }")
+        self.assertEqual(self._content_type(result, "=/file.jpg"), "application/octet-stream")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_status_only_return_does_not_consult_types(self):
+        for location in ("location = /error.json { return 404; }",
+                         'location = /error.json { default_type ""; return 404 ""; }'):
+            with self.subTest(location=location):
+                result, report, _ = self._convert("include mime.types;", "", location)
+                self.assertEqual(self._content_type(result, "=/error.json"), "text/plain")
+                self.assertNotIn("nginx-return-content-type", codes(report))
+
+    def test_unread_types_files_are_reported(self):
+        # An include inside a types block, or mime.types next to an inline block, may map the extension.
+        for http_extra, server_extra in (("", "types { include custom.types; }"),
+                                         ("", "types { text/plain json; } include mime.types;")):
+            with self.subTest(http=http_extra, server=server_extra):
+                _, report, _ = self._convert(http_extra, server_extra, "location = /data.json { return 200 '{}'; }")
+                self.assertIn("nginx-return-content-type", codes(report, "warning"))
+
+    def test_builtin_types_on_a_non_exact_location_are_noted(self):
+        _, report, _ = self._convert("", "", "location ~ [.]html$ { default_type application/json; "
+                                             "return 200 '{}'; }")
+        self.assertIn("nginx-return-content-type", codes(report, "info"))
+
+    def test_leading_dot_is_not_an_extension(self):
+        result, _, _ = self._convert("", "", "location = /.html { default_type application/json; "
+                                             "return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/.html"), "application/json")
+        _, report, _ = self._convert("include mime.types;", "", "location = /.env { return 200 'x'; }")
+        self.assertNotIn("nginx-return-content-type", codes(report))
+
+
 class NginxBodySizeStreamingTest(unittest.TestCase):
     # #33: NGINX buffers the body and rejects an oversized chunked upload before the backend; Ferrum's body limits
     # stream it up to the limit. A migrated limit must say so, as Traefik and Envoy are refused for the same gap.

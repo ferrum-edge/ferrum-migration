@@ -122,6 +122,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- An NGINX `return` text response now carries the effective `default_type` as its media type,
+  instead of always `text/plain`. A `location = /health { default_type application/json; return 200
+  '{}'; }` used to answer as `text/plain`. The type is inherited from `http`/`server`, and an exact
+  location ending in `.html`, `.gif` or `.jpg` gets NGINX's built-in type. An inline `types` block
+  is read; with an included types file (`include mime.types`), which is not read, a response whose
+  type depends on the URI's extension is reported (`nginx-return-content-type`).
+
 - An Envoy route matching on an empty `grpc: {}` message is now refused like any other gRPC matcher. The
   empty message still restricts the route to gRPC requests in Envoy, but the converter read it as absent
   and migrated the route for every request, so ordinary HTTP requests reached the gRPC backend instead of
