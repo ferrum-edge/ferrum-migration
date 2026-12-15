@@ -1,5 +1,6 @@
 import contextlib
 import io
+import ipaddress
 import json
 import os
 import tempfile
@@ -299,6 +300,108 @@ class NginxSemanticsTest(unittest.TestCase):
         self.assertEqual(plugin(self, result.config, proxy, "ip_restriction")["config"], {"deny": ["10.0.0.0/8"]})
         self.assertIn("nginx-access-rules", codes(report, "warning"))
 
+    def access(self, rules):
+        """The /a location's migrated access rules: ("rules", config), ("deny-all", None) or ("refused", reasons),
+        with the nginx-access-rules warnings."""
+        result, report, plan = nginx(f"""
+            server {{
+                listen 80;
+                location /a {{ {rules} proxy_pass http://x.internal:1; }}
+            }}
+        """)
+        route = next(route for route in plan.routes if route.path == "/a")
+        notes = [item.message for item in report.caveats if item.code == "nginx-access-rules"]
+        if route.refusals:
+            self.assertIn("route-refused", codes(report, "error"))
+            self.assertEqual(one_proxy(self, result.config, "/a")["labels"]["ferrum-migration/status"], "refused")
+            return ("refused", route.refusals), notes
+        if route.termination:
+            self.assertEqual(route.termination["status_code"], 403)
+            return ("deny-all", None), notes
+        configs = [p.config for p in route.plugins if p.name == "ip_restriction"]
+        return ("rules", configs[0] if configs else None), notes
+
+    def test_ipv4_mapped_allow_entries_nginx_never_matches_are_left_out(self):
+        # ngx_http_access_module compares IPv4 clients, and IPv4-mapped clients at a level with an IPv4 rule ('all'
+        # is one), with the IPv4 rules only, so a mapped allow entry next to 'deny all' admits nobody. Ferrum folds
+        # it into its IPv4 network (src/plugins/ip_restriction.rs) and would admit 10.0.0.0/8.
+        outcome, notes = self.access("allow ::ffff:10.0.0.0/104; deny all;")
+        self.assertEqual(outcome, ("deny-all", None))
+        self.assertEqual(len(notes), 1)
+        self.assertIn("::ffff:10.0.0.0/104", notes[0])
+        self.assertIn("left out", notes[0])
+        # Next to other entries only the mapped one goes; IPv6 entries, also wide ones, apply to IPv6 clients alike.
+        outcome, notes = self.access("allow ::ffff:10.0.0.1; allow 192.0.2.0/24; allow 2001:db8::/32; allow ::/80; "
+                                     "deny all;")
+        self.assertEqual(outcome, ("rules", {"allow": ["192.0.2.0/24", "2001:db8::/32", "::/80"]}))
+        self.assertEqual(len(notes), 1)
+        self.assertIn("::ffff:10.0.0.1/128", notes[0])
+        for rules in ("allow ::ffff:0:0/96; deny all;", "allow ::ffff:0.0.0.0/96; allow 2001:db8::/32; deny all;"):
+            with self.subTest(rules=rules):
+                outcome, notes = self.access(rules)
+                self.assertNotIn("::ffff", str(outcome))
+                self.assertEqual(len(notes), 1)
+
+    def test_ipv4_mapped_deny_entries_are_kept_as_stricter(self):
+        # Ferrum also denies their IPv4 addresses to IPv4 clients; NGINX matches at most IPv4-mapped clients.
+        for rules, config in (("deny ::ffff:192.0.2.0/120; allow all;", {"deny": ["::ffff:c000:200/120"]}),
+                              ("deny ::ffff:192.0.2.0/120;", {"deny": ["::ffff:c000:200/120"]}),
+                              ("deny ::ffff:0:0/96; deny 2001:db8::/32;",
+                               {"deny": ["::ffff:0:0/96", "2001:db8::/32"]}),
+                              ("deny ::ffff:192.0.2.0/120; allow 10.0.0.0/8; deny all;",
+                               {"allow": ["10.0.0.0/8"], "deny": ["::ffff:c000:200/120"]})):
+            with self.subTest(rules=rules):
+                outcome, notes = self.access(rules)
+                self.assertEqual(outcome[0], "rules")
+                # Compared as networks: Python versions render IPv4-mapped addresses differently.
+                self.assertEqual({key: [ipaddress.ip_network(value) for value in values]
+                                  for key, values in outcome[1].items()},
+                                 {key: [ipaddress.ip_network(value) for value in values]
+                                  for key, values in config.items()})
+                self.assertTrue(any("stricter" in note and "IPv4-mapped" in note for note in notes), notes)
+
+    def test_wide_ipv6_deny_without_ipv4_rules_is_refused(self):
+        # At a level without an IPv4 rule NGINX compares IPv4-mapped clients (a dual-stack listener, a forwarded
+        # mapped address) with the IPv6 rules, so these deny them; Ferrum compares them as IPv4 addresses, which no
+        # IPv6 entry matches.
+        for rules in ("deny ::/0;", "deny ::/80;", "deny ::ffc0:0:0/90;",
+                      "allow ::ffff:10.0.0.0/104; deny ::/0;", "allow 2001:db8::/32; deny ::/0;"):
+            with self.subTest(rules=rules):
+                outcome, _notes = self.access(rules)
+                self.assertEqual(outcome[0], "refused")
+                self.assertTrue(any("IPv4-mapped" in reason for reason in outcome[1]), outcome)
+        # NGINX answers 'return' before the access phase: such a location under the same rules is not refused.
+        result, report, plan = nginx("""
+            server {
+                listen 80;
+                deny ::/0;
+                location = /health { return 200 ok; }
+                location /a { proxy_pass http://x.internal:1; }
+            }
+        """)
+        health = next(route for route in plan.routes if route.path == "/health")
+        self.assertEqual(health.refusals, [])
+        self.assertTrue(next(route for route in plan.routes if route.path == "/a").refusals)
+        # An entry NGINX rejects outright still refuses it, in either order (the source would not load).
+        for rules in ("deny ::/0; allow 192.0.2.0/33;", "allow 192.0.2.0/33; deny ::/0;"):
+            with self.subTest(rules=rules):
+                _result, _report, plan = nginx(f"""
+                    server {{
+                        listen 80;
+                        location = /health {{ {rules} return 200 ok; }}
+                    }}
+                """)
+                self.assertTrue(next(route for route in plan.routes if route.path == "/health").refusals)
+        # With an IPv4 rule at the level, mapped clients are compared with the IPv4 rules in both: kept as before.
+        for rules, config in (("deny ::/0; allow all;", {"deny": ["::/0"]}),
+                              ("deny ::/80; deny 192.0.2.1;", {"deny": ["::/80", "192.0.2.1"]}),
+                              ("deny ::/0; allow 10.0.0.0/8; deny all;", {"allow": ["10.0.0.0/8"], "deny": ["::/0"]}),
+                              ("deny 2001:db8::/32;", {"deny": ["2001:db8::/32"]})):
+            with self.subTest(rules=rules):
+                outcome, notes = self.access(rules)
+                self.assertEqual(outcome, ("rules", config))
+                self.assertFalse(any("IPv4-mapped" in note for note in notes), notes)
+
     def test_basic_auth_is_fail_closed(self):
         result, report, _ = nginx("""
             server {
@@ -390,7 +493,7 @@ class NginxClientCaScopeTest(unittest.TestCase):
             ssl_certificate /etc/synthetic/server.crt;
             ssl_certificate_key /etc/synthetic/server.key;
             ssl_client_certificate CA_A;
-            ssl_verify_client on;
+            ssl_verify_client on; ssl_verify_depth 6;
             location /a/ { proxy_pass http://a.internal:8080; }
         }
         server {
@@ -399,7 +502,7 @@ class NginxClientCaScopeTest(unittest.TestCase):
             ssl_certificate /etc/synthetic/server.crt;
             ssl_certificate_key /etc/synthetic/server.key;
             ssl_client_certificate CA_B;
-            ssl_verify_client on;
+            ssl_verify_client on; ssl_verify_depth 6;
             location /b/ { proxy_pass http://b.internal:8080; }
         }
         server {
@@ -444,7 +547,7 @@ class NginxClientCaScopeTest(unittest.TestCase):
     def test_inherited_verify_without_client_ca_file_is_refused(self):
         result, report, plan = nginx("""
             http {
-                ssl_verify_client on;
+                ssl_verify_client on; ssl_verify_depth 6;
                 server {
                     listen 443 ssl;
                     server_name m.example.test;
@@ -478,7 +581,7 @@ class NginxFrontendScopeTest(unittest.TestCase):
             ssl_certificate /etc/synthetic/server.crt;
             ssl_certificate_key /etc/synthetic/server.key;
             ssl_client_certificate /etc/synthetic/client-ca.pem;
-            ssl_verify_client on;
+            ssl_verify_client on; ssl_verify_depth 6;
             location /secure/ { proxy_pass http://secure.internal:8080; }
         }
     """
@@ -563,7 +666,7 @@ class NginxFrontendScopeTest(unittest.TestCase):
                 server {{
                     listen 443 ssl; server_name app.example.test;
                     ssl_certificate /etc/synthetic/server.crt; ssl_certificate_key /etc/synthetic/server.key;
-                    ssl_client_certificate /etc/synthetic/client-ca.pem; ssl_verify_client on;
+                    ssl_client_certificate /etc/synthetic/client-ca.pem; ssl_verify_client on; ssl_verify_depth 6;
                     {directive}
                     location /api/ {{ proxy_pass http://app.internal:8080; }}
                 }}
@@ -4039,6 +4142,58 @@ class NginxLargeWeightTest(unittest.TestCase):
         self.assertFalse({"upstream-weights-reduced", "upstream-weights-scaled"} & codes(report))
 
 
+class NginxUpstreamHostTest(unittest.TestCase):
+    # #49: for proxy_pass to an upstream block NGINX sends Host: <block name> ($proxy_host); Ferrum sends the selected
+    # target's authority. The default and an explicit $proxy_host must be reported like a custom Host.
+    @staticmethod
+    def _convert(location: str, upstream: str = "upstream api.internal.example.com { server 10.0.0.5:8080; }"):
+        return nginx("""\
+            events {}
+            http {
+              %s
+              server {
+                listen 8000;
+                location / { %s }
+              }
+            }
+            """ % (upstream, location))
+
+    def test_default_and_proxy_host_are_reported(self):
+        for location in ("proxy_pass http://api.internal.example.com;",
+                         "proxy_set_header Host $proxy_host; proxy_pass http://api.internal.example.com;"):
+            with self.subTest(location=location):
+                result, report, _ = self._convert(location)
+                self.assertFalse(one_proxy(self, result.config, "/")["preserve_host_header"])
+                self.assertIn("nginx-upstream-host", codes(report, "warning"))
+
+    def test_client_host_is_preserved_without_warning(self):
+        result, report, _ = self._convert("proxy_set_header Host $host; proxy_pass http://api.internal.example.com;")
+        self.assertTrue(one_proxy(self, result.config, "/")["preserve_host_header"])
+        self.assertNotIn("nginx-upstream-host", codes(report))
+
+    def test_direct_proxy_pass_is_not_reported(self):
+        result, report, _ = self._convert("proxy_pass http://10.0.0.5:8080;")
+        self.assertNotIn("nginx-upstream-host", codes(report))
+
+    def test_server_named_like_the_block_on_the_default_port_is_not_reported(self):
+        _, report, _ = self._convert("proxy_pass http://api.internal.example.com;",
+                                     "upstream api.internal.example.com { server api.internal.example.com; }")
+        self.assertNotIn("nginx-upstream-host", codes(report))
+        _, report, _ = self._convert("proxy_pass http://api.internal.example.com;",
+                                     "upstream api.internal.example.com { server api.internal.example.com:8080; }")
+        self.assertIn("nginx-upstream-host", codes(report, "warning"))
+        # NGINX keeps a trailing dot in $proxy_host; Ferrum drops it from the target host.
+        _, report, _ = self._convert("proxy_pass http://api.internal.example.com.;",
+                                     "upstream api.internal.example.com. { server api.internal.example.com.; }")
+        self.assertIn("nginx-upstream-host", codes(report, "warning"))
+
+    def test_custom_host_keeps_its_own_warning(self):
+        _, report, _ = self._convert("proxy_set_header Host tenant-a.internal.example.com; "
+                                     "proxy_pass http://api.internal.example.com;")
+        self.assertIn("nginx-host-override", codes(report, "warning"))
+        self.assertNotIn("nginx-upstream-host", codes(report))
+
+
 class NginxWeightBlindAlgorithmTest(unittest.TestCase):
     """random, least_conn and ip_hash use server weights in NGINX; their Ferrum algorithms do not."""
 
@@ -4131,5 +4286,156 @@ class NginxBodySizeStreamingTest(unittest.TestCase):
         self.assertNotIn("nginx-body-size-streaming", codes(report))
 
 
+class NginxSslVerifyDepthTest(unittest.TestCase):
+    # ssl_verify_depth bounds the client certificate chain; Ferrum Edge has no such setting (rustls-webpki, at most
+    # 6 intermediate CAs). Synthetic paths only: no certificate material is read.
+    @staticmethod
+    def _conf(server_extra="", http_extra="", verify="on"):
+        return f"""
+            events {{}}
+            http {{
+              {http_extra}
+              server {{
+                listen 443 ssl;
+                server_name api.example.test;
+                ssl_certificate /etc/synthetic/server.crt;
+                ssl_certificate_key /etc/synthetic/server.key;
+                ssl_client_certificate /etc/synthetic/client-ca.pem;
+                ssl_verify_client {verify};
+                {server_extra}
+                location /partners/ {{ proxy_pass http://partners.internal:8080; }}
+              }}
+            }}
+        """
+
+    def status(self, result):
+        return one_proxy(self, result.config, "/partners")["labels"]["ferrum-migration/status"]
+
+    def test_explicit_depth_below_ferrum_limit_refuses(self):
+        for server_extra, http_extra in (("ssl_verify_depth 1;", ""), ("ssl_verify_depth 0;", ""),
+                                         ("ssl_verify_depth 5;", ""), ("", "ssl_verify_depth 2;")):
+            with self.subTest(server=server_extra, http=http_extra):
+                result, report, plan = nginx(self._conf(server_extra, http_extra))
+                self.assertEqual(self.status(result), "refused")
+                self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+                self.assertEqual(plan.settings.client_ca_paths, [])
+
+    def test_optional_verification_is_checked_too(self):
+        result, report, _plan = nginx(self._conf("ssl_verify_depth 1;", verify="optional"))
+        self.assertEqual(self.status(result), "refused")
+        self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+
+    def test_server_depth_overrides_http_depth(self):
+        result, report, _plan = nginx(self._conf("ssl_verify_depth 8;", "ssl_verify_depth 1;"))
+        self.assertEqual(self.status(result), "migrated")
+        self.assertIn("nginx-ssl-verify-depth", codes(report, "warning"))
+        self.assertNotIn("nginx-ssl-verify-depth", codes(report, "error"))
+
+    def test_depth_at_or_above_ferrum_limit_migrates(self):
+        for depth in (6, 10):
+            with self.subTest(depth=depth):
+                result, report, plan = nginx(self._conf(f"ssl_verify_depth {depth};"))
+                self.assertEqual(self.status(result), "migrated")
+                self.assertFalse(report.has_errors)
+                self.assertEqual(plan.settings.client_ca_paths, ["/etc/synthetic/client-ca.pem"])
+                # Deeper than Ferrum's limit is stricter in Ferrum and only reported then.
+                self.assertEqual("nginx-ssl-verify-depth" in codes(report, "warning"), depth > 6)
+
+    def test_implicit_default_depth_refuses(self):
+        # NGINX's default ssl_verify_depth 1 is the same control as an explicit one.
+        result, report, plan = nginx(self._conf())
+        self.assertEqual(self.status(result), "refused")
+        self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+        self.assertEqual(plan.settings.client_ca_paths, [])
+
+    def test_invalid_depth_refuses(self):
+        for value in ("deep", "-1"):
+            with self.subTest(value=value):
+                result, report, _plan = nginx(self._conf(f"ssl_verify_depth {value};"))
+                self.assertEqual(self.status(result), "refused")
+                self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+
+    def test_depth_without_client_verification_is_inert(self):
+        result, report, _plan = nginx(self._conf("ssl_verify_depth 1;", verify="off"))
+        self.assertEqual(self.status(result), "migrated")
+        self.assertNotIn("nginx-ssl-verify-depth", codes(report))
+
+    def test_optional_no_ca_still_enforces_the_depth(self):
+        # A too-long chain is not one of the verification errors optional_no_ca tolerates.
+        result, report, _plan = nginx(self._conf("ssl_verify_depth 1;", verify="optional_no_ca"))
+        self.assertEqual(self.status(result), "refused")
+        self.assertIn("nginx-ssl-verify-depth", codes(report, "error"))
+
+    def test_unknown_ssl_and_gzip_directives_are_not_skipped(self):
+        for directive in ("ssl_future_client_policy strict;", "gzip_future on;"):
+            with self.subTest(directive=directive):
+                result, report, _plan = nginx(self._conf(f"ssl_verify_depth 6; {directive}"))
+                self.assertEqual(self.status(result), "refused")
+                self.assertTrue(report.has_errors)
+
+    def test_known_harmless_ssl_directives_still_migrate(self):
+        extra = ("ssl_verify_depth 6; ssl_session_ticket_key /etc/synthetic/ticket.key; ssl_stapling_file "
+                 "/etc/synthetic/ocsp.der; ssl_certificate_cache max=10; gzip_static on;")
+        result, report, _plan = nginx(self._conf(extra))
+        self.assertEqual(self.status(result), "migrated")
+        self.assertFalse(report.has_errors)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class NginxUpstreamNameCaseTest(unittest.TestCase):
+    # #39: NGINX resolves `proxy_pass http://pool` to `upstream Pool` (names compare ASCII case-insensitively), so the
+    # pool must not turn into a direct host on port 80.
+    @staticmethod
+    def _convert(upstreams: str, target: str):
+        conf = textwrap.dedent("""\
+            events {}
+            http {
+              %s
+              server {
+                listen 127.0.0.1:18080;
+                location / { proxy_pass %s; }
+              }
+            }
+            """) % (upstreams, target)
+        return migrate("nginx", conf, fmt="nginx")
+
+    POOL = "upstream Pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }"
+
+    def test_both_spellings_resolve_to_the_upstream_block(self):
+        for target in ("http://Pool", "http://pool", "http://POOL"):
+            with self.subTest(target=target):
+                result, _, _ = self._convert(self.POOL, target)
+                proxy = one_proxy(self, result.config, "/")
+                self.assertNotIn("backend_host", proxy)
+                upstream = upstream_of(result.config, proxy)
+                self.assertEqual(upstream["name"], "Pool")
+                self.assertEqual([(t["host"], t["port"]) for t in upstream["targets"]],
+                                 [("127.0.0.1", 18081), ("127.0.0.1", 18082)])
+
+    def test_mixed_spellings_share_one_upstream(self):
+        conf = textwrap.dedent("""\
+            events {}
+            http {
+              upstream Pool { server 127.0.0.1:18081; server 127.0.0.1:18082; }
+              server {
+                listen 127.0.0.1:18080;
+                location /a/ { proxy_pass http://pool; }
+                location /b/ { proxy_pass http://POOL; }
+              }
+            }
+            """)
+        result, _, _ = migrate("nginx", conf, fmt="nginx")
+        self.assertEqual(len(result.config["upstreams"]), 1)
+
+    def test_direct_hostname_control(self):
+        result, _, _ = self._convert(self.POOL, "http://api.example.com")
+        proxy = one_proxy(self, result.config, "/")
+        self.assertEqual((proxy["backend_host"], proxy["backend_port"]), ("api.example.com", 80))
+
+    def test_case_only_duplicate_group_is_rejected(self):
+        # NGINX refuses to start: `duplicate upstream "pool"`.
+        with self.assertRaises(InputError):
+            self._convert(self.POOL + " upstream pool { server 127.0.0.1:18083; }", "http://pool")

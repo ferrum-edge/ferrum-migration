@@ -2291,6 +2291,33 @@ class TraefikAuditFixesTest(unittest.TestCase):
                 self.assertNotIn("traefik-middleware-omitted", codes(rep, "warning"))
 
 
+class TraefikH2cBackendTest(unittest.TestCase):
+    # #44: Ferrum has no h2c backend scheme; an ordinary (non-gRPC) request to a plaintext backend goes over HTTP/1.1,
+    # which an HTTP/2-only backend rejects. The transport change must be reported.
+    @staticmethod
+    def _convert(*urls):
+        doc = {"http": {"routers": {"r": {"rule": "Path(`/items`)", "service": "s"}},
+                        "services": {"s": {"loadBalancer": {"servers": [{"url": url} for url in urls]}}}}}
+        return asserted(json.dumps(doc), fmt="json")
+
+    def test_h2c_server_is_reported(self):
+        result, report, _ = self._convert("h2c://127.0.0.1:18381")
+        proxy = one_proxy(self, result.config, "=/items")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(proxy["backend_scheme"], "http")
+        self.assertIn("traefik-h2c-backend", codes(report, "error"))
+        self.assertNotIn("traefik-h2c-backend", codes(report, "warning"))
+
+    def test_mixed_h2c_and_http_pool_is_reported(self):
+        _, report, _ = self._convert("h2c://127.0.0.1:18381", "http://127.0.0.1:18382")
+        self.assertIn("traefik-h2c-backend", codes(report, "error"))
+        self.assertNotIn("traefik-h2c-backend", codes(report, "warning"))
+
+    def test_plain_http_control(self):
+        _, report, _ = self._convert("http://127.0.0.1:18381")
+        self.assertNotIn("traefik-h2c-backend", codes(report))
+
+
 class TraefikBufferingRequestStreamingTest(unittest.TestCase):
     # #33: buffering.maxRequestBodyBytes is a body-size ceiling Ferrum enforces as a streaming limit, so it migrates
     # to request_size_limiting at the same size with a warning; buffering controls Ferrum cannot represent refuse.
@@ -2352,3 +2379,49 @@ class TraefikBufferingRequestStreamingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TraefikNegativePriorityTest(unittest.TestCase):
+    # #43: Traefik replaces only an omitted or zero priority with the rule length. A negative priority ranks below
+    # every other router, so it must not become the rule length and shadow the exact route.
+    @staticmethod
+    def _convert(catchall_priority, items_priority):
+        catchall = {"rule": "PathPrefix(`/`)", "service": "blue"}
+        items = {"rule": "Path(`/items`)", "service": "green"}
+        if catchall_priority is not None:
+            catchall["priority"] = catchall_priority
+        if items_priority is not None:
+            items["priority"] = items_priority
+        doc = {"http": {
+            "routers": {"catchall": catchall, "items": items},
+            "services": {
+                "blue": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:64003"}]}},
+                "green": {"loadBalancer": {"servers": [{"url": "http://127.0.0.1:64004"}]}},
+            },
+        }}
+        return asserted(json.dumps(doc), fmt="json")
+
+    def _items_backend_port(self, result):
+        proxy = one_proxy(self, result.config, "=/items")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return proxy["backend_port"]
+
+    def test_negative_priority_catch_all_does_not_shadow_the_exact_route(self):
+        result, report, _ = self._convert(-1, 1)
+        self.assertEqual(self._items_backend_port(result), 64004)
+        self.assertNotIn("route-shadowed", codes(report))
+        self.assertEqual(one_proxy(self, result.config, "/")["backend_port"], 64003)
+
+    def test_zero_and_omitted_priority_use_the_rule_length(self):
+        # Zero or omitted: the catch-all ranks by its rule length (15 for PathPrefix(`/`)), above items' explicit 1,
+        # so Traefik sends /items to blue and the exact route is shadowed.
+        for catchall_priority in (0, None):
+            with self.subTest(catchall=catchall_priority):
+                result, report, _ = self._convert(catchall_priority, 1)
+                self.assertEqual(proxies(result.config, "=/items"), [])
+                self.assertIn("route-shadowed", codes(report, "warning"))
+
+    def test_higher_explicit_priority_still_shadows(self):
+        result, report, _ = self._convert(2, 1)
+        self.assertEqual(proxies(result.config, "=/items"), [])
+        self.assertIn("route-shadowed", codes(report, "warning"))

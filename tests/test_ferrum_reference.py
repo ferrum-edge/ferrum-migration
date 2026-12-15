@@ -452,7 +452,7 @@ class FerrumBinaryValidateTest(unittest.TestCase):
                    "return 444; }\n")
         secure = ("server { listen 443 ssl; server_name app.example.test; "
                   "ssl_certificate /etc/synthetic/server.crt; ssl_certificate_key /etc/synthetic/server.key; "
-                  "ssl_client_certificate /etc/synthetic/client-ca.pem; ssl_verify_client on; "
+                  "ssl_client_certificate /etc/synthetic/client-ca.pem; ssl_verify_client on; ssl_verify_depth 6; "
                   "location /secure/ { proxy_pass http://secure.internal:8080; } }\n")
         plain = ("server { listen 80; server_name app.example.test; "
                  "location /plain/ { proxy_pass http://plain.internal:8080; } }\n")
