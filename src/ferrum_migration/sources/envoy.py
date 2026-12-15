@@ -12,6 +12,7 @@ route of their connection manager (fail closed).
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -1611,7 +1612,7 @@ class _Envoy:
         cluster_type = str(raw.get("type", "STATIC")).upper()
         if raw.get("cluster_type") or cluster_type not in ("STATIC", "STRICT_DNS", "LOGICAL_DNS"):
             return {"problems": [f"cluster {safe_label(name, 48)} uses dynamic or custom discovery"]}
-        targets, problems, left_out, health_refused = self._endpoints(raw, ref)
+        targets, problems, left_out, health_refused, locality_dropped = self._endpoints(raw, ref)
         tls, scheme, tls_problems = self._upstream_tls(raw, ref)
         problems += tls_problems
         result: dict[str, Any] = {"problems": problems, "health_refused": health_refused and not tls_problems}
@@ -1637,8 +1638,10 @@ class _Envoy:
             policy = str(raw.get("lb_policy", "ROUND_ROBIN")).upper()
             spec.algorithm = {"ROUND_ROBIN": "round_robin", "LEAST_REQUEST": "least_connections",
                               "RANDOM": "random"}.get(policy, "round_robin")
-            # Envoy's RANDOM picks uniformly among hosts (random_lb.cc), without endpoint weights.
-            spec.source_ignores_weights = policy == "RANDOM"
+            # Envoy's RANDOM picks uniformly among hosts (random_lb.cc), without endpoint weights; with
+            # locality-weighted balancing it still picks the locality by weight, which the target weights carry.
+            spec.source_ignores_weights = policy == "RANDOM" and not isinstance(
+                mapping(raw.get("common_lb_config")).get("locality_weighted_lb_config"), dict)
             if policy in ("RING_HASH", "MAGLEV"):
                 if hash_key:
                     spec.algorithm = "consistent_hashing"
@@ -1648,12 +1651,20 @@ class _Envoy:
             elif policy not in ("ROUND_ROBIN", "LEAST_REQUEST", "RANDOM"):
                 self.report.warning("envoy-lb-policy", ref, "Load-balancing policy has no equivalent; round robin.")
             spec.health_checks = self._health(raw, ref)
-            if isinstance(raw.get("outlier_detection"), dict) and left_out:
+            outlier = raw.get("outlier_detection")
+            if isinstance(outlier, dict) and (left_out or locality_dropped):
                 # Envoy's ejection cap and success-rate minimum count every host, the left-out ones included.
-                self.report.warning("envoy-outlier-health-status", ref,
-                                    "outlier_detection is not migrated: Envoy counts the endpoints left out for their "
-                                    "health_status toward its ejection limits, which Ferrum's upstream cannot.")
-            elif isinstance(raw.get("outlier_detection"), dict):
+                if left_out:
+                    self.report.warning("envoy-outlier-health-status", ref,
+                                        "outlier_detection is not migrated: Envoy counts the endpoints left out "
+                                        "for their health_status toward its ejection limits, which Ferrum's "
+                                        "upstream cannot.")
+                if locality_dropped:
+                    self.report.warning("envoy-outlier-locality", ref,
+                                        "outlier_detection is not migrated: Envoy counts the endpoints of "
+                                        "localities without a weight toward its ejection limits, and they were "
+                                        "left out here.")
+            elif isinstance(outlier, dict):
                 passive = envoy_outlier_passive(raw["outlier_detection"], targets, cluster_type == "LOGICAL_DNS",
                                                 self.report, ref)
                 if passive:
@@ -1682,9 +1693,10 @@ class _Envoy:
                                 " are not migrated: Ferrum file mode has no per-upstream connection, pending-request, "
                                 "active-request or retry concurrency limits.")
 
-    def _endpoints(self, raw: dict, ref: str) -> tuple[list[Target], list[str], int, bool]:
-        """Priority-0 targets, problems, how many priority-0 endpoints were left out for their health status, and
-        whether the only problem is that Envoy would not send all of the load to the healthy priority-0 ones."""
+    def _endpoints(self, raw: dict, ref: str) -> tuple[list[Target], list[str], int, bool, bool]:
+        """Priority-0 targets, problems, how many priority-0 endpoints were left out for their health status,
+        whether the only problem is that Envoy would not send all of the load to the healthy priority-0 ones, and
+        whether locality weighting left endpoints out."""
         targets: list[Target] = []
         problems: list[str] = []
         if raw.get("hosts"):
@@ -1692,6 +1704,11 @@ class _Envoy:
         assignment = mapping(raw.get("load_assignment"))
         statuses: list[str] = []  # health class of each priority-0 target, parallel to ``targets``
         tiers: dict[int, list[tuple[str, int]]] = {}  # failover priority -> (health class, weight) per endpoint
+        locality_weighted = isinstance(mapping(raw.get("common_lb_config")).get("locality_weighted_lb_config"), dict)
+        # With locality-weighted balancing: the locality identity of each priority-0 target (parallel to targets),
+        # and the weight registered for each identity.
+        target_localities: list[str] = []
+        locality_weights: dict[str, int] = {}
         for locality in seq(assignment.get("endpoints")):
             locality = mapping(locality)
             priority = util.as_int(locality.get("priority", 0))
@@ -1707,6 +1724,20 @@ class _Envoy:
                         continue
                     tier.append((status, _proto_uint32(endpoint.get("load_balancing_weight")) or 1))
                 continue
+            # Envoy groups hosts by locality identity (region/zone/sub_zone; an absent locality is the empty one)
+            # and registers a weight only for a block that sets both `locality` and `load_balancing_weight`; a
+            # later block with the same identity replaces it (upstream_impl.cc PriorityStateManager).
+            # Proto equality: an empty field equals an absent one ({zone: a} is {zone: a, region: ""}).
+            identity = mapping(locality.get("locality"))
+            locality_key = json.dumps({k: identity.get(k) for k in ("region", "zone", "sub_zone") if identity.get(k)},
+                                      sort_keys=True, default=str)
+            if locality_weighted and locality.get("load_balancing_weight") is not None:
+                locality_weight = _proto_uint32(locality.get("load_balancing_weight"))
+                if not locality_weight:
+                    problems.append("a locality has an invalid load_balancing_weight")
+                    continue
+                if isinstance(locality.get("locality"), dict):
+                    locality_weights[locality_key] = locality_weight
             for endpoint in seq(locality.get("lb_endpoints")):
                 endpoint = mapping(endpoint)
                 socket = mapping(mapping(mapping(endpoint.get("endpoint")).get("address")).get("socket_address"))
@@ -1729,29 +1760,68 @@ class _Envoy:
                     continue
                 targets.append(Target(socket["address"], port, weight))
                 statuses.append(status)
+                if locality_weighted:
+                    if status != "healthy":
+                        # Envoy scales a locality's weight by its healthy share, which is not reproduced here.
+                        problems.append("endpoint health_status with locality-weighted balancing is not migrated")
+                    target_localities.append(locality_key)
         if not targets and not problems:
             problems.append("cluster has no endpoints")
-        if problems or (not tiers and all(status == "healthy" for status in statuses)):
-            return targets, problems, 0, False
-        tier_list = [[(status, target.weight) for target, status in zip(targets, statuses)]]
-        tier_list += [tiers[priority] for priority in sorted(tiers)]
-        problem = self._priority_zero_takes_all(raw, tier_list)
-        if problem:
-            return targets, [problem], 0, True
-        eligible = [target for target, status in zip(targets, statuses) if status == "healthy"]
-        left_out = len(targets) - len(eligible)
-        if left_out:
-            self.report.info("envoy-endpoint-health", ref,
-                             f"{left_out} endpoint(s) with health_status UNHEALTHY, TIMEOUT, DRAINING or DEGRADED were "
-                             "left out of the upstream: Envoy sends them no traffic while the healthy endpoints carry "
-                             "the whole load.")
-        if "degraded" in statuses and (raw.get("health_checks") or raw.get("outlier_detection")) \
-                and not _envoy_thread_aware(raw):
-            self.report.warning("envoy-endpoint-degraded", ref,
-                                "DEGRADED endpoints are Envoy's fallback when health checks or outlier detection take "
-                                "healthy endpoints out; Ferrum has no standby tier, so they were left out and that "
-                                "fallback is not migrated.")
-        return eligible, [], left_out, False
+        if problems:
+            return targets, problems, 0, False, False
+        eligible, eligible_localities, left_out = targets, target_localities, 0
+        if tiers or any(status != "healthy" for status in statuses):
+            # Envoy's per-priority health (weighted_priority_health included) counts host weights, not the
+            # locality-folded ones.
+            tier_list = [[(status, target.weight) for target, status in zip(targets, statuses)]]
+            tier_list += [tiers[priority] for priority in sorted(tiers)]
+            problem = self._priority_zero_takes_all(raw, tier_list)
+            if problem:
+                return targets, [problem], 0, True, False
+            keep = [status == "healthy" for status in statuses]
+            eligible = [target for target, healthy in zip(targets, keep) if healthy]
+            if locality_weighted:
+                eligible_localities = [key for key, healthy in zip(target_localities, keep) if healthy]
+            left_out = len(targets) - len(eligible)
+            if left_out:
+                self.report.info("envoy-endpoint-health", ref,
+                                 f"{left_out} endpoint(s) with health_status UNHEALTHY, TIMEOUT, DRAINING or DEGRADED "
+                                 "were left out of the upstream: Envoy sends them no traffic while the healthy "
+                                 "endpoints carry the whole load.")
+            if "degraded" in statuses and (raw.get("health_checks") or raw.get("outlier_detection")) \
+                    and not _envoy_thread_aware(raw):
+                self.report.warning("envoy-endpoint-degraded", ref,
+                                    "DEGRADED endpoints are Envoy's fallback when health checks or outlier detection "
+                                    "take healthy endpoints out; Ferrum has no standby tier, so they were left out and "
+                                    "that fallback is not migrated.")
+        if not locality_weighted:
+            return eligible, [], left_out, False, False
+        raw_policy = raw.get("lb_policy", "ROUND_ROBIN")
+        # ProtoJSON also accepts the enum number (cluster.proto LbPolicy).
+        policy = _ENVOY_LB_POLICY_NUMBERS.get(raw_policy, "") if isinstance(raw_policy, int) \
+            else str(raw_policy).upper()
+        if not any(locality_weights.get(key) for key in eligible_localities):
+            if policy in ("RING_HASH", "MAGLEV"):
+                # Hash-table balancers normalize host weights by locality weight (thread_aware_lb_impl.cc) and
+                # build an empty table when no locality has a weight: Envoy routes nothing. This is not a health
+                # refusal, so it is not reported as one.
+                return targets, ["locality-weighted hash balancing with no locality load_balancing_weight sends "
+                                 "this cluster no traffic in Envoy"], 0, False, False
+            # Other policies build no locality scheduler and pick among all hosts as usual (RANDOM uniformly).
+            if policy == "RANDOM":
+                return [Target(t.host, t.port, 1) for t in eligible], [], left_out, False, False
+            return eligible, [], left_out, False, False
+        folded = _locality_weighted_targets(eligible, eligible_localities, locality_weights, policy == "RANDOM")
+        dropped = len(folded) < len(eligible)
+        dns = str(raw.get("type", "STATIC")).upper() in ("STRICT_DNS", "LOGICAL_DNS")
+        if raw.get("health_checks") or raw.get("outlier_detection") or (dns and dropped):
+            self.report.warning("envoy-locality-health", ref,
+                                "Envoy rescales each locality's share by its healthy hosts and falls back to "
+                                "localities without a load_balancing_weight when no weighted locality has one; Ferrum "
+                                "keeps the static target weights computed from the locality weights (unweighted "
+                                "localities left out), so the split differs while hosts fail health checks, are "
+                                "ejected or resolve to no address.")
+        return folded, [], left_out, False, dropped
 
     def _priority_zero_takes_all(self, raw: dict, tiers: list[list[tuple[str, int]]]) -> str | None:
         """Check that Envoy sends all of a cluster's load to its healthy priority-0 endpoints (``None``), or return
@@ -2058,6 +2128,30 @@ _DENOMINATOR_MAX = {
     "MILLION": 1_000_000,
 }
 _DENOMINATOR_ENUM = {0: 100, 1: 10_000, 2: 1_000_000}
+
+
+_ENVOY_LB_POLICY_NUMBERS = {0: "ROUND_ROBIN", 1: "LEAST_REQUEST", 2: "RING_HASH", 3: "RANDOM", 5: "MAGLEV",
+                            6: "CLUSTER_PROVIDED", 7: "LOAD_BALANCING_POLICY_CONFIG"}
+
+
+def _locality_weighted_targets(targets: list[Target], localities: list[str], weights: dict[str, int],
+                               unweighted_hosts: bool) -> list[Target]:
+    """Fold Envoy locality-weighted balancing into flat target weights.
+
+    With ``common_lb_config.locality_weighted_lb_config`` Envoy first picks a locality in proportion to its weight
+    (a locality without one gets no load while another has weight), then a host inside it by host weight
+    (``locality_wrr.cc``, ``load_balancer_impl.cc`` ``hostSourceToUse``; RANDOM picks hosts inside the locality
+    uniformly). An endpoint's share is therefore ``locality_weight / sum(locality weights) * host_weight /
+    sum(host weights in its locality)``. Scaling every locality to the least common multiple of the per-locality
+    host-weight sums keeps those shares exact in integers; the emitter fits oversized weights for Ferrum."""
+    hosts = [(target, key, 1 if unweighted_hosts else target.weight)
+             for target, key in zip(targets, localities) if weights.get(key)]
+    sums: dict[str, int] = {}
+    for _target, key, weight in hosts:
+        sums[key] = sums.get(key, 0) + weight
+    common = math.lcm(*sums.values())
+    return [Target(target.host, target.port, weights[key] * weight * (common // sums[key]))
+            for target, key, weight in hosts]
 
 
 # core.v3.HealthStatus by enum name and number; UNKNOWN and HEALTHY endpoints are load-balanced normally.

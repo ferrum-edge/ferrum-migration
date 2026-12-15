@@ -283,6 +283,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   (a 3 + omitted split became 100/0). An explicit `weight: 0` still excludes the child, and a weight
   that is not a non-negative integer now refuses the route instead of being treated as 0.
 
+- Envoy locality weights under `common_lb_config.locality_weighted_lb_config` are now migrated. Envoy
+  splits traffic by locality `load_balancing_weight` first and by host weight inside the locality, but the
+  converter read only host weights, so two single-host localities weighted 9 and 1 ran 50/50 instead of
+  90/10. Each target's weight now carries both shares, with hosts grouped by locality identity as Envoy
+  does. A locality without a weight gets no load while another has one, as in Envoy; a zero or unreadable
+  locality weight and endpoint `health_status` in such a cluster refuse the route.
+
 - An NGINX `proxy_pass` to an `upstream` block that sends NGINX's default `Host` (no
   `proxy_set_header Host`, or `Host $proxy_host`) is now reported (warning `nginx-upstream-host`).
   NGINX sends the upstream block's name, while Ferrum sends the selected target's address and port,
