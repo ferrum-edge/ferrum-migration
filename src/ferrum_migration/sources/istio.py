@@ -1285,7 +1285,7 @@ class _Istio:
                 port = util.parse_port(ports[0].get("port"))
         targets, port, se_sans, se_ns, problem = self._service_entry_targets(entry, fqdn, port)
         if problem:
-            return {"problem": problem}
+            return {"problem": problem} if serves_traffic or entry is None else {"unused": True}
         discovery = None
         # A destination that receives no traffic (zero weight in a split) is neither checked nor discovered.
         if serves_traffic and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \

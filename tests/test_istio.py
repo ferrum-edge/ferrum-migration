@@ -2264,6 +2264,14 @@ spec:
         self.assertEqual(self._app(result)["labels"]["ferrum-migration/status"], "refused")
         self.assertIn("istio-serviceentry-export", codes(report, "error"))
 
+    def test_an_undeclared_port_for_a_destination_without_weight_does_not_refuse_the_route(self):
+        docs = self._se("partner", "egress", self.PARTNER, "192.0.2.10") + \
+            self._se("canary", "egress", "canary.partner.example", "192.0.2.20").replace("number: 19000", "number: 8080")
+        result, report, _plan = migrate("istio", self._split(0) + docs)
+        self.assertEqual(self._targets(result), [("192.0.2.10", 19000)])
+        result, report, _plan = migrate("istio", self._split(10) + docs)
+        self.assertEqual(self._app(result)["labels"]["ferrum-migration/status"], "refused")
+
     def test_a_split_without_weight_anywhere_stays_refused_when_a_destination_is_unusable(self):
         text = self._split(0).replace("weight: 100}", "weight: 0}") + \
             self._se("partner", "egress", self.PARTNER, "192.0.2.10") + \
