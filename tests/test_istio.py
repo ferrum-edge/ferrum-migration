@@ -661,6 +661,124 @@ class IstioFrontendScopeTest(unittest.TestCase):
         self.assertIn("extra-listener-refused", codes(report, "error"))
 
 
+class IstioWeightedPoolIdentityTest(unittest.TestCase):
+    """#37: an unnamed route's generated name can equal a later route's explicit name; each route must still keep
+    its own weighted pool."""
+
+    DOC = textwrap.dedent("""\
+        apiVersion: networking.istio.io/v1
+        kind: Gateway
+        metadata: {name: edge}
+        spec:
+          selector: {istio: ingressgateway}
+          servers:
+          - port: {number: 8080, name: http, protocol: HTTP}
+            hosts: [shop.example.org]
+        ---
+        apiVersion: networking.istio.io/v1
+        kind: VirtualService
+        metadata: {name: shop}
+        spec:
+          gateways: [edge]
+          hosts: [shop.example.org]
+          http:
+          - match: [{uri: {exact: /catalog}}]
+            route:
+            - {destination: {host: blue, port: {number: 8080}}, weight: 70}
+            - {destination: {host: green, port: {number: 8080}}, weight: 30}
+          - name: SECOND
+            match: [{uri: {exact: /cart}}]
+            route:
+            - {destination: {host: primary, port: {number: 8080}}, weight: 60}
+            - {destination: {host: canary, port: {number: 8080}}, weight: 40}
+        """)
+
+    def _pools(self, second_name):
+        result, report, _ = migrate("istio", self.DOC.replace("SECOND", second_name))
+        self.assertFalse(report.has_errors)
+        pools = {}
+        for path in ("/catalog", "/cart"):
+            proxy = one_proxy(self, result.config, "=" + path)
+            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+            upstream = upstream_of(result.config, proxy)
+            total = sum(t["weight"] for t in upstream["targets"])
+            pools[path] = sorted((t["host"].split(".")[0], round(100 * t["weight"] / total))
+                                 for t in upstream["targets"])
+        return pools
+
+    def test_route_named_like_a_generated_name_keeps_both_pools(self):
+        expected = {"/catalog": [("blue", 70), ("green", 30)], "/cart": [("canary", 40), ("primary", 60)]}
+        for name in ("shop-http-1", "cart"):
+            with self.subTest(name=name):
+                self.assertEqual(self._pools(name), expected)
+
+    def test_identical_splits_share_one_pool_and_stay_equivalent(self):
+        gateway = self.DOC.split("---\n")[0]
+        for name in ("shop-http-1", "fallback"):
+            with self.subTest(name=name):
+                doc = gateway + textwrap.dedent(f"""\
+                    ---
+                    apiVersion: networking.istio.io/v1
+                    kind: VirtualService
+                    metadata: {{name: shop}}
+                    spec:
+                      gateways: [edge]
+                      hosts: [shop.example.org]
+                      http:
+                      - match: [{{uri: {{prefix: /api}}}}]
+                        route:
+                        - {{destination: {{host: blue, port: {{number: 8080}}}}, weight: 70}}
+                        - {{destination: {{host: green, port: {{number: 8080}}}}, weight: 30}}
+                      - name: {name}
+                        route:
+                        - {{destination: {{host: green, port: {{number: 8080}}}}, weight: 30}}
+                        - {{destination: {{host: blue, port: {{number: 8080}}}}, weight: 70}}
+                    """)
+                result, report, _ = migrate("istio", doc)
+                self.assertFalse(report.has_errors, [c.code for c in report.caveats if c.severity == "error"])
+                api, root = one_proxy(self, result.config, "/api"), one_proxy(self, result.config, "/")
+                self.assertEqual(api["upstream_id"], root["upstream_id"])
+
+    def test_virtual_services_without_names_keep_their_own_pools(self):
+        # Objects without metadata.name all read as "unnamed": the pool identity must not rest on the name.
+        gateway = self.DOC.split("---\n")[0]
+        doc = gateway + textwrap.dedent("""\
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {generateName: shop-a-}
+            spec:
+              gateways: [edge]
+              hosts: [shop.example.org]
+              http:
+              - name: catalog
+                match: [{uri: {exact: /catalog}}]
+                route:
+                - {destination: {host: blue, port: {number: 8080}}, weight: 70}
+                - {destination: {host: green, port: {number: 8080}}, weight: 30}
+            ---
+            apiVersion: networking.istio.io/v1
+            kind: VirtualService
+            metadata: {generateName: shop-b-}
+            spec:
+              gateways: [edge]
+              hosts: [shop.example.org]
+              http:
+              - name: cart
+                match: [{uri: {exact: /cart}}]
+                route:
+                - {destination: {host: primary, port: {number: 8080}}, weight: 60}
+                - {destination: {host: canary, port: {number: 8080}}, weight: 40}
+            """)
+        result, _report, _ = migrate("istio", doc)
+        pools = {}
+        for path in ("/catalog", "/cart"):
+            proxy = one_proxy(self, result.config, "=" + path)
+            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+            pools[path] = sorted(t["host"].split(".")[0] for t in upstream_of(result.config, proxy)["targets"])
+        self.assertEqual(pools, {"/catalog": ["blue", "green"], "/cart": ["canary", "primary"]})
+
+
 class IstioCaseAndNamesTest(unittest.TestCase):
     IGNORE_CASE = textwrap.dedent("""
         apiVersion: networking.istio.io/v1
@@ -1765,123 +1883,102 @@ class IstioAuditFixesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+class IstioVirtualServiceExportTest(unittest.TestCase):
+    # A VirtualService is only visible to gateway proxies in namespaces it is exported to; the gateway pods'
+    # namespace is not in the input, so a restricted exportTo cannot be proven to reach the ingress gateway.
+    GATEWAY = """
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: public-gw, namespace: istio-system}
+spec:
+  selector: {istio: ingressgateway}
+  servers:
+  - port: {number: 80, name: http, protocol: HTTP}
+    hosts: ["*.example.com"]
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata: {name: backend, namespace: team-a}
+spec:
+  hosts: ["backend.team-a.internal"]
+  location: MESH_INTERNAL
+  resolution: STATIC
+  ports: [{number: 19000, name: http, protocol: HTTP}]
+  endpoints: [{address: 192.0.2.10}]
+"""
 
-class IstioWeightedPoolIdentityTest(unittest.TestCase):
-    """#37: an unnamed route's generated name can equal a later route's explicit name; each route must still keep
-    its own weighted pool."""
+    def _vs(self, name, export_to=None):
+        export = "" if export_to is None else f"\n  exportTo: {json.dumps(export_to)}"
+        return f"""
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata: {{name: {name}, namespace: team-a}}
+spec:
+  hosts: ["{name}.example.com"]
+  gateways: ["istio-system/public-gw"]{export}
+  http:
+  - route: [{{destination: {{host: backend.team-a.internal, port: {{number: 19000}}}}}}]
+"""
 
-    DOC = textwrap.dedent("""\
-        apiVersion: networking.istio.io/v1
-        kind: Gateway
-        metadata: {name: edge}
-        spec:
-          selector: {istio: ingressgateway}
-          servers:
-          - port: {number: 8080, name: http, protocol: HTTP}
-            hosts: [shop.example.org]
-        ---
-        apiVersion: networking.istio.io/v1
-        kind: VirtualService
-        metadata: {name: shop}
-        spec:
-          gateways: [edge]
-          hosts: [shop.example.org]
-          http:
-          - match: [{uri: {exact: /catalog}}]
-            route:
-            - {destination: {host: blue, port: {number: 8080}}, weight: 70}
-            - {destination: {host: green, port: {number: 8080}}, weight: 30}
-          - name: SECOND
-            match: [{uri: {exact: /cart}}]
-            route:
-            - {destination: {host: primary, port: {number: 8080}}, weight: 60}
-            - {destination: {host: canary, port: {number: 8080}}, weight: 40}
-        """)
+    def _convert(self, *docs):
+        result, report, _plan = migrate("istio", self.GATEWAY + "".join(docs))
+        assert_structurally_valid(self, result.config)
+        return result, report
 
-    def _pools(self, second_name):
-        result, report, _ = migrate("istio", self.DOC.replace("SECOND", second_name))
-        self.assertFalse(report.has_errors)
-        pools = {}
-        for path in ("/catalog", "/cart"):
-            proxy = one_proxy(self, result.config, "=" + path)
-            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
-            upstream = upstream_of(result.config, proxy)
-            total = sum(t["weight"] for t in upstream["targets"])
-            pools[path] = sorted((t["host"].split(".")[0], round(100 * t["weight"] / total))
-                                 for t in upstream["targets"])
-        return pools
+    def _status(self, result, host):
+        found = proxies(result.config, host=host)
+        return [p["labels"]["ferrum-migration/status"] for p in found]
 
-    def test_route_named_like_a_generated_name_keeps_both_pools(self):
-        expected = {"/catalog": [("blue", 70), ("green", 30)], "/cart": [("canary", 40), ("primary", 60)]}
-        for name in ("shop-http-1", "cart"):
-            with self.subTest(name=name):
-                self.assertEqual(self._pools(name), expected)
+    def test_restricted_export_is_not_served_live(self):
+        for export_to in (["."], ["team-b"], ["istio-system"], [".", "istio-system"], ["~", "team-a"]):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("shop"), self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "shop.example.com"), ["migrated"])
+                self.assertEqual(set(self._status(result, "admin.example.com")), {"refused"})
+                self.assertIn("istio-virtualservice-export", codes(report, "error"))
+                self.assertNotIn(("/", ["admin.example.com"]), live_routes(result.config))
 
-    def test_identical_splits_share_one_pool_and_stay_equivalent(self):
-        gateway = self.DOC.split("---\n")[0]
-        for name in ("shop-http-1", "fallback"):
-            with self.subTest(name=name):
-                doc = gateway + textwrap.dedent(f"""\
-                    ---
-                    apiVersion: networking.istio.io/v1
-                    kind: VirtualService
-                    metadata: {{name: shop}}
-                    spec:
-                      gateways: [edge]
-                      hosts: [shop.example.org]
-                      http:
-                      - match: [{{uri: {{prefix: /api}}}}]
-                        route:
-                        - {{destination: {{host: blue, port: {{number: 8080}}}}, weight: 70}}
-                        - {{destination: {{host: green, port: {{number: 8080}}}}, weight: 30}}
-                      - name: {name}
-                        route:
-                        - {{destination: {{host: green, port: {{number: 8080}}}}, weight: 30}}
-                        - {{destination: {{host: blue, port: {{number: 8080}}}}, weight: 70}}
-                    """)
-                result, report, _ = migrate("istio", doc)
-                self.assertFalse(report.has_errors, [c.code for c in report.caveats if c.severity == "error"])
-                api, root = one_proxy(self, result.config, "/api"), one_proxy(self, result.config, "/")
-                self.assertEqual(api["upstream_id"], root["upstream_id"])
+    def test_restricted_export_does_not_refuse_another_virtualservice_on_the_same_host(self):
+        public = self._vs("app").replace("  - route:", "  - match: [{uri: {exact: /public}}]\n    route:")
+        private = self._vs("app", ["."]).replace("name: app,", "name: app-private,").replace(
+            "  - route:", "  - match: [{uri: {exact: /private}}]\n    route:")
+        result, report = self._convert(public, private)
+        self.assertEqual(one_proxy(self, result.config, "=/public", "app.example.com")["labels"][
+            "ferrum-migration/status"], "migrated")
+        self.assertEqual(one_proxy(self, result.config, "=/private", "app.example.com")["labels"][
+            "ferrum-migration/status"], "refused")
+        self.assertIn("istio-virtualservice-export", codes(report, "error"))
 
-    def test_virtual_services_without_names_keep_their_own_pools(self):
-        # Objects without metadata.name all read as "unnamed": the pool identity must not rest on the name.
-        gateway = self.DOC.split("---\n")[0]
-        doc = gateway + textwrap.dedent("""\
-            ---
-            apiVersion: networking.istio.io/v1
-            kind: VirtualService
-            metadata: {generateName: shop-a-}
-            spec:
-              gateways: [edge]
-              hosts: [shop.example.org]
-              http:
-              - name: catalog
-                match: [{uri: {exact: /catalog}}]
-                route:
-                - {destination: {host: blue, port: {number: 8080}}, weight: 70}
-                - {destination: {host: green, port: {number: 8080}}, weight: 30}
-            ---
-            apiVersion: networking.istio.io/v1
-            kind: VirtualService
-            metadata: {generateName: shop-b-}
-            spec:
-              gateways: [edge]
-              hosts: [shop.example.org]
-              http:
-              - name: cart
-                match: [{uri: {exact: /cart}}]
-                route:
-                - {destination: {host: primary, port: {number: 8080}}, weight: 60}
-                - {destination: {host: canary, port: {number: 8080}}, weight: 40}
-            """)
-        result, _report, _ = migrate("istio", doc)
-        pools = {}
-        for path in ("/catalog", "/cart"):
-            proxy = one_proxy(self, result.config, "=" + path)
-            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
-            pools[path] = sorted(t["host"].split(".")[0] for t in upstream_of(result.config, proxy)["targets"])
-        self.assertEqual(pools, {"/catalog": ["blue", "green"], "/cart": ["canary", "primary"]})
+    def test_restricted_export_without_gateway_routes_is_not_reported(self):
+        mesh_only = self._vs("admin", ["."]).replace(
+            'gateways: ["istio-system/public-gw"]', 'gateways: ["mesh", "istio-system/public-gw"]').replace(
+            "  - route:", "  - match: [{gateways: [mesh]}]\n    route:")
+        result, report = self._convert(self._vs("shop"), mesh_only)
+        statuses = self._status(result, "admin.example.com")
+        self.assertNotIn("migrated", statuses)
+        self.assertNotIn("refused", statuses)
+        self.assertNotIn("istio-virtualservice-export", codes(report))
+
+    def test_public_export_stays_live(self):
+        for export_to in (None, [], ["*"], [".", "*"]):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "admin.example.com"), ["migrated"])
+                self.assertNotIn("istio-virtualservice-export", codes(report))
+
+    def test_export_to_no_namespace_is_not_migrated(self):
+        result, report = self._convert(self._vs("shop"), self._vs("admin", ["~"]))
+        self.assertEqual(self._status(result, "admin.example.com"), [])
+        self.assertIn("istio-virtualservice-export", codes(report, "warning"))
+        self.assertEqual(self._status(result, "shop.example.com"), ["migrated"])
+
+    def test_malformed_export_is_not_migrated(self):
+        for export_to in (".", [7], {"ns": "."}):
+            with self.subTest(export_to=export_to):
+                result, report = self._convert(self._vs("admin", export_to))
+                self.assertEqual(self._status(result, "admin.example.com"), [])
+                self.assertIn("istio-virtualservice-export", codes(report, "error"))
 
 
 if __name__ == "__main__":

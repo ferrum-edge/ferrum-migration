@@ -1566,6 +1566,66 @@ class EnvoyHardeningTest(unittest.TestCase):
                 )
 
 
+class EnvoyWeightedPoolIdentityTest(unittest.TestCase):
+    """#37: an unnamed route's generated name (`<vhost>-route-1`) can equal another route's explicit name; each
+    route must still keep its own weighted pool."""
+
+    def _pools(self, second_name):
+        def cluster(name, address):
+            return {"name": name, "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
+                {"endpoint": {"address": {"socket_address": {"address": address, "port_value": 80}}}}]}]}}
+
+        def split(first, second):
+            return {"weighted_clusters": {"clusters": [{"name": first, "weight": 50}, {"name": second, "weight": 50}]}}
+
+        doc = minimal_bootstrap({"prefix": "/"})
+        vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+            "route_config"]["virtual_hosts"][0]
+        vhost["name"] = "app"
+        vhost["routes"] = [{"match": {"path": "/catalog"}, "route": split("a", "b")},
+                           {"name": second_name, "match": {"path": "/cart"}, "route": split("c", "d")}]
+        doc["static_resources"]["clusters"] = [cluster("a", "10.0.0.1"), cluster("b", "10.0.0.2"),
+                                               cluster("c", "10.0.0.3"), cluster("d", "10.0.0.4")]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        self.assertFalse(report.has_errors)
+        pools = {}
+        for path in ("/catalog", "/cart"):
+            proxy = one_proxy(self, result.config, "=" + path)
+            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+            pools[path] = sorted(t["host"] for t in upstream_of(result.config, proxy)["targets"])
+        return pools
+
+    def test_route_named_like_a_generated_name_keeps_both_pools(self):
+        expected = {"/catalog": ["10.0.0.1", "10.0.0.2"], "/cart": ["10.0.0.3", "10.0.0.4"]}
+        for name in ("app-route-1", "cart"):
+            with self.subTest(name=name):
+                self.assertEqual(self._pools(name), expected)
+
+    def test_identical_splits_share_one_pool_and_stay_equivalent(self):
+        # /apix reaches the / fallback in Envoy and Ferrum alike when both routes forward the same way, whatever the
+        # second route is called, so no fail-closed guard is needed.
+        for name in ("app-route-1", "fallback"):
+            with self.subTest(name=name):
+                doc = minimal_bootstrap({"prefix": "/"})
+                vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
+                    "route_config"]["virtual_hosts"][0]
+                vhost["name"] = "app"
+                split = {"weighted_clusters": {"clusters": [{"name": "a", "weight": 70}, {"name": "b", "weight": 30}]}}
+                # The same split, listed in the other order.
+                reversed_split = {"weighted_clusters": {"clusters": [{"name": "b", "weight": 30},
+                                                                     {"name": "a", "weight": 70}]}}
+                vhost["routes"] = [{"match": {"prefix": "/api"}, "route": split},
+                                   {"name": name, "match": {"prefix": "/"}, "route": reversed_split}]
+                doc["static_resources"]["clusters"] = [
+                    {"name": c, "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
+                        {"endpoint": {"address": {"socket_address": {"address": ip, "port_value": 80}}}}]}]}}
+                    for c, ip in (("a", "10.0.0.1"), ("b", "10.0.0.2"))]
+                result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+                self.assertFalse(report.has_errors, [c.code for c in report.caveats if c.severity == "error"])
+                api, root = one_proxy(self, result.config, "/api"), one_proxy(self, result.config, "/")
+                self.assertEqual(api["upstream_id"], root["upstream_id"])
+
+
 class EnvoyAuditFixesTest(unittest.TestCase):
     def test_listener_filters_allowlist_and_legacy_per_filter_config_refusal(self):
         # GHSA-j928-ggr3-52fc: unknown listener filters (like local_ratelimit) fail closed; verified read-only
@@ -1985,64 +2045,32 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
 
 
 
-class EnvoyWeightedPoolIdentityTest(unittest.TestCase):
-    """#37: an unnamed route's generated name (`<vhost>-route-1`) can equal another route's explicit name; each
-    route must still keep its own weighted pool."""
+class EnvoyEmptyMessageMatcherTest(unittest.TestCase):
+    """#46: `grpc: {}` is an empty message that still restricts the route to gRPC requests; it must refuse like a
+    non-empty gRPC matcher instead of being read as absent. Empty repeated matchers still add no condition."""
 
-    def _pools(self, second_name):
-        def cluster(name, address):
-            return {"name": name, "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
-                {"endpoint": {"address": {"socket_address": {"address": address, "port_value": 80}}}}]}]}}
-
-        def split(first, second):
-            return {"weighted_clusters": {"clusters": [{"name": first, "weight": 50}, {"name": second, "weight": 50}]}}
-
-        doc = minimal_bootstrap({"prefix": "/"})
+    def _convert(self, extra_match):
+        doc = minimal_bootstrap({"path_separated_prefix": "/orders", **extra_match})
         vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
             "route_config"]["virtual_hosts"][0]
-        vhost["name"] = "app"
-        vhost["routes"] = [{"match": {"path": "/catalog"}, "route": split("a", "b")},
-                           {"name": second_name, "match": {"path": "/cart"}, "route": split("c", "d")}]
-        doc["static_resources"]["clusters"] = [cluster("a", "10.0.0.1"), cluster("b", "10.0.0.2"),
-                                               cluster("c", "10.0.0.3"), cluster("d", "10.0.0.4")]
+        vhost["routes"].append({"name": "ordinary", "match": {"prefix": "/"}, "route": {"cluster": "c"}})
         result, report, _ = migrate("envoy", yaml.safe_dump(doc))
-        self.assertFalse(report.has_errors)
-        pools = {}
-        for path in ("/catalog", "/cart"):
-            proxy = one_proxy(self, result.config, "=" + path)
-            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
-            pools[path] = sorted(t["host"] for t in upstream_of(result.config, proxy)["targets"])
-        return pools
+        return result, report, one_proxy(self, result.config, "/orders")
 
-    def test_route_named_like_a_generated_name_keeps_both_pools(self):
-        expected = {"/catalog": ["10.0.0.1", "10.0.0.2"], "/cart": ["10.0.0.3", "10.0.0.4"]}
-        for name in ("app-route-1", "cart"):
-            with self.subTest(name=name):
-                self.assertEqual(self._pools(name), expected)
+    def test_empty_message_matchers_refuse_the_route(self):
+        for extra in ({"grpc": {}}, {"grpc": {"unused": True}}, {"runtime_fraction": {}}):
+            with self.subTest(extra=extra):
+                _result, report, proxy = self._convert(extra)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertTrue(report.has_errors)
 
-    def test_identical_splits_share_one_pool_and_stay_equivalent(self):
-        # /apix reaches the / fallback in Envoy and Ferrum alike when both routes forward the same way, whatever the
-        # second route is called, so no fail-closed guard is needed.
-        for name in ("app-route-1", "fallback"):
-            with self.subTest(name=name):
-                doc = minimal_bootstrap({"prefix": "/"})
-                vhost = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"][
-                    "route_config"]["virtual_hosts"][0]
-                vhost["name"] = "app"
-                split = {"weighted_clusters": {"clusters": [{"name": "a", "weight": 70}, {"name": "b", "weight": 30}]}}
-                # The same split, listed in the other order.
-                reversed_split = {"weighted_clusters": {"clusters": [{"name": "b", "weight": 30},
-                                                                     {"name": "a", "weight": 70}]}}
-                vhost["routes"] = [{"match": {"prefix": "/api"}, "route": split},
-                                   {"name": name, "match": {"prefix": "/"}, "route": reversed_split}]
-                doc["static_resources"]["clusters"] = [
-                    {"name": c, "type": "STATIC", "load_assignment": {"endpoints": [{"lb_endpoints": [
-                        {"endpoint": {"address": {"socket_address": {"address": ip, "port_value": 80}}}}]}]}}
-                    for c, ip in (("a", "10.0.0.1"), ("b", "10.0.0.2"))]
-                result, report, _ = migrate("envoy", yaml.safe_dump(doc))
-                self.assertFalse(report.has_errors, [c.code for c in report.caveats if c.severity == "error"])
-                api, root = one_proxy(self, result.config, "/api"), one_proxy(self, result.config, "/")
-                self.assertEqual(api["upstream_id"], root["upstream_id"])
+    def test_absent_null_and_empty_repeated_matchers_still_migrate(self):
+        for extra in ({}, {"grpc": None}, {"headers": []}, {"query_parameters": []}, {"dynamic_metadata": []},
+                      {"tls_context": {}}):
+            with self.subTest(extra=extra):
+                _result, report, proxy = self._convert(extra)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertFalse(report.has_errors)
 
 
 class EnvoyRequestSanitizationTest(unittest.TestCase):

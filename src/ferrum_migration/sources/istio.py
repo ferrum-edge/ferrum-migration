@@ -277,6 +277,30 @@ class _Istio:
                 self.report.error("istio-short-host", ref, "Short (namespace-relative) hosts are not routable at the "
                                   "edge; use fully qualified host names.")
         vs_hosts = [h for h in vs_hosts if h == "*" or "." in h]
+        export_refusal = None
+        raw_export = spec.get("exportTo")
+        if raw_export is not None:
+            # A VirtualService is only visible to gateway proxies in the namespaces it is exported to (Istio
+            # PushContext.VirtualServicesForGateway: private and namespace-exported VirtualServices are indexed by the
+            # proxy's namespace). The gateway pods' namespace is not in the input, so a restricted export cannot be
+            # proven to reach them.
+            exports = str_list(raw_export) if isinstance(raw_export, list) else None
+            if exports is None:
+                self.report.error("istio-virtualservice-export", ref,
+                                  "VirtualService spec.exportTo has unexpected types; its routes were not migrated.")
+                return
+            if exports and "*" not in exports:
+                targets = sorted({namespace if entry == "." else entry for entry in exports if entry != "~"})
+                if not targets:
+                    if any(g != "mesh" for g in gateways):
+                        self.report.warning("istio-virtualservice-export", ref,
+                                            "spec.exportTo exports this VirtualService to no namespace ('~'), so no "
+                                            "Istio gateway served its routes; not migrated.")
+                    return
+                export_refusal = ("VirtualService spec.exportTo is restricted to namespace(s) "
+                                  f"{', '.join(safe_label(t, 48) for t in targets[:5])}"
+                                  f"{' and others' if len(targets) > 5 else ''}, and the gateway pods' namespace is "
+                                  "not in the input")
         for gateway_ref in gateways:
             if gateway_ref == "mesh":
                 self.report.info("istio-mesh-routes", ref, "Mesh-internal routing (gateways: mesh) is not translated: "
@@ -290,10 +314,21 @@ class _Istio:
                 self.report.error("istio-gateway-missing", ref, f"Gateway {safe_label(gateway_ref)} is not in the "
                                   "input; its routes are not migrated.")
                 continue
-            self._bind(vs, spec, namespace, name, ref, vs_hosts, gateway, gw_ns, gateway_ref)
+            start = len(self.plan.routes)
+            self._bind(vs, spec, namespace, name, ref, vs_hosts, gateway, gw_ns, gateway_ref,
+                       extra_refusal=export_refusal)
+            if export_refusal and len(self.plan.routes) > start:
+                self.report.error("istio-virtualservice-export", ref,
+                                  f"{export_refusal}. Istio serves this VirtualService on Gateway "
+                                  f"{safe_label(gateway_ref)} only when the gateway pods run in an exported namespace "
+                                  "(and returns 404 for its hosts otherwise), which cannot be proven. Its routes were "
+                                  "refused (fail closed).",
+                                  "If the gateway pods run in an exported namespace, add '*' to spec.exportTo in a "
+                                  "copy of the input and convert again; otherwise remove the Gateway from "
+                                  "spec.gateways.")
 
     def _bind(self, vs: dict, spec: dict, namespace: str, name: str, ref: str, vs_hosts: list[str],
-              gateway: dict, gw_ns: str, gateway_ref: str) -> None:
+              gateway: dict, gw_ns: str, gateway_ref: str, *, extra_refusal: str | None = None) -> None:
         settings = self.plan.settings
         self.current_gw_selector = mapping(mapping(gateway.get("spec")).get("selector"))
         # One group per Ferrum projection: (listen_port, requires_tls, client CA, TLS refusal). HTTPS servers with
@@ -376,6 +411,10 @@ class _Istio:
                 route.protocols = frontends
                 for reason in group["refusals"] + refusals:
                     route.refuse(reason)
+                if extra_refusal:
+                    # Refuses this VirtualService's routes only; the gateway frontend itself is unaffected, so other
+                    # VirtualServices bound to the same hosts keep their routes.
+                    route.refuse(extra_refusal)
             apply_first_match_order(routes, self.report)
             self.plan.routes.extend(routes)
             self.projections.append({
