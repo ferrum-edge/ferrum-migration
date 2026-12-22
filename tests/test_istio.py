@@ -2,8 +2,8 @@ import json
 import textwrap
 import unittest
 
-from helpers import assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, one_proxy, \
-    plugin, plugins_of, proxies, read_fixture, upstream_of
+from helpers import answer, assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, \
+    one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
 
 from ferrum_migration.errors import InputError
 
@@ -608,6 +608,35 @@ class IstioFrontendScopeTest(unittest.TestCase):
         for path in ("=/one", "=/two"):
             self.assertEqual(one_proxy(self, result.config, path, "app.example.test")["labels"]
                              ["ferrum-migration/status"], "migrated", path)
+
+    def test_names_next_to_a_star_are_not_served_by_another_wildcard(self):
+        # Istio picks the most specific host first. Ferrum serves the first VirtualService for any host, so the
+        # second one's *.example.test routes would come before it for admin.example.test.
+        text = textwrap.dedent("""
+            apiVersion: networking.istio.io/v1
+            kind: Gateway
+            metadata: {name: gw, namespace: default}
+            spec:
+              servers: [{port: {number: 80, name: http, protocol: HTTP}, hosts: ["*"]}]
+        """)
+        for name, hosts, prefix in (("own", '"*", admin.example.test', "/"), ("wild", '"*.example.test"', "/pub/"),
+                                    ("www", "www.example.test", "/pub/")):
+            text += textwrap.dedent(f"""
+                ---
+                apiVersion: networking.istio.io/v1
+                kind: VirtualService
+                metadata: {{name: {name}, namespace: default}}
+                spec:
+                  hosts: [{hosts}]
+                  gateways: [gw]
+                  http: [{{match: [{{uri: {{prefix: {prefix}}}}}],
+                          route: [{{destination: {{host: {name}, port: {{number: 80}}}}}}]}}]
+            """)
+        result, _report, _plan = migrate("istio", text)
+        assert_structurally_valid(self, result.config)
+        self.assertEqual(answer(result.config, "admin.example.test", "/pub/x"), "refused")
+        self.assertEqual(answer(result.config, "www.example.test", "/pub/x"), "migrated")
+        self.assertEqual(answer(result.config, "www.example.org", "/pub/x"), "migrated")
 
     def test_refused_frontend_of_another_binding_refuses_overlapping_live_binding(self):
         # Both bindings are HTTPS without client certificates; a policy selects only gw-tls's workloads, so its

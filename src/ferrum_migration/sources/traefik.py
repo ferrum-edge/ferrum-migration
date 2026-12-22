@@ -260,6 +260,11 @@ def parent_refs_violations(root: Any) -> int:
     return count
 
 
+#: Longest rule that is translated, and longest rule that is still parsed for the hosts and path it may match.
+MAX_RULE_LENGTH = 4096
+MAX_ENVELOPE_RULE_LENGTH = 262_144
+
+
 class RuleError(Exception):
     """Unparseable router rule (message is value-free)."""
 
@@ -271,10 +276,10 @@ def tokenize_rule(rule: str) -> list[tuple[str, str]]:
     tokens: list[tuple[str, str]] = []
     position = 0
     while position < len(rule):
-        if not rule[position:].strip():
-            break
         match = _RULE_TOKEN.match(rule, position)
         if not match:
+            if not rule[position:].strip():
+                break
             raise RuleError(f"unexpected character at offset {position}")
         if match.group(1):
             tokens.append(("op", match.group(1)))
@@ -383,6 +388,39 @@ def rule_to_dnf(rule: str, cap: int) -> list[list[tuple]]:
         return result
 
     return dnf(node)
+
+
+def rule_envelope(rule: str) -> tuple[list[str], str]:
+    """Hosts (``[]`` = any) and path prefix that every request a rule matches is within.
+
+    For a rule that is not translated: its router is refused, and this is what its placeholder has to cover. A
+    rule that cannot be read may match every request.
+    """
+
+    def envelope(item: tuple) -> tuple[set[str] | None, str]:
+        if item[0] == "call":
+            name, args = item[1], item[2]
+            if name in ("Host", "HostHeader") and args:
+                return {arg.lower() for arg in args}, "/"
+            if name in ("Path", "PathPrefix") and len(args) == 1 and "{" not in args[0]:
+                return None, args[0] or "/"
+            return None, "/"
+        if item[0] == "not":
+            return None, "/"
+        parts = [envelope(child) for child in item[1]]
+        paths = {path for _hosts, path in parts}
+        known = [hosts for hosts, _path in parts if hosts is not None]
+        if item[0] == "and":
+            return (set.intersection(*known) if known else None), max(paths, key=len)
+        return (set.union(*known) if len(known) == len(parts) else None), paths.pop() if len(paths) == 1 else "/"
+
+    if len(rule) > MAX_ENVELOPE_RULE_LENGTH:
+        return [], "/"
+    try:
+        hosts, path = envelope(_RuleParser(tokenize_rule(rule)).parse())
+    except RuleError:
+        return [], "/"
+    return sorted(hosts or ()), path
 
 
 def evaluate_term(term: list[tuple]) -> dict | None:
@@ -755,15 +793,19 @@ class _Traefik:
         # The router's tls.options reference is not resolved here: the handshake policy is decided once for every
         # HTTPS route (_handshake_scope on the input as written, applied in _https_handshake_policy).
         try:
-            if len(rule) > 4096:
+            if len(rule) > MAX_RULE_LENGTH:
                 raise RuleError("rule too long")
             terms = rule_to_dnf(rule, self.ctx.limits.max_rule_terms)
         except RuleError as exc:
-            spec = RouteSpec(ref=ref, name=name, hosts=None, kind="prefix", path="/", requires_tls=requires_tls,
+            # The placeholder covers every request the rule may match, and the emitter refuses the more specific
+            # routes that could receive some of them: which ones Traefik sent to this router is not known.
+            hosts, path = rule_envelope(rule)
+            spec = RouteSpec(ref=ref, name=name, hosts=hosts, kind="prefix", path=path, requires_tls=requires_tls,
                              protocols=frontends)
-            spec.path_ok = False
+            if hosts and path == "/":
+                spec.kind, spec.path = "hostonly", None
             spec.extra_conditions = True
-            spec.refuse(f"rule cannot be parsed ({exc})")
+            spec.refuse(f"rule cannot be translated ({exc})")
             if entrypoints_problem:
                 spec.refuse(entrypoints_problem)
                 self.invalid_entrypoints.add(id(spec))

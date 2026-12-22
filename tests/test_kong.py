@@ -4,7 +4,8 @@ import unittest
 
 import yaml
 
-from helpers import assert_structurally_valid, codes, migrate, one_proxy, plugin, plugins_of, read_fixture, upstream_of
+from helpers import answer, assert_structurally_valid, codes, migrate, one_proxy, plugin, plugins_of, read_fixture, \
+    upstream_of
 
 
 class KongFixtureTest(unittest.TestCase):
@@ -2314,3 +2315,46 @@ class KongHashFallbackTest(unittest.TestCase):
             with self.subTest(fields=fields):
                 _, report, _ = self._convert(**fields)
                 self.assertNotIn("kong-hash-fallback", codes(report))
+
+
+class KongRefusedRouteCoverageTest(unittest.TestCase):
+    """The hosts and paths a refused route matched stay closed, whatever other routes share them."""
+
+    def _convert(self, *routes):
+        doc = {"_format_version": "3.0", "services": [{
+            "name": "app", "url": "http://app.internal:8080",
+            "routes": [{"protocols": ["http"], "strip_path": False, **route} for route in routes]}]}
+        result, report, _ = migrate("kong", json.dumps(doc), fmt="json")
+        assert_structurally_valid(self, result.config)
+        return result.config, report
+
+    def test_trailing_wildcard_host_keeps_the_other_hosts_closed(self):
+        admin = {"name": "admin", "hosts": ["app.example.test", "app.*"], "paths": ["/admin/"],
+                 "plugins": [{"name": "key-auth"}]}
+        config, report = self._convert(admin, {"name": "main", "hosts": ["app.example.test"]},
+                                       {"name": "shop", "hosts": ["app.example.org"], "paths": ["/shop"]})
+        self.assertEqual(answer(config, "app.example.test", "/admin/users"), "refused")
+        self.assertEqual(answer(config, "app.example.test", "/"), "migrated")
+        self.assertEqual(answer(config, "app.example.org", "/shop"), "migrated")  # no path in common
+        self.assertIn("route-refused", codes(report, "error"))
+        # app.* also matches names under *.example.test.
+        config, _ = self._convert(admin, {"name": "other", "hosts": ["*.example.test"], "paths": ["/admin/users"]})
+        self.assertEqual(answer(config, "www.example.test", "/admin/users"), "refused")
+
+    def test_named_host_merged_with_a_route_for_any_host_stays_closed(self):
+        config, _ = self._convert(
+            {"name": "admin", "hosts": ["admin.example.test"], "paths": ["/"], "plugins": [{"name": "key-auth"}]},
+            {"name": "default", "paths": ["/"]},
+            {"name": "api", "paths": ["/api/"]})
+        for path in ("/", "/api/users"):
+            self.assertEqual(answer(config, "admin.example.test", path), "refused")
+        self.assertEqual(answer(config, "www.example.test", "/api/users"), "migrated")
+
+    def test_sibling_path_of_a_named_route_is_not_served_by_a_route_for_any_host(self):
+        config, report = self._convert(
+            {"name": "api", "hosts": ["app.example.test"], "paths": ["/api"], "plugins": [{"name": "key-auth"}]},
+            {"name": "docs", "paths": ["/api-docs"]})
+        self.assertEqual(answer(config, "app.example.test", "/api/users"), "migrated")
+        self.assertEqual(answer(config, "app.example.test", "/api-docs"), "prefix-guard")
+        self.assertEqual(answer(config, "www.example.test", "/api-docs"), "migrated")
+        self.assertIn("prefix-string-siblings", codes(report, "error"))

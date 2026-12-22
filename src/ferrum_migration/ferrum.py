@@ -8,16 +8,21 @@ Fail-closed rules applied here (see ``docs/design.md``):
    plugin before authentication, so the refused match can never fall through
    to a broader, possibly less protected, route.
 2. A refused route whose match is *not* representable (header/query/SNI
-   matchers, unrepresentable hosts or paths) poisons every overlapping route:
-   those are refused too and replaced by placeholders.
+   matchers, unrepresentable paths) poisons every overlapping route: those are
+   refused too and replaced by placeholders. When only some of its host names
+   are unrepresentable, it keeps a placeholder on the others, and every route
+   that could receive requests for the unrepresentable ones is refused.
 3. Routes Ferrum would consider duplicates (same port/path, overlapping hosts)
-   are all refused and replaced by one placeholder.
+   are all refused and replaced by one placeholder that covers what each of them
+   matched: the widest prefix semantics among them, and a regex placeholder for
+   named hosts that were merged with a route for any host.
 4. Source prefixes use plain string matching, Ferrum matches by path segment.
    Where ``/api`` and a broader route differ in policy, a ``request_termination``
    guard with ``trigger.path_prefix`` is added to the broader route so
    ``/apix`` cannot reach it. A refused string-prefix route's placeholder counts
    too, so its siblings never fall through to a broader live route (guarded even
-   when the broader route serves more hosts; error ``prefix-divergence-refused``).
+   when the broader route serves more hosts; error ``prefix-divergence-refused``),
+   nor to a sibling path's route in a less specific host tier.
    A trailing-slash prefix gets an exact 404 route
    for its bare path. Routes are never widened to cover ``/apix``. For routes
    whose source matched literal string prefixes (NGINX prefix locations, Kong
@@ -71,7 +76,7 @@ import bisect
 import copy
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import matching, util
@@ -168,12 +173,12 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
         if scope.protocols is None or bool(opened & scope.protocols)
     ]
     _apply_protocol_ownership_refusals(plan, routes, mode)
-    _poison(routes, mode)
+    _poison(routes, mode, plan.hosts_first)
     _poison_case_variants(plan, routes, mode)
     _resolve_frontend_client_ca(plan, routes, report, mode)
     candidates = _build_candidates(routes)
     candidates = _drop_off_protocol_slot_conflicts(plan, candidates, mode)
-    candidates = _resolve_conflicts(candidates, report)
+    candidates = _resolve_conflicts(candidates, report, _closed_hosts(plan))
     has_deferred_redirects = any(route.https_redirect_fold is not None for route in routes)
     pre_closure_state = (
         [(route, list(route.refusals), route.placeholder_emitted) for route in routes]
@@ -191,7 +196,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _assert_backend_tls_verified(config)
     _assert_no_listener_scoped_proxies(config)
     _assert_unique_proxy_names(config)
-    _report_routes(routes, report)
+    _report_routes(routes, report, mode)
     _report_deferred_listener_defaults(plan, candidates, mode, report)
     _report_timeout_semantics(plan, routes, report)
     for final_route_report in plan.final_route_reports:
@@ -252,11 +257,11 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
         route.refuse("HTTP-to-HTTPS redirect cannot be folded away because no live HTTPS route survived validation")
         _validate_route(route, plan, options, report)
     _apply_protocol_ownership_refusals(plan, routes, mode)
-    _poison(routes, mode)
+    _poison(routes, mode, plan.hosts_first)
     _poison_case_variants(plan, routes, mode)
     rebuilt = _build_candidates(routes)
     rebuilt = _drop_off_protocol_slot_conflicts(plan, rebuilt, mode)
-    rebuilt = _resolve_conflicts(rebuilt, report)
+    rebuilt = _resolve_conflicts(rebuilt, report, _closed_hosts(plan))
     _add_scope_closures(plan, rebuilt, report)
     _add_trailing_slash_placeholders(plan, rebuilt, mode, report)
     _add_divergence_guards(plan, rebuilt, report)
@@ -342,22 +347,25 @@ def _validate_route(route: RouteSpec, plan: Plan, options: EmitOptions, report: 
     if route.skip:
         return
     if route.hosts is not None:
-        normalized: list[str] = []
-        seen_hosts: set[str] = set()
+        normalized: dict[str, None] = {}
+        unrepresented: dict[str, None] = {}
         for host in route.hosts:
             value = util.normalize_host(host)
             if value is None:
-                route.refuse(f"host {safe_label(host)} is not representable in Ferrum")
-                route.hosts = None
-                route.extra_conditions = True
-                break
-            if value not in seen_hosts:
-                seen_hosts.add(value)
-                normalized.append(value)
-        else:
-            if len(normalized) > util.MAX_HOSTS_PER_PROXY:
-                route.refuse("more than 100 hosts on one route")
-            route.hosts = normalized
+                unrepresented[host] = None
+            else:
+                normalized[value] = None
+        if unrepresented:
+            names = list(unrepresented)
+            listed = ", ".join(safe_label(name) for name in names[:3])
+            route.refuse(f"host {listed} is not representable in Ferrum" if len(names) == 1 else
+                         f"hosts {listed}{f' and {len(names) - 3} more' if len(names) > 3 else ''} are not "
+                         "representable in Ferrum")
+            route.unrepresented_hosts = list(dict.fromkeys(route.unrepresented_hosts + names))
+        if len(normalized) > util.MAX_HOSTS_PER_PROXY:
+            route.refuse("more than 100 hosts on one route")
+        # The names Ferrum can represent keep their placeholder; _poison closes the others.
+        route.hosts = list(normalized) if normalized or not unrepresented else None
     if route.kind == "hostonly" and not route.hosts:
         if route.hosts == []:
             route.kind, route.path = "prefix", "/"
@@ -929,7 +937,76 @@ def _is_all_path_unrepresentable(route: RouteSpec) -> bool:
     return (not route.path_ok) or route.kind == "hostonly" or (route.kind == "prefix" and route.path == "/")
 
 
-def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
+class _UnrepresentedHosts:
+    """Finds the routes that could receive requests for host names Ferrum cannot represent.
+
+    Neither a route nor a placeholder is possible for such a name, so every route that could answer it in place of
+    its owner has to be refused. ``hosts_first`` (``Plan.hosts_first``): the source prefers an exact name and then a
+    leading wildcard to any other pattern, so ``app.*`` only received what no such name matched.
+    """
+
+    def __init__(self, routes: list[RouteSpec], hosts_first: bool) -> None:
+        #: The match without hosts, its hosts in Ferrum, its unrepresented names and the ref, per distinct match.
+        self.matches: list[tuple[RouteSpec, list[str], set[str], str]] = []
+        self.by_name: dict[str, set[int]] = {}
+        self.by_parent: dict[str, set[int]] = {}
+        #: ``(prefix, suffix, beats_exact)`` of names with a ``*``.
+        self.wildcards: dict[tuple[str, str, bool], set[int]] = {}
+        known: dict[tuple, int] = {}
+        for route in routes:
+            key = _poison_key(route)
+            if key not in known:
+                known[key] = len(self.matches)
+                self.matches.append((replace(route, hosts=[]), route.hosts or [], set(), route.ref))
+            index = known[key]
+            self.matches[index][2].update(route.unrepresented_hosts)
+            for name in route.unrepresented_hosts:
+                prefix, suffix, wildcard, has_port = matching.split_host_pattern(name)
+                if wildcard:
+                    # A name with a port matched that port's requests before any name without one.
+                    beats_exact = has_port or not hosts_first
+                    if beats_exact or not prefix:
+                        self.wildcards.setdefault((prefix, suffix, beats_exact), set()).add(index)
+                    continue
+                self.by_name.setdefault(prefix, set()).add(index)
+                dot = prefix.find(".")
+                while dot != -1:
+                    self.by_parent.setdefault(prefix[dot:], set()).add(index)
+                    dot = prefix.find(".", dot + 1)
+
+    def _candidates(self, host: str) -> list[int]:
+        if host.startswith("*."):
+            parent = host[1:]
+            found = set(self.by_parent.get(parent, ()))
+            for (_, suffix, _), members in self.wildcards.items():
+                if suffix.endswith(parent) or parent.endswith(suffix):
+                    found |= members
+        else:
+            found = set(self.by_name.get(host, ()))
+            for (prefix, suffix, beats_exact), members in self.wildcards.items():
+                if beats_exact and len(host) >= len(prefix) + len(suffix) \
+                        and host.startswith(prefix) and host.endswith(suffix):
+                    found |= members
+        return sorted(found)
+
+    def owner_of(self, other: RouteSpec) -> str | None:
+        """The ref of a route whose requests ``other`` could receive, if any."""
+        overlaps: dict[int, bool] = {}
+        for host in other.hosts or [None]:
+            for index in range(len(self.matches)) if host is None else self._candidates(host):
+                match, answered, names, ref = self.matches[index]
+                if host is not None and any(matching.host_cover(own, host) for own in answered):
+                    continue  # the owner's own route or placeholder answers this host
+                if names.issubset(other.unrepresented_hosts):
+                    continue  # a route of the same source virtual host
+                if index not in overlaps:
+                    overlaps[index] = matching.route_overlaps(match, other)
+                if overlaps[index]:
+                    return ref
+        return None
+
+
+def _poison(routes: list[RouteSpec], mode: str = "both", hosts_first: bool = False) -> None:
     """Refuse routes that could receive traffic the source sent to an unrepresentable route.
 
     When the unrepresentable route's envelope (hosts + path) is itself
@@ -939,13 +1016,18 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
     Equivalent unrepresentable routes are aggregated by match envelope, and
     narrower ``hosts=None`` routes covered by a maximal surviving all-path
     marker are subsumed, so overlap checks and recorded refusal reasons stay
-    bounded without mutual-subsumption cycles.
+    bounded without mutual-subsumption cycles. Host names Ferrum cannot
+    represent are handled by ``_UnrepresentedHosts``.
     """
     opened = FRONTEND_MODES[mode]
     grouped: dict[tuple, list[RouteSpec]] = {}
+    unrepresented: list[RouteSpec] = []
     for r in routes:
-        if (not r.skip and r.refusals and r.extra_conditions
-                and ((protos := _effective_protocols(r)) is None or bool(opened & protos))):
+        if r.skip or not ((protos := _effective_protocols(r)) is None or bool(opened & protos)):
+            continue
+        if r.unrepresented_hosts:
+            unrepresented.append(r)
+        if r.refusals and r.extra_conditions and not (r.hosts is None and r.unrepresented_hosts):
             grouped.setdefault(_poison_key(r), []).append(r)
     all_path_candidates = [
         (key, _effective_protocols(members[0]))
@@ -989,7 +1071,7 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
         for other in routes:
             if other is bad or other.skip:
                 continue
-            if other.hosts is None and other.refusals and other.extra_conditions:
+            if other.hosts is None and other.refusals:
                 continue
             if not matching.route_overlaps(bad, other):
                 continue
@@ -1000,6 +1082,15 @@ def _poison(routes: list[RouteSpec], mode: str = "both") -> None:
                         and _hosts_merge_in_slot(bad.hosts or [], other.hosts, host_only=bad.kind == "hostonly"):
                     continue  # identical slot and same conflict component: conflict resolution merges them
             other.refuse(f"its match overlaps {bad_label}, whose match conditions Ferrum cannot express")
+    if not unrepresented:
+        return
+    names = _UnrepresentedHosts(unrepresented, hosts_first)
+    for other in routes:
+        if other.skip or other.refusals:
+            continue
+        owner = names.owner_of(other)
+        if owner is not None:
+            other.refuse(f"it could receive requests for host names of {owner} that Ferrum cannot keep apart")
 
 
 def _poison_case_variants(plan: Plan, routes: list[RouteSpec], mode: str = "both") -> None:
@@ -1519,7 +1610,29 @@ class _HostPathBucket:
         self.special[:] = [c for c in self.special if not c.placeholder]
 
 
-def _resolve_conflicts(candidates: list[_Cand], report: Report) -> list[_Cand]:
+def _widest_route(routes: list[RouteSpec]) -> RouteSpec:
+    """The route with the widest match among routes of one Ferrum slot (input order never decides it).
+
+    ``/api`` as a plain string prefix also matched ``/apix``, which neither ``/api/`` nor a segment prefix did.
+    """
+    return min(routes, key=lambda route: (route.trailing_slash, route.prefix_semantics != "string",
+                                          bool(route.methods)))
+
+
+def _prefix_pattern(route: RouteSpec) -> str:
+    """A regex for every path a prefix route matched in the source."""
+    path = route.path or "/"
+    if path == "/" or (route.prefix_semantics == "string" and not route.trailing_slash):
+        return re.escape(path) + ".*"
+    return re.escape(path) + ("/.*" if route.trailing_slash else "(?:/.*)?")
+
+
+def _closed_hosts(plan: Plan) -> frozenset[str]:
+    """Hosts of the main listeners' closed scopes: ``_add_scope_closures`` keeps them from the less specific tiers."""
+    return frozenset(host for scope in plan.host_scopes if scope.listen_port is None for host in _scope_hosts(scope))
+
+
+def _resolve_conflicts(candidates: list[_Cand], report: Report, closed_hosts: frozenset[str]) -> list[_Cand]:
     groups: dict[tuple[int | None, str | None], list[_Cand]] = {}
     for cand in candidates:
         groups.setdefault((cand.listen_port, cand.listen_path), []).append(cand)
@@ -1754,6 +1867,44 @@ def _resolve_conflicts(candidates: list[_Cand], report: Report) -> list[_Cand]:
                 _mark_fully_closed(p, active_hosts)
         return refused_outrank
 
+    def _close_named_hosts(named: list[_Cand], port: int | None, path: str) -> list[_Cand]:
+        """Close the paths of named routes whose merged placeholder has no hosts, in their hosts' own tier.
+
+        Ferrum compares such a placeholder with the other catch-all routes by path, while the source sent every
+        request for these hosts under these paths to the named routes. A regex placeholder on the hosts answers them
+        before the catch-all tier (the caller refused the routes in between). Where none fits, the catch-all routes
+        Ferrum could prefer to the merged placeholder are refused. Hosts of a closed scope never reach that tier.
+        """
+        named = [member for member in named if not closed_hosts.issuperset(member.hosts)]
+        if not named or named[0].route.kind == "exact":
+            return []  # no other catch-all route comes before an exact path
+        widest = _widest_route([member.route for member in named])
+        hosts = [host for host in dict.fromkeys(host for member in named for host in member.hosts)
+                 if host not in closed_hosts]
+        if widest.kind == "prefix":
+            pattern = _prefix_pattern(widest)
+            chunks = _chunk_hosts_no_prune(hosts, host_only=False)
+            if chunks is not None and (port, "~" + pattern) not in groups \
+                    and util.regex_problem(pattern, max_bytes=util.MAX_LISTEN_PATH_LENGTH - 1) is None:
+                added = []
+                for chunk in chunks:
+                    closure = RouteSpec(ref=widest.ref, name=f"{widest.name}-hosts", hosts=chunk, kind="regex",
+                                        path=pattern, protocols=widest.protocols)
+                    added.append(_Cand(closure, True, chunk, "~" + pattern, port, termination=REFUSED_TERMINATION,
+                                       kind_label="refused"))
+                groups[(port, "~" + pattern)] = added
+                return added
+        rank = matching.path_rank(widest.kind, widest.path)
+        for other in candidates:
+            if other.placeholder or other.hosts or id(other) in replacement or other.listen_path == path \
+                    or not matching.ports_compatible(other.listen_port, port) \
+                    or matching.path_rank(other.route.kind, other.route.path) > rank:
+                continue
+            if any(matching.route_overlaps(replace(member.route, hosts=[]), other.route) for member in named):
+                _fail_close(other, "overlaps a named route that shares its path with a route for any host; the one "
+                                   "placeholder for both has no hosts, so this route would come before it")
+        return []
+
     for (port, path), members in list(groups.items()):
         if len(members) < 2:
             continue
@@ -1774,6 +1925,7 @@ def _resolve_conflicts(candidates: list[_Cand], report: Report) -> list[_Cand]:
             if not any(not m.hosts for m in component):
                 hosts = list(dict.fromkeys(host for member in component for host in member.hosts))
             first = component[0]
+            widest = _widest_route([m.route for m in component])
             if not hosts:
                 host_chunks: list[list[str]] | None = [[]]
             else:
@@ -1805,8 +1957,9 @@ def _resolve_conflicts(candidates: list[_Cand], report: Report) -> list[_Cand]:
                                  "Split the overlapping wildcards/hosts into separate Ferrum frontends or fewer than "
                                  "100 hosts per proxy, then convert again.")
                     replacement[id(members[0])] = [
-                        _Cand(members[0].route, True, [], path, port, termination=REFUSED_TERMINATION,
-                              kind_label="refused")
+                        _Cand(_widest_route([m.route for m in members]), True, [], path, port,
+                              termination=REFUSED_TERMINATION, kind_label="refused"),
+                        *_close_named_hosts([m for m in members if m.hosts], port, path),
                     ]
                     collapsed_group = True
                     break
@@ -1836,6 +1989,7 @@ def _resolve_conflicts(candidates: list[_Cand], report: Report) -> list[_Cand]:
                             _fail_close(other, "overlaps a host-only route conflict whose hosts exceed Ferrum's "
                                                "100-host limit and cannot be represented safely")
             else:
+                named_closures: list[_Cand] = []
                 if not hosts and path is not None:
                     named_members = [m for m in component if m.hosts]
                     if named_members:
@@ -1857,10 +2011,11 @@ def _resolve_conflicts(candidates: list[_Cand], report: Report) -> list[_Cand]:
                                 "Avoid sharing the same listen_path between catch-all and named host routes, then "
                                 "convert again.",
                             )
+                        named_closures = _close_named_hosts(named_members, port, path)
                 replacement[id(first)] = [
-                    _Cand(first.route, True, chunk, path, port, termination=REFUSED_TERMINATION, kind_label="refused")
+                    _Cand(widest, True, chunk, path, port, termination=REFUSED_TERMINATION, kind_label="refused")
                     for chunk in host_chunks
-                ]
+                ] + named_closures
             for member in component[1:]:
                 replacement[id(member)] = []
         if collapsed_group:
@@ -2456,7 +2611,7 @@ def _bare_path_host_shadowed(
     if route.source_server_index is not None and other.source_server_index is not None \
             and route.source_server_index != other.source_server_index:
         return False
-    if other.hosts is None:
+    if other.hosts is None or (other.unrepresented_hosts and other.refusals):
         return True
     if not guard_hosts:
         # A catch-all guard (tier 2) only runs when no higher-tier (exact/wildcard) route matched.
@@ -2508,7 +2663,7 @@ class _BarePathIndex:
                 continue
             pkey = _bare_path_index_key(route)
             self._present_lengths.add(len(pkey))
-            if route.hosts is None:
+            if route.hosts is None or (route.unrepresented_hosts and route.refusals):
                 self._unrep_by_key.setdefault(pkey, []).append(route)
                 continue
             if not route.hosts:
@@ -2764,10 +2919,14 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
         return
     by_path: dict[tuple[int | None, str | None], list[_Cand]] = {}
     regex_by_port: dict[int | None, list[_Cand]] = {}
+    literal_paths: dict[int | None, list[str]] = {}
     for cand in candidates:
         by_path.setdefault((cand.listen_port, cand.listen_path), []).append(cand)
         if cand.listen_path is not None and cand.listen_path.startswith("~"):
             regex_by_port.setdefault(cand.listen_port, []).append(cand)
+        elif cand.listen_path is not None:
+            literal_paths.setdefault(cand.listen_port, []).append(cand.listen_path.removeprefix("="))
+    literal_paths = {port: sorted(set(paths)) for port, paths in literal_paths.items()}
     fingerprints: dict[int, str] = {}
     scoped_guards_added: set[tuple[int | None, tuple[str, ...], str]] = set()
     new_guard_cands: list[_Cand] = []
@@ -2777,7 +2936,18 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
             fingerprints[id(item)] = _fingerprint(item)
         return fingerprints[id(item)]
 
-    def try_scoped_regex_guard(cand: _Cand, other: _Cand, pairs: set[tuple[int, int]], regex_other: bool) -> bool:
+    def string_siblings(port: int | None, prefix: str) -> list[_Cand]:
+        """Routes whose literal path starts with ``prefix`` but does not continue it at a ``/`` boundary."""
+        paths = literal_paths.get(port, [])
+        found: list[_Cand] = []
+        for low, high in ((prefix, prefix + "/"), (prefix + "0", prefix + "\U0010ffff")):  # "0" follows "/"
+            for sibling in paths[bisect.bisect_left(paths, low):bisect.bisect_left(paths, high)]:
+                if sibling != prefix:
+                    found += by_path.get((port, sibling), []) + by_path.get((port, "=" + sibling), [])
+        return found
+
+    def try_scoped_regex_guard(cand: _Cand, other: _Cand, pairs: set[tuple[int, int]], regex_other: bool,
+                               any_method: bool = False) -> bool:
         route = cand.route
         prefix = route.path or "/"
         guard_pattern = re.escape(prefix) + ".*"
@@ -2787,7 +2957,7 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
             and len(cand.hosts) <= util.MAX_HOSTS_PER_PROXY
             and other.listen_port == cand.listen_port
             and not regex_other
-            and not route.methods
+            and (any_method or not route.methods)
             and bool(pairs) and all(tb > ta for ta, tb in pairs)
             and len(guard_listen.encode("utf-8")) <= util.MAX_LISTEN_PATH_LENGTH
             and util.regex_problem(guard_pattern) is None
@@ -2796,43 +2966,27 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
         guard_key = (cand.listen_port, tuple(cand.hosts), guard_listen)
         if guard_key in scoped_guards_added:
             return True
-        if any(
-            c.listen_port == cand.listen_port and c.listen_path == guard_listen
-            and _hosts_merge_in_slot(c.hosts, cand.hosts, host_only=False)
-            for c in (*candidates, *new_guard_cands)
-        ):
+        slot = by_path.setdefault((cand.listen_port, guard_listen), [])
+        if any(_hosts_merge_in_slot(c.hosts, cand.hosts, host_only=False) for c in slot):
             return False
         if any(
             not c.placeholder and matching.hosts_overlap(c.hosts, cand.hosts)
+            and _regex_reaches_siblings(c.route.path, prefix)
             for c in regex_by_port.get(cand.listen_port, [])
         ):
             return False
-        # Avoid preempting another live lower-tier route (for example a catch-all /apix route) that sits under
-        # `prefix` as a string sibling.
-        for c in candidates:
-            if c is cand or c is other or c.placeholder:
-                continue
-            if not matching.ports_compatible(c.listen_port, cand.listen_port):
-                continue
-            if not matching.hosts_overlap(c.hosts, cand.hosts):
-                continue
-            c_path = c.route.path or ""
-            if c.route.kind in ("exact", "prefix") and c_path.startswith(prefix) \
-                    and c_path != prefix and not c_path.startswith(prefix + "/"):
-                c_pairs = matching.overlapping_tier_pairs(cand.hosts, c.hosts)
-                if any(tc > ta for ta, tc in c_pairs):
-                    return False
-        guard_key = (cand.listen_port, tuple(cand.hosts), guard_listen)
-        if guard_key not in scoped_guards_added:
-            scoped_guards_added.add(guard_key)
-            synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-sibling-guard",
-                                  hosts=list(cand.hosts), kind="regex", path=guard_pattern)
-            guard_cand = _Cand(synthetic, True, list(cand.hosts), guard_listen, cand.listen_port,
-                               termination=NOT_FOUND_TERMINATION, kind_label="prefix-guard")
-            new_guard_cands.append(guard_cand)
-            report.info("prefix-divergence-guard", route.ref,
-                        f"Added a host-scoped regex 404 guard ({guard_listen}) so sibling paths like "
-                        f"{prefix}x cannot reach {other.route.ref} without affecting its other hosts.")
+        # On these hosts every sibling belonged to this route in the source, so the guard may also come before
+        # routes for sibling paths in a less specific host tier (for example a catch-all /apix route).
+        scoped_guards_added.add(guard_key)
+        synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-sibling-guard",
+                              hosts=list(cand.hosts), kind="regex", path=guard_pattern)
+        guard_cand = _Cand(synthetic, True, list(cand.hosts), guard_listen, cand.listen_port,
+                           termination=NOT_FOUND_TERMINATION, kind_label="prefix-guard")
+        slot.append(guard_cand)
+        new_guard_cands.append(guard_cand)
+        report.info("prefix-divergence-guard", route.ref,
+                    f"Added a host-scoped regex 404 guard ({guard_listen}) so sibling paths like "
+                    f"{prefix}x cannot reach {other.route.ref} without affecting its other hosts.")
         return True
 
     for cand in list(candidates):
@@ -2846,7 +3000,8 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
         fingerprint = fp(cand)
         # Port-agnostic routes (no listen_port) also receive requests on a port-scoped route's listener.
         ports = [cand.listen_port] if cand.listen_port is None else [cand.listen_port, None]
-        closures = [o for port in ports for o in by_path.get((port, None), []) if o.placeholder]
+        closures = [o for port in ports for path in (None, REGEX_CLOSURE_PATH)
+                    for o in by_path.get((port, path), []) if o.placeholder]
         closed = bool(cand.hosts) and all(
             any(matching.single_host_tier(oh) <= matching.single_host_tier(h) and matching.host_cover(oh, h)
                 for o in closures for oh in o.hosts)
@@ -2877,6 +3032,32 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
         # in Ferrum? They are preserved only if an equivalent route (same forwarding and policy, no strip,
         # covering every host) catches them and nothing more specific intercepts them.
         equivalent = intercepted = guarded = divergence_error = False
+        siblings: list[_Cand] = []
+        if cand.hosts and not closed and not shield:
+            own_tier = prefix_related + [o for port in ports for path in (None, REGEX_CLOSURE_PATH)
+                                         for o in by_path.get((port, path), [])]
+            if not all(any(matching.single_host_tier(oh) <= matching.single_host_tier(h)
+                           and matching.host_cover(oh, h) for o in own_tier for oh in o.hosts) for h in cand.hosts):
+                # For some of its hosts nothing in this route's own host tier matches such paths, so a route for one
+                # of them in a less specific tier (a catch-all /apix) would receive this route's requests.
+                siblings = [o for port in ports for o in string_siblings(port, route.path or "/")]
+        for other in siblings:
+            if other.placeholder or other.termination is not None or (not route.strip and fp(other) == fingerprint):
+                continue
+            lower = {pair for pair in matching.overlapping_tier_pairs(cand.hosts, other.hosts) if pair[1] > pair[0]}
+            if not lower:
+                continue
+            guarded = True
+            if try_scoped_regex_guard(cand, other, lower, False, any_method=True):
+                break  # it answers every sibling path on this route's hosts
+            _fail_close(other, f"on some hosts the source sent its requests to {route.ref}, which matched any path "
+                               f"starting with {route.path}, and Ferrum cannot keep them apart")
+            report.error("prefix-divergence-refused" if refused else "prefix-divergence", route.ref,
+                         f"The source matched any path starting with {route.path} on this route's hosts, so requests "
+                         f"for {other.route.path} there belonged to this route. Ferrum would hand them to "
+                         f"{other.route.ref}, which serves more hosts and has a different policy, and no guard for "
+                         "this route's hosts alone is possible, so that route was refused (fail closed).",
+                         f"Recreate {other.route.path} in Ferrum for the hosts where the source served it.")
         for other in related:
             if other is cand or other.listen_port not in ports:
                 continue
@@ -2884,7 +3065,7 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
                 continue
             pairs = matching.overlapping_tier_pairs(cand.hosts, other.hosts)
             if closed and pairs and all(tb > ta for ta, tb in pairs):
-                continue  # a host-only 404/placeholder in each overlapping host's tier intercepts first
+                continue  # a 404/placeholder for every path in each overlapping host's tier intercepts first
             other_route = other.route
             regex_other = other.listen_path is not None and other.listen_path.startswith("~")
             if regex_other and pairs and all(tb < ta for ta, tb in pairs):
@@ -3527,14 +3708,21 @@ class _Builder:
         }
 
 
-def _report_routes(routes: list[RouteSpec], report: Report) -> None:
+def _report_routes(routes: list[RouteSpec], report: Report, mode: str) -> None:
     for route in routes:
         if route.skip or route.synthetic_marker:
             continue
         if route.refusals:
-            outcome = ("A fail-closed placeholder answering HTTP 503 was emitted for its match."
-                       if route.placeholder_emitted else
-                       "No route was emitted; overlapping routes were refused with it.")
+            protocols = _effective_protocols(route)
+            if not route.placeholder_emitted and protocols is not None and not protocols & FRONTEND_MODES[mode]:
+                outcome = "No placeholder was needed: the output opens no listener for the protocol it was served on."
+            elif not route.placeholder_emitted:
+                outcome = "No placeholder was emitted for it; every route that could receive its requests was refused."
+            elif route.unrepresented_hosts:
+                outcome = ("A fail-closed placeholder answering HTTP 503 was emitted for its other hosts; every route "
+                           "that could receive requests for the hosts Ferrum cannot represent was refused.")
+            else:
+                outcome = "A fail-closed placeholder answering HTTP 503 was emitted for its match."
             reasons = "; ".join(route.refusals[:6])
             if len(route.refusals) > 6:
                 reasons += f"; and {len(route.refusals) - 6} more"

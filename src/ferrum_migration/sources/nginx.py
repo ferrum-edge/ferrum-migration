@@ -275,7 +275,7 @@ class _Nginx:
         self.text = text
         self.ctx = ctx
         self.report = ctx.report
-        self.plan = Plan(platform=PLATFORM)
+        self.plan = Plan(platform=PLATFORM, hosts_first=True)
         self.upstream_blocks: dict[str, Directive] = {}
         self.post_connect_retry_routes: list[RouteSpec] = []
         #: Routes that got a Ferrum retry block (reported once: Ferrum buffers their request bodies).

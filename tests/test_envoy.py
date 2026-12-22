@@ -4,8 +4,8 @@ import unittest
 
 import yaml
 
-from helpers import assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, one_proxy, \
-    plugin, proxies, read_fixture, upstream_of
+from helpers import answer, assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, \
+    one_proxy, plugin, proxies, read_fixture, upstream_of
 
 from ferrum_migration.errors import InputError
 
@@ -567,6 +567,51 @@ class EnvoyHardeningTest(unittest.TestCase):
                 assert_structurally_valid(self, result.config)
                 self.assertEqual(one_proxy(self, result.config, "/api")["labels"]["ferrum-migration/status"], "refused")
                 self.assertIn("route-refused", codes(report, "error"))
+
+    def _convert_virtual_hosts(self, *virtual_hosts):
+        """(domains, path prefix, denied?) per virtual host."""
+        doc = minimal_bootstrap({"prefix": "/"})
+        doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]["route_config"][
+            "virtual_hosts"] = [
+                {"name": f"v{number}", "domains": domains, "routes": [
+                    {"name": f"r{number}", "match": {"prefix": prefix},
+                     **({"direct_response": {"status": 403}} if denied else {"route": {"cluster": "c"}})}]}
+                for number, (domains, prefix, denied) in enumerate(virtual_hosts)]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        assert_structurally_valid(self, result.config)
+        return result.config, report
+
+    def test_unrepresentable_domain_keeps_the_other_domains_closed(self):
+        config, report = self._convert_virtual_hosts((["admin.example.test", "admin.*"], "/", True),
+                                                     (["*.example.test"], "/", False))
+        self.assertIn("envoy-domains", codes(report, "error"))
+        self.assertEqual(answer(config, "admin.example.test", "/users"), "refused")
+        # Envoy prefers *.example.test to admin.*, so the wildcard's routes are not affected.
+        self.assertEqual(answer(config, "www.example.test", "/users"), "migrated")
+        self.assertEqual(answer(config, "admin.example.org", "/users"), "none")
+        # Unmatched paths of the valid domain stay inside its virtual host too.
+        config, _ = self._convert_virtual_hosts((["admin.example.test", "admin.*"], "/api", True),
+                                                (["*.example.test"], "/", False))
+        self.assertEqual(answer(config, "admin.example.test", "/api/users"), "refused")
+        self.assertEqual(answer(config, "admin.example.test", "/other"), "scope-default")
+
+    def test_wildcard_domain_does_not_serve_a_name_ferrum_cannot_represent(self):
+        for name in ("admin_x.example.test", "*-admin.example.test"):
+            with self.subTest(name=name):
+                config, _ = self._convert_virtual_hosts((["admin.example.test", name], "/api/", True),
+                                                        (["*.example.test"], "/api/", False),
+                                                        (["www.example.test"], "/api/", False))
+                for host in ("admin.example.test", "other.example.test"):
+                    self.assertEqual(answer(config, host, "/api/users"), "refused", host)
+                self.assertEqual(answer(config, "www.example.test", "/api/users"), "migrated")
+
+    def test_domains_next_to_a_star_are_not_served_by_another_wildcard(self):
+        config, _ = self._convert_virtual_hosts((["*", "admin.example.test"], "/", False),
+                                                (["*.example.test"], "/pub/", False),
+                                                (["www.example.test"], "/pub/", False))
+        self.assertEqual(answer(config, "admin.example.test", "/pub/x"), "refused")
+        self.assertEqual(answer(config, "www.example.test", "/pub/x"), "migrated")
+        self.assertEqual(answer(config, "www.example.org", "/pub/x"), "migrated")
 
     def test_empty_vhost_domains_refused_not_catch_all(self):
         doc = minimal_bootstrap({"path_separated_prefix": "/api"})

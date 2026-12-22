@@ -1,14 +1,15 @@
 import contextlib
 import io
 import ipaddress
+import itertools
 import json
 import os
 import tempfile
 import textwrap
 import unittest
 
-from helpers import assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, one_proxy, \
-    plugin, plugins_of, proxies, read_fixture, upstream_of
+from helpers import answer, assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, \
+    one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
 
 from ferrum_migration import util
 from ferrum_migration.cli import main as cli_main
@@ -446,6 +447,52 @@ class NginxSemanticsTest(unittest.TestCase):
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
         self.assertEqual([p.get("listen_path") for p in result.config["proxies"]], ["/api"])
         self.assertIn("prefix-string-siblings", codes(report, "error"))
+
+    def test_locations_on_one_ferrum_path_stay_closed_in_any_order(self):
+        # /admin/ and /admin need one Ferrum path. Their placeholder keeps what NGINX matched for both, /admin.php
+        # included, and location order means nothing to NGINX.
+        locations = ("location /admin/ { deny all; proxy_pass http://app.internal:8080; }",
+                     "location /admin { deny all; proxy_pass http://app.internal:8080; }",
+                     "location / { proxy_pass http://app.internal:8080; }")
+        for order in itertools.permutations(locations):
+            with self.subTest(order=[location.split()[1] for location in order]):
+                result, _, _ = nginx("http { server { listen 80; server_name app.example.test; "
+                                     + " ".join(order) + " } }")
+                assert_structurally_valid(self, result.config)
+                self.assertEqual([answer(result.config, "app.example.test", path)
+                                  for path in ("/admin", "/admin/x", "/admin.php", "/shop")],
+                                 ["refused", "refused", "guard", "migrated"])
+
+    def test_name_ferrum_cannot_represent_is_not_served_by_a_wildcard_server(self):
+        result, report, _ = nginx("""
+            http {
+                server {
+                    listen 80;
+                    server_name admin_x.example.test admin.example.test;
+                    location / { deny all; proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location /shop/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name www.example.test;
+                    location /shop/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location = /health { return 200 ok; }
+                }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        for host in ("admin.example.test", "other.example.test"):
+            self.assertEqual(answer(result.config, host, "/shop/x"), "refused", host)
+        self.assertEqual(answer(result.config, "www.example.test", "/shop/x"), "migrated")
+        self.assertIn("route-refused", codes(report, "error"))
 
     def test_string_prefix_siblings_with_equivalent_fallback_are_not_reported(self):
         # /apix falls back to location / with the same backend and policy, so Ferrum forwards it the same way.
