@@ -2892,6 +2892,56 @@ class EnvoyRequestSanitizationTest(unittest.TestCase):
         self.assertIn({"operation": "update", "target": "header", "key": "x-copied", "value": "$(header.x-tenant)"},
                       self._rules(result, proxy))
 
+    def test_copying_a_header_an_edge_listener_writes_refuses(self):
+        for source in ("x-forwarded-for", "x-forwarded-proto", "X-Request-Id"):
+            headers = [{"header": {"key": "x-copied", "value": f"%REQ({source})%"},
+                        "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
+            for edge, status in ((True, "refused"), (False, "migrated")):
+                with self.subTest(source=source, edge=edge):
+                    _result, _report, proxy = self._convert(use_remote_address=edge, route_headers=headers)
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], status)
+
+    def test_copying_a_header_changed_at_an_earlier_step_refuses(self):
+        add, remove = "request_headers_to_add", "request_headers_to_remove"
+        copy, write = ({"header": {"key": key, "value": value}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}
+                       for key, value in (("x-copied", "%REQ(X-Tenant)%"), ("X-Tenant", "blue")))
+        # Envoy evaluates route, virtual host, route configuration; each level removes, evaluates, then writes.
+        for copied_at, changed_at, field, value, most_specific_wins, status in (
+            ("route", "route", remove, "X-Tenant", False, "refused"),
+            ("config", "route", remove, "x-tenant", False, "refused"),
+            ("route", "config", remove, "x-tenant", False, "migrated"),
+            ("route", "config", remove, "x-tenant", True, "refused"),
+            ("vhost", "route", add, write, False, "refused"),
+            ("vhost", "route", add, write, True, "migrated"),
+            ("route", "route", add, write, False, "migrated"),
+        ):
+            with self.subTest(copied_at=copied_at, changed_at=changed_at, field=field, wins=most_specific_wins):
+                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+                config = self._hcm(doc)["route_config"]
+                vhost = config["virtual_hosts"][0]
+                levels = {"config": config, "vhost": vhost, "route": vhost["routes"][0]}
+                levels[copied_at][add] = [copy]
+                levels[changed_at].setdefault(field, []).append(value)
+                if most_specific_wins:
+                    config["most_specific_header_mutations_wins"] = True
+                result, _report, _ = migrate("envoy", yaml.safe_dump(doc))
+                proxy = one_proxy(self, result.config, "/api")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], status)
+
+    def test_response_header_values_are_static_text(self):
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        self._hcm(doc)["route_config"]["virtual_hosts"][0]["routes"][0]["response_headers_to_add"] = [
+            {"header": {"key": key, "value": value}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}
+            for key, value in (("x-share", "100%%"), ("x-literal", "$(client_ip)"), ("x-tenant", "%REQ(x-tenant)%"),
+                               ("x-client", "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"))]
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        proxy = one_proxy(self, result.config, "/api")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, proxy, "response_transformer")["config"]["rules"], [
+            {"operation": "update", "target": "header", "key": "x-share", "value": "100%"},
+            {"operation": "update", "target": "header", "key": "x-literal", "value": "$(client_ip)"}])
+        self.assertIn("envoy-response-header", codes(report, "warning"))
+
     def test_add_user_agent_is_reported(self):
         _result, report, _proxy = self._convert(use_remote_address=True, add_user_agent=True)
         self.assertIn("envoy-user-agent", codes(report, "warning"))

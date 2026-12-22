@@ -786,6 +786,54 @@ class IstioGatewayRequestHeadersTest(unittest.TestCase):
                 self.assertIn("istio-forward-client-cert", codes(report, "error"))
                 self.assertEqual(plan.settings.client_ca_paths, ["/etc/synthetic/client-ca.pem"])
 
+    def header_status(self, headers):
+        result, report, _plan = self.convert(self.PLAIN, f"headers: {json.dumps(headers)}")
+        proxy = one_proxy(self, result.config, "/api", "app.example.test")
+        return proxy["labels"]["ferrum-migration/status"], result, report
+
+    def test_request_header_values_are_evaluated_as_envoy_does(self):
+        for value, expected in (("100%%", "100%"), ("%%REQ(x-tenant)%%", "%REQ(x-tenant)%"),
+                                ("$(client_ip)", "$$(client_ip)"),
+                                ("%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%", "$(client_ip)"),
+                                ("%REQ(X-Tenant)%", "$(header.x-tenant)")):
+            with self.subTest(value=value):
+                status, result, _report = self.header_status({"request": {"set": {"x-copied": value}}})
+                self.assertEqual(status, "migrated")
+                self.assertIn({"operation": "update", "target": "header", "key": "x-copied", "value": expected},
+                              self.rules(result, "/api"))
+
+    def test_request_header_values_ferrum_cannot_produce_refuse(self):
+        for value in ("%DOWNSTREAM_REMOTE_ADDRESS%", "%HOSTNAME%", "tenant-%REQ(x-tenant)%", "%REQ(x-tenant?x-other)%",
+                      "%REQ(authorization)%", "50%"):
+            with self.subTest(value=value):
+                status, _result, report = self.header_status({"request": {"set": {"x-copied": value}}})
+                self.assertEqual(status, "refused")
+                self.assertIn("route-refused", codes(report, "error"))
+
+    def test_copying_a_request_header_the_gateway_changes_first_refuses(self):
+        for name in ("X-Envoy-Internal", "x-envoy-external-address", "x-forwarded-client-cert", "x-forwarded-for",
+                     "x-forwarded-proto", "x-request-id"):
+            with self.subTest(name=name):
+                status, _result, _report = self.header_status({"request": {"set": {"x-copied": f"%REQ({name})%"}}})
+                self.assertEqual(status, "refused")
+        # Envoy removes headers before it evaluates the values it sets.
+        status, _result, _report = self.header_status(
+            {"request": {"set": {"x-copied": "%REQ(x-tenant)%"}, "remove": ["X-Tenant"]}})
+        self.assertEqual(status, "refused")
+
+    def test_response_header_values_are_static_text(self):
+        status, result, report = self.header_status({"response": {
+            "set": {"x-share": "100%%", "x-literal": "$(client_ip)",
+                    "x-client": "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"},
+            "add": {"x-node": "%HOSTNAME%", "x-tier": "gold"}}})
+        self.assertEqual(status, "migrated")
+        proxy = one_proxy(self, result.config, "/api", "app.example.test")
+        self.assertEqual(plugin(self, result.config, proxy, "response_transformer")["config"]["rules"], [
+            {"operation": "update", "target": "header", "key": "x-share", "value": "100%"},
+            {"operation": "update", "target": "header", "key": "x-literal", "value": "$(client_ip)"},
+            {"operation": "add", "target": "header", "key": "x-tier", "value": "gold"}])
+        self.assertIn("istio-response-header", codes(report, "warning"))
+
     def test_malformed_headers_section_still_refuses(self):
         result, _report, _plan = self.convert(self.PLAIN, "headers: [x-tenant]")
         proxy = one_proxy(self, result.config, "/api", "app.example.test")

@@ -61,7 +61,12 @@ def make_id(*parts: object) -> str:
 
 
 class IdAllocator:
-    """Hands out unique ids per resource type, in call order (deterministic)."""
+    """Hands out unique ids per resource type, in call order (deterministic).
+
+    Ferrum runs several instances of one plugin in the byte order of their ids (Edge
+    ``docs/plugin_execution_order.md``), so ids of the same parts sort in call order: ``x``, ``x-2``, ..., ``x-9``,
+    ``x-a10``, ..., ``x-a99``, ``x-b100``.
+    """
 
     def __init__(self) -> None:
         self._used: set[str] = set()
@@ -71,7 +76,9 @@ class IdAllocator:
         candidate = base
         counter = 2
         while candidate in self._used:
-            candidate = f"{base}-{counter}"
+            digits = str(counter)
+            longer = chr(ord("a") + len(digits) - 2) if len(digits) > 1 else ""  # "9" sorts before "a10"
+            candidate = f"{base}-{longer}{digits}"
             counter += 1
         self._used.add(candidate)
         return candidate

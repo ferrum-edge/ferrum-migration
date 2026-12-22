@@ -278,6 +278,46 @@ class RuleError(Exception):
 _RULE_TOKEN = re.compile(r"\s*(?:(&&|\|\||!|\(|\)|,)|(`[^`]*`|\"(?:[^\"\\]|\\.)*\"|'[^']*')|([A-Za-z][A-Za-z0-9]*))")
 
 
+#: The parts of a double-quoted Go string: plain text, or one of the escapes ``strconv.Unquote`` accepts there.
+_GO_STRING_PART = re.compile(
+    r'(?P<text>[^\\\n]+)|\\(?:(?P<char>[abfnrtv\\"])|x(?P<hex>[0-9A-Fa-f]{2})|(?P<octal>[0-7]{3})'
+    r'|u(?P<rune4>[0-9A-Fa-f]{4})|U(?P<rune8>[0-9A-Fa-f]{8}))')
+_GO_CHARS = dict(zip('abfnrtv\\"', b'\a\b\f\n\r\t\v\\"'))
+
+
+def _go_string(literal: str) -> str:
+    """The value of a string literal in a rule, which Traefik parses as a Go expression (vulcand/predicate).
+
+    Backquoted strings are raw; Go only drops carriage returns from them. ``\\x`` and octal escapes name bytes, the
+    others characters. In Go single quotes enclose one character, which is no string, so Traefik rejects such a rule.
+    """
+    body = literal[1:-1]
+    if literal[0] == "`":
+        return body.replace("\r", "")
+    if literal[0] == "'":
+        raise RuleError("a string in single quotes is not valid in a rule")
+    value = bytearray()
+    position = 0
+    try:
+        while position < len(body):
+            part = _GO_STRING_PART.match(body, position)
+            if part is None:
+                raise RuleError("invalid escape or line break in a double-quoted string")
+            kind, text = part.lastgroup, part.group(part.lastgroup)
+            if kind == "text":
+                value += text.encode("utf-8")
+            elif kind == "char":
+                value.append(_GO_CHARS[text])
+            elif kind in ("hex", "octal"):
+                value.append(int(text, 16 if kind == "hex" else 8))
+            else:
+                value += chr(int(text, 16)).encode("utf-8")
+            position = part.end()
+        return value.decode("utf-8")
+    except (ValueError, OverflowError):  # octal above 255, no Unicode character, or bytes that are not UTF-8
+        raise RuleError("invalid escape in a double-quoted string") from None
+
+
 def tokenize_rule(rule: str) -> list[tuple[str, str]]:
     tokens: list[tuple[str, str]] = []
     position = 0
@@ -290,11 +330,7 @@ def tokenize_rule(rule: str) -> list[tuple[str, str]]:
         if match.group(1):
             tokens.append(("op", match.group(1)))
         elif match.group(2):
-            raw = match.group(2)
-            value = raw[1:-1]
-            if raw.startswith('"'):
-                value = re.sub(r"\\(.)", r"\1", value)
-            tokens.append(("str", value))
+            tokens.append(("str", _go_string(match.group(2))))
         else:
             tokens.append(("ident", match.group(3)))
         position = match.end()
@@ -445,6 +481,8 @@ def evaluate_term(term: list[tuple]) -> dict | None:
             continue
         value = args[0]
         if name in ("Host", "HostHeader"):
+            if value != value.strip():
+                extra.append("host with surrounding whitespace")  # Traefik accepts no such host
             host = value.lower()
             if hosts is None:
                 hosts = {host}
@@ -1462,7 +1500,7 @@ class _Traefik:
             if value == "":
                 rule, problem = response_header_rule("remove", header)
             else:
-                rule, problem = response_header_rule("update", header, literal_value(str(value)))
+                rule, problem = response_header_rule("update", header, str(value))
             if rule:
                 response_rules.append(rule)
             else:
@@ -1492,7 +1530,7 @@ class _Traefik:
             if isinstance(config.get(key), str) and config[key]:
                 security.append((header, config[key]))
         for header, value in security:
-            rule, problem = response_header_rule("update", header, literal_value(value))
+            rule, problem = response_header_rule("update", header, value)
             if rule:
                 response_rules.append(rule)
             else:
