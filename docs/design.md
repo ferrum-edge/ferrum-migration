@@ -82,7 +82,15 @@ input file --(safe_load / nginx parser)--> source translator --> Plan (IR) --> e
   contradictory or equal-priority pair is refused.
 * **NGINX**: a server mixing regex locations with overlapping non-`^~` prefix locations is
   refused entirely, because NGINX lets the regex win and Ferrum lets the prefix win.
-* **Kong**: regex paths overlapping prefix paths are refused and poison their overlaps.
+* **Kong**: regex paths overlapping prefix paths are refused and poison their overlaps. Every other
+  overlapping pair of routes is compared in Kong's order and in Ferrum's. Kong first counts the
+  attributes a route matches on (hosts, paths, methods); Ferrum first compares hosts (exact, wildcard,
+  none), then paths. So Kong gives `*.example.com` + `/admin` a request for `app.example.com/admin`,
+  while Ferrum gives it to a route for `app.example.com` alone. A pair the two order differently is
+  refused, unless both routes handle requests identically. The input does not name Kong's
+  `router_flavor`, so a pair must have the same order under `traditional_compatible` (the default since
+  3.0) and `traditional` (the only router before 3.0); an order that depends on the flavor, on creation
+  time or on the other configured routes counts as different.
 
 ### Residual risks (documented, not hidden)
 
@@ -135,5 +143,6 @@ twice produces byte-identical files (tested).
 | String size | 1 MiB |
 | Routes | 20,000 |
 | NGINX tokens / block depth | 1,000,000 / 32 |
-| Traefik pairwise precedence routes | 4,000 |
+| Traefik pairwise precedence routes, Kong regex routes | 4,000 |
+| Kong route-order comparisons (overlapping pairs only) | 8,000,000 |
 | Rule DNF alternatives | 32 |
