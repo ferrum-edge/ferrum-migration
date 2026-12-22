@@ -123,6 +123,23 @@ class HostileInputTest(unittest.TestCase):
                                                                for i in range(60)]}]}
         self.assert_fast_rejection("kong", yaml.safe_dump(doc), limits=Limits(max_routes=50))
 
+    def test_large_kong_overlapping_routes(self):
+        # Every route overlaps the root and its own area; the order check must not compare every pair.
+        count = 500
+        routes = [{"name": "root", "paths": ["/"]}]
+        routes += [{"name": f"site-{i}", "hosts": [f"h{i}.example.test"], "paths": [f"/area/{i}"]} for i in range(count)]
+        routes += [{"name": f"path-{i}", "paths": [f"/area/{i}/reports"]} for i in range(count)]
+        doc = {"_format_version": "3.0", "services": [{"name": "s", "url": "http://s.internal", "routes": routes}]}
+        result = self.timed("kong", yaml.safe_dump(doc), limits=Limits(max_precedence_routes=100))
+        self.assertNotIn("refused", {p["labels"]["ferrum-migration/status"] for p in result.config["proxies"]})
+
+    def test_kong_route_order_budget(self):
+        routes = [{"name": f"r{i}", "hosts": [f"h{i}.example.test", "*.example.test"], "paths": [f"/r{i}"]}
+                  for i in range(60)]
+        routes.append({"name": "root", "hosts": ["*.example.test"], "paths": ["/"]})
+        doc = {"_format_version": "3.0", "services": [{"name": "s", "url": "http://s.internal", "routes": routes}]}
+        self.assert_fast_rejection("kong", yaml.safe_dump(doc), limits=Limits(max_precedence_routes=8))
+
     def test_traefik_precedence_budget(self):
         routers = {f"r{i}": {"rule": f"PathPrefix(`/p{i}`)", "service": "s"} for i in range(60)}
         doc = {"http": {"routers": routers,

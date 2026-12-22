@@ -122,6 +122,13 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Kong: the order between overlapping routes is now checked for every route, not only for regex paths. Kong prefers the
+  route that matches on more attributes (hosts, paths, methods), Ferrum the one with the more specific host, so a route
+  for `*.example.com` + `/admin` could lose its requests to a route for `app.example.com` alone, which has other plugins
+  and another service. **Two overlapping routes that Kong and Ferrum order differently are now refused** (`route-refused`,
+  exit 4), and so are pairs whose order in Kong depends on its `router_flavor` or on creation time, unless both handle
+  requests identically. Give the routes the same attributes (for example the same `hosts`) or merge them in a copy of the
+  input, then convert again.
 - Istio: a `ServiceEntry` the ingress gateway cannot see no longer shapes the migrated destination. The translator
   used the first `ServiceEntry` in input order whose `hosts` covered a destination host, without reading
   `spec.exportTo`, so an entry exported only to its own or other namespaces, or to none (`["~"]`), could supply the
