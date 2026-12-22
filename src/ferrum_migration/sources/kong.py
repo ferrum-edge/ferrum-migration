@@ -946,9 +946,14 @@ class _Kong:
                                       "A key-auth credential has no plaintext key (hashed or vault reference); "
                                       "not migrated.", "Issue a new key in Ferrum.")
                     continue
-                if isinstance(cred, dict) and cred.get("ttl"):
-                    self.report.warning("kong-keyauth-ttl", ref,
-                                        "Key-auth credential TTLs are not supported; the key does not expire in Ferrum.")
+                ttl = cred.get("ttl")
+                if ttl is not None and (isinstance(ttl, bool) or ttl != 0):
+                    # 0 is Kong's "never expires". A key with any other ttl would never expire in Ferrum.
+                    self.report.error("kong-keyauth-ttl", ref,
+                                      "A key-auth credential expires (ttl); Ferrum keys have no expiry, so the key is "
+                                      "not migrated.",
+                                      "Issue a new key in Ferrum and remove it when it should expire.")
+                    continue
                 if self.ctx.include_secrets:
                     spec.keyauth.append(value)
                 else:
