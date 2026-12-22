@@ -21,9 +21,10 @@ from ..limits import Limits
 from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, SourceContext, check_route_budget, choose_main_port,
-                     compression_config, header_name_ok, header_value_ok, is_edge_sensitive_template_header,
+                     compression_config, correlation_id_header_ok, header_name_ok, header_value_ok,
+                     is_edge_sensitive_template_header,
                      replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
-                     request_header_rule, response_header_rule, retry_buffering_message)
+                     request_header_rule, request_id_plugin, response_header_rule, retry_buffering_message)
 from .listener_tls import record_listener_tls
 
 PLATFORM = "nginx"
@@ -3150,6 +3151,12 @@ class _Nginx:
                 rule, _problem = response_header_rule("remove", entry[0])
                 if rule:
                     response_rules.append(rule)
+        # $(request_id) has no value without a correlation_id plugin, which writes the id into a header itself.
+        for name in [rule["key"] for rule in request_rules if rule.get("value") == "$(request_id)"][:1]:
+            if correlation_id_header_ok(name):
+                route.plugins.append(request_id_plugin(name, ref))
+            else:
+                route.refuse(f"proxy_set_header {safe_label(name, 40)} $request_id: Ferrum writes no request id there")
         if request_rules:
             route.plugins.append(PluginSpec("request_transformer", {"rules": request_rules}, ref))
         if response_rules:

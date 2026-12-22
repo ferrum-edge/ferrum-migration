@@ -5,7 +5,7 @@ import unittest
 import yaml
 
 from helpers import answer, assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, \
-    one_proxy, plugin, proxies, read_fixture, upstream_of
+    one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
 
 from ferrum_migration.errors import InputError
 
@@ -2893,7 +2893,7 @@ class EnvoyRequestSanitizationTest(unittest.TestCase):
                       self._rules(result, proxy))
 
     def test_copying_a_header_an_edge_listener_writes_refuses(self):
-        for source in ("x-forwarded-for", "x-forwarded-proto", "X-Request-Id"):
+        for source in ("x-forwarded-for", "x-forwarded-proto"):
             headers = [{"header": {"key": "x-copied", "value": f"%REQ({source})%"},
                         "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
             for edge, status in ((True, "refused"), (False, "migrated")):
@@ -2941,6 +2941,84 @@ class EnvoyRequestSanitizationTest(unittest.TestCase):
             {"operation": "update", "target": "header", "key": "x-share", "value": "100%"},
             {"operation": "update", "target": "header", "key": "x-literal", "value": "$(client_ip)"}])
         self.assertIn("envoy-response-header", codes(report, "warning"))
+
+    REQUEST_ID = {"header_name": "x-request-id", "echo_downstream": False, "inbound_policy": "generate"}
+    COPY_REQUEST_ID = [{"header": {"key": "x-copied", "value": "%REQ(X-Request-Id)%"},
+                        "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
+
+    def _copied(self, result, proxy):
+        return [r["value"] for r in self._rules(result, proxy) if r["key"] == "x-copied"]
+
+    def test_edge_listener_replaces_the_clients_request_id(self):
+        result, report, proxy = self._convert(use_remote_address=True, route_headers=self.COPY_REQUEST_ID)
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, proxy, "correlation_id")["config"], self.REQUEST_ID)
+        self.assertEqual(self._copied(result, proxy), ["$(request_id)"])
+        self.assertNotIn("envoy-request-id", codes(report))
+
+    def test_listener_that_keeps_the_clients_request_id_gets_no_new_one(self):
+        for fields, reported in (({}, True), ({"use_remote_address": False}, True),
+                                 ({"use_remote_address": True, "preserve_external_request_id": True}, True),
+                                 ({"use_remote_address": True, "generate_request_id": {"value": False}}, False)):
+            with self.subTest(fields=fields):
+                result, report, proxy = self._convert(route_headers=self.COPY_REQUEST_ID, **fields)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertNotIn("correlation_id", [p["plugin_name"] for p in plugins_of(result.config, proxy)])
+                self.assertEqual(self._copied(result, proxy), ["$(header.x-request-id)"])
+                self.assertEqual("envoy-request-id" in codes(report, "info"), reported)
+
+    def test_copying_a_removed_request_id_refuses(self):
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        self._hcm(doc)["use_remote_address"] = True
+        route = self._hcm(doc)["route_config"]["virtual_hosts"][0]["routes"][0]
+        route["request_headers_to_add"] = self.COPY_REQUEST_ID
+        for removed, status in (("x-other", "migrated"), ("X-Request-Id", "refused")):
+            with self.subTest(removed=removed):
+                route["request_headers_to_remove"] = [removed]
+                result, _report, _ = migrate("envoy", yaml.safe_dump(doc))
+                self.assertEqual(one_proxy(self, result.config, "/api")["labels"]["ferrum-migration/status"], status)
+
+    def test_address_of_the_connection_needs_listeners_without_trusted_proxies(self):
+        headers = [{"header": {"key": "x-peer", "value": "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"},
+                    "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
+
+        def bootstrap(**fields):
+            doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+            self._hcm(doc)["route_config"]["virtual_hosts"][0]["routes"][0]["request_headers_to_add"] = headers
+            self._hcm(doc).update(fields)
+            return doc
+
+        def add_listener(doc, **fields):
+            other = minimal_bootstrap({"path_separated_prefix": "/other"})
+            self._hcm(other).update(fields)
+            [listener] = other["static_resources"]["listeners"]
+            listener["name"] = "other"
+            listener["address"]["socket_address"]["port_value"] = 8081
+            doc["static_resources"]["listeners"].append(listener)
+            return doc
+
+        proxied = bootstrap(use_remote_address=True)
+        proxied["static_resources"]["listeners"][0]["listener_filters"] = [{
+            "name": "envoy.filters.listener.proxy_protocol", "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.filters.listener.proxy_protocol.v3.ProxyProtocol"}}]
+        for name, doc, kept in (
+            ("edge", bootstrap(use_remote_address=True), True),
+            ("no trusted hops", bootstrap(use_remote_address={"value": True}, xff_num_trusted_hops=0), True),
+            ("two edge listeners", add_listener(bootstrap(use_remote_address=True), use_remote_address=True), True),
+            ("not an edge", bootstrap(), False),
+            ("trusted hop", bootstrap(use_remote_address=True, xff_num_trusted_hops=1), False),
+            ("PROXY protocol", proxied, False),
+            ("another listener", add_listener(bootstrap(use_remote_address=True)), False),
+        ):
+            with self.subTest(name=name):
+                result, _report, plan = migrate("envoy", yaml.safe_dump(doc))
+                refusals = " ".join(reason for route in plan.routes for reason in route.refusals)
+                self.assertEqual("address of the connection" in refusals, not kept)
+                proxy = one_proxy(self, result.config, "/api")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated" if kept else "refused")
+                self.assertEqual({"operation": "update", "target": "header", "key": "x-peer", "value": "$(client_ip)"}
+                                 in [rule for item in plugins_of(result.config, proxy)
+                                     for rule in item["config"].get("rules", [])], kept)
 
     def test_add_user_agent_is_reported(self):
         _result, report, _proxy = self._convert(use_remote_address=True, add_user_agent=True)
@@ -2995,6 +3073,120 @@ class EnvoyRequestSanitizationTest(unittest.TestCase):
                 _result, report, proxy = self._convert(**copy.deepcopy(fields))
                 self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
                 self.assertIn("envoy-forward-client-cert", codes(report, "error"))
+
+
+class EnvoyHeaderEvaluationTest(unittest.TestCase):
+    """Route, virtual host and route configuration each remove, then write; Ferrum runs one ordered list of rules."""
+
+    OVERWRITE, ABSENT, APPEND = "OVERWRITE_IF_EXISTS_OR_ADD", "ADD_IF_ABSENT", "APPEND_IF_EXISTS_OR_ADD"
+    TRANSFORMERS = (("request", "request_transformer"), ("response", "response_transformer"))
+
+    @staticmethod
+    def write(value, action=OVERWRITE, key="X-Tier", **fields):
+        return {"header": {"key": key, "value": value}, "append_action": action, **fields}
+
+    def convert(self, side, most_specific_wins=None, action=None, **levels):
+        """``levels``: ``route``, ``vhost`` and ``config`` as ``(names to remove, headers to add)``."""
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        config = EnvoyRequestSanitizationTest._hcm(doc)["route_config"]
+        vhost = config["virtual_hosts"][0]
+        route = vhost["routes"][0]
+        if action:
+            del route["route"]
+            route.update(action)
+        if most_specific_wins is not None:
+            config["most_specific_header_mutations_wins"] = most_specific_wins
+        for name, (remove, add) in levels.items():
+            level = {"route": route, "vhost": vhost, "config": config}[name]
+            level[f"{side}_headers_to_remove"], level[f"{side}_headers_to_add"] = remove, add
+        result, report, _plan = migrate("envoy", yaml.safe_dump(doc))
+        assert_structurally_valid(self, result.config)
+        proxy = one_proxy(self, result.config, "/api")
+        rules = [(rule["operation"], rule.get("value")) for item in plugins_of(result.config, proxy)
+                 if item["plugin_name"] == dict(self.TRANSFORMERS)[side] for rule in item["config"]["rules"]
+                 if rule["key"] == "x-tier"]
+        return proxy["labels"]["ferrum-migration/status"], rules, report
+
+    def test_levels_run_in_envoys_order(self):
+        levels = {name: ([], [self.write(name)]) for name in ("route", "vhost", "config")}
+        for side, _transformer in self.TRANSFORMERS:
+            for wins, order in ((None, ["route", "vhost", "config"]), (False, ["route", "vhost", "config"]),
+                                (True, ["config", "vhost", "route"])):
+                with self.subTest(side=side, wins=wins):
+                    status, rules, _report = self.convert(side, wins, **levels)
+                    self.assertEqual(status, "migrated")
+                    self.assertEqual(rules, [("update", name) for name in order])
+
+    def test_a_later_level_removes_what_an_earlier_one_wrote(self):
+        levels = {"route": ([], [self.write("gold")]), "vhost": (["x-tier"], [])}
+        for side, _transformer in self.TRANSFORMERS:
+            for wins, expected in ((False, [("update", "gold"), ("remove", None)]),
+                                   (True, [("remove", None), ("update", "gold")])):
+                with self.subTest(side=side, wins=wins):
+                    status, rules, _report = self.convert(side, wins, **levels)
+                    self.assertEqual((status, rules), ("migrated", expected))
+
+    def test_a_level_removes_before_it_writes(self):
+        # A removed header is missing, so appending to it is the same as adding it.
+        for side, _transformer in self.TRANSFORMERS:
+            for action, operation in ((self.OVERWRITE, "update"), (self.ABSENT, "add"), (self.APPEND, "add")):
+                with self.subTest(side=side, action=action):
+                    status, rules, report = self.convert(
+                        side, route=(["x-tier"], [self.write("gold", action)]))
+                    self.assertEqual((status, rules), ("migrated", [("remove", None), (operation, "gold")]))
+                    self.assertNotIn("envoy-response-append", codes(report))
+
+    def test_appending_to_a_value_that_may_be_there(self):
+        level = ([], [self.write("gold", self.APPEND)])
+        self.assertEqual(self.convert("request", route=level)[0], "refused")
+        status, rules, report = self.convert("response", route=level)
+        self.assertEqual((status, rules), ("migrated", [("add", "gold")]))
+        self.assertIn("envoy-response-append", codes(report, "warning"))
+        # Both values come from the configuration: Envoy always sends two.
+        for side, _transformer in self.TRANSFORMERS:
+            with self.subTest(side=side):
+                status, _rules, _report = self.convert(side, route=([], [self.write("gold")]), vhost=level)
+                self.assertEqual(status, "refused")
+
+    def test_several_writes_of_one_header_at_one_level(self):
+        # Envoy looks up which headers exist before the level writes any.
+        local = {"direct_response": {"status": 200, "body": {"inline_string": "ok"}}}
+        for actions in ((self.OVERWRITE, self.APPEND), (self.APPEND, self.OVERWRITE), (self.APPEND, self.APPEND),
+                        (self.OVERWRITE, self.ABSENT), (self.ABSENT, self.ABSENT)):
+            level = ([], [self.write(str(index), action) for index, action in enumerate(actions)])
+            for side, action in (("request", None), ("response", None), ("response", local)):
+                with self.subTest(actions=actions, side=side, local=action is not None):
+                    self.assertEqual(self.convert(side, action=action, route=level)[0], "refused")
+        level = ([], [self.write("first"), self.write("second")])
+        for side, _transformer in self.TRANSFORMERS:
+            with self.subTest(side=side):
+                status, rules, _report = self.convert(side, route=level)
+                self.assertEqual((status, rules), ("migrated", [("update", "first"), ("update", "second")]))
+
+    def test_empty_values(self):
+        for side, _transformer in self.TRANSFORMERS:
+            for fields, expected in (({}, []), ({"keep_empty_value": True}, [("update", "")])):
+                with self.subTest(side=side, fields=fields):
+                    status, rules, _report = self.convert(side, route=([], [self.write("", **fields)]))
+                    self.assertEqual((status, rules), ("migrated", expected))
+        # Without the copied header Envoy sends an empty one; Ferrum sends none.
+        for fields, expected in (({}, "migrated"), ({"keep_empty_value": True}, "refused")):
+            with self.subTest(fields=fields):
+                status, _rules, _report = self.convert("request", route=([], [self.write("%REQ(x-a)%", **fields)]))
+                self.assertEqual(status, expected)
+
+    def test_unreadable_settings_are_not_guessed(self):
+        levels = {"route": ([], [self.write("gold")])}
+        for side, _transformer in self.TRANSFORMERS:
+            with self.subTest(side=side):
+                self.assertEqual(self.convert(side, "yes", **levels)[0], "refused")
+        for fields in ({"append": "no", "append_action": None}, {"append": False}):
+            level = ([], [self.write("gold", **fields)])
+            with self.subTest(fields=fields):
+                self.assertEqual(self.convert("request", route=level)[0], "refused")
+                status, rules, report = self.convert("response", route=level)
+                self.assertEqual((status, rules), ("migrated", []))
+                self.assertIn("envoy-response-header", codes(report, "warning"))
 
 
 if __name__ == "__main__":

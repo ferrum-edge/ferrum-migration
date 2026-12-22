@@ -122,6 +122,24 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Envoy, Istio: header operations run in Envoy's order: route, virtual host, route configuration (reversed by
+  `most_specific_header_mutations_wins`), and each level removes headers before it writes any. Forwarding routes always
+  got the reverse order of the levels, and an Istio header named in both `set` and `remove` was removed instead of set.
+  Routes whose configuration sends several values of one header (written twice at one level, or appended after another
+  write) are now refused, because Ferrum keeps one value per header. A response header that Envoy appends is reported
+  (warning `envoy-response-append`), and an empty header value without `keep_empty_value` is ignored as in Envoy.
+
+- Envoy, Istio, NGINX: request ids are generated. An Envoy listener with `use_remote_address: true` and an Istio gateway
+  write a new `x-request-id` over the client's, while migrated routes passed the client's on. These routes now get
+  Ferrum's `correlation_id` plugin, and `%REQ(x-request-id)%` copies the new id instead of refusing the route. Envoy
+  listeners that only add a missing id are reported (info `envoy-request-id`). A header set to NGINX's `$request_id`
+  kept the client's value for the same reason; its routes get the plugin too.
+
+- Envoy, Istio: `%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%` is the address of the connection, but it was
+  translated to Ferrum's client IP, which differs behind trusted proxies or with the PROXY protocol. It is now
+  translated only when every listener of an Envoy input takes the address of the connection as the client's. Otherwise,
+  and in every Istio input, the route is refused.
+
 - Istio, Envoy: header values are translated the way Envoy evaluates them. In Istio's `headers.request` and
   `headers.response`, `%%` now becomes `%`, a request value `%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%` or
   `%REQ(name)%` becomes the Ferrum template, and other `%...%` operators refuse the route (request) or omit the

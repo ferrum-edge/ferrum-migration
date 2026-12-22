@@ -787,7 +787,7 @@ class FerrumBinaryValidateTest(unittest.TestCase):
             ("traefik-extended", "traefik", traefik_text, {"traefik_controls_asserted": True}, 3,
              {"compression", "response_size_limiting", "request_mirror"}),
             ("envoy-extended", "envoy", envoy_text, {}, 1, {"cors", "grpc_web", "compression", "fault_injection"}),
-            ("istio-extended", "istio", istio_text, {}, 1, {"fault_injection"}),
+            ("istio-extended", "istio", istio_text, {}, 1, {"fault_injection", "correlation_id"}),
         ):
             result, _report, _plan = migrate(platform, text, **kw)
             with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:

@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Collection
 from typing import Any
 
 from .. import util
@@ -24,15 +23,16 @@ from ..errors import InputError
 from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, STREAMING_BODY_LIMIT_ACTION, SourceContext,
+from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
+                     STREAMING_BODY_LIMIT_ACTION, EnvoyHeaderRules, SourceContext,
                      apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
-                     cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_header_value, envoy_outlier_passive,
+                     cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
                      envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
                      header_name_ok, header_value_ok, is_gateway_owned_request_header, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
-                     request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list,
+                     request_header_rule, request_id_plugin, retry_from_policy, seq, split_csv, str_list,
                      streaming_body_limit_message)
 from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
                            ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
@@ -260,6 +260,64 @@ def _kind(item: Any) -> str:
     return _EXACT_NAME_KINDS.get(name.lower(), name or "unknown")
 
 
+def _peer_is_client(listener: dict) -> bool:
+    """Whether every connection manager of a listener takes the address of the connection as the client's.
+
+    ``FERRUM_TRUSTED_PROXIES`` and the PROXY protocol settings are global. When this holds for all listeners the
+    migrated gateway needs none of them, and Ferrum's client IP is the address of the connection too.
+    """
+    if any(_kind(item) == "proxy_protocol" for item in seq(listener.get("listener_filters"))):
+        return False
+    for chain in map(mapping, seq(listener.get("filter_chains"))):
+        if chain.get("use_proxy_proto") is not None and _proto_bool(chain["use_proxy_proto"]) is not False:
+            return False
+        for config in (mapping(mapping(item).get("typed_config")) for item in seq(chain.get("filters"))
+                       if _kind(item) == "hcm"):
+            if not _hcm_takes_peer(config):
+                return False
+    return True
+
+
+def _hcm_takes_peer(config: dict) -> bool:
+    return (_proto_bool(config.get("use_remote_address")) is True and config.get("xff_num_trusted_hops") in (None, 0)
+            and not config.get("original_ip_detection_extensions"))
+
+
+def _append_action(option: dict) -> str | None:
+    """How a ``HeaderValueOption`` writes its header; None for one Envoy rejects (``header_parser.cc``)."""
+    action, append = option.get("append_action"), option.get("append")
+    if append is None:
+        return ENVOY_APPEND if action is None else str(action)
+    parsed = _proto_bool(append)
+    if parsed is None or action not in (None, ENVOY_APPEND):
+        return None
+    return ENVOY_APPEND if parsed else ENVOY_OVERWRITE
+
+
+def _header_write(option: Any) -> tuple[str | None, Any, Any, bool]:
+    """A ``HeaderValueOption`` as ``EnvoyHeaderRules.level`` takes it."""
+    option = mapping(option)
+    header = mapping(option.get("header"))
+    # raw_value holds bytes, which Ferrum's configuration cannot.
+    value = header.get("value", "") if header.get("raw_value") in (None, "") else None
+    return _append_action(option), header.get("key"), value, option.get("keep_empty_value") not in (None, False)
+
+
+def _header_levels(raw: dict, vhost: dict, shared: dict, side: str) -> list[tuple[list, list]] | None:
+    """The ``(remove, add)`` lists of a route for the ``request`` or ``response`` side, in the order Envoy runs them.
+
+    Route, virtual host, route configuration, or the reverse with ``most_specific_header_mutations_wins``; the last
+    one wins (``source/common/router/config_impl.cc``). None when that field is not a boolean.
+    """
+    most_specific_wins = shared.get("most_specific_header_mutations_wins")
+    if most_specific_wins is not None and not isinstance(most_specific_wins, bool):
+        return None
+    levels = [(seq(level.get(f"{side}_headers_to_remove")), seq(level.get(f"{side}_headers_to_add")))
+              for level in (raw, vhost)]
+    levels.append((seq(shared.get(f"{side}_remove")), seq(shared.get(f"{side}_add"))))
+    return levels[::-1] if most_specific_wins else levels
+
+
 def _websocket_upgrade(configs: Any) -> dict | None:
     """The ``upgrade_configs`` entry for WebSocket, if any. Envoy compares upgrade types without case."""
     for entry in seq(configs):
@@ -287,6 +345,7 @@ class _Envoy:
         self.plan = Plan(platform=PLATFORM, hosts_first=True)
         self.clusters: dict[str, dict] = {}
         self.has_runtime = bool(root.get("layered_runtime") or root.get("runtime"))
+        self.peer_is_client = False
         self.redirect_vhosts: list[tuple[str, list[str] | None, int | None, list[RouteSpec]]] = []
         self._cors_origin_cache: dict[int, tuple[Any, list[Any], str | None, str]] = {}
         self._cors_config_cache: dict[tuple, tuple[Any, dict | None, str | None]] = {}
@@ -307,6 +366,7 @@ class _Envoy:
                     raise InputError("duplicate Envoy cluster name")
                 self.clusters[cluster["name"]] = cluster
         listeners = [l for l in seq(static.get("listeners")) if isinstance(l, dict)]
+        self.peer_is_client = all(_peer_is_client(listener) for listener in listeners)
         infos = [self._listener_info(listener, index) for index, listener in enumerate(listeners)]
         self._elect_ports(infos)
         for info in infos:
@@ -613,8 +673,10 @@ class _Envoy:
         if config.get("use_remote_address") or config.get("xff_num_trusted_hops") \
                 or any(_kind(extension) == "xff" for extension in detection):
             self.report.warning("envoy-xff", ref, "Client-IP trust settings (use_remote_address/xff_num_trusted_hops/"
-                                "original_ip_detection_extensions) are not migrated; configure "
-                                "FERRUM_TRUSTED_PROXIES.")
+                                "original_ip_detection_extensions) are not migrated; " + (
+                                    "this listener takes the address of the connection as the client's, as Ferrum does "
+                                    "while FERRUM_TRUSTED_PROXIES is not set." if _hcm_takes_peer(config) else
+                                    "configure FERRUM_TRUSTED_PROXIES."))
         cors_enabled = False
         route_config = mapping(config.get("route_config"))
         filter_refusal = self._hcm_problem(config, detection, ref) \
@@ -754,11 +816,13 @@ class _Envoy:
                                 "aborts are refused, while gateway-generated errors on forwarding routes (such as "
                                 "upstream timeouts) will use Ferrum's default status and body.")
         hcm_websocket = _websocket_upgrade(config.get("upgrade_configs"))
+        request_id = self._new_request_id(config, ref)
         sanitize_rules, written, sanitize_refusal = self._request_sanitization(config, route_config, ref, client_cert)
         if sanitize_refusal and filter_refusal is None:
             filter_refusal = sanitize_refusal
         shared = {"request_sanitize": sanitize_rules,
                   "request_written": written,
+                  "request_id": request_id,
                   "internal_only": frozenset(name.lower() for name in seq(route_config.get("internal_only_headers"))
                                              if isinstance(name, str)),
                   "request_add": seq(route_config.get("request_headers_to_add")),
@@ -820,6 +884,19 @@ class _Envoy:
                                 f"upgrade_configs type(s) {field_names(others)} are not migrated: Ferrum only passes "
                                 "WebSocket upgrades to the backend.")
         return None
+
+    def _new_request_id(self, config: dict, ref: str) -> bool:
+        """Whether Envoy writes a new ``x-request-id`` over the client's (``mutateRequestHeaders``)."""
+        if _proto_bool(config.get("generate_request_id")) is False:
+            return False
+        remote = config.get("use_remote_address")
+        if remote is not None and _proto_bool(remote) is not False \
+                and _proto_bool(config.get("preserve_external_request_id")) is not True:
+            return True
+        self.report.info("envoy-request-id", ref, "Envoy adds an x-request-id header to requests that have none; "
+                         "Ferrum passes a client's header on and adds none.",
+                         "Attach Ferrum's correlation_id plugin if the backend needs one on every request.")
+        return False
 
     def _request_sanitization(self, config: dict, route_config: dict, ref: str, client_cert: bool
                               ) -> tuple[list[tuple[str, str, str | None]], tuple[str, ...], str | None]:
@@ -1520,86 +1597,68 @@ class _Envoy:
                                 "shadow destination accepts its own endpoint Host.")
 
     def _headers(self, spec: RouteSpec, raw: dict, vhost: dict, shared: dict, ref: str) -> None:
-        request_rules: list[dict] = []
-        response_rules: list[dict] = []
-        # Request headers that are no longer the client's when Envoy evaluates %REQ(<name>)%.
-        rewritten = set(shared.get("request_written", ()))
+        first: list[dict] = []
         for op, name, value in shared.get("request_sanitize", ()):
             rule, problem = request_header_rule(op, name, value)
-            request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
-            if rule:
-                rewritten.add(rule["key"])
-
-        sources = (shared, vhost, raw)
-        # Envoy evaluates the most specific level first unless most_specific_header_mutations_wins is set. Each level
-        # removes headers, evaluates the values it adds and then writes them (source/common/router/header_parser.cc).
-        gone: dict[int, frozenset[str]] = {}
-        for source in sources if shared.get("most_specific_header_mutations_wins") is True else reversed(sources):
-            names = source.get("request_remove") if source is shared else source.get("request_headers_to_remove")
-            rewritten.update(name.lower() for name in seq(names) if isinstance(name, str))
-            gone[id(source)] = frozenset(rewritten)
-            added = source.get("request_add") if source is shared else source.get("request_headers_to_add")
-            names = [mapping(mapping(entry).get("header")).get("key") for entry in seq(added)]
-            rewritten.update(name.lower() for name in names if isinstance(name, str))
-        for source in sources:
-            for name in seq(source.get("request_remove") if source is shared else source.get("request_headers_to_remove")):
-                rule, problem = request_header_rule("remove", name)
-                request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
-            for entry in seq(source.get("request_add") if source is shared else source.get("request_headers_to_add")):
-                rule, problem = self._header_entry(entry, True, gone[id(source)])
-                request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
-            for name in seq(source.get("response_remove") if source is shared else source.get("response_headers_to_remove")):
-                rule, _ = response_header_rule("remove", name)
-                if rule:
-                    response_rules.append(rule)
-            for entry in seq(source.get("response_add") if source is shared else source.get("response_headers_to_add")):
-                rule, problem = self._header_entry(entry, False)
-                if rule:
-                    response_rules.append(rule)
-                else:
-                    self.report.warning("envoy-response-header", ref, f"Response header not migrated ({problem}).")
+            first.append(rule) if rule else spec.refuse(problem or "invalid header")
+        request_id = shared.get("request_id") is True
+        request = EnvoyHeaderRules(request=True, first=first, written=shared.get("request_written", ()),
+                                   request_id=request_id, peer_is_client=self.peer_is_client)
+        response = EnvoyHeaderRules(request=False)
+        for rules, side in ((request, "request"), (response, "response")):
+            levels = _header_levels(raw, vhost, shared, side)
+            if levels is None:
+                spec.refuse("route_config most_specific_header_mutations_wins must be a boolean")
+                return
+            for remove, add in levels:
+                rules.level(remove, [_header_write(option) for option in add])
+        for reason in request.refusals + response.refusals:
+            spec.refuse(reason)
+        for problem in response.omitted:
+            self.report.warning("envoy-response-header", ref, f"Response header not migrated ({problem}).")
+        if response.appended:
+            self.report.warning("envoy-response-append", ref, "A response header that Envoy appends is only added when "
+                                "the backend did not send it: Ferrum keeps one value per header.")
         raw_attempts = vhost.get("include_request_attempt_count")
         if raw_attempts is not None and _proto_bool(raw_attempts) is not False:
             # Envoy writes the attempt number over a client's value when it sends the request. Ferrum has no attempt
             # number to send, so the header is removed (envoy-fields-omitted reports it).
             prefix = str(self.root.get("header_prefix") or "x-envoy").lower()
             rule, problem = request_header_rule("remove", f"{prefix}-attempt-count")
-            request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
-        if request_rules:
-            spec.plugins.append(PluginSpec("request_transformer", {"rules": request_rules}, ref))
-        if response_rules:
-            spec.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, ref))
+            request.rules.append(rule) if rule else spec.refuse(problem or "invalid header")
+        if request_id:
+            spec.plugins.append(request_id_plugin("x-request-id", ref))
+        if request.rules:
+            spec.plugins.append(PluginSpec("request_transformer", {"rules": request.rules}, ref))
+        if response.rules:
+            spec.plugins.append(PluginSpec("response_transformer", {"rules": response.rules}, ref))
 
     def _apply_local_response_headers(
         self, spec: RouteSpec, raw: dict, vhost: dict, shared: dict, *, default_content_type: str | None = None
     ) -> None:
         """Apply Envoy response header operations onto a ``direct_response`` or ``redirect`` termination.
 
-        By default Envoy evaluates response headers in order Route -> VirtualHost -> RouteConfiguration
-        (reversed when ``route_config.most_specific_header_mutations_wins`` is true), and at each level
-        ``HeaderParser::evaluateHeaders`` runs ``response_headers_to_remove`` before ``response_headers_to_add``.
+        ``HeaderParser::evaluateHeaders`` runs ``response_headers_to_remove`` before ``response_headers_to_add`` at
+        each level (``_header_levels``).
         """
-        raw_msw = shared.get("most_specific_header_mutations_wins")
-        if raw_msw is not None and not isinstance(raw_msw, bool):
+        levels = _header_levels(raw, vhost, shared, "response")
+        if levels is None:
             spec.refuse("route_config most_specific_header_mutations_wins must be a boolean")
             return
-        route_level = (raw.get("response_headers_to_add"), raw.get("response_headers_to_remove"))
-        vhost_level = (vhost.get("response_headers_to_add"), vhost.get("response_headers_to_remove"))
-        shared_level = (shared.get("response_add"), shared.get("response_remove"))
-        levels = (shared_level, vhost_level, route_level) if raw_msw is True else (route_level, vhost_level, shared_level)
         action_map = {
-            "OVERWRITE_IF_EXISTS_OR_ADD": "overwrite_or_add",
-            "ADD_IF_ABSENT": "add_if_absent",
-            "APPEND_IF_EXISTS_OR_ADD": "append_or_add",
+            ENVOY_OVERWRITE: "overwrite_or_add",
+            ENVOY_ADD_IF_ABSENT: "add_if_absent",
+            ENVOY_APPEND: "append_or_add",
             "OVERWRITE_IF_EXISTS": "overwrite_if_exists",
         }
         ops: list[tuple[str, Any, Any]] = []
         has_any = False
-        for raw_add, raw_remove in levels:
-            for name in seq(raw_remove):
+        for raw_remove, raw_add in levels:
+            for name in raw_remove:
                 has_any = True
                 ops.append(("remove", name, None))
-            for entry in seq(raw_add):
+            writes: list[tuple[str, Any, Any]] = []
+            for entry in raw_add:
                 if not isinstance(entry, dict):
                     spec.refuse("response_headers_to_add entry is malformed on local response")
                     return
@@ -1622,20 +1681,16 @@ class _Envoy:
                 if value == "" and raw_keep is not True:
                     continue
                 has_any = True
-                raw_action = entry.get("append_action")
-                if raw_action is None:
-                    raw_append = entry.get("append")
-                    if raw_append is None:
-                        action = "append_or_add"
-                    else:
-                        parsed_append = _proto_bool(raw_append)
-                        if parsed_append is None:
-                            spec.refuse("response_headers_to_add append has an invalid non-boolean value")
-                            return
-                        action = "append_or_add" if parsed_append else "overwrite_or_add"
-                else:
-                    action = action_map.get(str(raw_action), str(raw_action))
-                ops.append((action, key, value))
+                action = _append_action(entry)
+                if action is None:
+                    spec.refuse("response_headers_to_add append is not a boolean or comes with an append_action")
+                    return
+                writes.append((action, key, value))
+            problem = envoy_level_problem(writes)
+            if problem:
+                spec.refuse(f"response {problem}")
+                return
+            ops.extend((action_map.get(action, action), key, value) for action, key, value in writes)
         if not has_any:
             return
         if getattr(spec, "https_redirect", False):
@@ -1643,29 +1698,6 @@ class _Envoy:
                         "redirect cannot apply")
             return
         apply_termination_response_headers(spec, ops, default_content_type=default_content_type)
-
-    def _header_entry(self, entry: Any, request: bool,
-                      rewritten: Collection[str] = ()) -> tuple[dict | None, str | None]:
-        entry = mapping(entry)
-        header = mapping(entry.get("header"))
-        key, value = header.get("key"), header.get("value", "")
-        action = entry.get("append_action")
-        if action is None:
-            append = entry.get("append")
-            action = "APPEND_IF_EXISTS_OR_ADD" if append is None or append is True else "OVERWRITE_IF_EXISTS_OR_ADD"
-        translated, problem = envoy_header_value(value, request=request, rewritten=rewritten)
-        if translated is None:
-            return None, problem
-        if action == "OVERWRITE_IF_EXISTS_OR_ADD":
-            op = "update"
-        elif action == "ADD_IF_ABSENT":
-            op = "add"
-        elif action == "APPEND_IF_EXISTS_OR_ADD" and not request:
-            op = "add"
-        else:
-            return None, f"header action {safe_label(action, 40)} has no exact Ferrum equivalent"
-        builder = request_header_rule if request else response_header_rule
-        return builder(op, key, translated)
 
     def _resolve_cors_origins(self, merged_origins: Any) -> tuple[list[Any], str | None, str]:
         """Parse, bound (<= 64), and star-probe one CORS origin list once per shared source object."""

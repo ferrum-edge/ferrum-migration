@@ -5051,3 +5051,30 @@ class NginxRequestHeaderTest(unittest.TestCase):
                 self.assertIn("nginx-forwarded-headers", codes(report, "warning"))
         # Any other header keeps refusing the route.
         self.assertEqual(self.convert("X-Port $server_port", server=both)[0], "refused")
+
+    def test_request_id_is_generated(self):
+        # Ferrum resolves $(request_id) only on a route with a correlation_id plugin.
+        result, _report, _ = nginx("""
+            server {
+                listen 80;
+                location /ids {
+                    proxy_set_header X-Request-Id $request_id;
+                    proxy_set_header X-Trace $request_id;
+                    proxy_pass http://ids.internal:8080;
+                }
+                location /plain { proxy_set_header X-Role public; proxy_pass http://plain.internal:8080; }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        ids = one_proxy(self, result.config, "/ids")
+        self.assertEqual(ids["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, ids, "correlation_id")["config"], {
+            "header_name": "x-request-id", "echo_downstream": False, "inbound_policy": "generate"})
+        rules = plugin(self, result.config, ids, "request_transformer")["config"]["rules"]
+        self.assertIn({"operation": "update", "target": "header", "key": "x-trace", "value": "$(request_id)"}, rules)
+        plain = one_proxy(self, result.config, "/plain")
+        self.assertNotIn("correlation_id", [p["plugin_name"] for p in plugins_of(result.config, plain)])
+
+    def test_request_id_in_a_header_ferrum_cannot_write_it_to_refuses(self):
+        self.assertEqual(self.convert("X-Request-Id $request_id")[0], "migrated")
+        self.assertEqual(self.convert("traceparent $request_id")[0], "refused")
