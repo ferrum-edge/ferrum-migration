@@ -276,7 +276,7 @@ class _Nginx:
         self.text = text
         self.ctx = ctx
         self.report = ctx.report
-        self.plan = Plan(platform=PLATFORM)
+        self.plan = Plan(platform=PLATFORM, hosts_first=True)
         self.upstream_blocks: dict[str, Directive] = {}
         self.post_connect_retry_routes: list[RouteSpec] = []
         #: Routes that got a Ferrum retry block (reported once: Ferrum buffers their request bodies).
@@ -3059,6 +3059,7 @@ class _Nginx:
         entries = scope.arrays.get("grpc_set_header" if grpc else "proxy_set_header", [])
         request_rules = self._underscore_rules(route, [entry[0] for entry in entries if len(entry) == 2])
         host_value: str | None = None
+        route.websocket = not grpc and _forwards_websocket_upgrade(entries)
         for entry in entries:
             if len(entry) != 2:
                 route.refuse("malformed proxy_set_header")
@@ -3082,7 +3083,8 @@ class _Nginx:
                                     "X-Forwarded-For set by Ferrum.")
                 continue
             if lower in ("connection", "upgrade"):
-                self.report.info("nginx-websocket-headers", ref, "WebSocket upgrades are detected automatically.")
+                if route.websocket:
+                    self.report.info("nginx-websocket-headers", ref, "WebSocket upgrades are detected automatically.")
                 continue
             if value == "":
                 rule, problem = request_header_rule("remove", name)
@@ -3513,6 +3515,24 @@ def _nginx_regex(pattern: str, case_insensitive: bool) -> str | None:
     if case_insensitive:
         body = "(?i)" + body
     return body
+
+
+def _forwards_websocket_upgrade(entries: list[list[str]]) -> bool:
+    """Whether ``proxy_set_header`` passes a client's WebSocket handshake on to the backend.
+
+    ``Upgrade`` and ``Connection`` are hop-by-hop: NGINX drops the first and writes its own second unless the
+    configuration sets both, usually to ``$http_upgrade`` and to ``upgrade`` or a mapped variable.
+    """
+    upgrade = connection = False
+    for entry in entries:
+        if len(entry) != 2:
+            continue
+        name, value = entry[0].lower(), entry[1].lower()
+        if name == "upgrade":
+            upgrade = upgrade or "$" in value or "websocket" in value
+        elif name == "connection":
+            connection = connection or "$" in value or "upgrade" in value
+    return upgrade and connection
 
 
 def _header_value(value: str) -> str | None:

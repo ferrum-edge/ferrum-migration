@@ -10,14 +10,15 @@
     "a sub-path of the exact route is not forwarded",
     "a direct_response 403 route answers 403 for its prefix without reaching a backend",
     "a request for a Host outside the virtual host's domains is not forwarded",
-    "an unrouted path is not forwarded"
+    "an unrouted path is not forwarded",
+    "a WebSocket upgrade is answered 403 on a forwarding route without upgrade_configs"
   ],
   "not_claimed": [
     "Envoy string-prefix matching of /administrator (both deny; Envoy answers 403, Ferrum 404)",
     "the direct_response body bytes",
     "upstream Host header handling"
   ],
-  "source_semantics": "Envoy v3 HCM: routes are evaluated in order within the virtual host selected by domains; prefix_rewrite replaces the matched prefix; path matches exactly; direct_response answers without an upstream; no virtual host or route match answers 404. Documentation-inferred unless the upstream differential runs.",
+  "source_semantics": "Envoy v3 HCM: routes are evaluated in order within the virtual host selected by domains; prefix_rewrite replaces the matched prefix; path matches exactly; direct_response answers without an upstream; an upgrade request without a matching upgrade_configs entry answers 403; no virtual host or route match answers 404. Documentation-inferred unless the upstream differential runs.",
   "probes": [
     {"id": "prefix-rewrite", "host": "app.example.test", "path": "/api/x?q=1",
      "expect": {"forward": {"backend": "a", "path": "/v1/x?q=1"}}},
@@ -32,6 +33,10 @@
     {"id": "other-host", "host": "other.example.test", "path": "/status",
      "expect": {"deny": true, "status": [404]}},
     {"id": "unrouted", "host": "app.example.test", "path": "/nothing",
-     "expect": {"deny": true, "status": [404]}}
+     "expect": {"deny": true, "status": [404]}},
+    {"id": "websocket-not-enabled", "host": "app.example.test", "path": "/status",
+     "headers": {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+                 "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="},
+     "expect": {"deny": true, "status": [403]}}
   ]
 }

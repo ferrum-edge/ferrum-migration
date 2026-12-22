@@ -1,10 +1,11 @@
+import itertools
 import json
 import textwrap
 import unittest
 
 import yaml
 
-from helpers import assert_structurally_valid, codes, live_routes, migrate, one_proxy, own_plugins_of, plugin, \
+from helpers import answer, assert_structurally_valid, codes, live_routes, migrate, one_proxy, own_plugins_of, plugin, \
     plugins_of, proxies, read_fixture, upstream_of
 
 from ferrum_migration.errors import InputError
@@ -12,7 +13,7 @@ from ferrum_migration.limits import Limits
 from ferrum_migration.report import Report
 from ferrum_migration.sources.common import SourceContext
 from ferrum_migration.sources.traefik import CONTROLS_ASSERTION_FLAG, RuleError, evaluate_term, \
-    parent_refs_violations, rule_to_dnf, translate, typed_field_problems
+    parent_refs_violations, rule_envelope, rule_to_dnf, translate, typed_field_problems
 
 
 def asserted(text, **kwargs):
@@ -48,10 +49,78 @@ class TraefikRuleTest(unittest.TestCase):
             with self.assertRaises(RuleError):
                 rule_to_dnf(rule, 32)
 
+    def test_envelope_of_a_rule_that_is_not_translated(self):
+        for rule, expected in (
+            ("Host(`A.example.com`, `b.example.com`) && PathPrefix(`/x`)", (["a.example.com", "b.example.com"], "/x")),
+            ("(Host(`a.example.com`) && Path(`/x/y`)) || (Host(`b.example.com`) && Path(`/x/y`))",
+             (["a.example.com", "b.example.com"], "/x/y")),
+            ("Host(`a.example.com`) && (Host(`a.example.com`) || Host(`b.example.com`)) && PathPrefix(`/x`) "
+             "&& PathPrefix(`/x/y`)", (["a.example.com"], "/x/y")),
+            ("Host(`a.example.com`) && !PathPrefix(`/x`)", (["a.example.com"], "/")),
+            ("Host(`a.example.com`) || PathPrefix(`/x`)", ([], "/")),
+            ("HostRegexp(`.*`) && PathPrefix(`/x`)", ([], "/x")),
+            ("Host(a.example.com)", ([], "/")),
+            ("(" * 40 + "Host(`a.example.com`)" + ")" * 40, ([], "/")),
+        ):
+            with self.subTest(rule=rule[:60]):
+                self.assertEqual(rule_envelope(rule), expected)
+
     def test_expansion_cap(self):
         rule = " && ".join(f"(PathPrefix(`/a{i}`) || PathPrefix(`/b{i}`))" for i in range(8))
         with self.assertRaises(RuleError):
             rule_to_dnf(rule, 32)
+
+
+class TraefikUntranslatedRuleTest(unittest.TestCase):
+    """A router whose rule is not translated keeps every request it may match away from the other routers."""
+
+    HOST = "Host(`app.example.test`)"
+
+    def _convert(self, routers):
+        doc = {"http": {
+            "routers": {name: {"service": "app", **router} for name, router in routers.items()},
+            "middlewares": {"local-only": {"ipAllowList": {"sourceRange": ["127.0.0.1/32"]}}},
+            "services": {"app": {"loadBalancer": {"servers": [{"url": "http://app.internal:8080"}]}}}}}
+        result, report, _ = asserted(json.dumps(doc), fmt="json")
+        assert_structurally_valid(self, result.config)
+        return result.config, report
+
+    def test_fallback_routers_do_not_receive_its_requests(self):
+        many = " || ".join(["Host(`app.example.test`)"] + [f"Host(`h{i}.example.test`)" for i in range(40)])
+        for label, rule, hosts_known in (
+            ("long", self.HOST + " && PathPrefix(`/`)" * 300, True),
+            ("alternatives", f"({many}) && PathPrefix(`/`)", True),
+            ("nested", "(" * 40 + self.HOST + ")" * 40, False),
+            ("unreadable", "Host(app.example.test)", False),
+        ):
+            for fallback in (self.HOST, self.HOST + " && PathPrefix(`/`)", self.HOST + " && PathPrefix(`/users`)",
+                             "PathPrefix(`/`)", "PathPrefix(`/users`)"):
+                with self.subTest(rule=label, fallback=fallback):
+                    config, report = self._convert({
+                        "protected": {"rule": rule, "priority": 100, "middlewares": ["local-only"]},
+                        "fallback": {"rule": fallback, "priority": 1},
+                        "other": {"rule": "Host(`other.example.org`)", "priority": 2}})
+                    self.assertEqual(answer(config, "app.example.test", "/users/1"), "refused")
+                    self.assertEqual(answer(config, "other.example.org", "/users/1"),
+                                     "migrated" if hosts_known else "refused")
+                    self.assertIn("route-refused", codes(report, "error"))
+
+    def test_only_the_path_it_may_match_is_closed(self):
+        config, _ = self._convert({
+            "protected": {"rule": self.HOST + " && PathPrefix(`/admin`)" * 300, "priority": 100},
+            "fallback": {"rule": self.HOST, "priority": 1}})
+        self.assertEqual([answer(config, "app.example.test", path) for path in ("/admin/x", "/admin.php", "/shop")],
+                         ["refused", "guard", "migrated"])
+
+    def test_routers_on_one_ferrum_path_stay_closed_in_any_order(self):
+        rules = {"dir": self.HOST + " && PathPrefix(`/admin/`)", "plain": self.HOST + " && PathPrefix(`/admin`)",
+                 "root": self.HOST}
+        for order in itertools.permutations(rules):
+            with self.subTest(order=order):
+                config, _ = self._convert({name: {"rule": rules[name]} for name in order})
+                self.assertEqual([answer(config, "app.example.test", path)
+                                  for path in ("/admin", "/admin/x", "/admin.php", "/shop")],
+                                 ["refused", "refused", "guard", "migrated"])
 
 
 class TraefikFixtureTest(unittest.TestCase):

@@ -137,6 +137,20 @@ GATEWAY_OWNED_REQUEST_HEADERS = frozenset({
     "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "content-length",
 })
 GATEWAY_OWNED_PREFIXES = ("x-consumer-", "x-path-param-", "x-ferrum-")
+# Request headers Envoy's connection manager removes from every request it does not consider internal
+# (ConnectionManagerUtility::mutateRequestHeaders / cleanInternalHeaders, source/common/http/conn_manager_utility.cc).
+# Ferrum has no internal-request distinction and forwards client-supplied values unchanged, so migrated routes remove
+# them from every request. An Istio ingress gateway is an Envoy with the same connection manager.
+_ENVOY_EXTERNAL_SANITIZED_SUFFIXES = (
+    "internal", "retriable-status-codes", "retriable-header-names", "retry-on", "retry-grpc-on", "max-retries",
+    "upstream-alt-stat-name", "upstream-rq-timeout-ms", "upstream-rq-per-try-timeout-ms",
+    "upstream-rq-timeout-alt-response", "expected-rq-timeout-ms", "force-trace", "ip-tags", "original-url",
+    "hedge-on-per-try-timeout", "upstream-stream-duration-ms",
+)
+# Additionally removed from edge requests (use_remote_address: true and not internal).
+_ENVOY_EDGE_SANITIZED_SUFFIXES = (
+    "decorator-operation", "downstream-service-cluster", "downstream-service-node", "original-path", "original-host",
+)
 PROTOCOL_MANAGED_RESPONSE_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer",
     "transfer-encoding", "upgrade", "content-length",
@@ -367,6 +381,15 @@ def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tupl
                                       "clamped; clients are re-pinned after a day instead.")
         config["ttl_seconds"] = seconds
     return hash_on, config
+
+
+def envoy_sanitized_headers(edge: bool, prefix: str = "x-envoy") -> list[str]:
+    """The ``x-envoy-*`` request headers Envoy removes from external requests (``edge``: ``use_remote_address: true``).
+
+    ``prefix`` is the bootstrap ``header_prefix``, which replaces ``x-envoy`` in every Envoy header name.
+    """
+    suffixes = _ENVOY_EXTERNAL_SANITIZED_SUFFIXES + (_ENVOY_EDGE_SANITIZED_SUFFIXES if edge else ())
+    return [f"{prefix}-{suffix}" for suffix in suffixes]
 
 
 def is_gateway_owned_request_header(name: str) -> bool:
