@@ -24,15 +24,16 @@ from ..errors import InputError
 from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, SourceContext, apply_first_match_order,
+from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE, EnvoyHeaderRules,
+                     SourceContext, apply_first_match_order,
                      apply_termination_response_headers,
                      check_route_budget, choose_main_port, cors_config,
-                     cors_origin_star_probe, envoy_cookie_hash, envoy_header_value, envoy_sanitized_headers,
+                     cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
                      mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
-                     replaced_prefix_keeps_double_slash, request_header_rule, response_header_rule,
+                     replaced_prefix_keeps_double_slash, request_id_plugin,
                      retry_from_policy, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
 
@@ -58,9 +59,6 @@ GATEWAY_REMOVED_REQUEST_HEADERS = (
 )
 # The gateway overwrites this one with the client address it determined.
 GATEWAY_CLIENT_ADDRESS_HEADER = "x-envoy-external-address"
-# What a VirtualService's %REQ(<name>)% reads after the gateway removed or wrote it.
-GATEWAY_REWRITTEN_REQUEST_HEADERS = frozenset((
-    *GATEWAY_REMOVED_REQUEST_HEADERS, GATEWAY_CLIENT_ADDRESS_HEADER, *ENVOY_EDGE_WRITTEN_REQUEST_HEADERS))
 
 
 def _gateway_request_rules() -> list[dict]:
@@ -69,6 +67,12 @@ def _gateway_request_rules() -> list[dict]:
     rules.append({"operation": "update", "target": "header", "key": GATEWAY_CLIENT_ADDRESS_HEADER,
                   "value": "$(client_ip)"})
     return rules
+
+
+def _header_writes(section: dict) -> list[tuple[str, Any, Any, bool]]:
+    """``set`` and ``add`` as Istio passes them to Envoy: it never sets ``keep_empty_value`` (``route.go``)."""
+    return [(action, name, str(value), False) for operation, action in (("set", ENVOY_OVERWRITE), ("add", ENVOY_APPEND))
+            for name, value in mapping(section.get(operation)).items()]
 
 
 def _meta(obj: dict) -> tuple[str, str]:
@@ -1132,68 +1136,44 @@ class _Istio:
         """Request and response header operations, after the ones every gateway applies before it routes a request."""
         raw_req = headers.get("request")
         raw_resp = headers.get("response")
-        request_rules: list[dict] = _gateway_request_rules()
-        response_rules: list[dict] = []
+        # The gateway also writes a new x-request-id (gateway.go sets no preserve_external_request_id). Whether it takes
+        # the address of the connection as the client's (gatewayTopology numTrustedProxies, proxyProtocol) is not known.
+        request_rules = EnvoyHeaderRules(request=True, first=_gateway_request_rules(),
+                                         written=ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, request_id=True)
+        response_rules = EnvoyHeaderRules(request=False)
         if raw_req is not None and not isinstance(raw_req, dict):
             spec.refuse("request headers section is not a mapping")
-            request: dict = {}
-        else:
-            request = mapping(raw_req)
-        if request.get("add"):
-            spec.refuse("request header 'add' appends in Istio but only adds when absent in Ferrum")
+        request = mapping(raw_req)
+        for section in ("set", "add"):
+            if request.get(section) is not None and not isinstance(request[section], dict):
+                spec.refuse(f"request header '{section}' section is not a mapping")
         remove_req = str_list(request.get("remove"))
-        # Envoy removes these before it evaluates the values it sets.
-        rewritten = GATEWAY_REWRITTEN_REQUEST_HEADERS | {name.lower() for name in remove_req or []}
-        raw_req_set = request.get("set")
-        if raw_req_set is not None and not isinstance(raw_req_set, dict):
-            spec.refuse("request header 'set' section is not a mapping")
-        else:
-            for key, value in mapping(raw_req_set).items():
-                translated, problem = envoy_header_value(str(value), request=True, rewritten=rewritten)
-                rule = None
-                if translated is not None:
-                    rule, problem = request_header_rule("update", key, translated)
-                request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
         if request.get("remove") is not None and remove_req is None:
             spec.refuse("request header 'remove' list has unexpected types")
-        for key in remove_req or []:
-            rule, problem = request_header_rule("remove", key)
-            request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
+        request_rules.level(remove_req or [], _header_writes(request))
         if raw_resp is not None and not isinstance(raw_resp, dict):
             self.report.warning("istio-response-header", spec.ref,
                                 "Response headers section is not a mapping; omitted.")
-            response: dict = {}
-        else:
-            response = mapping(raw_resp)
-        for op, section in (("update", "set"), ("add", "add")):
-            raw_section = response.get(section)
-            if raw_section is not None and not isinstance(raw_section, dict):
+        response = mapping(raw_resp)
+        for section in ("set", "add"):
+            if response.get(section) is not None and not isinstance(response[section], dict):
                 self.report.warning("istio-response-header", spec.ref,
                                     f"Response header '{section}' section is not a mapping; omitted.")
-                continue
-            for key, value in mapping(raw_section).items():
-                translated, problem = envoy_header_value(str(value), request=False)
-                rule = None
-                if translated is not None:
-                    rule, problem = response_header_rule(op, key, translated)
-                if rule:
-                    response_rules.append(rule)
-                else:
-                    self.report.warning("istio-response-header", spec.ref, f"Response header not migrated ({problem}).")
         remove_resp = str_list(response.get("remove"))
         if response.get("remove") is not None and remove_resp is None:
             self.report.warning("istio-response-header", spec.ref,
                                 "Response header 'remove' list has unexpected types; omitted.")
-        for key in remove_resp or []:
-            rule, _ = response_header_rule("remove", key)
-            if rule:
-                response_rules.append(rule)
-        if isinstance(response.get("add"), dict) and response.get("add"):
+        response_rules.level(remove_resp or [], _header_writes(response))
+        for reason in request_rules.refusals + response_rules.refusals:
+            spec.refuse(reason)
+        for problem in response_rules.omitted:
+            self.report.warning("istio-response-header", spec.ref, f"Response header not migrated ({problem}).")
+        if response_rules.appended:
             self.report.warning("istio-response-add", spec.ref, "Response header 'add' only adds when absent in Ferrum.")
-        if request_rules:
-            spec.plugins.append(PluginSpec("request_transformer", {"rules": request_rules}, spec.ref))
-        if response_rules:
-            spec.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, spec.ref))
+        spec.plugins.append(request_id_plugin("x-request-id", spec.ref))
+        spec.plugins.append(PluginSpec("request_transformer", {"rules": request_rules.rules}, spec.ref))
+        if response_rules.rules:
+            spec.plugins.append(PluginSpec("response_transformer", {"rules": response_rules.rules}, spec.ref))
 
     def _apply_local_response_headers(
         self, spec: RouteSpec, raw_headers: Any, *, default_content_type: str | None = None
@@ -1230,6 +1210,8 @@ class _Istio:
                 spec.refuse(f"response header '{section}' section is not a mapping")
                 return
             for key, value in raw_section.items():
+                if value == "":
+                    continue  # Envoy ignores an empty value, and Istio never sets keep_empty_value.
                 ops.append((action, key, str(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else value))
         apply_termination_response_headers(spec, ops, default_content_type=default_content_type)
 

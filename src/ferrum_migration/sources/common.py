@@ -5,7 +5,8 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
-from collections.abc import Collection
+from collections import Counter
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -152,8 +153,13 @@ _ENVOY_EXTERNAL_SANITIZED_SUFFIXES = (
 _ENVOY_EDGE_SANITIZED_SUFFIXES = (
     "decorator-operation", "downstream-service-cluster", "downstream-service-node", "original-path", "original-host",
 )
-#: Headers the same function writes itself on edge requests, whatever the client sent.
-ENVOY_EDGE_WRITTEN_REQUEST_HEADERS = ("x-forwarded-for", "x-forwarded-proto", "x-request-id")
+#: Headers the same function writes itself on edge requests, whatever the client sent. It also writes x-request-id
+#: (``request_id_plugin``).
+ENVOY_EDGE_WRITTEN_REQUEST_HEADERS = ("x-forwarded-for", "x-forwarded-proto")
+#: ``append_action`` of an Envoy ``HeaderValueOption``.
+ENVOY_APPEND = "APPEND_IF_EXISTS_OR_ADD"
+ENVOY_ADD_IF_ABSENT = "ADD_IF_ABSENT"
+ENVOY_OVERWRITE = "OVERWRITE_IF_EXISTS_OR_ADD"
 PROTOCOL_MANAGED_RESPONSE_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer",
     "transfer-encoding", "upgrade", "content-length",
@@ -651,14 +657,15 @@ def decode_static_envoy_header_value(value: Any) -> tuple[str | None, str | None
     return value, None
 
 
-def envoy_header_value(value: Any, *, request: bool,
-                       rewritten: Collection[str] = ()) -> tuple[str | None, str | None]:
+def envoy_header_value(value: Any, *, request: bool, rewritten: Collection[str] = (), request_id: bool = False,
+                       peer_is_client: bool = False) -> tuple[str | None, str | None]:
     """A value of Envoy's ``request_headers_to_add`` or ``response_headers_to_add`` for a Ferrum header rule.
 
     Envoy expands ``%...%`` command operators in both, and Istio copies ``headers.request`` and ``headers.response``
     values into them unchanged (``pilot/pkg/networking/core/route/route.go``). ``rewritten`` names the request headers
     (lower case) the source removes or writes before it evaluates the value: Ferrum's ``$(header.<name>)`` reads what
-    the client sent. Returns ``(value, None)`` or ``(None, problem)``.
+    the client sent. ``request_id``: the route has a ``request_id_plugin``. ``peer_is_client``: the source takes the
+    address of the connection as the client's. Returns ``(value, None)`` or ``(None, problem)``.
     """
     static, _problem = decode_static_envoy_header_value(value)
     if static is not None:
@@ -667,15 +674,122 @@ def envoy_header_value(value: Any, *, request: bool,
         return None, "header value is not a string"
     if not request:
         return None, "header value uses Envoy format specifiers, and Ferrum response headers have fixed values"
-    if value in ("%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%", "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"):
+    if value == "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%":
         return "$(client_ip)", None
+    if value == "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%":
+        if peer_is_client:
+            return "$(client_ip)", None
+        return None, ("request header value is the address of the connection, and Ferrum's client IP is another one "
+                      "behind trusted proxies or with the PROXY protocol")
     match = re.fullmatch(r"%REQ\(([A-Za-z0-9-]+)\)%", value)
     if match and match.group(1).lower() in rewritten:
         return None, ("request header value copies a request header the source removes or overwrites first, which "
                       "Ferrum would read from the client's original request")
+    if match and request_id and match.group(1).lower() == "x-request-id":
+        return "$(request_id)", None
     if match and not is_edge_sensitive_template_header(match.group(1)):
         return f"$(header.{match.group(1).lower()})", None
     return None, "header value uses Envoy format specifiers Ferrum cannot reproduce"
+
+
+def envoy_level_problem(writes: Iterable[tuple]) -> str | None:
+    """Why the writes ``(append action, name, ...)`` of one level cannot run one after the other, if they cannot.
+
+    Envoy looks up which headers exist before the level writes any, then overwrites, then adds
+    (``HeaderParser::evaluateHeaders``). For a header with one write, or with overwrites only, the order in the list
+    gives the same result.
+    """
+    writes = [(action, name.lower()) for action, name, *_ in writes if isinstance(name, str)]
+    counts = Counter(name for _action, name in writes)
+    for action, name in writes:
+        if action != ENVOY_OVERWRITE and counts[name] > 1:
+            return f"header {safe_label(name, 40)} is written several times at one level, which can send several values"
+    return None
+
+
+class EnvoyHeaderRules:
+    """The rules of one Ferrum transformer for header operations, added level by level in the order Envoy runs them.
+
+    A level first removes headers, then evaluates its values, then writes them (Envoy
+    ``source/common/router/header_parser.cc``). Ferrum applies the rules of an instance in order, ``add`` does nothing
+    when the header is there, and a header has one value (Edge ``src/plugins/request_transformer.rs`` and
+    ``response_transformer.rs``). ``refusals`` names what cannot be kept. A response header without a fixed value is
+    left out instead (``omitted``), and ``appended`` tells that one is only sent when the backend did not send it.
+    """
+
+    def __init__(self, *, request: bool, first: Iterable[dict] = (), written: Iterable[str] = (),
+                 request_id: bool = False, peer_is_client: bool = False) -> None:
+        self.request = request
+        self.request_id = request_id
+        self.peer_is_client = peer_is_client
+        self.rules: list[dict] = []
+        self.refusals: list[str] = []
+        self.omitted: list[str] = []
+        self.appended = False
+        #: Headers an operation removed or wrote, and the ones that are certainly missing now.
+        self._changed = set(written)
+        self._absent: set[str] = set()
+        for rule in first:
+            self._append(rule)
+
+    def _append(self, rule: dict) -> None:
+        self.rules.append(rule)
+        self._changed.add(rule["key"])
+        if rule["operation"] == "remove":
+            self._absent.add(rule["key"])
+        else:
+            self._absent.discard(rule["key"])
+
+    def _problem(self, problem: str | None) -> None:
+        (self.refusals if self.request else self.omitted).append(problem or "invalid header")
+
+    def _write(self, action: str | None, name: Any, value: Any, keep_empty: bool) -> tuple[dict | None, str | None]:
+        if action is None:
+            return None, "append is not a boolean or comes with an append_action"
+        if action not in (ENVOY_OVERWRITE, ENVOY_ADD_IF_ABSENT, ENVOY_APPEND):
+            return None, f"header action {safe_label(action, 40)} has no exact Ferrum equivalent"
+        translated, problem = envoy_header_value(value, request=self.request, rewritten=self._changed,
+                                                 request_id=self.request_id, peer_is_client=self.peer_is_client)
+        if translated is None:
+            return None, problem
+        if keep_empty and translated.startswith("$(header."):
+            return None, "keep_empty_value sends an empty header when the copied one is missing, which Ferrum does not"
+        builder = request_header_rule if self.request else response_header_rule
+        return builder("update" if action == ENVOY_OVERWRITE else "add", name, translated)
+
+    def level(self, remove: Iterable[Any], writes: Iterable[tuple[str | None, Any, Any, bool]]) -> None:
+        """One level: header names to remove, and ``(append action, name, value, keep_empty_value)`` to write."""
+        for name in remove:
+            rule, problem = self._rule_to_remove(name)
+            self._append(rule) if rule else self._problem(problem)
+        # Envoy ignores an empty value unless keep_empty_value is set.
+        writes = [write for write in writes if write[2] != "" or write[3] or not header_name_ok(write[1])]
+        problem = envoy_level_problem(writes)
+        if problem:
+            self.refusals.append(problem)
+            return
+        rules = []
+        for action, name, value, keep_empty in writes:
+            rule, problem = self._write(action, name, value, keep_empty)
+            rules.append((action, rule)) if rule else self._problem(problem)
+        for action, rule in rules:
+            key = rule["key"]
+            if action == ENVOY_APPEND and key not in self._absent:
+                if self.request or key in self._changed:
+                    self.refusals.append(f"header {safe_label(key, 40)} is appended to a value that may be there, and "
+                                         "Ferrum keeps one value per header")
+                    continue
+                self.appended = True
+            self._append(rule)
+
+    def _rule_to_remove(self, name: Any) -> tuple[dict | None, str | None]:
+        return (request_header_rule if self.request else response_header_rule)("remove", name)
+
+
+def request_id_plugin(header: str, ref: str) -> PluginSpec:
+    """Sends a new request id in ``header``, whatever the client sent, and gives ``$(request_id)`` its value."""
+    return PluginSpec("correlation_id", {"header_name": header, "echo_downstream": False,
+                                         "inbound_policy": "generate"}, ref, shared_key="request-id")
 
 
 def apply_termination_response_headers(

@@ -90,6 +90,7 @@ HCM = MessageFields(
         "rds scoped_routes route_config http_filters use_remote_address xff_num_trusted_hops",
         "original_ip_detection_extensions add_user_agent internal_address_config forward_client_cert_details",
         "forward_client_cert_matcher set_current_client_cert_details local_reply_config upgrade_configs",
+        "generate_request_id preserve_external_request_id",
         "common_http_protocol_options http_protocol_options"),
     # normalize_path, merge_slashes and path_with_escaped_slashes_action: Ferrum rejects dot segments, empty segments
     # and encoded separators outright (ferrum-edge docs/request_path_canonicalization.md). Host matching ignores the
@@ -104,8 +105,8 @@ HCM = MessageFields(
         "record_route_resolution_stats"),
     omitted=_names(
         "server_name server_header_transformation scheme_header_transformation max_request_headers_kb",
-        "stream_idle_timeout request_timeout request_headers_timeout skip_xff_append via generate_request_id",
-        "preserve_external_request_id always_set_request_id_in_response request_id_extension proxy_status_config",
+        "stream_idle_timeout request_timeout request_headers_timeout skip_xff_append via",
+        "always_set_request_id_in_response request_id_extension proxy_status_config",
         "append_x_forwarded_port forward_proto_config"),
 )
 COMMON_HTTP_OPTIONS = MessageFields(

@@ -803,8 +803,9 @@ class IstioGatewayRequestHeadersTest(unittest.TestCase):
                               self.rules(result, "/api"))
 
     def test_request_header_values_ferrum_cannot_produce_refuse(self):
-        for value in ("%DOWNSTREAM_REMOTE_ADDRESS%", "%HOSTNAME%", "tenant-%REQ(x-tenant)%", "%REQ(x-tenant?x-other)%",
-                      "%REQ(authorization)%", "50%"):
+        # The mesh configuration that decides whether the connection's address is the client's is not in the input.
+        for value in ("%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%", "%DOWNSTREAM_REMOTE_ADDRESS%", "%HOSTNAME%",
+                      "tenant-%REQ(x-tenant)%", "%REQ(x-tenant?x-other)%", "%REQ(authorization)%", "50%"):
             with self.subTest(value=value):
                 status, _result, report = self.header_status({"request": {"set": {"x-copied": value}}})
                 self.assertEqual(status, "refused")
@@ -812,7 +813,7 @@ class IstioGatewayRequestHeadersTest(unittest.TestCase):
 
     def test_copying_a_request_header_the_gateway_changes_first_refuses(self):
         for name in ("X-Envoy-Internal", "x-envoy-external-address", "x-forwarded-client-cert", "x-forwarded-for",
-                     "x-forwarded-proto", "x-request-id"):
+                     "x-forwarded-proto"):
             with self.subTest(name=name):
                 status, _result, _report = self.header_status({"request": {"set": {"x-copied": f"%REQ({name})%"}}})
                 self.assertEqual(status, "refused")
@@ -820,6 +821,46 @@ class IstioGatewayRequestHeadersTest(unittest.TestCase):
         status, _result, _report = self.header_status(
             {"request": {"set": {"x-copied": "%REQ(x-tenant)%"}, "remove": ["X-Tenant"]}})
         self.assertEqual(status, "refused")
+
+    def test_every_forwarding_route_gets_the_gateways_new_request_id(self):
+        status, result, _report = self.header_status({"request": {"set": {"x-copied": "%REQ(X-Request-Id)%"}}})
+        self.assertEqual(status, "migrated")
+        self.assertIn({"operation": "update", "target": "header", "key": "x-copied", "value": "$(request_id)"},
+                      self.rules(result, "/api"))
+        for path in ("/api", "/"):
+            proxy = one_proxy(self, result.config, path, "app.example.test")
+            self.assertEqual(plugin(self, result.config, proxy, "correlation_id")["config"], {
+                "header_name": "x-request-id", "echo_downstream": False, "inbound_policy": "generate"})
+        down = one_proxy(self, result.config, "=/down", "app.example.test")
+        self.assertNotIn("correlation_id", [p["plugin_name"] for p in plugins_of(result.config, down)])
+        status, _result, _report = self.header_status(
+            {"request": {"set": {"x-copied": "%REQ(x-request-id)%"}, "remove": ["x-request-id"]}})
+        self.assertEqual(status, "refused")
+
+    def test_a_header_is_removed_before_it_is_written(self):
+        for side, name in (("request", "request_transformer"), ("response", "response_transformer")):
+            for operation, expected in (("set", "update"), ("add", "add")):
+                with self.subTest(side=side, operation=operation):
+                    status, result, report = self.header_status(
+                        {side: {operation: {"X-Tier": "gold", "x-empty": ""}, "remove": ["x-tier"]}})
+                    self.assertEqual(status, "migrated")
+                    proxy = one_proxy(self, result.config, "/api", "app.example.test")
+                    rules = plugin(self, result.config, proxy, name)["config"]["rules"]
+                    self.assertEqual([(r["operation"], r.get("value")) for r in rules if r["key"] == "x-tier"],
+                                     [("remove", None), (expected, "gold")])
+                    # Envoy ignores an empty value.
+                    self.assertNotIn("x-empty", [r["key"] for r in rules])
+                    self.assertNotIn("istio-response-add", codes(report))
+
+    def test_appending_to_a_header_that_may_be_there(self):
+        self.assertEqual(self.header_status({"request": {"add": {"x-tier": "gold"}}})[0], "refused")
+        status, _result, report = self.header_status({"response": {"add": {"x-tier": "gold"}}})
+        self.assertEqual(status, "migrated")
+        self.assertIn("istio-response-add", codes(report, "warning"))
+        for side in ("request", "response"):
+            with self.subTest(side=side):
+                headers = {"set": {"x-tier": "gold"}, "add": {"X-Tier": "blue"}, "remove": ["x-tier"]}
+                self.assertEqual(self.header_status({side: headers})[0], "refused")
 
     def test_response_header_values_are_static_text(self):
         status, result, report = self.header_status({"response": {
@@ -1543,7 +1584,8 @@ class IstioCaseAndNamesTest(unittest.TestCase):
         hp_res, hp_rep, _ = migrate("istio", huge_doc)
         hp_api = one_proxy(self, hp_res.config, "=/api", "api.example.test")
         self.assertEqual(hp_api["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual([p["plugin_name"] for p in plugins_of(hp_res.config, hp_api)], ["request_transformer"])
+        self.assertEqual([p["plugin_name"] for p in plugins_of(hp_res.config, hp_api)],
+                         ["correlation_id", "request_transformer"])
         self.assertIn("istio-dropped", codes(hp_rep, "warning"))
 
         # Gateway httpsRedirect server alongside plaintext servers: Ferrum's exact-host tier already isolates an
