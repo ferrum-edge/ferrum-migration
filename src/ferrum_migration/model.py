@@ -117,6 +117,10 @@ class RouteSpec:
     its profile opens, so the emitter only opens protocols that every live route
     was served on; unknown metadata never proves isolation. ``requires_tls``
     always removes ``"http"``.
+
+    ``websocket`` says whether the source passes WebSocket upgrades of this route
+    to the backend. Ferrum does so on every HTTP route, so ``False`` makes the
+    emitter answer them with 403.
     """
 
     ref: str
@@ -148,6 +152,7 @@ class RouteSpec:
     client_cas: list[str] = field(default_factory=list)
     case_insensitive: bool = False
     protocols: frozenset[str] | None = None
+    websocket: bool = True
     skip: bool = False
     skip_reason: str = ""
     #: True for synthetic ownership/poisoning markers that are not source routes.

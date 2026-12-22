@@ -240,8 +240,8 @@ rather than opening routes or downgrading security:
   case-sensitively. Every other route that could receive their case variants (`/API` for `/api`) is
   refused instead of forwarding them; overlap checks compare such paths case-folded.
 * **Precedence is checked, not assumed.** The tool checks first-match order (Envoy, Istio), router
-  priorities (Traefik) and regex-versus-prefix precedence (NGINX, Kong) against Ferrum's specificity
-  order. Unreachable routes are dropped and contradictory pairs are refused.
+  priorities (Traefik), route order (Kong) and regex-versus-prefix precedence (NGINX, Kong) against
+  Ferrum's specificity order. Unreachable routes are dropped and contradictory pairs are refused.
 * **Prefix semantics are guarded.** The source prefix matchers listed below match plain strings,
   so `/api` also matches `/apix`, while Ferrum matches by path segment. Where a broader route has a different
   policy, a `request_termination` guard (`trigger.path_prefix`) is added so `/apix` cannot

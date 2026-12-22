@@ -213,6 +213,22 @@ class EchoTests(unittest.TestCase):
                               ({"status": None, "error": "TimeoutError"}, [])):
             self.assertEqual(_evaluate_probe(prime, resp, records)["outcome"], "pass")
 
+    def test_absent_headers_fail_a_forwarded_probe_that_still_carries_one(self):
+        from harness.cases import CaseError, _load_probe
+        from harness.runner import _evaluate_probe
+        raw = {"id": "p", "path": "/o", "headers": {"x-removed": "1"},
+               "expect": {"forward": {"backend": "a", "path": "/o", "absent_headers": ["x-removed"]}}}
+        p = _load_probe(raw, "case")
+        resp = {"status": 200, "error": None}
+        record = {"backend": "a", "path": "/o", "method": "GET", "header_names": ["host"]}
+        self.assertEqual(_evaluate_probe(p, resp, [record])["outcome"], "pass")
+        leaked = _evaluate_probe(p, resp, [{**record, "header_names": ["host", "x-removed"]}])
+        self.assertEqual(leaked["outcome"], "fail")
+        self.assertIn("x-removed", leaked["reason"])
+        raw["expect"]["forward"]["absent_headers"] = ["X-Removed"]
+        with self.assertRaises(CaseError):
+            _load_probe(raw, "case")
+
     def test_outlier_case_faults_backend_a(self):
         cases = {case.id: case for case in load_cases(ROOT / "fixtures")}
         case = cases["envoy-outlier-ejection"]

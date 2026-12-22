@@ -26,7 +26,8 @@ from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (SourceContext, apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, cors_config,
-                     cors_origin_star_probe, envoy_cookie_hash, fault_injection_config, hash_on_value,
+                     cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
+                     fault_injection_config, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
                      literal_value, mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
@@ -43,6 +44,26 @@ POLICY_KINDS = ("AuthorizationPolicy", "RequestAuthentication", "EnvoyFilter", "
 DEFAULT_RETRY_ON = "connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes"
 # ServerTLSSettings fields that restrict which client certificates a MUTUAL/OPTIONAL_MUTUAL server accepts.
 CLIENT_CERT_CONSTRAINTS = ("subjectAltNames", "verifyCertificateSpki", "verifyCertificateHash", "caCrl")
+# Request headers an Istio ingress gateway never forwards from the client, removed before a VirtualService's own header
+# operations run. Its connection manager uses useRemoteAddress: true and forward_client_cert_details: SANITIZE_SET on
+# plaintext and HTTPS servers alike (pilot/pkg/networking/core/gateway.go, buildGatewayConnectionManager), which strips
+# Envoy's control headers and drops or replaces x-forwarded-client-cert. By default the gateway also writes the attempt
+# count (include_request_attempt_count, pilot/pkg/networking/util/proxy_headers.go) and its own peer metadata
+# (metadata exchange, pilot/pkg/networking/core/listener_builder.go) over whatever the client sent.
+GATEWAY_REMOVED_REQUEST_HEADERS = (
+    *envoy_sanitized_headers(edge=True), "x-forwarded-client-cert", "x-envoy-attempt-count",
+    "x-envoy-peer-metadata", "x-envoy-peer-metadata-id",
+)
+# The gateway overwrites this one with the client address it determined.
+GATEWAY_CLIENT_ADDRESS_HEADER = "x-envoy-external-address"
+
+
+def _gateway_request_rules() -> list[dict]:
+    """``request_transformer`` rules for the request headers an ingress gateway removes or overwrites itself."""
+    rules = [{"operation": "remove", "target": "header", "key": name} for name in GATEWAY_REMOVED_REQUEST_HEADERS]
+    rules.append({"operation": "update", "target": "header", "key": GATEWAY_CLIENT_ADDRESS_HEADER,
+                  "value": "$(client_ip)"})
+    return rules
 
 
 def _meta(obj: dict) -> tuple[str, str]:
@@ -449,6 +470,15 @@ class _Istio:
                     # Refuses this VirtualService's routes only; the gateway frontend itself is unaffected, so other
                     # VirtualServices bound to the same hosts keep their routes.
                     route.refuse(extra_refusal)
+            if group["client_cas"] and any(route.backend and not route.refusals for route in routes):
+                self.report.error("istio-forward-client-cert", f"{ref} via {safe_label(gateway_ref)}",
+                                  "The HTTPS gateway server verifies client certificates, and an Istio gateway then "
+                                  "writes the verified certificate into x-forwarded-client-cert for the backend. "
+                                  "Ferrum cannot write this header from the client certificate, so the migrated "
+                                  "routes remove it from every request: the backend no longer learns who the client "
+                                  "is. Ferrum still requires a certificate from the configured client CA over HTTPS.",
+                                  "Move the backend's client identity check to Ferrum (for example mtls_auth), or "
+                                  "confirm that no backend of these routes reads x-forwarded-client-cert.")
             apply_first_match_order(routes, self.report)
             self.plan.routes.extend(routes)
             self.projections.append({
@@ -962,8 +992,7 @@ class _Istio:
         raw_headers = entry.get("headers")
         if raw_headers is not None and not isinstance(raw_headers, dict):
             spec.refuse("route headers section is not a mapping")
-        elif isinstance(raw_headers, dict):
-            self._headers(spec, raw_headers)
+        self._headers(spec, mapping(raw_headers))
 
     def _mirrors(self, spec: RouteSpec, entry: dict, namespace: str, gw_ns: str, ref: str) -> None:
         # Istio mirrors rewrite :authority with '-shadow' and apply mesh Auto mTLS / DestinationRule namespace
@@ -1088,9 +1117,10 @@ class _Istio:
             spec.refuse(f"active CORS policy cannot be safely migrated ({problem})")
 
     def _headers(self, spec: RouteSpec, headers: dict) -> None:
+        """Request and response header operations, after the ones every gateway applies before it routes a request."""
         raw_req = headers.get("request")
         raw_resp = headers.get("response")
-        request_rules: list[dict] = []
+        request_rules: list[dict] = _gateway_request_rules()
         response_rules: list[dict] = []
         if raw_req is not None and not isinstance(raw_req, dict):
             spec.refuse("request headers section is not a mapping")

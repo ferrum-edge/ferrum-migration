@@ -1032,8 +1032,10 @@ class EnvoyHardeningTest(unittest.TestCase):
             ]
             zf_res, zf_rep, _ = migrate("envoy", yaml.safe_dump(zero_fault))
             self.assertEqual(one_proxy(self, zf_res.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
-            # Only the connection manager's request-header sanitization remains (no fault_injection).
-            self.assertEqual([p["plugin_name"] for p in zf_res.config["plugin_configs"]], ["request_transformer"])
+            # Only the connection manager's request-header sanitization and WebSocket block remain (no
+            # fault_injection).
+            self.assertEqual([p["plugin_name"] for p in zf_res.config["plugin_configs"]],
+                             ["request_transformer", "request_termination"])
             self.assertIn("envoy-fault-noop", codes(zf_rep, "info"))
         # Numeric protobuf enum denominator (0 -> HUNDRED) migrates cleanly, while malformed or >100%
         # (including 310-digit quoted) numerators refuse without crashing.
@@ -1094,8 +1096,9 @@ class EnvoyHardeningTest(unittest.TestCase):
             "shadow_enabled": {"default_value": {"numerator": 100, "denominator": "HUNDRED"}},
         }
         sc_res, sc_rep, _ = migrate("envoy", yaml.safe_dump(shadow_cors))
-        # No cors plugin; only the connection manager's request-header sanitization remains.
-        self.assertEqual([p["plugin_name"] for p in sc_res.config["plugin_configs"]], ["request_transformer"])
+        # No cors plugin; only the connection manager's request-header sanitization and WebSocket block remain.
+        self.assertEqual([p["plugin_name"] for p in sc_res.config["plugin_configs"]],
+                         ["request_transformer", "request_termination"])
         self.assertIn("envoy-cors-inactive", codes(sc_rep, "info"))
         # A single wildcard-only Envoy compressor refuses fail-closed (Envoy still compresses responses without
         # Content-Type and can strip Accept-Encoding via remove_accept_encoding_header: true).
@@ -1133,7 +1136,8 @@ class EnvoyHardeningTest(unittest.TestCase):
             "allow_credentials": {"value": True},
         }
         dis_res, dis_rep, _ = migrate("envoy", yaml.safe_dump(dis_cors))
-        self.assertEqual([p["plugin_name"] for p in dis_res.config["plugin_configs"]], ["request_transformer"])
+        self.assertEqual([p["plugin_name"] for p in dis_res.config["plugin_configs"]],
+                         ["request_transformer", "request_termination"])
         self.assertIn("envoy-cors-inactive", codes(dis_rep, "info"))
 
         typed_over_legacy = minimal_bootstrap({"path_separated_prefix": "/api"})
@@ -1405,7 +1409,8 @@ class EnvoyHardeningTest(unittest.TestCase):
                 }
                 df_res = migrate("envoy", yaml.safe_dump(dis_fault))[0]
                 self.assertEqual(one_proxy(self, df_res.config, "/api")["labels"]["ferrum-migration/status"], "migrated")
-                self.assertEqual([p["plugin_name"] for p in df_res.config["plugin_configs"]], ["request_transformer"])
+                self.assertEqual([p["plugin_name"] for p in df_res.config["plugin_configs"]],
+                                 ["request_transformer", "request_termination"])
 
         gw_fault = minimal_bootstrap({"path_separated_prefix": "/api"})
         gfhcm = gw_fault["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]

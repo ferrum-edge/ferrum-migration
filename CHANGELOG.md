@@ -122,6 +122,38 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Istio: every forwarding route of a Gateway now removes the request headers an Istio ingress gateway removes or
+  overwrites itself, as `--from envoy` already did for an equivalent connection manager. Each route gets
+  `request_transformer` rules, ahead of the VirtualService's own header operations, that remove
+  `x-forwarded-client-cert`, Envoy's `x-envoy-*` control headers, `x-envoy-attempt-count` and
+  `x-envoy-peer-metadata(-id)`, and set `x-envoy-external-address` to the client address. Before, the converter
+  emitted nothing for them, and Ferrum forwards such headers unchanged. **A server that verifies client
+  certificates (`MUTUAL`, `OPTIONAL_MUTUAL`) now also reports the error `istio-forward-client-cert` (exit 4)**: Istio
+  writes the verified certificate into `x-forwarded-client-cert`, which Ferrum cannot, so the backend no longer
+  receives the client's identity. Move that check to Ferrum (for example `mtls_auth`), or confirm that no backend
+  reads the header.
+
+- Envoy fields the converter does not know are no longer left out without a report. Every field that may appear in a
+  listener, filter chain, connection manager, route configuration, virtual host, route, match, route action or
+  cluster is now listed. A field that is set and not listed refuses what it belongs to (error
+  `envoy-unsupported-field`, exit 4), and a known field whose behaviour Ferrum does not reproduce is named in a
+  warning (`envoy-fields-omitted`). Inputs with such fields can now exit 4 where they exited 0: check what the
+  field does, then remove it from a copy of the input if nothing depends on it. Headers that
+  `append_x_forwarded_port` and `include_request_attempt_count` overwrite are removed from client requests.
+
+- Envoy and NGINX routes that do not pass WebSocket upgrades to the backend no longer do so after the conversion.
+  Ferrum tunnels them on every HTTP route, so those routes now answer a WebSocket upgrade with 403 (info
+  `websocket-upgrades-blocked`). Envoy routes with an enabled `websocket` entry in `upgrade_configs`, and NGINX
+  locations that set both `Upgrade` and `Connection`, are unchanged.
+
+- Kong: the order between overlapping routes is now checked for every route, not only for regex paths. Kong prefers the
+  route that matches on more attributes (hosts, paths, methods), Ferrum the one with the more specific host, so a route
+  for `*.example.com` + `/admin` could lose its requests to a route for `app.example.com` alone, which has other plugins
+  and another service. **Two overlapping routes that Kong and Ferrum order differently are now refused** (`route-refused`,
+  exit 4), and so are pairs whose order in Kong depends on its `router_flavor` or on creation time, unless both handle
+  requests identically. Give the routes the same attributes (for example the same `hosts`) or merge them in a copy of the
+  input, then convert again.
+
 - A refused route now stays closed for every host and path it matched. **More overlapping routes are refused, or get a
   404 guard, in such conversions** (most of them already exited 4); the report says what happened to each route.
   - One host name Ferrum cannot represent (`app.*`, a name with an underscore, some Envoy `domains`) no longer discards

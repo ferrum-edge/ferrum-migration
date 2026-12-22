@@ -1975,6 +1975,112 @@ class KongSourceDefaultsTest(unittest.TestCase):
                 self.assertTrue(codes(report, "warning") & {"kong-grpc-retries", "kong-request-buffering-retries"})
 
 
+class KongRouteOrderTest(unittest.TestCase):
+    # Kong orders routes by the number of attributes they match on, Ferrum by host first. Where the two pick different
+    # routes for a request, neither route may forward it.
+    APP, WILD = "app.example.test", "*.example.test"
+
+    @staticmethod
+    def _statuses(guarded: dict, plain: dict, version: str = "3.0", swap: bool = False, **guarded_fields):
+        """Emitted status of both routes, and the report; the first route sits on another service with key-auth."""
+        services = [
+            {"name": "inside", "url": "http://inside.internal:8080",
+             "routes": [{"name": "guarded", "plugins": [{"name": "key-auth"}], **guarded, **guarded_fields}]},
+            {"name": "outside", "url": "http://outside.internal:8080", "routes": [{"name": "plain", **plain}]}]
+        if swap:
+            services.reverse()
+        result, report, _ = migrate("kong", yaml.safe_dump({"_format_version": version, "services": services}))
+        found = {}
+        for proxy in result.config["proxies"]:
+            status = proxy["labels"]["ferrum-migration/status"]
+            if status in ("migrated", "refused"):  # not the synthetic 404 routes for sibling paths
+                name = "guarded" if proxy["id"].startswith("kong-guarded") else "plain"
+                found.setdefault(name, set()).add(status)
+        return found.get("guarded"), found.get("plain"), report
+
+    def _assert_statuses(self, status: str, guarded: dict, plain: dict, **kwargs):
+        for swap in (False, True):
+            with self.subTest(guarded=guarded, plain=plain, swap=swap, **kwargs):
+                guarded_status, plain_status, report = self._statuses(guarded, plain, swap=swap, **kwargs)
+                self.assertEqual((guarded_status, plain_status), ({status}, {status}))
+                if status == "refused":
+                    self.assertIn("route-refused", codes(report, "error"))
+
+    def test_routes_both_gateways_order_alike_are_migrated(self):
+        app, wild = {"hosts": [self.APP]}, {"hosts": [self.WILD]}
+        for guarded, plain in (
+            ({**app, "paths": ["/private"]}, {**app, "paths": ["/"]}),
+            ({**app, "paths": ["/private"]}, {"paths": ["/"]}),
+            ({**app, "paths": ["/private"]}, app),
+            ({**app, "paths": ["/private"]}, {**app, "methods": ["GET"]}),
+            (app, {"paths": ["/"]}),
+            (app, {"methods": ["GET"]}),
+            ({"paths": ["/private"]}, {"paths": ["/"]}),
+            ({"paths": ["/private/reports"], "methods": ["GET"]}, {"paths": ["/private"]}),
+            ({**wild, "paths": ["/private"]}, {"paths": ["/"]}),
+            ({**wild, "paths": ["/private"]}, {**wild, "paths": ["/"]}),
+            ({**wild, "paths": ["/private"]}, {"hosts": ["app.other.test"]}),
+            ({"paths": ["/private"], "methods": ["GET"]}, {**app, "methods": ["POST"]}),
+        ):
+            self._assert_statuses("migrated", guarded, plain)
+
+    def test_routes_the_gateways_order_differently_are_refused(self):
+        app, wild = {"hosts": [self.APP]}, {"hosts": [self.WILD]}
+        get = {"methods": ["GET"]}
+        for guarded, plain in (
+            ({**wild, "paths": ["/private"]}, app),
+            ({**wild, "paths": ["/private"]}, {"hosts": ["App.Example.Test"]}),
+            ({"paths": ["/private"], **get}, app),
+            ({"paths": ["/private"], **get}, wild),
+            ({**wild, "paths": ["/private"], **get}, {**app, "paths": ["/"]}),
+            ({"paths": ["/private"], **get}, {"paths": ["/private/reports"]}),
+            # Any path of a route counts on its own.
+            ({**wild, "paths": ["/other", "/private"]}, app),
+        ):
+            self._assert_statuses("refused", guarded, plain)
+
+    def test_an_order_that_depends_on_the_kong_router_is_refused(self):
+        app, wild = {"hosts": [self.APP]}, {"hosts": [self.WILD]}
+        for guarded, plain in (
+            ({**wild, "paths": ["/private"]}, {**app, "methods": ["GET"]}),
+            ({"paths": ["/private"]}, wild),
+            ({**wild, "paths": ["/private/reports"]}, {**app, "paths": ["/private"]}),
+            ({**wild, "paths": ["/private/reports"]}, {"hosts": ["*.app.example.test"], "paths": ["/private"]}),
+        ):
+            self._assert_statuses("refused", guarded, plain)
+
+    def test_formats_before_3_follow_the_same_rules(self):
+        app, wild = {"hosts": [self.APP]}, {"hosts": [self.WILD]}
+        self._assert_statuses("migrated", {**app, "paths": ["/private"]}, app, version="2.1")
+        self._assert_statuses("refused", {**wild, "paths": ["/private"]}, app, version="2.1")
+        self._assert_statuses("refused", {**wild, "paths": ["/private"]}, {**app, "methods": ["GET"]}, version="2.1")
+        # Some of the older Kong versions also order plain paths by regex_priority.
+        longer = {"paths": ["/private/reports"], "regex_priority": 0}
+        shorter = {"paths": ["/private"], "regex_priority": 5}
+        self._assert_statuses("refused", longer, shorter, version="2.1")
+        self._assert_statuses("migrated", longer, shorter, version="3.0")
+
+    def test_regex_routes_follow_the_same_router_rules(self):
+        by_host = {"hosts": [self.WILD], "paths": ["~/private/.*"], "strip_path": False, "regex_priority": 5}
+        by_method = {"methods": ["GET"], "paths": ["~/private/r.*"], "strip_path": False, "regex_priority": 0}
+        self._assert_statuses("migrated", by_host, by_method)
+        self._assert_statuses("refused", {**by_host, "regex_priority": 0}, {**by_method, "regex_priority": 5})
+
+    def test_routes_that_handle_requests_alike_are_migrated(self):
+        def statuses(first: dict, second: dict) -> set[str]:
+            routes = [{"name": "one", "hosts": [self.WILD], "paths": ["/private"], "strip_path": False, **first},
+                      {"name": "two", "hosts": [self.APP], "strip_path": False, **second}]
+            result, _, _ = migrate("kong", yaml.safe_dump({"_format_version": "3.0", "services": [
+                {"name": "shop", "url": "http://shop.internal:8080", "routes": routes}]}))
+            return {proxy["labels"]["ferrum-migration/status"] for proxy in result.config["proxies"]}
+
+        self.assertEqual(statuses({}, {}), {"migrated"})
+        for change in ({"strip_path": True}, {"preserve_host": True}, {"plugins": [{"name": "key-auth"}]},
+                       {"plugins": [{"name": "ldap-auth"}]}, {"protocols": ["https"]}):
+            with self.subTest(change=change):
+                self.assertEqual(statuses(change, {}), {"refused"})
+
+
 class KongConsumerHeadersTest(unittest.TestCase):
     # #34: Kong's auth plugins send X-Consumer-ID / X-Credential-Identifier upstream, and acl sends
     # X-Consumer-Groups unless hide_groups_header is true (default false). Ferrum sends only

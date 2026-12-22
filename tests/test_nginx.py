@@ -262,7 +262,7 @@ class NginxSemanticsTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/static")["labels"]["ferrum-migration/status"], "migrated")
         regex = one_proxy(self, result.config, "~.*\\.php")
         guards = [p["config"]["trigger"]["path_prefix"] for p in plugins_of(result.config, regex)
-                  if p["plugin_name"] == "request_termination"]
+                  if p["plugin_name"] == "request_termination" and "trigger" in p["config"]]
         self.assertEqual(guards, ["/static"])
 
     def test_loopback_listener_is_not_exposed(self):
@@ -983,7 +983,10 @@ class NginxFrontendScopeTest(unittest.TestCase):
             }}
             """
             hm_res, hm_rep, _ = nginx(huge_min_conf)
-            self.assertEqual(plugins_of(hm_res.config, one_proxy(self, hm_res.config, "/html")), [])
+            # Only the WebSocket block that every location without an Upgrade header gets.
+            self.assertEqual([p["plugin_name"] for p in plugins_of(hm_res.config,
+                                                                   one_proxy(self, hm_res.config, "/html"))],
+                             ["request_termination"])
             self.assertIn("nginx-gzip", codes(hm_rep, "warning"))
 
         # Malformed or huge proxy_read_timeout values do not backtrack catastrophically or crash int() (and warn).

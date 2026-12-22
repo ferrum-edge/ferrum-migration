@@ -31,6 +31,8 @@ explicitly assigns that operation.
 
 ## Reconstruct the task
 
+- Do not assume that project instructions were loaded for you: the launcher keeps the worktree's
+  own CLI configuration out of this session. Open the files named in the next item yourself.
 - Read `CONTRIBUTING.md` (this repository's rules; there is no `AGENTS.md`),
   `docs/design.md`, `docs/mappings.md`, `acceptance/README.md` when runtime acceptance is
   involved, and any documentation named by the issue or PR before editing.
