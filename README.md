@@ -283,7 +283,8 @@ rather than opening routes or downgrading security:
   (`nginx-default-server-conflict`).
 * **Credentials are handled narrowly.** The only credentials that can be carried over are Kong
   key-auth keys. They are written only with `--include-secrets`, and only where Ferrum's semantics
-  match: key length minimums and no shared keys. Kong HMAC JWT secrets are never written, not even
+  match: key length minimums, no shared keys, and no expiry (a key with a `ttl` is not migrated,
+  `kong-keyauth-ttl`, because Ferrum keys never expire). Kong HMAC JWT secrets are never written, not even
   with `--include-secrets` (`kong-jwt-credential-withheld`, or `kong-jwt-multiple-credentials`).
   Kong selects a JWT credential by its exact `key`. Ferrum's `jwt_auth` resolves the claim against
   every alias of a consumer (username, id, custom_id) and accepts the consumer-wide secret, so

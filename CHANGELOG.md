@@ -186,6 +186,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
     sets `underscores_in_headers on` or `ignore_invalid_headers off`.
   - Header rules in Envoy and Istio inputs may set `X-Forwarded-Port`, `X-Forwarded-Prefix` and `Forwarded` too.
 
+- Kong: a key-auth key with a `ttl` is no longer migrated with `--include-secrets`. Ferrum keys never expire, so the
+  temporary key became a permanent one, and the report only warned. `kong-keyauth-ttl` is now an error (exit 4): issue
+  a new key in Ferrum and remove it when it should expire. Keys without a `ttl`, or with Kong's "never expires" value
+  `0`, are migrated as before. The count in `credentials-withheld` no longer includes expiring keys.
+
 - Istio: a `ServiceEntry` the ingress gateway cannot see no longer shapes the migrated destination. The translator
   used the first `ServiceEntry` in input order whose `hosts` covered a destination host, without reading
   `spec.exportTo`, so an entry exported only to its own or other namespaces, or to none (`["~"]`), could supply the

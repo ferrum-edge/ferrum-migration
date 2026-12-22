@@ -115,6 +115,37 @@ class KongSecretsTest(unittest.TestCase):
         self.assertTrue(all("credentials" not in c for c in result.config["consumers"]))
         self.assertIn("keyauth-duplicate", codes(report, "error"))
 
+    @staticmethod
+    def _keys(*credentials):
+        return json.dumps({"_format_version": "3.0", "consumers": [
+            {"username": "alice", "keyauth_credentials": list(credentials)}]})
+
+    def test_expiring_keys_are_not_migrated(self):
+        expiring, lasting = "test-only-key-expiring-000001", "test-only-key-lasting-0000001"
+        for ttl in (60, 1, -1, "60", "0", 0.5, True, False, [], {}):
+            for include_secrets in (True, False):
+                with self.subTest(ttl=ttl, include_secrets=include_secrets):
+                    result, report, plan = migrate("kong", self._keys({"key": expiring, "ttl": ttl}, {"key": lasting}),
+                                                   fmt="json", include_secrets=include_secrets)
+                    [consumer] = result.config["consumers"]
+                    if include_secrets:
+                        self.assertEqual(consumer["credentials"], {"keyauth": [{"key": lasting}]})
+                    else:
+                        self.assertNotIn("credentials", consumer)
+                        # Only the lasting key can be had with --include-secrets.
+                        self.assertEqual([item.withheld_secrets for item in plan.consumers], [1])
+                    self.assertIn("kong-keyauth-ttl", codes(report, "error"))
+                    self.assertNotIn(expiring, json.dumps(result.config))
+                    self.assertNotIn(expiring, json.dumps([c.to_dict() for c in report.caveats]))
+
+    def test_keys_without_an_expiry_are_migrated(self):
+        key = "test-only-key-lasting-0000001"
+        for ttl in ({}, {"ttl": 0}, {"ttl": None}):
+            with self.subTest(ttl=ttl):
+                result, report, _ = migrate("kong", self._keys({"key": key, **ttl}), fmt="json", include_secrets=True)
+                self.assertEqual(result.config["consumers"][0]["credentials"], {"keyauth": [{"key": key}]})
+                self.assertNotIn("kong-keyauth-ttl", codes(report))
+
     def test_jwt_plugin_migrated_but_single_hmac_credential_withheld(self):
         # Kong selects the credential by its exact key; Ferrum resolves any consumer alias and accepts the
         # consumer-wide secret. Without a one-to-one selector contract the (synthetic) secret is never written,
