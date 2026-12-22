@@ -75,7 +75,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import matching, util
-from .model import BackendRef, Plan, PluginSpec, RouteSpec, TlsSpec, UpstreamSpec
+from .model import (DEFAULT_KEY_EXCHANGE_GROUPS, KEY_EXCHANGE_GROUPS, TLS12_SUITES, TLS13_SUITES, BackendRef, Plan,
+                    PluginSpec, RouteSpec, TlsSpec, UpstreamSpec)
 from .redact import safe_label
 from .report import Report
 from .sources.common import MAX_COOKIE_TTL_SECONDS, cookie_domain_ok, cookie_path_ok, hash_on_value
@@ -171,6 +172,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _poison(routes, mode)
     _poison_case_variants(plan, routes, mode)
     _resolve_frontend_client_ca(plan, routes, report, mode)
+    _resolve_listener_tls(plan, report, mode)
     candidates = _build_candidates(routes)
     candidates = _drop_off_protocol_slot_conflicts(plan, candidates, mode)
     candidates = _resolve_conflicts(candidates, report)
@@ -824,6 +826,61 @@ def _resolve_frontend_client_ca(plan: Plan, routes: list[RouteSpec], report: Rep
                  "boundary, each with its own FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH and only that boundary's routes "
                  "(for example, convert a copy of the source that contains only those servers/listeners), then review "
                  "and validate each frontend with `ferrum-edge validate` before serving traffic.")
+
+
+def _resolve_listener_tls(plan: Plan, report: Report, mode: str) -> None:
+    """Derive Ferrum's one TLS policy from the policies of all source listeners.
+
+    A setting is written only when Ferrum's default accepts something a listener rejected. The policy is what every
+    listener accepted, so it is never weaker than any of them; when they differ, it is stricter than some, which is an
+    error because clients of those listeners can no longer connect.
+    """
+    settings = plan.settings
+    settings.tls_settings = {}
+    policies = settings.listener_tls
+    if mode == "http" or not policies:
+        return
+    suites = frozenset.intersection(*(policy.suites for policy in policies.values()))
+    groups = frozenset.intersection(*(policy.groups for policy in policies.values()))
+    tls12 = bool(suites) and all(policy.tls12 for policy in policies.values())
+    if not tls12:
+        settings.tls_settings["FERRUM_TLS_MIN_VERSION"] = "1.3"
+    elif len(suites) < len(TLS12_SUITES):
+        settings.tls_settings["FERRUM_TLS_CIPHER_SUITES"] = ",".join(
+            [*TLS13_SUITES, *(suite for suite in TLS12_SUITES if suite in suites)])
+    if groups and not groups >= DEFAULT_KEY_EXCHANGE_GROUPS:
+        settings.tls_settings["FERRUM_TLS_KEY_EXCHANGE_GROUPS"] = ",".join(
+            group for group in KEY_EXCHANGE_GROUPS if group in groups)
+    if not groups:
+        report.error("listener-tls-policy", "frontend TLS",
+                     "The source listeners have no key exchange group in common that Ferrum offers. Ferrum has one "
+                     "list for the whole gateway, so its default groups are used, which some listeners rejected.",
+                     "Convert the listeners separately for separately configured Ferrum instances.")
+    if settings.tls_settings:
+        names = ", ".join(settings.tls_settings)
+        restricting = [ref for ref, policy in policies.items()
+                       if not (policy.tls12 and len(policy.suites) == len(TLS12_SUITES)
+                               and policy.groups >= DEFAULT_KEY_EXCHANGE_GROUPS)]
+        where = ", ".join(restricting[:3]) + (f" and {len(restricting) - 3} more" if len(restricting) > 3 else "")
+        summary = (f"ferrum.conf sets {names} to keep the TLS limits of {where}. This applies to every TLS connection "
+                   "of the gateway, also to backends: a backend that does not support it can no longer be reached.")
+        lost = [ref for ref, policy in policies.items()
+                if (policy.tls12 and (not tls12 or policy.suites > suites))
+                or ("FERRUM_TLS_KEY_EXCHANGE_GROUPS" in settings.tls_settings and policy.groups > groups)]
+        if lost:
+            report.error("listener-tls-policy", "frontend TLS",
+                         f"{summary} It also applies to {len(lost)} source listener(s) that accepted more: their "
+                         "clients that depend on what is now excluded can no longer connect.",
+                         "Check those clients. If they must keep connecting, convert the listeners separately for "
+                         "separately configured Ferrum instances.")
+        else:
+            report.warning("listener-tls-policy", "frontend TLS", summary,
+                           "Check that every TLS backend supports these settings.")
+    if not all(policy.tls13 for policy in policies.values()):
+        report.warning("listener-tls-max-version", "frontend TLS",
+                       "At least one source listener did not offer TLS 1.3. Ferrum offers it on every listener.",
+                       "If TLS 1.3 must stay off and every listener and backend supports TLS 1.2, set "
+                       "FERRUM_TLS_MAX_VERSION=1.2.")
 
 
 def _hosts_merge_in_slot(a: list[str], b: list[str], *, host_only: bool) -> bool:

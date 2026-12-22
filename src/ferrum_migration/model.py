@@ -24,6 +24,25 @@ class TlsSpec:
         ])
 
 
+#: Ferrum's TLS 1.3 and TLS 1.2 cipher suites in its default order, the key exchange groups it can be told to use, and
+#: the ones it uses by default (Edge ``src/tls/mod.rs``).
+TLS13_SUITES = ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256")
+TLS12_SUITES = ("ECDHE-ECDSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-ECDSA-CHACHA20-POLY1305",
+                "ECDHE-RSA-CHACHA20-POLY1305", "ECDHE-ECDSA-AES256-GCM-SHA384", "ECDHE-RSA-AES256-GCM-SHA384")
+KEY_EXCHANGE_GROUPS = ("X25519", "secp256r1", "secp384r1")
+DEFAULT_KEY_EXCHANGE_GROUPS = frozenset(("X25519", "secp256r1"))
+
+
+@dataclass(frozen=True)
+class TlsPolicy:
+    """What a source TLS listener accepted of the TLS versions, TLS 1.2 suites and groups Ferrum offers."""
+
+    tls12: bool = True
+    tls13: bool = True
+    suites: frozenset[str] = frozenset(TLS12_SUITES)
+    groups: frozenset[str] = frozenset(KEY_EXCHANGE_GROUPS)
+
+
 @dataclass
 class Target:
     host: str
@@ -202,6 +221,10 @@ class SettingsHints:
     client_ca_paths: list[str] = field(default_factory=list)
     #: Set by the emitter when per-scope client CA trust could not be established on one shared listener.
     client_ca_scope_conflict: bool = False
+    #: TLS policy of every source TLS listener on the main HTTPS port, by the listener's reference.
+    listener_tls: dict[str, TlsPolicy] = field(default_factory=dict)
+    #: Set by the emitter only: the ``FERRUM_TLS_*`` settings that keep Ferrum's one policy within all of them.
+    tls_settings: dict[str, str] = field(default_factory=dict)
     trusted_proxies: list[str] = field(default_factory=list)
     real_ip_header: str | None = None
     #: Migrated client-IP based plugins depend on ``trusted_proxies``/``real_ip_header``: the profile writes them as

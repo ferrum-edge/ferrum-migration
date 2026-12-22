@@ -31,6 +31,7 @@ from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, apply_first_mat
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list,
                      streaming_body_limit_message)
+from .listener_tls import record_listener_tls, restricts_ferrum, version_range
 
 PLATFORM = "envoy"
 _REDIRECT_CODES = {"MOVED_PERMANENTLY": 301, "FOUND": 302, "SEE_OTHER": 303, "TEMPORARY_REDIRECT": 307,
@@ -130,6 +131,35 @@ def _proto_bool(value: Any) -> bool | None:
     if isinstance(value, dict) and isinstance(value.get("value"), bool):
         return value["value"]
     return None
+
+
+#: Known fields of the TLS messages (``api/envoy/extensions/transport_sockets/tls/v3``). The ones the translator does
+#: not read select certificates or tune sessions; they do not decide which handshakes succeed.
+DOWNSTREAM_TLS_FIELDS = frozenset("""
+    common_tls_context require_client_certificate require_sni session_ticket_keys session_ticket_keys_sds_secret_config
+    disable_stateless_session_resumption disable_stateful_session_resumption session_timeout ocsp_staple_policy
+    full_scan_certs_on_sni_mismatch prefer_client_ciphers
+""".split())
+COMMON_TLS_FIELDS = frozenset("""
+    tls_params tls_certificates tls_certificate_sds_secret_configs tls_certificate_provider_instance
+    tls_certificate_certificate_provider tls_certificate_certificate_provider_instance validation_context
+    validation_context_sds_secret_config combined_validation_context alpn_protocols key_log max_send_fragment
+    certificate_compression
+""".split())
+TLS_PARAMS_FIELDS = frozenset(("tls_minimum_protocol_version", "tls_maximum_protocol_version", "cipher_suites",
+                               "ecdh_curves"))
+_TLS_PROTOCOLS = ("TLS_AUTO", "TLSv1_0", "TLSv1_1", "TLSv1_2", "TLSv1_3")
+
+
+def _tls_versions(params: dict) -> tuple[bool, bool] | None:
+    """Whether ``tls_params`` allow TLS 1.2 and TLS 1.3; enum values may be names or numbers."""
+    names = []
+    for key in ("tls_minimum_protocol_version", "tls_maximum_protocol_version"):
+        value = params.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < len(_TLS_PROTOCOLS):
+            value = _TLS_PROTOCOLS[value]
+        names.append(value)
+    return version_range(*names)
 
 
 def _proto_uint32(value: Any) -> int | None:
@@ -370,14 +400,15 @@ class _Envoy:
             return
         listen_port = None
         client_cas: list[str] = []
-        client_ca_problem = None
+        client_ca_problem = tls_problem = None
         if info["tls"]:
             if info["port"] != settings.main_https_port:
                 self.report.error("envoy-tls-port", ref, "TLS on a non-main port cannot be scoped reliably; skipped.")
                 return
             # Only a listener that is actually migrated may contribute its client CA trust scope.
-            client_cas, client_ca_problem = self._downstream_tls(
-                mapping(mapping(chain.get("transport_socket")).get("typed_config")), ref)
+            tls_config = mapping(mapping(chain.get("transport_socket")).get("typed_config"))
+            client_cas, client_ca_problem = self._downstream_tls(tls_config, ref)
+            tls_problem = self._listener_tls(tls_config, ref)
         elif info["port"] != settings.main_http_port:
             listen_port = info["port"]
         filters = [f for f in seq(chain.get("filters")) if isinstance(f, dict)]
@@ -396,6 +427,36 @@ class _Envoy:
             route.client_cas = list(client_cas)
             if client_ca_problem:
                 route.refuse(client_ca_problem)
+            if tls_problem:
+                route.refuse(tls_problem)
+
+    def _listener_tls(self, config: dict, ref: str) -> str | None:
+        """Record the listener's TLS versions, cipher suites and curves; a refusal reason for what Ferrum cannot keep.
+
+        A field that is set and not known here can decide which handshakes the listener accepts, so it refuses too.
+        """
+        common = mapping(config.get("common_tls_context"))
+        params = mapping(common.get("tls_params"))
+        problem = None
+        if config.get("require_sni") is not None and _proto_bool(config["require_sni"]) is not False:
+            problem = "require_sni rejects handshakes without a server name, which Ferrum accepts"
+        elif (config.get("common_tls_context") and not common) or (common.get("tls_params") and not params):
+            problem = "common_tls_context or its tls_params cannot be read"
+        else:
+            unknown = [str(key) for message, known in ((config, DOWNSTREAM_TLS_FIELDS), (common, COMMON_TLS_FIELDS),
+                                                       (params, TLS_PARAMS_FIELDS))
+                       for key, value in message.items()
+                       if key not in known and not str(key).startswith("@") and value not in (None, "", [])]
+            if unknown:
+                problem = f"{', '.join(safe_label(name, 60) for name in unknown[:4])} is not supported"
+        if problem:
+            self.report.error("envoy-listener-tls", ref, f"Listener TLS settings cannot be reproduced: {problem}. The "
+                              "routes served over it were refused (fail closed).",
+                              "Keep this listener on the source proxy, or remove the setting in a copy of the input if "
+                              "Ferrum may accept the handshakes it rejects, and convert again.")
+            return problem
+        return record_listener_tls(self.report, self.plan.settings, "envoy", ref, _tls_versions(params),
+                                   params.get("cipher_suites"), params.get("ecdh_curves"))
 
     def _downstream_tls(self, config: dict, ref: str) -> tuple[list[str], str | None]:
         """Record frontend cert paths; return this listener's client CA scope or a refusal reason."""
@@ -1938,6 +1999,12 @@ class _Envoy:
         config = mapping(socket.get("typed_config"))
         common = mapping(config.get("common_tls_context"))
         problems: list[str] = []
+        params = mapping(common.get("tls_params"))
+        if (common.get("tls_params") and not params) \
+                or any(params[key] for key in params if key not in TLS_PARAMS_FIELDS) \
+                or restricts_ferrum(_tls_versions(params), params.get("cipher_suites"), params.get("ecdh_curves")):
+            problems.append("upstream TLS versions, cipher suites, curves or signature algorithms (tls_params) are "
+                            "limited more than Ferrum's, which cannot be set per cluster")
         tls = TlsSpec(verify=False)
         validation = mapping(common.get("validation_context"))
         if common.get("validation_context_sds_secret_config") or common.get("tls_certificate_sds_secret_configs") \

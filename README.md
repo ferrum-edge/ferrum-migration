@@ -348,6 +348,11 @@ rather than opening routes or downgrading security:
   when it cannot be reproduced (several or inline CA files, unverified certificate types, malformed;
   `traefik-client-auth`). Enabled `sniStrict` in `default` is an admission control Ferrum's listener cannot
   reproduce, so every HTTPS route is refused (`traefik-sni-strict`).
+* **TLS versions, cipher suites and curves follow the strictest source listener.** Ferrum has one TLS policy for the
+  whole gateway, so `ferrum.conf` gets `FERRUM_TLS_MIN_VERSION`, `FERRUM_TLS_CIPHER_SUITES` or
+  `FERRUM_TLS_KEY_EXCHANGE_GROUPS` when a source HTTPS listener accepted less than Ferrum's defaults do. They also apply
+  to connections to backends (warning `listener-tls-policy`; an error when the source listeners differ). See
+  [docs/mappings.md](docs/mappings.md#tls-limits-of-the-source-listeners).
 * **Traefik typed fields must be spelled canonically.** Traefik's file provider matches the field names of its typed
   configuration case-insensitively (`TLS` and `clientauth` act like `tls` and `clientAuth`), while this tool reads
   only the canonical spelling Traefik documents. A typed field spelled in another letter case, or given more than
