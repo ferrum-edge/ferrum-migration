@@ -171,8 +171,9 @@ class EmitterTest(unittest.TestCase):
         _result, report = run([route("t", "/t", read_timeout_ms=60_000)])
         self.assertIn("timeout-approximate", codes(report, "warning"))
         msg = next(c.message for c in report.caveats if c.code == "timeout-approximate")
-        self.assertIn("Ferrum Edge v1.1.0", msg)
+        self.assertIn("Ferrum Edge v1.2.0", msg)
         self.assertIn("applied separately to three phases", msg)
+        self.assertIn("including the time the client takes to send a streamed request body", msg)
         self.assertIn("collecting a buffered client request body before dispatch", msg)
         self.assertIn("backend_write_timeout_ms", msg)
         _result, report = run([route("n", "/n")])
@@ -412,6 +413,69 @@ class MatchingTest(unittest.TestCase):
         self.assertIsNone(util.regex_problem(r"^/api[\\0]$"))
         self.assertIsNone(util.regex_problem(r"(?x)^/api$ # (?xx:[ab])"))
         self.assertIsNone(util.regex_problem("/users/(?P<id>[0-9]+)"))
+
+    def test_regex_compile_cost(self):
+        # Ferrum's per-pattern limit: a Unicode \\w costs 54,304 bytes per copy, so 77 fit and 78 do not.
+        self.assertIsNone(util.regex_problem(r"^/items/\w{1,77}$"))
+        self.assertIn("compile limit for one pattern", util.regex_problem(r"^/items/\w{1,78}$"))
+        self.assertIsNone(util.regex_problem(r"^/items/[a-z]{1,1000}$"))
+        cost = util.regex_compile_cost
+        self.assertGreaterEqual(cost(r"/\w+/\w+"), 2 * (54_272 + 8_192))
+        # Named classes in brackets are folded code point by code point in a case-insensitive pattern, wherever the
+        # flag stands among others; a plain negated class is not.
+        for pattern in (r"(?i)/[\W]", r"(?is)/[\W]", r"/(?i:[\W])", r"(?i)/\p{L}"):
+            with self.subTest(pattern=pattern):
+                self.assertGreater(cost(pattern), 0x110000 // 4)
+        for pattern in (r"/[\W]", r"(?-i)/[\W]", r"(?i)/\W", r"(?i)/[^/]+/[^/]+"):
+            with self.subTest(pattern=pattern):
+                self.assertLess(cost(pattern), 0x110000 // 4)
+        # A repetition multiplies the whole group before it.
+        self.assertGreater(cost("(?:ab|cd){50}"), 50 * 4 * 32)
+        self.assertLess(cost("(?:ab|cd)[]{}(]{2}"), 2_000)
+
+    def test_backend_addresses_ferrum_refuses(self):
+        # Ferrum refuses the whole file when a backend is written as one of these addresses.
+        for host in ("169.254.169.254", "100.100.100.200", "168.63.129.16", "0.0.0.0", "224.0.0.1", "255.255.255.255",
+                     "2852039166", "169.254.43518", "fe80::1", "ff02::1", "::", "fd00:ec2::254", "fd00:ec2::23",
+                     "fd20:ce::254", "fd00:c1::a9fe:a9fe", "fd00:42::42", "fd00:a9fe:a9fe::1", "::ffff:169.254.169.254",
+                     "::a9fe:a9fe", "64:ff9b::a9fe:a9fe", "64:ff9b:1:a9fe:a9fe::", "64:ff9b:1:a9fe:a9:fe00::"):
+            with self.subTest(host=host):
+                self.assertTrue(util.blocked_backend_address(host))
+        for host in ("127.0.0.1", "10.0.0.1", "192.168.1.1", "168.63.129.17", "100.100.100.201", "::1", "fd00::1",
+                     "fd00:ec2::24", "2001:db8::1", "64:ff9b::a00:1", "64:ff9b:1:a00:1::", "app.internal", "metadata"):
+            with self.subTest(host=host):
+                self.assertFalse(util.blocked_backend_address(host))
+        result, report = run([
+            route("meta", "/meta", backend=BackendRef(scheme="http", host="168.63.129.16", port=80)), route("ok", "/ok")])
+        statuses = {p.get("listen_path"): p["labels"]["ferrum-migration/status"] for p in result.config["proxies"]}
+        self.assertEqual(statuses, {"/meta": "refused", "/ok": "migrated"})
+        self.assertTrue(any("FERRUM_BACKEND_ALLOW_CIDRS" in c.message for c in report.caveats if c.severity == "error"))
+
+    def test_pattern_budgets(self):
+        free, one, every = util.FREE_PATTERN_COST_PER_RESOURCE, util.MAX_PLUGIN_PATTERN_COST, \
+            util.MAX_NAMESPACE_PATTERN_COST
+        self.assertIsNone(util.pattern_budget_problem([[free]] * 100_000))
+        self.assertIsNone(util.pattern_budget_problem([[one // 2, one // 2]]))
+        self.assertIn("one plugin configuration", util.pattern_budget_problem([[one // 2, one // 2, 1]]))
+        self.assertIsNone(util.pattern_budget_problem([[every // 8 + free]] * 8))
+        self.assertIn("one namespace", util.pattern_budget_problem([[every // 8 + free]] * 8 + [[free + 1]]))
+
+    def test_rules_for_two_spellings_of_a_header_are_reported(self):
+        def rule(operation, key, **fields):
+            return {"operation": operation, "target": "header", "key": key, **fields}
+
+        def reported(*rules):
+            transformer = PluginSpec("request_transformer", {"rules": list(rules)}, "test plugin")
+            _result, report = run([route("a", "/a", plugins=[transformer])])
+            return [c.message for c in report.caveats if c.code == "request-header-spellings"]
+
+        # Ferrum removes the client's X_Tenant before the rules run, because the first rule names X-Tenant.
+        for later in (rule("add", "x_tenant", value="a"), rule("rename", "x_tenant", new_key="x-owner")):
+            with self.subTest(later=later):
+                [message] = reported(rule("remove", "x-tenant"), later)
+                self.assertIn("x_tenant", message)
+        self.assertEqual(reported(rule("rename", "x_tenant", new_key="x-tenant")), [])
+        self.assertEqual(reported(rule("update", "x-tenant", value="a"), rule("remove", "x_tenant")), [])
         self.assertIsNone(util.normalize_host("api.-team.example.test"))
         self.assertIsNone(util.normalize_host("a" * 64 + ".example.test"))
         self.assertEqual(util.normalize_host("Api.Example.Test."), "api.example.test")

@@ -10,9 +10,44 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [1.2.0] - @@RELEASE_DATE@@
+
+Targets **Ferrum Edge `v1.2.0`** (`@@EDGE_COMMIT@@`), replacing `v1.1.0`. Use this release's output with
+Ferrum Edge `v1.2.0`: it can contain passive health settings that older versions refuse. Convert again after
+upgrading, and read the report: some inputs that converted with exit 0 now exit 4.
+
+### Changed for Ferrum Edge v1.2.0
+
+- Container image: the official image no longer sets `FERRUM_PROXY_HTTP_PORT` and `FERRUM_PROXY_HTTPS_PORT`, so it no
+  longer overrides the listener ports in `ferrum.conf`. It still sets `FERRUM_MODE=database`, and `FERRUM_LOG_LEVEL=warn`.
+  `settings-env-precedence`, the next steps and the README say so, and what applies to older images. Keep running the
+  image with `--mode file` and `--env-file ferrum.env`.
+- Data planes: a `--run-mode dp` profile no longer lists `FERRUM_ADMIN_JWT_SECRET` as required. A data plane generates
+  its own when the setting is absent.
+- Consistent hashing follows target weights. NGINX `ip_hash` and `hash`, and the Kong, Envoy and Istio hash policies, no
+  longer report `upstream-weights-ignored` for unequal weights.
+- Envoy and Istio outlier detection: Envoy `consecutive_gateway_failure` (where it is enforced) and Istio
+  `consecutiveGatewayErrors` become `consecutive_gateway_errors`, Istio `consecutive5xxErrors: 0` becomes
+  `consecutive_5xx_ejection_disabled`, and Envoy's panic threshold and Istio's `minHealthPercent` become
+  `min_health_percent`. They were refused or reported before. Settings that count local-origin failures separately are
+  still not migrated.
+- Request headers whose names differ only in `_` and `-`: Ferrum treats such names as one header when a rule names one
+  of them. NGINX routes no longer get extra rules that remove the `_` spellings, so a header name with more than six
+  hyphens no longer refuses its route. Rules that add or rename one spelling after a rule for the other one are reported
+  (warning `request-header-spellings`), because Ferrum has removed the client's header by then.
+- Regular expressions: Ferrum limits the estimated memory of compiled patterns, per pattern, per plugin configuration and
+  per namespace, and refuses a file that exceeds a limit. A pattern over its limit now refuses its route, and output over
+  one of the other limits is not written (exit 5).
+- Backends: Ferrum refuses a file with a backend or mirror written as a link-local, multicast, unspecified or cloud
+  metadata address, and `v1.2.0` added addresses to that list. Routes with such a backend are now refused with the
+  reason. If you need one, set `FERRUM_BACKEND_ALLOW_CIDRS` and add the route by hand.
+- `timeout-approximate` says that the wait for response headers includes the time a client takes to send a streamed
+  request body.
+- The import steps for `database` and `cp` recommend `If-Match` for `POST /restore` on gateways that serve traffic.
+
 ### Security
 
-- **NGINX: `ssl_verify_depth` was dropped, so migrated mTLS admitted client certificates through longer CA chains.**
+- **NGINX: `ssl_verify_depth` is checked.**
   NGINX rejects a client certificate whose chain has more intermediate CAs than `ssl_verify_depth` (default 1).
   Ferrum Edge has no such setting and accepts up to 6, and the converter skipped every unhandled `ssl_*` directive
   without a report (exit 0). **A server that verifies client certificates with an effective depth below 6, including
@@ -22,13 +57,12 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   silently: harmless TLS session, cache, stapling and logging settings are listed explicitly, and any other one
   refuses its scope like an unknown directive.
 
-- **NGINX: client-IP controls behind trusted proxies evaluated the proxy's address.** NGINX replaces
+- **NGINX: client-IP controls behind trusted proxies use the address NGINX uses.** NGINX replaces
   the client address with the one a `set_real_ip_from` proxy reports before its `allow`/`deny` and
   `limit_req` phases, but the converter emitted those controls as live `ip_restriction` /
   `rate_limiting` (`limit_by: ip`) plugins while `FERRUM_TRUSTED_PROXIES` was at most a commented
-  suggestion (http scope, warning `nginx-real-ip`) or absent (server/location scope, silently
-  ignored). Behind a load balancer in an allowed range, an internal-only allow-list admitted every
-  client. The realip directives are now tracked per scope with NGINX inheritance. When every
+  suggestion (http scope, warning `nginx-real-ip`) or absent (server/location scope), so Ferrum
+  evaluated the proxy's address. The realip directives are now tracked per scope with NGINX inheritance. When every
   migrated route with a client-IP based control resolves the address the same way and Ferrum
   reproduces it, `FERRUM_TRUSTED_PROXIES` (and `FERRUM_REAL_IP_HEADER`) are written as active
   settings in `ferrum.conf` and `ferrum.env`. Otherwise (scopes that disagree, `real_ip_recursive
@@ -66,13 +100,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   block without IPv4 rules refuses the route (exit 4): state what IPv4 clients get with an IPv4 rule
   in that block. Where a mapped entry meant IPv4 clients, write it as an IPv4 network.
 
-- **Envoy: request-header sanitization was dropped, so clients could send identity headers Envoy removed or
-  overwrote.** Envoy's connection manager removes `route_config.internal_only_headers`, a client-supplied
+- **Envoy: migrated routes remove the request headers Envoy removes or overwrites.** Envoy's connection manager removes `route_config.internal_only_headers`, a client-supplied
   `x-forwarded-client-cert` (default `forward_client_cert_details: SANITIZE`), `x-envoy-internal` and the other
   `x-envoy-*` control headers from requests it does not consider internal, and overwrites
-  `x-envoy-external-address` on edge listeners (`use_remote_address: true`). The converter ignored all of it and
-  Ferrum forwards these headers unchanged, so a backend that authorised on one of them accepted a client's value
-  (exit 0, no caveat). Every route of the connection manager now gets `request_transformer` rules that remove them
+  `x-envoy-external-address` on edge listeners (`use_remote_address: true`). The converter did not reproduce this, and
+  Ferrum forwards these headers unchanged. Every route of the connection manager now gets `request_transformer` rules that remove them
   (and set `x-envoy-external-address` to the client address on edge listeners) before the route's own header
   operations. Ferrum has no internal-request distinction, so internal callers lose `internal_only_headers` too
   (warning `envoy-internal-requests`). `forward_client_cert_details: APPEND_FORWARD` or `SANITIZE_SET` on a listener
@@ -81,12 +113,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   (`envoy-forward-client-cert`, exit 4). Bootstrap `header_prefix` is honoured, and a route header that copies a
   sanitized header with `%REQ()%` is refused, since Ferrum would read the client's original value.
 
-- **Kong: client-IP controls depended on settings outside the input.** Kong evaluates `ip-restriction`
+- **Kong: client-IP controls need a statement about `trusted_ips`.** Kong evaluates `ip-restriction`
   and `rate-limiting` with `limit_by: ip` against the client address resolved from `kong.conf`
   (`trusted_ips`, `real_ip_header`, `real_ip_recursive`), which the declarative input does not contain,
-  but the converter migrated them as Ferrum controls that evaluate the connection's address. Behind a
-  load balancer with a non-empty `trusted_ips`, an allow-list covering the load balancer admitted every
-  client. They are now refused wherever they apply (error `kong-client-ip-unverified`, exit 4) unless
+  but the converter migrated them as Ferrum controls that evaluate the connection's address, which differs
+  when `trusted_ips` is not empty. They are now refused wherever they apply (error `kong-client-ip-unverified`, exit 4) unless
   `--assert-kong-trusted-ips-empty` states, after checking every Kong node, that `trusted_ips` is empty
   (Kong's default) and no other `set_real_ip_from` applies; they are then migrated as before, with the
   warning `kong-trusted-ips-asserted`. Upstream `hash_on: ip` reports `kong-client-ip-hash` without the
@@ -104,8 +135,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   entry and no allow list refuses the routes it applies to (error `kong-ip-restriction-ipv6-deny`, exit
   4): state what IPv4 clients get with an IPv4 entry in that plugin.
 
-- **Istio: `VirtualService.spec.exportTo` was ignored, so routes the ingress gateway never served became live.** A
-  VirtualService is visible to a gateway only when it is exported to the namespace the gateway pods run in; one
+- **Istio: `VirtualService.spec.exportTo` is honoured.** A VirtualService is visible to a gateway only when it is exported to the namespace the gateway pods run in; one
   exported only to its own namespace (`exportTo: ["."]`) or to other namespaces answered 404 at a shared ingress
   gateway, but was migrated as a live Ferrum proxy with exit 0 and no report entry. The gateway pods' namespace is not
   in the input, so the Gateway-bound routes of a VirtualService with a restricted `exportTo` are now refused (error
@@ -213,10 +243,10 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   - NGINX: `proxy_set_header X-Forwarded-Port`, `X-Forwarded-Prefix` and `Forwarded` are translated, including the empty
     value that removes the header; the first and the last were ignored, and the second refused the route. `$server_port`
     is translated where the route has one port.
-  - NGINX: the underscore spellings of every header that `proxy_set_header` or `grpc_set_header` names are removed,
-    because NGINX drops request headers with an underscore in their name by default and Ferrum passes them on. The new
-    warning `nginx-underscore-headers` reports the difference for all other headers. Neither applies when every server
-    sets `underscores_in_headers on` or `ignore_invalid_headers off`.
+  - NGINX drops request headers with an underscore in their name by default. Ferrum removes such a spelling only of the
+    headers it generates and of headers that `proxy_set_header` or `grpc_set_header` names, and passes the others on. The
+    new warning `nginx-underscore-headers` reports this. It is an info when every server sets `underscores_in_headers on`
+    or `ignore_invalid_headers off`.
   - Header rules in Envoy and Istio inputs may set `X-Forwarded-Port`, `X-Forwarded-Prefix` and `Forwarded` too.
 
 - Kong: a key-auth key with a `ttl` is no longer migrated with `--include-secrets`. Ferrum keys never expire, so the
@@ -371,7 +401,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Envoy retries nothing for it.
 
 - Upstreams whose Ferrum algorithm ignores target weights (`random`, `least_connections`,
-  `least_latency`, `consistent_hashing`) but whose targets have unequal weights are now reported
+  `least_latency`) but whose targets have unequal weights are now reported
   (warning `upstream-weights-ignored`). An NGINX `random` or `least_conn` upstream with `weight=9`
   and `weight=1` previously converted with no report, although Ferrum splits its traffic without
   regard to the weights. Applies to every source, except where the source's own selection ignores

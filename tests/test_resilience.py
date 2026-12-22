@@ -49,7 +49,49 @@ class EnvoyOutlierTest(unittest.TestCase):
         upstream = upstream_for(result.config, "10.0.0.1")
         self.assertEqual(upstream["health_checks"]["passive"], {
             "unhealthy_status_codes": FIVE_XX, "consecutive_error_mode": True, "unhealthy_threshold": 3,
-            "unhealthy_window_seconds": 5, "healthy_after_seconds": 300, "max_ejection_percent": 50})
+            "unhealthy_window_seconds": 5, "healthy_after_seconds": 300, "max_ejection_percent": 50,
+            "min_health_percent": 50})  # Envoy's default healthy_panic_threshold
+
+        # Envoy panics only while its availability (healthy share x overprovisioning factor) is below 100%.
+        cluster = envoy["static_resources"]["clusters"][0]
+        for threshold, factor, expected in ((0, None, None), (30, None, 30), (90, None, 71), (90, 100, 90)):
+            with self.subTest(threshold=threshold, factor=factor):
+                cluster["common_lb_config"] = {"healthy_panic_threshold": {"value": threshold}}
+                if factor:
+                    cluster["load_assignment"]["policy"] = {"overprovisioning_factor": factor}
+                result, _report, _plan = migrate("envoy", yaml.safe_dump(envoy))
+                passive = upstream_for(result.config, "10.0.0.1")["health_checks"]["passive"]
+                self.assertEqual(passive.get("min_health_percent"), expected)
+
+    def test_gateway_failure_detector(self):
+        def convert(**fields):
+            report = Report("envoy", "input")
+            return envoy_outlier_passive(dict(EXACT, **fields), IPS, False, report, "c"), report
+
+        # Off by default in Envoy, whatever its threshold is.
+        for fields in ({}, {"consecutive_gateway_failure": 3}, {"enforcing_consecutive_gateway_failure": 0}):
+            with self.subTest(fields=fields):
+                self.assertNotIn("consecutive_gateway_errors", convert(**fields)[0])
+        passive, report = convert(consecutive_gateway_failure=3, enforcing_consecutive_gateway_failure=100)
+        self.assertEqual((passive["unhealthy_threshold"], passive["consecutive_gateway_errors"]), (5, 3))
+        self.assertNotIn("consecutive_5xx_ejection_disabled", passive)
+        self.assertNotIn("envoy-outlier-unsupported", codes(report))
+        self.assertEqual(convert(enforcing_consecutive_gateway_failure=100)[0]["consecutive_gateway_errors"], 5)
+        # Without the 5xx detector Ferrum needs an explicit switch.
+        for off in ({"enforcing_consecutive_5xx": 0}, {"consecutive_5xx": 0}):
+            with self.subTest(off=off):
+                passive, _report = convert(enforcing_consecutive_gateway_failure=100, **off)
+                self.assertTrue(passive["consecutive_5xx_ejection_disabled"])
+                self.assertEqual((passive["unhealthy_threshold"], passive["consecutive_gateway_errors"]), (5, 5))
+                self.assertIsNone(convert(enforcing_consecutive_gateway_failure=100, consecutive_gateway_failure=0,
+                                          **off)[0])
+        for fields in ({"enforcing_consecutive_gateway_failure": 50},
+                       {"enforcing_consecutive_gateway_failure": 100, "consecutive_gateway_failure": "x"},
+                       {"enforcing_consecutive_gateway_failure": 100, "consecutive_gateway_failure": 2 ** 24}):
+            with self.subTest(fields=fields):
+                passive, report = convert(**fields)
+                self.assertIsNone(passive)
+                self.assertIn("envoy-outlier", codes(report, "warning"))
 
     def test_shared_direct_and_weighted_cluster_skips_health_checks_and_warns(self):
         upstream = upstream_for(self.result.config, "10.0.0.1")
@@ -123,8 +165,9 @@ class IstioResilienceTest(unittest.TestCase):
         pay = upstream_for(self.result.config, "10.2.0.1")
         self.assertEqual(pay["health_checks"]["passive"], {
             "unhealthy_status_codes": FIVE_XX, "consecutive_error_mode": True, "unhealthy_threshold": 7,
-            "unhealthy_window_seconds": 5, "healthy_after_seconds": 300, "max_ejection_percent": 50})
-        self.assertIn("minHealthPercent", messages(self.report, "istio-outlier-unsupported"))
+            "unhealthy_window_seconds": 5, "healthy_after_seconds": 300, "max_ejection_percent": 50,
+            "min_health_percent": 50})
+        self.assertNotIn("istio-outlier-unsupported", codes(self.report))
 
     def test_service_names_and_growing_ejection_are_not_approximated(self):
         orders = upstream_for(self.result.config, "orders.shop.svc.cluster.local")
@@ -186,6 +229,28 @@ class IstioResilienceTest(unittest.TestCase):
         passive = istio_outlier_passive({"baseEjectionTime": "5m", "interval": "1m"}, True, Report("i", "x"), "dr")
         self.assertEqual((passive["unhealthy_threshold"], passive["unhealthy_window_seconds"],
                           passive["healthy_after_seconds"]), (5, 60, 300))
+
+    def test_gateway_errors_and_health_floor(self):
+        def convert(**fields):
+            report = Report("istio", "input")
+            return istio_outlier_passive({"baseEjectionTime": "300s", **fields}, True, report, "dr"), report
+
+        passive, _report = convert()
+        self.assertFalse({"consecutive_gateway_errors", "consecutive_5xx_ejection_disabled",
+                          "min_health_percent"} & set(passive))  # Istio's defaults
+        passive, report = convert(consecutiveGatewayErrors=2, minHealthPercent=40, consecutiveLocalOriginFailures=3)
+        self.assertEqual((passive["unhealthy_threshold"], passive["consecutive_gateway_errors"],
+                          passive["min_health_percent"]), (5, 2, 40))
+        self.assertNotIn("istio-outlier-unsupported", codes(report))
+        passive, _report = convert(consecutive5xxErrors=0, consecutiveGatewayErrors=2)
+        self.assertTrue(passive["consecutive_5xx_ejection_disabled"])
+        self.assertIsNone(convert(consecutive5xxErrors=0, consecutiveGatewayErrors=0)[0])
+        for fields in ({"minHealthPercent": 101}, {"minHealthPercent": "x"}, {"consecutiveGatewayErrors": -1},
+                       {"consecutiveGatewayErrors": 2 ** 24}):
+            with self.subTest(fields=fields):
+                passive, report = convert(**fields)
+                self.assertIsNone(passive)
+                self.assertIn("istio-outlier", codes(report, "warning"))
 
     def test_connection_pool_invalid_connect_timeout(self):
         report = Report("istio", "input")

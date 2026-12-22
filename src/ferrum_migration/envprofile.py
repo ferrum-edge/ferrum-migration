@@ -25,7 +25,8 @@ ENV_FILE_NAME = "ferrum.env"
 #: Settings the official Ferrum Edge image sets in its environment (ferrum-edge ``Dockerfile.release`` at the reference
 #: commit). Ferrum gives environment variables precedence over ``ferrum.conf`` (``resolve_var`` in
 #: ``src/config/env_config.rs``), so these replace the profile's values unless the profile is applied as environment.
-IMAGE_ENVIRONMENT = (("FERRUM_MODE", "database"), ("FERRUM_PROXY_HTTP_PORT", "8000"), ("FERRUM_PROXY_HTTPS_PORT", "8443"))
+#: Images before v1.2.0 also set the listener ports.
+IMAGE_ENVIRONMENT = (("FERRUM_MODE", "database"), ("FERRUM_LOG_LEVEL", "warn"))
 IMAGE_ENVIRONMENT_TEXT = ", ".join(f"{key}={value}" for key, value in IMAGE_ENVIRONMENT)
 
 #: Subset of Ferrum's public settings inventory that this tool may mention.
@@ -266,7 +267,9 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
     if run_mode == "dp":
         out.comment("REQUIRED: point the data plane at its control plane(s), e.g.")
         out.lines.append("# FERRUM_DP_CP_GRPC_URLS=https://cp.example.internal:50051")
-        out.comment("REQUIRED: export FERRUM_ADMIN_JWT_SECRET_FILE and FERRUM_CP_DP_GRPC_JWT_SECRET_FILE.")
+        out.comment("REQUIRED: export FERRUM_CP_DP_GRPC_JWT_SECRET_FILE (the control plane's value).")
+        out.comment("Leave FERRUM_ADMIN_JWT_SECRET unset: a data plane generates a random read-only key at startup and")
+        out.comment("must never hold the control plane's admin secret.")
         out.comment("Resources are loaded into the control plane, not into the data plane.")
         out.blank()
     if platform == "istio":
@@ -294,7 +297,7 @@ def render_env(profile: str, run_mode: str) -> str:
     """Render the active settings of the rendered ``profile`` as an env file (``ferrum.env``).
 
     Ferrum reads ``ferrum.conf`` only for settings the process environment does not set, and the official image sets
-    ``FERRUM_MODE`` and both proxy listener ports in its environment. Applied as environment variables
+    ``FERRUM_MODE`` and ``FERRUM_LOG_LEVEL`` in its environment. Applied as environment variables
     (``docker run --env-file``, Compose ``env_file``, Kubernetes ``envFrom``), these values win instead. Env files
     have no portable quoting or escaping: Docker and Kubernetes keep every character literally, while Compose's default
     parser strips quotes, interpolates ``$``, handles backslashes and drops `` #`` comments. Only values all three read
@@ -408,12 +411,13 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
         if frontend_protocols in DATA_PLANE_LISTENERS:
             steps.append(f"Every data plane that loads these resources must open only the "
                          f"{DATA_PLANE_LISTENERS[frontend_protocols]} in its own environment, which overrides its "
-                         "settings file and the official image's FERRUM_PROXY_* defaults.")
+                         "settings file.")
     else:
         steps.append(f"Environment variables override ferrum.conf: Ferrum Edge reads it only for settings the "
                      f"environment does not set. The official Ferrum Edge container image sets "
-                     f"{IMAGE_ENVIRONMENT_TEXT}, which would replace this profile's mode and listener settings (and "
-                     f"reopen a listener it disables). Apply {ENV_FILE_NAME} (the same settings) as environment "
+                     f"{IMAGE_ENVIRONMENT_TEXT}, which would replace this profile's mode and log level; images "
+                     "before v1.2.0 also set the listener ports and would reopen a listener the profile disables. "
+                     f"Apply {ENV_FILE_NAME} (the same settings) as environment "
                      f"variables to the Ferrum process, for example `docker run --env-file {ENV_FILE_NAME}`, Compose "
                      "`env_file`, or a Kubernetes ConfigMap from it with envFrom, and make sure nothing else sets "
                      f"them. {keep_secrets}")
@@ -422,7 +426,7 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
         steps.append(f"Try it: `ferrum-edge run --mode file --settings ferrum.conf --spec {resources_name}` in a shell "
                      "where no FERRUM_* variable other than secret *_FILE settings is set, or in a container: "
                      f"`docker run --user \"$(id -u):$(id -g)\" --env-file {ENV_FILE_NAME} -v \"$PWD\":/cfg:ro "
-                     f"docker.io/ferrumedge/ferrum-edge:v1.1.0 run --mode file --settings /cfg/ferrum.conf --spec /cfg/{resources_name}`. "
+                     f"docker.io/ferrumedge/ferrum-edge:v1.2.0 run --mode file --settings /cfg/ferrum.conf --spec /cfg/{resources_name}`. "
                      "The output files are private to you (mode 0600), so the container runs as your user to read "
                      "them; also mount the certificate files at the paths the profile names (readable by that user), "
                      "pass secret *_FILE variables with -e and mount their files, and publish the ports the profile "
@@ -434,7 +438,10 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                      "choose: `POST /batch` is an additive, all-or-nothing import next to the existing configuration "
                      "(it fails as a whole on conflicts and has a 1 MiB request limit, so split large imports). "
                      "`POST /restore?confirm=true` REPLACES the namespace's entire configuration, so take "
-                     "`GET /backup` first. See Ferrum docs/admin_batch_api.md and docs/admin_backup_restore.md.")
+                     "`GET /backup` first. On gateways that already serve traffic, send the restore with "
+                     "`If-Match` (see `GET /backup?conditional=true`): without it, a gateway that reloads while the "
+                     "restore runs can answer 404 on every route until its next reload. See Ferrum "
+                     "docs/admin_batch_api.md and docs/admin_backup_restore.md.")
         steps.append("This tool performs no network I/O, never connects to a live database, and has not "
                      "runtime-tested either import path.")
     if tls_only and run_mode != "cp":

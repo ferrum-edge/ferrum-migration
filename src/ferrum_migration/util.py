@@ -13,6 +13,7 @@ from decimal import Decimal, DecimalException
 import ipaddress
 import math
 import re
+import socket
 import warnings
 from urllib.parse import urlsplit
 
@@ -124,6 +125,47 @@ def normalize_backend_host(raw: object) -> str | None:
     if not host or len(host) > 253 or ".." in host or "*" in host:
         return None
     return host if _HOST_RE.match(host) else None
+
+
+#: Metadata and instance-service addresses outside the link-local range that Ferrum Edge does not connect to by default
+#: (``METADATA_HOSTS_V4``/``METADATA_HOSTS_V6`` in Edge ``src/config/env_config.rs``).
+_BLOCKED_BACKEND_HOSTS = frozenset(map(ipaddress.ip_address, (
+    "100.100.100.200", "168.63.129.16", "fd00:ec2::254", "fd00:ec2::23", "fd20:ce::254", "fd00:c1::a9fe:a9fe",
+    "fd00:42::42", "fd00:a9fe:a9fe::1")))
+BLOCKED_BACKEND_REASON = ("is an address Ferrum does not connect to by default (link-local, multicast, unspecified or "
+                          "a cloud provider's metadata service), and it refuses a file that names one unless "
+                          "FERRUM_BACKEND_ALLOW_CIDRS lists it")
+
+
+def blocked_backend_address(host: str) -> bool:
+    """Whether Ferrum refuses to load a backend with this address literal (Edge ``is_always_blocked_range``).
+
+    Host names are never blocked here: Ferrum checks what they resolve to when it connects.
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Other spellings of an IPv4 address (``2852039166``, ``169.254.43518``), which Ferrum also reads as one.
+        # inet_aton only parses text; it looks nothing up.
+        try:
+            address = ipaddress.IPv4Address(socket.inet_aton(host))
+        except (OSError, UnicodeError):
+            return False
+    if address.version == 6:
+        if address.is_loopback:
+            return False
+        value = int(address)
+        embedded = []
+        if value >> 32 in (0, 0xFFFF, 0x0064FF9B << 64):  # IPv4-compatible, IPv4-mapped, NAT64
+            embedded = [value & 0xFFFFFFFF]
+        elif value >> 80 == 0x0064FF9B0001:  # local-use NAT64, in both layouts Ferrum reads
+            embedded = [(value >> 48) & 0xFFFFFFFF,
+                        ((value >> 64) & 0xFFFF) << 16 | ((value >> 48) & 0xFF) << 8 | (value >> 40) & 0xFF]
+        if any(blocked_backend_address(str(ipaddress.IPv4Address(part))) for part in embedded):
+            return True
+    elif int(address) >> 24 == 0 or int(address) == 0xFFFFFFFF:
+        return True
+    return address.is_link_local or address.is_multicast or address in _BLOCKED_BACKEND_HOSTS
 
 
 def split_host_port(text: str, default_port: int) -> tuple[str, int] | None:
@@ -252,6 +294,18 @@ _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _HEX_ESCAPE_WIDTH = {"x": 2, "u": 4, "U": 8}
 MAX_REGEX_EXPANDED_COST = 10_000
 MAX_REGEX_GROUP_DEPTH = 48
+
+#: Ferrum Edge's compile budgets in estimated bytes (``src/config/config_pattern.rs``): one pattern, the patterns of one
+#: plugin config, and all patterns of a namespace, where the first 64 KiB of each route or plugin config are free.
+MAX_PATTERN_COST = 4 * 1024 * 1024
+MAX_PLUGIN_PATTERN_COST = 32 * 1024 * 1024
+MAX_NAMESPACE_PATTERN_COST = 128 * 1024 * 1024
+FREE_PATTERN_COST_PER_RESOURCE = 64 * 1024
+#: Cost of each named class in that estimate, the dearer of the class and its complement (regex-syntax 0.8.12 tables).
+_NAMED_CLASS_COST = {"w": 54_272, "d": 11_296, "s": 1_152, "p": 62_352}
+_INLINE_FLAGS = re.compile(r"\(\?([a-zA-Z]+)")
+_PATTERN_ATOM = re.compile(r"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[pP]\{[^}]*\}|[pP].|.)|.", re.DOTALL)
+_GROUP_OPEN = re.compile(r"\((?:\?(?:P?<[^>]*>|[a-zA-Z-]*[:)]))?")
 
 
 def _rust_regex_syntax_problem(pattern: str) -> tuple[str | None, str]:
@@ -534,6 +588,127 @@ def _rust_regex_syntax_problem(pattern: str) -> tuple[str | None, str]:
     return None, "".join(py_parts)
 
 
+def _atom_char(atom: str) -> str | None:
+    """The character a pattern atom stands for; None for a class such as ``\\w``."""
+    if len(atom) == 1:
+        return atom
+    if atom[1] in _HEX_ESCAPE_WIDTH and len(atom) > 2:
+        code = int(atom[2:], 16)
+        return chr(code) if code <= 0x10FFFF else None
+    return None if atom[1] in _UNICODE_CLASS_ESCAPES else atom[1]
+
+
+def regex_compile_cost(pattern: str) -> int:
+    """Ferrum's cost estimate for a pattern that :func:`regex_problem` accepts, rounded up, in bytes.
+
+    Follows ``hir_cost`` and ``ClassWork`` in Edge ``src/config/config_pattern.rs``: 32 bytes per literal byte, a price
+    per class, a full copy of the repeated expression per counted repetition, 8 KiB of work per named class, and a
+    quarter byte per code point that case folding visits. Where the exact value depends on Unicode tables, the
+    largest one is used. The anchors Ferrum adds are included, and a ``(?x)`` comment counts like the pattern text.
+    """
+    folds = "i" in "".join(_INLINE_FLAGS.findall(pattern))
+    work = 0  # charged once per class in the text, however often it is repeated
+    folded = 0
+    frames = [[256, 0]]  # per open group: total and the last atom, which a repetition multiplies
+
+    def charge(cost: int) -> None:
+        frames[-1][0] += cost
+        frames[-1][1] = cost
+
+    def named(atom: str, in_class: bool) -> int:
+        nonlocal work, folded
+        kind = atom[1].lower()
+        work += 8192
+        if kind == "p" or (in_class and atom[1].isupper()):
+            folded += 0x110000
+        elif in_class and kind == "w":
+            folded += 150_000
+        return _NAMED_CLASS_COST[kind]
+
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "[":
+            i += 1
+            negated = pattern.startswith("^", i)
+            i += negated
+            items, cost = 0, 640 if negated else 64
+            while i < n and (pattern[i] != "]" or not items):
+                items += 1
+                posix = _POSIX_CLASS_RE.match(pattern, i)
+                if posix:
+                    cost += 640 if pattern.startswith("[:^", i) else 80
+                    i = posix.end()
+                    continue
+                low = _PATTERN_ATOM.match(pattern, i)
+                assert low is not None
+                i = low.end()
+                start = _atom_char(low.group())
+                if start is None:
+                    cost += named(low.group(), True)
+                    continue
+                end = start
+                high = _PATTERN_ATOM.match(pattern, i + 1) if pattern.startswith("-", i) else None
+                if high is not None and high.group() != "]" and _atom_char(high.group()) is not None:
+                    end = _atom_char(high.group()) or start
+                    i = high.end()
+                span = max(ord(end) - ord(start), 0)
+                folded += span + 1
+                if end.isascii():
+                    cost += 176 if folds else 16
+                else:  # folding adds at most three characters of four bytes for each character in the range
+                    cost += min(640 + 192 * span, _NAMED_CLASS_COST["p"]) if folds else 640
+            i += 1
+            work += items * items
+            charge(cost)
+        elif ch == "(":
+            opened = _GROUP_OPEN.match(pattern, i)
+            assert opened is not None
+            i = opened.end()
+            if not opened.group().endswith(")"):  # "(?i)" opens no group
+                frames.append([136, 0])
+        elif ch == ")":
+            i += 1
+            if len(frames) > 1:
+                charge(frames.pop()[0])
+        elif ch == "|":
+            i += 1
+            charge(40)
+        elif ch in "*+?{":
+            braces = _RUST_BRACE_QUANT.match(pattern, i) if ch == "{" else None
+            copies = max(int(braces.group(2) or braces.group(1)), 1) if braces else 1
+            i = braces.end() if braces else i + 1
+            repeated = (frames[-1][1] + 32) * copies
+            frames[-1][0] += repeated - frames[-1][1]
+            frames[-1][1] = repeated
+        else:
+            atom = _PATTERN_ATOM.match(pattern, i)
+            assert atom is not None
+            i = atom.end()
+            char = _atom_char(atom.group())
+            if char is None:
+                charge(8 + named(atom.group(), False))
+            elif ch == ".":
+                charge(520)
+            elif folds and char.isalpha():
+                charge(160 if char.isascii() else 328)
+            else:
+                charge(8 + 32 * len(char.encode("utf-8", "surrogatepass")))
+    return sum(frame[0] for frame in frames) + work + (folded // 4 if folds else 0)
+
+
+def pattern_budget_problem(costs_by_resource: list[list[int]]) -> str | None:
+    """Why Ferrum would refuse a file with these pattern costs, listed per route or plugin config; None if it fits."""
+    if any(sum(costs) > MAX_PLUGIN_PATTERN_COST for costs in costs_by_resource):
+        return (f"the regular expressions of one plugin configuration exceed Ferrum's {MAX_PLUGIN_PATTERN_COST}-byte "
+                "compile limit")
+    shared = sum(max(sum(costs) - FREE_PATTERN_COST_PER_RESOURCE, 0) for costs in costs_by_resource)
+    if shared > MAX_NAMESPACE_PATTERN_COST:
+        return (f"the regular expressions of all routes and plugins together exceed Ferrum's "
+                f"{MAX_NAMESPACE_PATTERN_COST}-byte compile limit for one namespace")
+    return None
+
+
 def regex_problem(pattern: object, *, max_bytes: int = MAX_REGEX_LENGTH) -> str | None:
     """Conservative check that ``pattern`` is accepted by Ferrum's Rust regex engine."""
     if not isinstance(pattern, str) or not pattern:
@@ -553,6 +728,8 @@ def regex_problem(pattern: object, *, max_bytes: int = MAX_REGEX_LENGTH) -> str 
             re.compile(py_pattern)
     except (re.error, OverflowError, RecursionError):
         return "regex does not compile"
+    if regex_compile_cost(pattern) > MAX_PATTERN_COST:
+        return f"regex exceeds Ferrum's compile limit for one pattern ({MAX_PATTERN_COST} bytes, estimated)"
     return None
 
 

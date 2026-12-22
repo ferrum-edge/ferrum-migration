@@ -524,6 +524,9 @@ class CliTest(unittest.TestCase):
                     self.assertIn(needle, conf)
                 self.assertTrue(set(conf_keys(conf)) <= KNOWN_SETTINGS)
                 self.assertNotIn("FERRUM_ADMIN_JWT_SECRET=", conf)
+                # A data plane needs no admin secret and must not hold the control plane's.
+                self.assertEqual("FERRUM_ADMIN_JWT_SECRET_FILE" in conf, mode != "dp")
+                self.assertEqual("Leave FERRUM_ADMIN_JWT_SECRET unset" in conf, mode == "dp")
 
     def test_nginx_profile_values(self):
         out = self.out_dir()
@@ -584,8 +587,8 @@ class CliTest(unittest.TestCase):
 
     def test_env_file_carries_exactly_the_profile_settings(self):
         # Ferrum gives environment variables precedence over ferrum.conf, and the official image sets FERRUM_MODE and
-        # both proxy ports in its environment: ferrum.env must reproduce every active setting, unquoted, so applying
-        # it as environment keeps the listener decision.
+        # FERRUM_LOG_LEVEL in its environment: ferrum.env must reproduce every active setting, unquoted, so applying
+        # it as environment keeps the mode and the listener decision.
         for platform, parts in FIXTURES.items():
             for mode in RUN_MODES:
                 with self.subTest(platform=platform, mode=mode):
@@ -607,7 +610,7 @@ class CliTest(unittest.TestCase):
                     if os.name == "posix":
                         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(out, "ferrum.env")).st_mode), 0o600)
                     steps = json.loads(self.read(out, "migration-report.json"))["next_steps"]
-                    self.assertTrue(any("--env-file ferrum.env" in step and "FERRUM_PROXY_HTTP_PORT=8000" in step
+                    self.assertTrue(any("--env-file ferrum.env" in step and "FERRUM_MODE=database" in step
                                         for step in steps), steps)
 
     def test_disabled_listener_warns_that_environment_overrides_the_profile(self):
@@ -619,7 +622,7 @@ class CliTest(unittest.TestCase):
         report = json.loads(self.read(out, "migration-report.json"))
         found = [c for c in report["caveats"] if c["code"] == "settings-env-precedence"]
         self.assertEqual([c["severity"] for c in found], ["warning"])
-        self.assertIn("FERRUM_PROXY_HTTP_PORT=8000", found[0]["message"])
+        self.assertIn("the environment sets FERRUM_PROXY_HTTP_PORT", found[0]["message"])
         self.assertIn("--env-file ferrum.env", found[0]["action"])
         steps = " ".join(report["next_steps"])
         self.assertIn("ferrum-edge run --mode file --settings ferrum.conf --spec resources.yaml", steps)
@@ -693,7 +696,7 @@ class CliTest(unittest.TestCase):
         # command can be pasted as written.
         self.assertIn("FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE", steps)
         self.assertIn("Compose `environment:`", steps)
-        self.assertIn("docker.io/ferrumedge/ferrum-edge:v1.1.0 run --mode file", steps)
+        self.assertIn("docker.io/ferrumedge/ferrum-edge:v1.2.0 run --mode file", steps)
         self.assertIn("change it in ferrum.env too", self.read(out, "ferrum.conf"))
         self.assertIn("FERRUM_*_SOURCE", self.read(out, "ferrum.env"))
 
@@ -767,6 +770,26 @@ class CliTest(unittest.TestCase):
         self.assertIn("10-event YAML limit", err)
         self.assertIn("--resources-format json", err)
         self.assertFalse(os.path.exists(out_ev))
+
+    def test_patterns_over_ferrum_compile_budget_write_nothing(self):
+        # Every pattern is admissible alone; Ferrum refuses a file whose patterns together cost more than 128 MiB.
+        def convert(name, count):
+            path = os.path.join(self.temp.name, f"{name}.conf")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("server {\n listen 80;\n server_name app.example.test;\n")
+                for index in range(count):
+                    handle.write(f' location ~ "^/r{index}/\\w{{70}}$" {{ proxy_pass http://app.internal:8080; }}\n')
+                handle.write("}\n")
+            out = self.out_dir(name)
+            return run_cli("convert", path, "--from", "nginx", "--out", out), out
+
+        (code, _out, err), out = convert("many-patterns", 40)
+        self.assertEqual(code, 5, err)
+        self.assertIn("compile limit for one namespace", err)
+        self.assertFalse(os.path.exists(out))
+        (code, _out, err), out = convert("few-patterns", 20)
+        self.assertNotEqual(code, 5, err)
+        self.assertTrue(os.path.exists(os.path.join(out, "resources.yaml")))
 
     def test_nonregular_destination_rejected_in_preflight_and_gitignore_published_first(self):
         from unittest import mock
