@@ -32,7 +32,7 @@ _CASE_KEYS = {
 _ASSERTION_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PROBE_KEYS = {"id", "method", "path", "host", "headers", "expect", "ferrum_only", "note"}
 _EXPECT_KEYS = {"forward", "deny", "status", "prime"}
-_FORWARD_KEYS = {"backend", "path"}
+_FORWARD_KEYS = {"backend", "path", "absent_headers"}
 _REPORT_KEYS = {"min_errors", "min_findings", "mentions_any"}
 
 
@@ -55,6 +55,8 @@ class Probe:
     note: str
     #: Sent only to drive state (for example a failure streak); its outcome asserts nothing.
     prime: bool = False
+    #: Lower-case request header names the backend must not receive.
+    absent_headers: list[str] = field(default_factory=list)
 
     @property
     def positive(self) -> bool:
@@ -141,10 +143,13 @@ def _load_probe(raw: dict, case_id: str) -> Probe:
         _require(backend in BACKEND_TAGS, f"{case_id}/{pid}: forward.backend must be one of {BACKEND_TAGS}")
         fpath = forward.get("path")
         _require(isinstance(fpath, str) and fpath.startswith("/"), f"{case_id}/{pid}: forward.path must start with /")
+        absent = _str_list(forward.get("absent_headers", []), f"{case_id}/{pid}: forward.absent_headers")
+        _require(all(name and name == name.lower() for name in absent),
+                 f"{case_id}/{pid}: forward.absent_headers must be lower-case header names")
         if statuses is None:
             statuses = [200]
     else:
-        backend, fpath = None, None
+        backend, fpath, absent = None, None, []
         _require(statuses is not None, f"{case_id}/{pid}: deny probes must list acceptable statuses")
     if isinstance(statuses, int):
         statuses = [statuses]
@@ -153,7 +158,7 @@ def _load_probe(raw: dict, case_id: str) -> Probe:
     return Probe(
         id=pid, method=method, path=path, host=host, headers=dict(headers),
         forward_backend=backend, forward_path=fpath, deny=deny, statuses=list(statuses),
-        ferrum_only=bool(raw.get("ferrum_only", False)), note=str(raw.get("note", "")),
+        ferrum_only=bool(raw.get("ferrum_only", False)), note=str(raw.get("note", "")), absent_headers=absent,
     )
 
 

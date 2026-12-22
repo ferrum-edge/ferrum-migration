@@ -1,9 +1,9 @@
 """Match-set algebra used for fail-closed precedence analysis.
 
-Host lists: ``[]`` means "any host" (Ferrum catch-all tier); ``None`` means
-"unknown host set" (the source used something unrepresentable), which can only
-collide with catch-all routes because Ferrum always prefers exact and wildcard
-host tiers over catch-all routes.
+Host lists: ``[]`` means "any host" (Ferrum catch-all tier); ``None`` means that
+no host of the source match is representable. Here such a route only overlaps
+catch-all routes. A named or wildcard route can receive its requests too: the
+emitter checks that with ``RouteSpec.unrepresented_hosts`` (``ferrum._poison``).
 
 Path spaces use *string-prefix* semantics, a superset of Ferrum's
 segment-boundary prefix matching, so overlap answers are conservative.
@@ -30,6 +30,7 @@ def host_overlap(a: str, b: str) -> bool:
 
 
 def hosts_overlap(a: list[str] | None, b: list[str] | None) -> bool:
+    """Whether two host lists share a host. Unknown hosts (``None``) only count against routes for any host."""
     if a is None and b is None:
         return True
     if a is None:
@@ -49,6 +50,23 @@ def hosts_cover(outer: list[str] | None, inner: list[str] | None) -> bool:
     if not inner:
         return False
     return all(any(host_cover(o, i) for o in outer) for i in inner)
+
+
+def split_host_pattern(name: str) -> tuple[str, str, bool, bool]:
+    """``(prefix, suffix, wildcard, has_port)`` of a source host match Ferrum cannot represent.
+
+    ``prefix`` and ``suffix`` are the literal text before the first and after the last ``*`` (both the whole name
+    when there is none), without the port. A name too long to compare is returned as a wildcard for every host.
+    """
+    text = name.strip().lower()
+    if len(text) > 300:
+        return "", "", True, True
+    base, colon, port = text.rpartition(":")
+    has_port = bool(colon) and "]" not in port and (":" not in base or base.endswith("]"))
+    text = (base if has_port else text).rstrip(".")
+    if "*" not in text:
+        return text, text, False, has_port
+    return text.split("*", 1)[0], text.rsplit("*", 1)[1], True, has_port
 
 
 def single_host_tier(host: str) -> int:

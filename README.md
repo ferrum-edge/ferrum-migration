@@ -229,14 +229,19 @@ rather than opening routes or downgrading security:
   traffic therefore cannot fall through to a broader, less protected route.
 * **Unrepresentable matches poison overlaps.** Routes that match on headers, queries, SNI,
   regex hosts or similar cannot be expressed in Ferrum. Every route Ferrum would prefer for the
-  overlapping requests is refused too.
+  overlapping requests is refused too. A route with one host name Ferrum cannot represent (such as
+  `app.*`) keeps its placeholder on its other hosts, and every route that could receive requests
+  for that name is refused.
+* **Merged placeholders keep the widest match.** Routes that need the same host and path in Ferrum
+  are refused and share one placeholder. It covers what each of them matched, whatever their order
+  in the input.
 * **Case-insensitive paths keep only their exact case.** Envoy `case_sensitive: false` and Istio
   `ignoreUriCase` matches stay migrated for their exact-case path, because Ferrum matches paths
   case-sensitively. Every other route that could receive their case variants (`/API` for `/api`) is
   refused instead of forwarding them; overlap checks compare such paths case-folded.
 * **Precedence is checked, not assumed.** The tool checks first-match order (Envoy, Istio), router
-  priorities (Traefik) and regex-versus-prefix precedence (NGINX, Kong) against Ferrum's specificity
-  order. Unreachable routes are dropped and contradictory pairs are refused.
+  priorities (Traefik), route order (Kong) and regex-versus-prefix precedence (NGINX, Kong) against
+  Ferrum's specificity order. Unreachable routes are dropped and contradictory pairs are refused.
 * **Prefix semantics are guarded.** The source prefix matchers listed below match plain strings,
   so `/api` also matches `/apix`, while Ferrum matches by path segment. Where a broader route has a different
   policy, a `request_termination` guard (`trigger.path_prefix`) is added so `/apix` cannot
@@ -255,10 +260,12 @@ rather than opening routes or downgrading security:
   matches, or prefixes ending in `/`. A refused route's placeholder is guarded the same way, so
   `/adminx` cannot reach a broader, open route when `/admin` was refused. If the broader route
   serves more hosts, the guard still applies to all of them and a `prefix-divergence-refused`
-  error reports the extra 404s. Regex routes that the source's priority kept away from such
-  siblings (an NGINX `^~` prefix, an earlier Envoy/Istio prefix) are guarded the same way when no
-  prefix route in the host tier catches the siblings first. For a refused route, or a competing
-  regex route, a guard that cannot be scoped exactly is still added (fail closed) and reported.
+  error reports the extra 404s. A route for any host on such a sibling path (`/admin-tools` next to
+  `/admin` on a named host) does not receive the named host's requests either. Regex routes that
+  the source's priority kept away from such siblings (an NGINX `^~` prefix, an earlier Envoy/Istio
+  prefix) are guarded the same way when no prefix route in the host tier catches the siblings
+  first. For a refused route, or a competing regex route, a guard that cannot be scoped exactly is
+  still added (fail closed) and reported.
 * **No cross-host fallthrough.** An NGINX server, Envoy virtual host or Istio host never falls
   through to another host's routes. Ferrum can, so a host-only 404 route closes each such scope.
   When another host-only route overlaps a scope without closing exactly its host names, a regex
@@ -447,8 +454,8 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
 * Istio output is an ingress projection only; it makes no claim about mesh behavior.
   `*.svc.cluster.local` destinations are emitted as plain DNS names that must resolve from the
   Ferrum host, unless `--kubernetes-service-discovery` is given (see Options).
-* Host-level refusals (regex `server_name`, unrepresentable domains) only poison catch-all
-  routes; the residual cross-scope risk is described in docs/design.md.
+* An NGINX regex `server_name` is not analysed; docs/design.md describes which routes are refused
+  because of it.
 * Every Ferrum behavior the mappings rely on is cited to Ferrum Edge source in
   [docs/mappings.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/mappings.md)
   ("Resolved from Ferrum Edge source" and "Forwarded path composition").

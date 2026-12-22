@@ -1,14 +1,15 @@
 import contextlib
 import io
 import ipaddress
+import itertools
 import json
 import os
 import tempfile
 import textwrap
 import unittest
 
-from helpers import assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, one_proxy, \
-    plugin, plugins_of, proxies, read_fixture, upstream_of
+from helpers import answer, assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, \
+    one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
 
 from ferrum_migration import util
 from ferrum_migration.cli import main as cli_main
@@ -261,7 +262,7 @@ class NginxSemanticsTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/static")["labels"]["ferrum-migration/status"], "migrated")
         regex = one_proxy(self, result.config, "~.*\\.php")
         guards = [p["config"]["trigger"]["path_prefix"] for p in plugins_of(result.config, regex)
-                  if p["plugin_name"] == "request_termination"]
+                  if p["plugin_name"] == "request_termination" and "trigger" in p["config"]]
         self.assertEqual(guards, ["/static"])
 
     def test_loopback_listener_is_not_exposed(self):
@@ -446,6 +447,52 @@ class NginxSemanticsTest(unittest.TestCase):
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
         self.assertEqual([p.get("listen_path") for p in result.config["proxies"]], ["/api"])
         self.assertIn("prefix-string-siblings", codes(report, "error"))
+
+    def test_locations_on_one_ferrum_path_stay_closed_in_any_order(self):
+        # /admin/ and /admin need one Ferrum path. Their placeholder keeps what NGINX matched for both, /admin.php
+        # included, and location order means nothing to NGINX.
+        locations = ("location /admin/ { deny all; proxy_pass http://app.internal:8080; }",
+                     "location /admin { deny all; proxy_pass http://app.internal:8080; }",
+                     "location / { proxy_pass http://app.internal:8080; }")
+        for order in itertools.permutations(locations):
+            with self.subTest(order=[location.split()[1] for location in order]):
+                result, _, _ = nginx("http { server { listen 80; server_name app.example.test; "
+                                     + " ".join(order) + " } }")
+                assert_structurally_valid(self, result.config)
+                self.assertEqual([answer(result.config, "app.example.test", path)
+                                  for path in ("/admin", "/admin/x", "/admin.php", "/shop")],
+                                 ["refused", "refused", "guard", "migrated"])
+
+    def test_name_ferrum_cannot_represent_is_not_served_by_a_wildcard_server(self):
+        result, report, _ = nginx("""
+            http {
+                server {
+                    listen 80;
+                    server_name admin_x.example.test admin.example.test;
+                    location / { deny all; proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name *.example.test;
+                    location /shop/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 80;
+                    server_name www.example.test;
+                    location /shop/ { proxy_pass http://app.internal:8080; }
+                }
+                server {
+                    listen 80 default_server;
+                    server_name _;
+                    location = /health { return 200 ok; }
+                }
+            }
+        """)
+        assert_structurally_valid(self, result.config)
+        for host in ("admin.example.test", "other.example.test"):
+            self.assertEqual(answer(result.config, host, "/shop/x"), "refused", host)
+        self.assertEqual(answer(result.config, "www.example.test", "/shop/x"), "migrated")
+        self.assertIn("route-refused", codes(report, "error"))
 
     def test_string_prefix_siblings_with_equivalent_fallback_are_not_reported(self):
         # /apix falls back to location / with the same backend and policy, so Ferrum forwards it the same way.
@@ -936,7 +983,10 @@ class NginxFrontendScopeTest(unittest.TestCase):
             }}
             """
             hm_res, hm_rep, _ = nginx(huge_min_conf)
-            self.assertEqual(plugins_of(hm_res.config, one_proxy(self, hm_res.config, "/html")), [])
+            # Only the WebSocket block that every location without an Upgrade header gets.
+            self.assertEqual([p["plugin_name"] for p in plugins_of(hm_res.config,
+                                                                   one_proxy(self, hm_res.config, "/html"))],
+                             ["request_termination"])
             self.assertIn("nginx-gzip", codes(hm_rep, "warning"))
 
         # Malformed or huge proxy_read_timeout values do not backtrack catastrophically or crash int() (and warn).
@@ -4907,3 +4957,97 @@ class NginxUpstreamNameCaseTest(unittest.TestCase):
         # NGINX refuses to start: `duplicate upstream "pool"`.
         with self.assertRaises(InputError):
             self._convert(self.POOL + " upstream pool { server 127.0.0.1:18083; }", "http://pool")
+
+
+class NginxRequestHeaderTest(unittest.TestCase):
+    """proxy_set_header rules, and the request headers NGINX drops for the underscore in their name."""
+
+    def convert(self, *headers, http="", server="listen 80;", other=""):
+        location = " ".join(f"proxy_set_header {header};" for header in headers)
+        result, report, _ = nginx(f"http {{ {http} server {{ {server} server_name app.example.test; "
+                                  f"location / {{ {location} proxy_pass http://app.internal:8080; }} }} {other} }}")
+        assert_structurally_valid(self, result.config)
+        [(status, proxy)] = [(p["labels"]["ferrum-migration/status"], p) for p in result.config["proxies"]
+                             if p.get("backend_host") == "app.internal"
+                             or p["labels"]["ferrum-migration/status"] == "refused"]
+        rules = [(rule["operation"], rule["key"], rule.get("value")) for item in plugins_of(result.config, proxy)
+                 if item["plugin_name"] == "request_transformer" for rule in item["config"]["rules"]]
+        return status, rules, report
+
+    def removed(self, rules):
+        return sorted(key for operation, key, _value in rules if operation == "remove")
+
+    def test_underscore_spellings_of_named_headers_are_removed(self):
+        status, rules, report = self.convert('X-Remote-User ""', "X-Role public")
+        self.assertEqual(status, "migrated")
+        self.assertEqual(self.removed(rules),
+                         ["x-remote-user", "x-remote_user", "x_remote-user", "x_remote_user", "x_role"])
+        self.assertIn(("update", "x-role", "public"), rules)
+        self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-underscore-headers"], ["warning"])
+
+    def test_underscore_spellings_of_headers_ferrum_sets_are_removed(self):
+        status, rules, _report = self.convert("X-Forwarded-For $proxy_add_x_forwarded_for", "X-Real-IP $remote_addr")
+        self.assertEqual(status, "migrated")
+        self.assertEqual(self.removed(rules), ["x-forwarded_for", "x-real_ip", "x_forwarded-for", "x_forwarded_for",
+                                               "x_real-ip", "x_real_ip"])
+
+    def test_spelling_with_its_own_directive_keeps_its_value(self):
+        _status, rules, _report = self.convert("X-Role public", "X_Role internal")
+        self.assertEqual(sorted(rules), [("update", "x-role", "public"), ("update", "x_role", "internal")])
+
+    def test_accepted_underscore_names_stay(self):
+        for http, server, other in (
+            ("underscores_in_headers on;", "listen 80;", ""),
+            ("ignore_invalid_headers off;", "listen 80;", ""),
+            ("", "listen 80; underscores_in_headers on;", ""),
+        ):
+            with self.subTest(http=http, server=server):
+                _status, rules, report = self.convert('X-Remote-User ""', http=http, server=server, other=other)
+                self.assertEqual(rules, [("remove", "x-remote-user", None)])
+                self.assertNotIn("nginx-underscore-headers", codes(report))
+        # One server that drops them decides for all: NGINX may read the default server's setting.
+        for http, setting in (("", ""), ("underscores_in_headers on;", "underscores_in_headers off;")):
+            other = f"server {{ listen 80; server_name b.example.test; {setting} return 204; }}"
+            with self.subTest(http=http, other=other):
+                _status, rules, report = self.convert('X-Remote-User ""', http=http, other=other,
+                                                      server="listen 80; underscores_in_headers on;")
+                self.assertIn("x_remote_user", self.removed(rules))
+                self.assertIn("nginx-underscore-headers", codes(report, "warning"))
+
+    def test_name_with_too_many_hyphens_is_refused(self):
+        self.assertEqual(self.convert('X-A-B-C-D-E-F ""')[0], "migrated")
+        status, _rules, report = self.convert('X-A-B-C-D-E-F-G ""')
+        self.assertEqual(status, "refused")
+        self.assertIn("route-refused", codes(report, "error"))
+        self.assertEqual(self.convert('X-A-B-C-D-E-F-G ""', http="underscores_in_headers on;")[0], "migrated")
+
+    def test_forwarding_headers_ferrum_does_not_generate_are_translated(self):
+        for header, rule in (
+            ('Forwarded ""', ("remove", "forwarded", None)),
+            ('X-Forwarded-Prefix ""', ("remove", "x-forwarded-prefix", None)),
+            ("X-Forwarded-Prefix /app", ("update", "x-forwarded-prefix", "/app")),
+            ("X-Forwarded-Port 443", ("update", "x-forwarded-port", "443")),
+            ("X-Forwarded-Port $server_port", ("update", "x-forwarded-port", "8088")),
+            ("X-Port $server_port", ("update", "x-port", "8088")),
+            ("X-Forwarded-Port $http_x_forwarded_port", ("update", "x-forwarded-port", "$(header.x-forwarded-port)")),
+            ('X-Real-IP ""', ("remove", "x-real-ip", None)),
+        ):
+            with self.subTest(header=header):
+                status, rules, report = self.convert(header, server="listen 8088;")
+                self.assertEqual(status, "migrated")
+                self.assertIn(rule, rules)
+                self.assertNotIn("nginx-forwarded-headers", codes(report))
+
+    def test_forwarding_value_that_is_not_reproduced_removes_the_header(self):
+        # $server_port differs between the listeners of this server; $scheme inside a value is not translated.
+        both = "listen 80; listen 443 ssl; ssl_certificate /etc/synthetic/server.crt; " \
+               "ssl_certificate_key /etc/synthetic/server.key;"
+        for header, name in (("X-Forwarded-Port $server_port", "x-forwarded-port"),
+                             ('Forwarded "proto=$scheme"', "forwarded")):
+            with self.subTest(header=header):
+                status, rules, report = self.convert(header, server=both)
+                self.assertEqual(status, "migrated")
+                self.assertEqual([rule for rule in rules if rule[1] == name], [("remove", name, None)])
+                self.assertIn("nginx-forwarded-headers", codes(report, "warning"))
+        # Any other header keeps refusing the route.
+        self.assertEqual(self.convert("X-Port $server_port", server=both)[0], "refused")

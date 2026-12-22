@@ -76,10 +76,58 @@ def plugins_of(config: dict, proxy: dict) -> list[dict]:
     return [by_id[pid] for pid in ids]
 
 
+def own_plugins_of(config: dict, proxy: dict) -> list[dict]:
+    """The plugins that come from the input: without the shared header rules every Kong and Traefik route gets."""
+    return [item for item in plugins_of(config, proxy) if "forwarded-headers" not in item["id"]]
+
+
 def plugin(test, config: dict, proxy: dict, name: str) -> dict:
     matches = [p for p in plugins_of(config, proxy) if p["plugin_name"] == name]
     test.assertTrue(matches, f"plugin {name} not attached to {proxy['id']}")
     return matches[0]
+
+
+def answering_proxy(config: dict, host: str, path: str) -> dict | None:
+    """The proxy Ferrum Edge routes a request to (host tier, then exact, longest prefix, regex, host-only)."""
+    best = None
+    for index, proxy in enumerate(config["proxies"]):
+        listen, hosts = proxy.get("listen_path"), proxy.get("hosts", [])
+        wildcards = [len(entry) for entry in hosts if entry.startswith("*.") and host.endswith(entry[1:])]
+        if host in hosts:
+            tier = (0, 0)
+        elif wildcards:
+            tier = (1, -max(wildcards))
+        elif not hosts:
+            tier = (2, 0)
+        else:
+            continue
+        if listen is None:
+            match = (3, 0)
+        elif listen.startswith("="):
+            match = (0, 0) if path == listen[1:] else None
+        elif listen.startswith("~"):
+            match = (2, 0) if re.fullmatch(listen[1:], path) else None
+        else:
+            match = (1, -len(listen)) if listen == "/" or path == listen or path.startswith(listen + "/") else None
+        if match is None:
+            continue
+        key = (tier[0], match[0], tier[1], match[1], index)
+        if best is None or key < best[0]:
+            best = (key, proxy)
+    return best[1] if best else None
+
+
+def answer(config: dict, host: str, path: str) -> str:
+    """What answers a request: the status label of its proxy (``migrated`` = a backend), or ``guard`` for a path
+    trigger on that proxy; ``none`` when no proxy matches."""
+    proxy = answering_proxy(config, host, path)
+    if proxy is None:
+        return "none"
+    for item in plugins_of(config, proxy):
+        prefix = (item["config"].get("trigger") or {}).get("path_prefix")
+        if item["plugin_name"] == "request_termination" and prefix is not None and path.startswith(prefix):
+            return "guard"
+    return proxy["labels"]["ferrum-migration/status"]
 
 
 def upstream_of(config: dict, proxy: dict) -> dict:

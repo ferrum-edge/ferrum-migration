@@ -1,18 +1,19 @@
+import itertools
 import json
 import textwrap
 import unittest
 
 import yaml
 
-from helpers import assert_structurally_valid, codes, live_routes, migrate, one_proxy, plugin, plugins_of, proxies, \
-    read_fixture, upstream_of
+from helpers import answer, assert_structurally_valid, codes, live_routes, migrate, one_proxy, own_plugins_of, plugin, \
+    plugins_of, proxies, read_fixture, upstream_of
 
 from ferrum_migration.errors import InputError
 from ferrum_migration.limits import Limits
 from ferrum_migration.report import Report
 from ferrum_migration.sources.common import SourceContext
 from ferrum_migration.sources.traefik import CONTROLS_ASSERTION_FLAG, RuleError, evaluate_term, \
-    parent_refs_violations, rule_to_dnf, translate, typed_field_problems
+    parent_refs_violations, rule_envelope, rule_to_dnf, translate, typed_field_problems
 
 
 def asserted(text, **kwargs):
@@ -48,10 +49,78 @@ class TraefikRuleTest(unittest.TestCase):
             with self.assertRaises(RuleError):
                 rule_to_dnf(rule, 32)
 
+    def test_envelope_of_a_rule_that_is_not_translated(self):
+        for rule, expected in (
+            ("Host(`A.example.com`, `b.example.com`) && PathPrefix(`/x`)", (["a.example.com", "b.example.com"], "/x")),
+            ("(Host(`a.example.com`) && Path(`/x/y`)) || (Host(`b.example.com`) && Path(`/x/y`))",
+             (["a.example.com", "b.example.com"], "/x/y")),
+            ("Host(`a.example.com`) && (Host(`a.example.com`) || Host(`b.example.com`)) && PathPrefix(`/x`) "
+             "&& PathPrefix(`/x/y`)", (["a.example.com"], "/x/y")),
+            ("Host(`a.example.com`) && !PathPrefix(`/x`)", (["a.example.com"], "/")),
+            ("Host(`a.example.com`) || PathPrefix(`/x`)", ([], "/")),
+            ("HostRegexp(`.*`) && PathPrefix(`/x`)", ([], "/x")),
+            ("Host(a.example.com)", ([], "/")),
+            ("(" * 40 + "Host(`a.example.com`)" + ")" * 40, ([], "/")),
+        ):
+            with self.subTest(rule=rule[:60]):
+                self.assertEqual(rule_envelope(rule), expected)
+
     def test_expansion_cap(self):
         rule = " && ".join(f"(PathPrefix(`/a{i}`) || PathPrefix(`/b{i}`))" for i in range(8))
         with self.assertRaises(RuleError):
             rule_to_dnf(rule, 32)
+
+
+class TraefikUntranslatedRuleTest(unittest.TestCase):
+    """A router whose rule is not translated keeps every request it may match away from the other routers."""
+
+    HOST = "Host(`app.example.test`)"
+
+    def _convert(self, routers):
+        doc = {"http": {
+            "routers": {name: {"service": "app", **router} for name, router in routers.items()},
+            "middlewares": {"local-only": {"ipAllowList": {"sourceRange": ["127.0.0.1/32"]}}},
+            "services": {"app": {"loadBalancer": {"servers": [{"url": "http://app.internal:8080"}]}}}}}
+        result, report, _ = asserted(json.dumps(doc), fmt="json")
+        assert_structurally_valid(self, result.config)
+        return result.config, report
+
+    def test_fallback_routers_do_not_receive_its_requests(self):
+        many = " || ".join(["Host(`app.example.test`)"] + [f"Host(`h{i}.example.test`)" for i in range(40)])
+        for label, rule, hosts_known in (
+            ("long", self.HOST + " && PathPrefix(`/`)" * 300, True),
+            ("alternatives", f"({many}) && PathPrefix(`/`)", True),
+            ("nested", "(" * 40 + self.HOST + ")" * 40, False),
+            ("unreadable", "Host(app.example.test)", False),
+        ):
+            for fallback in (self.HOST, self.HOST + " && PathPrefix(`/`)", self.HOST + " && PathPrefix(`/users`)",
+                             "PathPrefix(`/`)", "PathPrefix(`/users`)"):
+                with self.subTest(rule=label, fallback=fallback):
+                    config, report = self._convert({
+                        "protected": {"rule": rule, "priority": 100, "middlewares": ["local-only"]},
+                        "fallback": {"rule": fallback, "priority": 1},
+                        "other": {"rule": "Host(`other.example.org`)", "priority": 2}})
+                    self.assertEqual(answer(config, "app.example.test", "/users/1"), "refused")
+                    self.assertEqual(answer(config, "other.example.org", "/users/1"),
+                                     "migrated" if hosts_known else "refused")
+                    self.assertIn("route-refused", codes(report, "error"))
+
+    def test_only_the_path_it_may_match_is_closed(self):
+        config, _ = self._convert({
+            "protected": {"rule": self.HOST + " && PathPrefix(`/admin`)" * 300, "priority": 100},
+            "fallback": {"rule": self.HOST, "priority": 1}})
+        self.assertEqual([answer(config, "app.example.test", path) for path in ("/admin/x", "/admin.php", "/shop")],
+                         ["refused", "guard", "migrated"])
+
+    def test_routers_on_one_ferrum_path_stay_closed_in_any_order(self):
+        rules = {"dir": self.HOST + " && PathPrefix(`/admin/`)", "plain": self.HOST + " && PathPrefix(`/admin`)",
+                 "root": self.HOST}
+        for order in itertools.permutations(rules):
+            with self.subTest(order=order):
+                config, _ = self._convert({name: {"rule": rules[name]} for name in order})
+                self.assertEqual([answer(config, "app.example.test", path)
+                                  for path in ("/admin", "/admin/x", "/admin.php", "/shop")],
+                                 ["refused", "refused", "guard", "migrated"])
 
 
 class TraefikFixtureTest(unittest.TestCase):
@@ -1331,7 +1400,7 @@ class TraefikHardeningTest(unittest.TestCase):
         # excludedContentTypes omits compression; body-enabled mirror (mirrorBody: true) is dropped so Ferrum's
         # body-mirroring ceiling never returns 413 on chunked uploads that Traefik forwarded unmirrored.
         excl = one_proxy(self, result.config, "/excl", "a.example.test")
-        self.assertEqual(plugins_of(result.config, excl), [])
+        self.assertEqual(own_plugins_of(result.config, excl), [])
         self.assertIn("traefik-compress", codes(report, "warning"))
         self.assertIn("traefik-mirroring", codes(report, "warning"))
         # Wildcard/invalid media types (*/*, */json, text/*, application/vnd.*+json) omit compression (never widen).
@@ -1346,7 +1415,7 @@ class TraefikHardeningTest(unittest.TestCase):
             })
             ct_res, ct_rep, _ = asserted(bad_ct_doc)
             ct_p = one_proxy(self, ct_res.config, "/api", "a.example.test")
-            self.assertEqual(plugins_of(ct_res.config, ct_p), [], bad_ct)
+            self.assertEqual(own_plugins_of(ct_res.config, ct_p), [], bad_ct)
             self.assertIn("traefik-compress", codes(ct_rep, "warning"))
         # Mirror on a path-rewriting route (stripPrefix) or HTTPS mirror with insecureSkipVerify: true is dropped;
         # buffering.maxResponseBodyBytes ordered before compress (including via chain) is refused.
@@ -1635,7 +1704,7 @@ class TraefikHardeningTest(unittest.TestCase):
             zt_res = asserted(zero_tm_doc)[0]
             zt_p = one_proxy(self, zt_res.config, "/api", "a.example.test")
             self.assertEqual(zt_p["labels"]["ferrum-migration/status"], "migrated", zero_dur)
-            self.assertEqual([p["plugin_name"] for p in plugins_of(zt_res.config, zt_p)], ["request_mirror"])
+            self.assertEqual([p["plugin_name"] for p in own_plugins_of(zt_res.config, zt_p)], ["request_mirror"])
             self.assertEqual(plugin(self, zt_res.config, zt_p, "request_mirror")["config"]["mirror_host"],
                              "shadow.internal")
         # Buffering > 10 MiB warns about SSE rejection and raising FERRUM_MAX_RESPONSE_BODY_SIZE_BYTES.
@@ -2053,7 +2122,7 @@ class TraefikHardeningTest(unittest.TestCase):
             }
         })
         oc_res, oc_rep, _ = asserted(over_comp_doc)
-        self.assertEqual(plugins_of(oc_res.config, one_proxy(self, oc_res.config, "/api", "a.example.test")), [])
+        self.assertEqual(own_plugins_of(oc_res.config, one_proxy(self, oc_res.config, "/api", "a.example.test")), [])
         self.assertIn("traefik-compress", codes(oc_rep, "warning"))
         # Isolated pathless gRPC healthCheck emits a traefik-health warning; pathless HTTP healthCheck: {} maps to
         # '/' with Traefik's 200-399 healthy status range.
@@ -2178,7 +2247,7 @@ class TraefikAuditFixesTest(unittest.TestCase):
         self.assertNotIn("route-shadowed", codes(rep, "warning"))
         admin_p = one_proxy(self, res.config, "/admin", "api.example.com")
         self.assertEqual(admin_p["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual([p["plugin_name"] for p in plugins_of(res.config, admin_p)], ["basic_auth"])
+        self.assertEqual([p["plugin_name"] for p in own_plugins_of(res.config, admin_p)], ["basic_auth"])
 
         # Symmetrically under --tls-only, a higher-priority plaintext router must NEVER shadow/delete an HTTPS router.
         sym = yaml.safe_dump({
@@ -2425,3 +2494,38 @@ class TraefikNegativePriorityTest(unittest.TestCase):
         result, report, _ = self._convert(2, 1)
         self.assertEqual(proxies(result.config, "=/items"), [])
         self.assertIn("route-shadowed", codes(report, "warning"))
+
+
+class TraefikForwardedHeadersTest(unittest.TestCase):
+    """Traefik removes forwarding headers of untrusted clients before its middlewares run; Ferrum passes most on."""
+
+    def rules(self, rule, middlewares=None):
+        doc = {"http": {
+            "routers": {"r": {"rule": rule, "service": "s", "middlewares": list(middlewares or {})}},
+            "middlewares": middlewares or {"unused": {"addPrefix": {"prefix": "/unused"}}},
+            "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}}}}
+        result, report, _ = asserted(json.dumps(doc), fmt="json")
+        assert_structurally_valid(self, result.config)
+        [proxy] = [p for p in result.config["proxies"] if p.get("backend_host") == "s.internal"
+                   and p["labels"]["ferrum-migration/status"] == "migrated"]
+        found = [r for p in plugins_of(result.config, proxy) if p["plugin_name"] == "request_transformer"
+                 for r in p["config"]["rules"]]
+        return [(r["operation"], r["key"], r.get("value")) for r in found], report
+
+    REMOVED = [("remove", f"x-forwarded-{name}", None)
+               for name in ("port", "server", "uri", "method", "tls-client-cert", "tls-client-cert-info")]
+
+    def test_values_of_the_client_are_removed(self):
+        rules, report = self.rules("PathPrefix(`/api/`)")
+        self.assertEqual(rules, [*self.REMOVED, ("remove", "x-forwarded-prefix", None)])
+        self.assertIn("traefik-forwarded-headers", codes(report, "warning"))
+
+    def test_stripped_prefix_is_sent(self):
+        rules, _report = self.rules("PathPrefix(`/api/`)", {"strip": {"stripPrefix": {"prefixes": ["/api"]}}})
+        self.assertEqual(rules, [*self.REMOVED, ("update", "x-forwarded-prefix", "/api")])
+
+    def test_values_of_a_headers_middleware_are_kept(self):
+        rules, _report = self.rules("PathPrefix(`/api/`)", {"port": {"headers": {"customRequestHeaders": {
+            "X-Forwarded-Port": "8443", "X-Forwarded-Prefix": "/public"}}}})
+        self.assertEqual(rules, [*self.REMOVED, ("remove", "x-forwarded-prefix", None),
+                                 ("update", "x-forwarded-port", "8443"), ("update", "x-forwarded-prefix", "/public")])

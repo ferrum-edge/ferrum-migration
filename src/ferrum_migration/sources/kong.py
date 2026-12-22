@@ -13,15 +13,16 @@ import ipaddress
 import math
 import re
 from collections import Counter
+from dataclasses import dataclass
 from typing import Any
 
-from .. import util
+from .. import matching, util
 from ..errors import InputError
 from ..model import BackendRef, ConsumerSpec, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..safe_load import load_structured
-from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, check_route_budget, cookie_path_ok,
-                     correlation_id_header_ok, cors_config, hash_on_value,
+from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules, check_route_budget, cookie_path_ok,
+                     correlation_id_header_ok, cors_config, forwarded_header_rules, hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
                      is_canonical_http_origin, mapping, query_rule, request_header_rule, response_header_rule, seq,
                      retry_buffering_message, str_list, streaming_body_limit_message)
@@ -72,6 +73,109 @@ KONG_TERMINATION_PRECEDING = {
     "basic-auth": "basic_auth", "acl": "access_control", "rate-limiting": "rate_limiting",
     "request-size-limiting": "request_size_limiting",
 }
+#: Kong's bits for the attributes a route matches on (kong/router/traditional.lua MATCH_RULES). Routes that match on
+#: headers, SNIs, sources or destinations are refused.
+_MATCH_HOST, _MATCH_URI, _MATCH_METHOD = 0x40, 0x10, 0x08
+
+
+@dataclass(frozen=True)
+class _KongOrder:
+    """What Kong sorts one path of a route by (it handles every path of a route as a route of its own)."""
+
+    category: int
+    plain_hosts: bool
+    regex: bool
+    regex_priority: int
+    path_length: int
+    #: The ``regex_priority`` of a path that is no regex: only some Kong versions before 3.0 sort by it.
+    unused_priority: int = 0
+
+    @property
+    def weight(self) -> int:
+        return self.category.bit_count()
+
+    @property
+    def rank(self) -> tuple[bool, bool, int, int]:
+        """The order below the attribute count, the same in both routers for the attributes migrated here."""
+        return (self.plain_hosts, self.regex, self.regex_priority, self.path_length)
+
+
+def _compatible_prefers(a: _KongOrder, b: _KongOrder) -> bool | None:
+    """``traditional_compatible``, the default since Kong 3.0 (kong/router/transform.lua ``get_priority``)."""
+    key_a, key_b = (a.weight, a.rank), (b.weight, b.rank)
+    return None if key_a == key_b else key_a > key_b
+
+
+def _traditional_prefers(a: _KongOrder, b: _KongOrder, hosts_a: list[str], hosts_b: list[str]) -> bool | None:
+    """``traditional`` (kong/router/traditional.lua ``sort_categories``, ``sort_routes``, ``find_match``).
+
+    Routes that match on the same attributes form one category. Kong first tries the smallest set of the category's
+    routes that share the request's host entry, path or method, and only then the whole category in order. A
+    lower-ranked route therefore comes first when one of those sets holds it without the higher-ranked route.
+    """
+    if a.category != b.category:
+        return (a.weight, a.category) > (b.weight, b.category)
+    if a.rank == b.rank:
+        return None
+    a_first = a.rank > b.rank
+    first, second = (a, b) if a_first else (b, a)
+    first_hosts, second_hosts = (hosts_a, hosts_b) if a_first else (hosts_b, hosts_a)
+    if (second.regex, second.path_length) > (first.regex, first.path_length):
+        return None
+    if first.plain_hosts == second.plain_hosts and second.unused_priority > first.unused_priority:
+        return None
+    wildcards = [host for host in first_hosts if host.startswith("*.")]
+    if any(host not in first_hosts and any(matching.host_overlap(wildcard, host) for wildcard in wildcards)
+           for host in second_hosts):
+        return None
+    return a_first
+
+
+def _covering_wildcards(host: str) -> list[str]:
+    """The other wildcard entries that cover a host entry: ``*.b.c`` and ``*.c`` for ``a.b.c``."""
+    if util.normalize_host(host) is None:
+        return []  # not a host name Ferrum can represent
+    labels = host.split(".")
+    return ["*." + ".".join(labels[start:]) for start in range(2 if host.startswith("*.") else 1, len(labels))]
+
+
+def _same_handling(a: RouteSpec, b: RouteSpec) -> bool:
+    """Whether both routes treat a request alike, so that it does not matter which one is chosen."""
+    if a.refusals or b.refusals:
+        return False
+    if a.termination is None and any(route.strip and route.kind != "hostonly" for route in (a, b)):
+        return False
+    return all(getattr(a, name) == getattr(b, name) for name in (
+        "termination", "backend", "backend_path", "preserve_host", "retry", "connect_timeout_ms", "read_timeout_ms",
+        "write_timeout_ms", "requires_tls", "protocols")) and (
+        [(p.name, p.config, p.shared_key) for p in a.plugins] == [(p.name, p.config, p.shared_key) for p in b.plugins])
+
+
+class _PathRoutes:
+    """The prefix and host-only routes of one path, found by host or by Kong order."""
+
+    def __init__(self) -> None:
+        self.by_host: dict[str, list[RouteSpec]] = {}
+        self.under_wildcard: dict[str, list[RouteSpec]] = {}
+        self.named: dict[_KongOrder, list[RouteSpec]] = {}
+        self.any_host: dict[_KongOrder, list[RouteSpec]] = {}
+
+    def add(self, route: RouteSpec, order: _KongOrder) -> None:
+        (self.named if route.hosts else self.any_host).setdefault(order, []).append(route)
+        for host in route.hosts or []:
+            self.by_host.setdefault(host, []).append(route)
+            for wildcard in _covering_wildcards(host):
+                self.under_wildcard.setdefault(wildcard, []).append(route)
+
+    def sharing_a_host(self, hosts: list[str]) -> list[RouteSpec]:
+        """The routes whose own host entries overlap ``hosts``."""
+        found: dict[int, RouteSpec] = {}
+        for host in hosts:
+            for table, key in ((self.by_host, host), (self.under_wildcard, host),
+                               *((self.by_host, wildcard) for wildcard in _covering_wildcards(host))):
+                for route in table.get(key, []):
+                    found[id(route)] = route
+        return list(found.values())
 
 
 def translate(text: str, fmt: str, ctx: SourceContext) -> Plan:
@@ -175,10 +279,11 @@ class _Kong:
         self.global_cors: PluginSpec | None = None
         self.global_cors_refusal: str | None = None
         self.has_global_termination: bool = False
+        self.forwarded_headers_replaced = False
         self.global_termination: tuple[str, dict] | None = None
         self.stream_only_plugins_reported: set[int] = set()
-        # Per regex RouteSpec (by id): (route_index, (match_weight, plain_host_only, regex_priority)).
-        self.regex_meta: dict[int, tuple[int, tuple[int, bool, int]]] = {}
+        #: Per RouteSpec (by id): the index of its Kong route and what Kong orders it by.
+        self.order: dict[int, tuple[int, _KongOrder]] = {}
         self.filter_chain_services: set[str] = set()
         self.service_inline_filter_chains: set[str] = set()
         self.filter_chain_routes: set[int] = set()
@@ -251,10 +356,20 @@ class _Kong:
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         self._check_disabled_service_interactions()
         self._check_regex_overlaps()
+        self._check_route_order()
         self._build_consumers(consumers)
         self._note_certificates()
         # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
         self.plan.final_route_reports.append(self._report_retries)
+        if self.forwarded_headers_replaced:
+            self.report.warning(
+                "kong-forwarded-headers", "kong forwarding headers",
+                "Kong sends the backend its own X-Forwarded-Port, X-Forwarded-Path and, for a stripped path, "
+                "X-Forwarded-Prefix. Ferrum generates none of them, so the migrated routes set X-Forwarded-Prefix to "
+                "the path they strip and remove the other values a client or proxy sent (also those of a proxy in "
+                "trusted_ips, which Kong passes on).",
+                "Check that no backend needs X-Forwarded-Port or X-Forwarded-Path; X-Forwarded-Proto and "
+                "X-Forwarded-Host are still sent.")
         if self.client_ip_asserted_used:
             self.report.warning(
                 "kong-trusted-ips-asserted", "kong client address",
@@ -1634,6 +1749,11 @@ class _Kong:
         if route.get("path_handling") == "v1":
             self.report.info("kong-path-handling", ref, "path_handling v1 slash-joining is approximated by Ferrum's "
                              "backend_path composition; verify forwarded paths.")
+        # An explicit empty list counts as "no wildcard" in Kong; a missing one does not.
+        plain_hosts = route.get("hosts") is not None and not any("*" in host for host in hosts)
+        # Kong compares hosts without case. An entry Ferrum cannot represent is refused by the emitter.
+        hosts = [util.normalize_host(host) or host for host in hosts]
+        category = ((_MATCH_HOST if hosts else 0) | (_MATCH_URI if paths else 0) | (_MATCH_METHOD if methods else 0))
         entries: list[str | None] = list(paths) if paths else [None]
         for number, path in enumerate(entries):
             spec = RouteSpec(ref=ref if len(entries) == 1 else f"{ref} path #{number + 1}",
@@ -1675,10 +1795,11 @@ class _Kong:
                 # prefixes (/api also matches /apix); `expression` routes are refused above. Ferrum matches by
                 # path segment, so the emitter reports siblings it cannot route equivalently.
                 spec.report_prefix_siblings = True
-            if spec.kind == "regex":
-                match_weight = 1 + (1 if spec.hosts else 0) + (1 if spec.methods else 0)
-                plain_host_only = bool(spec.hosts) and all("*" not in h for h in spec.hosts)
-                self.regex_meta[id(spec)] = (index, (match_weight, plain_host_only, regex_priority))
+            is_regex = spec.kind == "regex"
+            self.order[id(spec)] = (index, _KongOrder(
+                category, plain_hosts, is_regex, regex_priority if is_regex else 0,
+                0 if is_regex or path is None else len(path.encode("utf-8")),
+                regex_priority if self.format_version != "3.0" and not is_regex else 0))
             for condition in extra:
                 spec.refuse(f"matches on {condition}, which Ferrum cannot express")
                 spec.extra_conditions = True
@@ -1741,7 +1862,23 @@ class _Kong:
                                         "Add health checks to the Ferrum upstream so failed targets leave the "
                                         "rotation.")
                 spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in plugins]
+                self._replace_forwarded_headers(spec, strip)
             self.plan.routes.append(spec)
+
+    def _replace_forwarded_headers(self, spec: RouteSpec, strip: bool) -> None:
+        """Keep a client's X-Forwarded-Port, -Path and -Prefix from the backend, as Kong does.
+
+        Kong computes them for every request that does not come from ``trusted_ips`` (kong/runloop/handler.lua) and
+        sends its own values after every plugin has run (kong/templates/nginx_kong.lua), so these rules come last.
+        """
+        if not any(plugin.name == "request_transformer" for plugin in spec.plugins):
+            # In Ferrum a route's own request_transformer replaces the global one, so the route keeps those rules.
+            spec.plugins.extend(PluginSpec(plugin.name, plugin.config, plugin.ref, "global-request-transformer")
+                                for plugin in self.plan.global_plugins if plugin.name == "request_transformer")
+        prefix = spec.path if strip and spec.kind == "prefix" and spec.path != "/" else None
+        add_request_rules(spec.plugins, forwarded_header_rules(("x-forwarded-port", "x-forwarded-path"), prefix),
+                          spec.ref, first=False)
+        self.forwarded_headers_replaced = True
 
     def _report_retries(self) -> None:
         """Once per conversion, report what the migrated service retries do not reproduce."""
@@ -1791,24 +1928,88 @@ class _Kong:
                     "Remove disabled services or replace overlapping regex routes before converting again.",
                 )
 
-    def _check_regex_overlaps(self) -> None:
-        """Preserve Kong traditional-router regex precedence where representable and refuse conflicting overlaps."""
-        from .. import matching
+    def _kong_prefers(self, a: RouteSpec, b: RouteSpec) -> bool | None:
+        """Whether Kong tries ``a`` before ``b`` for a request both match; ``None`` when that depends.
 
-        # Reorder active regex routes into Kong's traditional-router precedence order
-        # (match_weight desc, plain_host_only desc, regex_priority desc, stable on input position)
-        # so Ferrum Edge's config-order regex evaluation preserves representable Kong priority.
+        The input does not name the ``router_flavor``, and Kong 3.x also reads the older formats, so both routers
+        must agree.
+        """
+        order_a, order_b = self.order[id(a)][1], self.order[id(b)][1]
+        verdict = _traditional_prefers(order_a, order_b, a.hosts or [], b.hosts or [])
+        return verdict if _compatible_prefers(order_a, order_b) is verdict else None
+
+    def _check_route_order(self) -> None:
+        """Refuse overlapping prefix and host-only routes that Kong and Ferrum would choose between differently.
+
+        Kong first counts the attributes a route matches on (hosts, paths, methods). Ferrum first compares hosts: an
+        exact host, then a wildcard, then no host (``src/router_cache.rs``). Two literal paths overlap when one is a
+        prefix of the other, so each route is compared with the routes on the prefixes of its own path only.
+        """
+        routes = [route for route in self.plan.routes if id(route) in self.order and route.kind != "regex"
+                  and not route.skip and not route.extra_conditions]
+        by_path: dict[str, _PathRoutes] = {}
+        for route in routes:
+            by_path.setdefault(route.path or "", _PathRoutes()).add(route, self.order[id(route)][1])
+        lengths = sorted({len(path) for path in by_path})
+        # As many comparisons as the pairwise analyses of max_precedence_routes routes need.
+        budget = self.ctx.limits.max_precedence_routes ** 2 // 2
+        for route in routes:
+            path = route.path or ""
+            for length in lengths:
+                if length > len(path):
+                    break
+                group = by_path.get(path[:length])
+                if group is None:
+                    continue
+                others = group.sharing_a_host(route.hosts or [])
+                # Between a route with hosts and one without, Ferrum always takes the one with hosts. Routes of equal
+                # order get the same answer from Kong, so a whole set that agrees needs no comparison.
+                for table, ferrum in ((group.any_host, True),) if route.hosts else (
+                        (group.any_host, None), (group.named, False)):
+                    for members in table.values():
+                        if ferrum is None or self._kong_prefers(route, members[0]) is not ferrum:
+                            others += members
+                budget -= len(others)
+                if budget < 0:
+                    raise InputError("too many overlapping Kong routes for precedence analysis")
+                for other in others:
+                    self._compare_order(route, other)
+
+    def _compare_order(self, a: RouteSpec, b: RouteSpec) -> None:
+        if a is b or self.order[id(a)][0] == self.order[id(b)][0]:
+            return
+        if a.protocols and b.protocols and not (a.protocols & b.protocols):
+            return
+        if not matching.methods_overlap(a.methods, b.methods):
+            return
+        kong = self._kong_prefers(a, b)
+        if kong is not None and kong is matching.ferrum_prefers(a, b):
+            return
+        if a.kind == b.kind and a.path == b.path \
+                and any(tier_a == tier_b for tier_a, tier_b in matching.overlapping_tier_pairs(a.hosts, b.hosts)):
+            return  # one Ferrum host/path slot: the emitter refuses both
+        if _same_handling(a, b):
+            return
+        for route, other in ((a, b), (b, a)):
+            route.refuse(
+                f"overlaps {other.ref}, and Kong and Ferrum would pick different ones for some requests (Kong first "
+                "counts the match attributes, Ferrum first compares hosts)" if kong is not None else
+                f"overlaps {other.ref}, and which of the two Kong picks depends on its router_flavor or on when the "
+                "routes were created, which the input does not show")
+
+    def _check_regex_overlaps(self) -> None:
+        """Preserve Kong's regex precedence where representable and refuse conflicting overlaps."""
+        # Reorder active regex routes into Kong's precedence order (stable on input position) so Ferrum Edge's
+        # config-order regex evaluation preserves representable Kong priority.
         regex_positions = [i for i, r in enumerate(self.plan.routes) if r.kind == "regex" and not r.skip]
         if len(regex_positions) > self.ctx.limits.max_precedence_routes:
             raise InputError(f"more than {self.ctx.limits.max_precedence_routes} Kong regex routes for precedence analysis")
         if len(regex_positions) > 1:
-            ordered = sorted(
-                ((pos, self.plan.routes[pos]) for pos in regex_positions),
-                key=lambda item: (
-                    tuple(-int(v) for v in self.regex_meta.get(id(item[1]), (0, (0, False, 0)))[1]),
-                    item[0],
-                ),
-            )
+            def precedence(item: tuple[int, RouteSpec]) -> tuple:
+                order = self.order[id(item[1])][1]
+                return (-order.weight, *(-int(value) for value in order.rank), item[0])
+
+            ordered = sorted(((pos, self.plan.routes[pos]) for pos in regex_positions), key=precedence)
             for target_pos, (_, route) in zip(regex_positions, ordered):
                 self.plan.routes[target_pos] = route
 
@@ -1825,23 +2026,29 @@ class _Kong:
 
         # Check regex-vs-regex overlaps against Kong's traditional-router precedence and Ferrum's router order.
         for idx, a in enumerate(regexes):
-            route_idx_a, key_a = self.regex_meta.get(id(a), (-1, (0, False, 0)))
+            route_idx_a, order_a = self.order[id(a)]
             for b in regexes[idx + 1:]:
-                route_idx_b, key_b = self.regex_meta.get(id(b), (-2, (0, False, 0)))
+                route_idx_b, order_b = self.order[id(b)]
                 if route_idx_a == route_idx_b:
                     continue
                 if a.protocols and b.protocols and not (a.protocols & b.protocols):
                     continue
                 if not matching.route_overlaps(a, b):
                     continue
-                if key_a == key_b:
+                if order_a == order_b:
                     a.refuse(f"regex path overlaps {b.ref} with equal Kong regex precedence; order cannot be proven "
                              "equivalent in Ferrum")
                     b.refuse(f"regex path overlaps {a.ref} with equal Kong regex precedence; order cannot be proven "
                              "equivalent in Ferrum")
                     continue
-                # Because regexes were sorted descending by key, key_a > key_b (Kong prefers a over b, and a
-                # sits before b in config order). Verify Ferrum picks a over b on every overlapping request.
+                # The regexes were sorted by Kong's order, so Kong prefers a over b unless its routers disagree, and
+                # a sits before b in config order. Verify Ferrum picks a over b on every overlapping request.
+                if self._kong_prefers(a, b) is None:
+                    a.refuse(f"regex path overlaps {b.ref}, and which of the two Kong picks depends on its "
+                             "router_flavor, which the input does not show")
+                    b.refuse(f"regex path overlaps {a.ref}, and which of the two Kong picks depends on its "
+                             "router_flavor, which the input does not show")
+                    continue
                 if not matching.methods_cover(a.methods, b.methods):
                     reason = (f"regex path overlaps {b.ref} with different method restrictions; Ferrum evaluates "
                               "allowed_methods after route matching and cannot fall through on non-matching methods")
