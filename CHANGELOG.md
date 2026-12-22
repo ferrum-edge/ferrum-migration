@@ -170,6 +170,22 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   - Envoy and Istio: when a virtual host lists `*` and names of its own, another virtual host's routes for a wildcard
     over one of those names are refused, because Ferrum would send them that name's requests.
 
+- Kong, Traefik and NGINX: migrated routes treat request headers from the client as the source did in more cases.
+  Existing conversions change their `request_transformer` rules, so convert again.
+  - Ferrum Edge generates only `X-Forwarded-For`, `-Proto` and `-Host`; the converter assumed that it owns every
+    forwarding header. Kong routes now set or remove `X-Forwarded-Port`, `-Path` and `-Prefix` (warning
+    `kong-forwarded-headers`), and Traefik routes remove `X-Forwarded-Port`, `-Server`, `-Uri`, `-Method`, `-Prefix` and
+    `-Tls-Client-Cert(-Info)` before the router's own header rules (warning `traefik-forwarded-headers`). Both send the
+    prefix a route strips as `X-Forwarded-Prefix`, as Kong and Traefik do.
+  - NGINX: `proxy_set_header X-Forwarded-Port`, `X-Forwarded-Prefix` and `Forwarded` are translated, including the empty
+    value that removes the header; the first and the last were ignored, and the second refused the route. `$server_port`
+    is translated where the route has one port.
+  - NGINX: the underscore spellings of every header that `proxy_set_header` or `grpc_set_header` names are removed,
+    because NGINX drops request headers with an underscore in their name by default and Ferrum passes them on. The new
+    warning `nginx-underscore-headers` reports the difference for all other headers. Neither applies when every server
+    sets `underscores_in_headers on` or `ignore_invalid_headers off`.
+  - Header rules in Envoy and Istio inputs may set `X-Forwarded-Port`, `X-Forwarded-Prefix` and `Forwarded` too.
+
 - Istio: a `ServiceEntry` the ingress gateway cannot see no longer shapes the migrated destination. The translator
   used the first `ServiceEntry` in input order whose `hosts` covered a destination host, without reading
   `spec.exportTo`, so an entry exported only to its own or other namespaces, or to none (`["~"]`), could supply the

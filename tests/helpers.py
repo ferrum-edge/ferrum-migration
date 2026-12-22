@@ -76,6 +76,11 @@ def plugins_of(config: dict, proxy: dict) -> list[dict]:
     return [by_id[pid] for pid in ids]
 
 
+def own_plugins_of(config: dict, proxy: dict) -> list[dict]:
+    """The plugins that come from the input: without the shared header rules every Kong and Traefik route gets."""
+    return [item for item in plugins_of(config, proxy) if "forwarded-headers" not in item["id"]]
+
+
 def plugin(test, config: dict, proxy: dict, name: str) -> dict:
     matches = [p for p in plugins_of(config, proxy) if p["plugin_name"] == name]
     test.assertTrue(matches, f"plugin {name} not attached to {proxy['id']}")

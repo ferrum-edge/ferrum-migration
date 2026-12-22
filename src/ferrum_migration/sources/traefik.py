@@ -55,13 +55,18 @@ from ..errors import InputError
 from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, SourceContext, check_route_budget,
-                     compression_config, cookie_domain_ok, cookie_path_ok, cors_config, hash_on_value, literal_value,
-                     mapping, merge_weighted_targets, parse_percentage, request_header_rule, request_mirror_config,
-                     response_header_rule, seq, str_list, streaming_body_limit_message)
+from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules,
+                     check_route_budget, compression_config, cookie_domain_ok, cookie_path_ok, cors_config,
+                     forwarded_header_rules, hash_on_value, literal_value, mapping, merge_weighted_targets,
+                     parse_percentage, request_header_rule, request_mirror_config, response_header_rule, seq,
+                     str_list, streaming_body_limit_message)
 
 PLATFORM = "traefik"
 REPRESENTABLE_MATCHERS = {"Host", "HostHeader", "Path", "PathPrefix", "Method"}
+#: Headers Traefik removes from requests of untrusted clients before any middleware runs, and Ferrum passes on
+#: (pkg/middlewares/forwardedheaders; X-Forwarded-Prefix is handled with them, Ferrum owns or strips the others).
+CLIENT_FORWARDED_HEADERS = ("x-forwarded-port", "x-forwarded-server", "x-forwarded-uri", "x-forwarded-method",
+                            "x-forwarded-tls-client-cert", "x-forwarded-tls-client-cert-info")
 # Traefik TLS options name applied to TLS routers that do not reference one.
 DEFAULT_TLS_OPTIONS = "default"
 # clientAuthType values that verify client certificates against caFiles (Traefik: required, or only if given).
@@ -547,6 +552,7 @@ class _Traefik:
         self.transports = mapping(http.get("serversTransports"))
         self.priority: dict[int, tuple[int, str]] = {}
         self.https_redirects: set[int] = set()
+        self.forwarded_headers_replaced = False
         self.redirect_router_refs: dict[int, str] = {}
         self.builtin_default_tls_used = False
         # Per route spec (by id): the sorted entryPoint names its router lists, or None when it lists none (Traefik
@@ -577,6 +583,15 @@ class _Traefik:
             self._router(str(name), router)
         self._https_handshake_policy(handshake_scope_problems)
         self._resolve_https_redirects()
+        if self.forwarded_headers_replaced:
+            self.report.warning(
+                "traefik-forwarded-headers", "traefik forwarding headers",
+                "Traefik removes X-Forwarded-Port, -Server, -Uri, -Method, -Prefix and -Tls-Client-Cert(-Info) from "
+                "requests of untrusted clients, and the migrated routes do the same. Traefik then sends its own "
+                "X-Forwarded-Port and X-Forwarded-Server, which Ferrum does not generate: the backend no longer "
+                "receives them.",
+                "Check that no backend needs X-Forwarded-Port or X-Forwarded-Server, or set the port with a headers "
+                "middleware (customRequestHeaders) and convert again.")
         if self.builtin_default_tls_used:
             self.report.info("traefik-tls-default-options", "traefik tls options",
                              "The input defines no 'default' TLS options, so HTTPS routers that use the default were "
@@ -881,7 +896,12 @@ class _Traefik:
             for extra_plugin in backend_info.get("plugins", []):
                 spec.plugins.append(PluginSpec(extra_plugin.name, extra_plugin.config, extra_plugin.ref,
                                                extra_plugin.shared_key))
-            self._apply_paths(spec, acc)
+            stripped = self._apply_paths(spec, acc)
+            if not is_plain_https_redirect:
+                # Before the router's own header rules: Traefik's middlewares may set these headers.
+                add_request_rules(spec.plugins, forwarded_header_rules(CLIENT_FORWARDED_HEADERS, stripped), spec.ref,
+                                  first=True)
+                self.forwarded_headers_replaced = True
             if (spec.strip or spec.backend_path) \
                     and any(p.name == "request_mirror" for p in spec.plugins):
                 spec.plugins = [p for p in spec.plugins if p.name != "request_mirror"]
@@ -923,16 +943,17 @@ class _Traefik:
                 spec.refuse("plaintext redirectScheme: https router cannot be folded away alongside other plaintext "
                             "routes or local-answering middlewares")
 
-    def _apply_paths(self, spec: RouteSpec, acc: _Acc) -> None:
+    def _apply_paths(self, spec: RouteSpec, acc: _Acc) -> str | None:
+        """Translate stripPrefix/addPrefix. Returns the prefix stripped from every request of the route, if any."""
         if len(acc.strip_prefixes) > 1:
             spec.refuse("several stripPrefix middlewares cannot be combined")
-            return
+            return None
         if len(acc.add_prefixes) > 1:
             spec.refuse("several addPrefix middlewares cannot be combined")
-            return
+            return None
         if "add" in acc.path_ops and "strip" in acc.path_ops and acc.path_ops.index("add") < acc.path_ops.index("strip"):
             spec.refuse("addPrefix before stripPrefix cannot be reproduced in Ferrum")
-            return
+            return None
         path = spec.path if spec.kind in ("prefix", "exact") else None
         chosen = None
         if acc.strip_prefixes:
@@ -943,13 +964,13 @@ class _Traefik:
                     break
                 if path is None or prefix.startswith(path):
                     spec.refuse("stripPrefix only applies to some requests of this route")
-                    return
+                    return None
             if chosen is not None and path[len(chosen):] and not path[len(chosen):].startswith("/"):
                 spec.refuse("stripPrefix splits a path segment")
-                return
+                return None
         added = acc.add_prefixes[0] if acc.add_prefixes else None
         if chosen is None and added is None:
-            return
+            return None
         spec.strip = chosen is not None
         spec.backend_path = _traefik_backend_path(spec.kind, path, chosen, acc.strip_force_slash, added)
         # Compare both forwardings for the requests that reach this route in Ferrum: the route path itself (or,
@@ -966,6 +987,7 @@ class _Traefik:
                                         f"{safe_label(actual, 60)} in Ferrum, but as {safe_label(expected, 60)} in "
                                         "Traefik (stripPrefix/addPrefix composition, forceSlash).")
                     break
+        return chosen
 
     # ------------------------------------------------- TLS handshake policy
 
@@ -1325,7 +1347,7 @@ class _Traefik:
         elif mw_type == "passTLSClientCert":
             acc.refusals.append(
                 "passTLSClientCert strips incoming X-Forwarded-Tls-Client-Cert* headers and populates them "
-                "from the verified TLS client certificate, which Ferrum does not sanitize or regenerate "
+                "from the verified TLS client certificate, which Ferrum cannot do "
                 "(fail closed)"
             )
         elif mw_type in ("circuitBreaker", "errors"):
