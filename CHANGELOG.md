@@ -122,6 +122,20 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Istio, Envoy: header values are translated the way Envoy evaluates them. In Istio's `headers.request` and
+  `headers.response`, `%%` now becomes `%`, a request value `%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%` or
+  `%REQ(name)%` becomes the Ferrum template, and other `%...%` operators refuse the route (request) or omit the
+  header with the warning `istio-response-header` (response). Before, Ferrum sent the text of the operator. For both
+  sources, a request value that copies a header Envoy removes or writes first now refuses the route, and a response
+  header with an operator is always omitted, because Ferrum has no templates in response headers.
+- Istio, Envoy, Traefik: `$(` in a response header value is no longer written as `$$(`, which Ferrum sent to clients.
+- Traefik: double-quoted strings in a rule are decoded as Go strings, so `\x41`, `\u0041`, `\t`, `\n` and octal escapes
+  name the character Traefik matched. Before, only the backslash was dropped. A rule with an invalid escape or a
+  single-quoted string, which Traefik rejects, is refused. Backquoted strings stay raw.
+- Ten or more `headers` middlewares on one Traefik router run in the order of the router. Ferrum runs instances of one
+  plugin in the textual order of their ids, in which `...-10` came before `...-2`. **The tenth and later ids and names
+  of the same base, for every source and resource type, now end in `-a10`, `-a11`, ...** (`-b100` from the hundredth).
+
 - Istio: every forwarding route of a Gateway now removes the request headers an Istio ingress gateway removes or
   overwrites itself, as `--from envoy` already did for an equivalent connection manager. Each route gets
   `request_transformer` rules, ahead of the VirtualService's own header operations, that remove

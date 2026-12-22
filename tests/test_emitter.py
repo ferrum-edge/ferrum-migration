@@ -357,6 +357,17 @@ class EmitterTest(unittest.TestCase):
         self.assertIn("jwt-multiple-secrets", codes(report, "error"))
 
 
+class IdAllocatorTest(unittest.TestCase):
+    def test_ids_of_the_same_parts_sort_in_call_order(self):
+        # Ferrum runs several instances of one plugin in the byte order of their ids.
+        ids = util.IdAllocator()
+        taken = [ids.take("shop", "request_transformer") for _ in range(1200)]
+        self.assertEqual(taken, sorted(taken))
+        self.assertEqual(len(set(taken)), len(taken))
+        self.assertEqual(taken[:3], [taken[0], f"{taken[0]}-2", f"{taken[0]}-3"])
+        self.assertEqual(ids.take("other"), "other")
+
+
 class MatchingTest(unittest.TestCase):
     def test_host_semantics(self):
         self.assertTrue(matching.host_cover("*.example.com", "a.b.example.com"))

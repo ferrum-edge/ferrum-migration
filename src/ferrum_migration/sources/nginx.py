@@ -22,7 +22,7 @@ from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec,
 from ..redact import safe_label
 from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, SourceContext, check_route_budget, choose_main_port,
                      compression_config, header_name_ok, header_value_ok, is_edge_sensitive_template_header,
-                     literal_value, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
+                     replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, response_header_rule, retry_buffering_message)
 
 PLATFORM = "nginx"
@@ -3114,7 +3114,7 @@ class _Nginx:
             if len(entry) < 2 or "$" in entry[1]:
                 self.report.warning("nginx-add-header", ref, "An add_header with variables was not migrated.")
                 continue
-            rule, problem = response_header_rule("update", entry[0], literal_value(entry[1]))
+            rule, problem = response_header_rule("update", entry[0], entry[1])
             if rule:
                 response_rules.append(rule)
                 if len(entry) < 3 or entry[2] != "always":

@@ -49,6 +49,35 @@ class TraefikRuleTest(unittest.TestCase):
             with self.assertRaises(RuleError):
                 rule_to_dnf(rule, 32)
 
+    def test_double_quoted_strings_are_go_strings(self):
+        for literal, expected in (
+            ('"/api"', "/api"),
+            (r'"\x2fapi"', "/api"),
+            (r'"/\u0061pi"', "/api"),
+            (r'"/\U00000061pi"', "/api"),
+            (r'"\057api"', "/api"),
+            (r'"/a\\x41"', r"/a\x41"),
+            (r'"/\"a\""', '/"a"'),
+            (r'"/\a\b\f\n\r\t\v"', "/\a\b\f\n\r\t\v"),
+            (r'"/\xc3\xa9"', "/\u00e9"),
+            ('"/\u00e9"', "/\u00e9"),
+        ):
+            with self.subTest(literal=literal):
+                self.assertEqual(evaluate_term(rule_to_dnf(f"Path({literal})", 32)[0])["path"], expected)
+
+    def test_backquoted_strings_are_raw(self):
+        for literal, expected in ((r"`/a\x41\n\"`", r'/a\x41\n\"'), (r"`/a\q`", r"/a\q"), ("`/a\rb`", "/ab")):
+            with self.subTest(literal=literal):
+                self.assertEqual(evaluate_term(rule_to_dnf(f"Path({literal})", 32)[0])["path"], expected)
+
+    def test_strings_go_rejects_raise(self):
+        for literal in (r'"/\q"', r'"/\x4"', r'"/\x4g"', r'"/\u004"', r'"/\ud800"', r'"/\U00110000"', r'"/\UFFFFFFFF"',
+                        r'"/\47"', r'"/\089"', r'"/\400"', r'"/\'"', r'"/\xff"', '"/a\nb"', "'/a'", "'/'"):
+            with self.subTest(literal=literal):
+                with self.assertRaises(RuleError):
+                    rule_to_dnf(f"Path({literal})", 32)
+                self.assertEqual(rule_envelope(f"Host(`a.example.com`) && Path({literal})"), ([], "/"))
+
     def test_envelope_of_a_rule_that_is_not_translated(self):
         for rule, expected in (
             ("Host(`A.example.com`, `b.example.com`) && PathPrefix(`/x`)", (["a.example.com", "b.example.com"], "/x")),
@@ -104,6 +133,18 @@ class TraefikUntranslatedRuleTest(unittest.TestCase):
                     self.assertEqual(answer(config, "other.example.org", "/users/1"),
                                      "migrated" if hosts_known else "refused")
                     self.assertIn("route-refused", codes(report, "error"))
+
+    def test_escapes_in_a_rule_name_the_host_and_path_traefik_matched(self):
+        config, report = self._convert({
+            "app": {"rule": r'Host("app\x2eexample\u002etest") && PathPrefix("/\141dmin/")'}})
+        self.assertEqual([answer(config, "app.example.test", path) for path in ("/admin/x", "/shop")],
+                         ["migrated", "none"])
+        self.assertFalse(report.has_errors)
+        for rule in (r'Host("app.example.test") && PathPrefix("/\d")', r'Host("\tapp.example.test")'):
+            with self.subTest(rule=rule):
+                config, report = self._convert({"app": {"rule": rule}})
+                self.assertEqual(answer(config, "app.example.test", "/d"), "refused")
+                self.assertIn("route-refused", codes(report, "error"))
 
     def test_only_the_path_it_may_match_is_closed(self):
         config, _ = self._convert({
@@ -2529,3 +2570,21 @@ class TraefikForwardedHeadersTest(unittest.TestCase):
             "X-Forwarded-Port": "8443", "X-Forwarded-Prefix": "/public"}}}})
         self.assertEqual(rules, [*self.REMOVED, ("remove", "x-forwarded-prefix", None),
                                  ("update", "x-forwarded-port", "8443"), ("update", "x-forwarded-prefix", "/public")])
+
+    def test_many_headers_middlewares_run_in_the_order_of_the_router(self):
+        names = [f"step{number}" for number in range(1, 13)]
+        doc = {"http": {
+            "routers": {"r": {"rule": "PathPrefix(`/api/`)", "service": "s", "middlewares": names}},
+            "middlewares": {name: {"headers": {"customRequestHeaders": {"X-Step": name},
+                                               "customResponseHeaders": {"X-Step": name}}} for name in names},
+            "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}}}}
+        result, _report, _ = asserted(json.dumps(doc), fmt="json")
+        assert_structurally_valid(self, result.config)
+        [proxy] = [p for p in result.config["proxies"] if p.get("backend_host") == "s.internal"]
+        for kind in ("request_transformer", "response_transformer"):
+            with self.subTest(plugin=kind):
+                # Ferrum runs the instances in the byte order of their ids.
+                instances = sorted((p for p in plugins_of(result.config, proxy) if p["plugin_name"] == kind),
+                                   key=lambda p: p["id"].encode())
+                self.assertEqual([r["value"] for p in instances for r in p["config"]["rules"] if r["key"] == "x-step"],
+                                 names)

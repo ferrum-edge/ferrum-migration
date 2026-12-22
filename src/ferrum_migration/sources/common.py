@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -151,6 +152,8 @@ _ENVOY_EXTERNAL_SANITIZED_SUFFIXES = (
 _ENVOY_EDGE_SANITIZED_SUFFIXES = (
     "decorator-operation", "downstream-service-cluster", "downstream-service-node", "original-path", "original-host",
 )
+#: Headers the same function writes itself on edge requests, whatever the client sent.
+ENVOY_EDGE_WRITTEN_REQUEST_HEADERS = ("x-forwarded-for", "x-forwarded-proto", "x-request-id")
 PROTOCOL_MANAGED_RESPONSE_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer",
     "transfer-encoding", "upgrade", "content-length",
@@ -492,7 +495,10 @@ def is_sensitive_header(name: str) -> bool:
 
 
 def literal_value(value: str) -> str:
-    """Escape Ferrum's ``$(`` template opener so a literal stays literal."""
+    """Escape Ferrum's ``$(`` template opener so a literal request value stays literal.
+
+    Only ``request_transformer`` has templates; ``response_transformer`` sends every value as it is written.
+    """
     return value.replace("$(", "$$(")
 
 
@@ -643,6 +649,33 @@ def decode_static_envoy_header_value(value: Any) -> tuple[str | None, str | None
                           "request_termination cannot evaluate")
         return value.replace("%%", "%"), None
     return value, None
+
+
+def envoy_header_value(value: Any, *, request: bool,
+                       rewritten: Collection[str] = ()) -> tuple[str | None, str | None]:
+    """A value of Envoy's ``request_headers_to_add`` or ``response_headers_to_add`` for a Ferrum header rule.
+
+    Envoy expands ``%...%`` command operators in both, and Istio copies ``headers.request`` and ``headers.response``
+    values into them unchanged (``pilot/pkg/networking/core/route/route.go``). ``rewritten`` names the request headers
+    (lower case) the source removes or writes before it evaluates the value: Ferrum's ``$(header.<name>)`` reads what
+    the client sent. Returns ``(value, None)`` or ``(None, problem)``.
+    """
+    static, _problem = decode_static_envoy_header_value(value)
+    if static is not None:
+        return (literal_value(static) if request else static), None
+    if not isinstance(value, str):
+        return None, "header value is not a string"
+    if not request:
+        return None, "header value uses Envoy format specifiers, and Ferrum response headers have fixed values"
+    if value in ("%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%", "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"):
+        return "$(client_ip)", None
+    match = re.fullmatch(r"%REQ\(([A-Za-z0-9-]+)\)%", value)
+    if match and match.group(1).lower() in rewritten:
+        return None, ("request header value copies a request header the source removes or overwrites first, which "
+                      "Ferrum would read from the client's original request")
+    if match and not is_edge_sensitive_template_header(match.group(1)):
+        return f"$(header.{match.group(1).lower()})", None
+    return None, "header value uses Envoy format specifiers Ferrum cannot reproduce"
 
 
 def apply_termination_response_headers(

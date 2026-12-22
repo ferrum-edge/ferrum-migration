@@ -24,12 +24,13 @@ from ..errors import InputError
 from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (SourceContext, apply_first_match_order, apply_termination_response_headers,
+from .common import (ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, SourceContext, apply_first_match_order,
+                     apply_termination_response_headers,
                      check_route_budget, choose_main_port, cors_config,
-                     cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
+                     cors_origin_star_probe, envoy_cookie_hash, envoy_header_value, envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
-                     literal_value, mapping,
+                     mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
                      replaced_prefix_keeps_double_slash, request_header_rule, response_header_rule,
                      retry_from_policy, seq, str_list)
@@ -56,6 +57,9 @@ GATEWAY_REMOVED_REQUEST_HEADERS = (
 )
 # The gateway overwrites this one with the client address it determined.
 GATEWAY_CLIENT_ADDRESS_HEADER = "x-envoy-external-address"
+# What a VirtualService's %REQ(<name>)% reads after the gateway removed or wrote it.
+GATEWAY_REWRITTEN_REQUEST_HEADERS = frozenset((
+    *GATEWAY_REMOVED_REQUEST_HEADERS, GATEWAY_CLIENT_ADDRESS_HEADER, *ENVOY_EDGE_WRITTEN_REQUEST_HEADERS))
 
 
 def _gateway_request_rules() -> list[dict]:
@@ -1129,14 +1133,19 @@ class _Istio:
             request = mapping(raw_req)
         if request.get("add"):
             spec.refuse("request header 'add' appends in Istio but only adds when absent in Ferrum")
+        remove_req = str_list(request.get("remove"))
+        # Envoy removes these before it evaluates the values it sets.
+        rewritten = GATEWAY_REWRITTEN_REQUEST_HEADERS | {name.lower() for name in remove_req or []}
         raw_req_set = request.get("set")
         if raw_req_set is not None and not isinstance(raw_req_set, dict):
             spec.refuse("request header 'set' section is not a mapping")
         else:
             for key, value in mapping(raw_req_set).items():
-                rule, problem = request_header_rule("update", key, literal_value(str(value)))
+                translated, problem = envoy_header_value(str(value), request=True, rewritten=rewritten)
+                rule = None
+                if translated is not None:
+                    rule, problem = request_header_rule("update", key, translated)
                 request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
-        remove_req = str_list(request.get("remove"))
         if request.get("remove") is not None and remove_req is None:
             spec.refuse("request header 'remove' list has unexpected types")
         for key in remove_req or []:
@@ -1155,7 +1164,10 @@ class _Istio:
                                     f"Response header '{section}' section is not a mapping; omitted.")
                 continue
             for key, value in mapping(raw_section).items():
-                rule, problem = response_header_rule(op, key, literal_value(str(value)))
+                translated, problem = envoy_header_value(str(value), request=False)
+                rule = None
+                if translated is not None:
+                    rule, problem = response_header_rule(op, key, translated)
                 if rule:
                     response_rules.append(rule)
                 else:

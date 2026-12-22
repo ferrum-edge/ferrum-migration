@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Collection
 from typing import Any
 
 from .. import util
@@ -23,14 +24,13 @@ from ..errors import InputError
 from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, apply_first_match_order, apply_termination_response_headers,
+from .common import (ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, STREAMING_BODY_LIMIT_ACTION, SourceContext,
+                     apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
-                     cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_outlier_passive,
+                     cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_header_value, envoy_outlier_passive,
                      envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
-                     header_name_ok, header_value_ok, is_edge_sensitive_template_header,
-                     is_gateway_owned_request_header,
-                     literal_value, mapping,
+                     header_name_ok, header_value_ok, is_gateway_owned_request_header, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list,
                      streaming_body_limit_message)
@@ -693,10 +693,11 @@ class _Envoy:
                                 "aborts are refused, while gateway-generated errors on forwarding routes (such as "
                                 "upstream timeouts) will use Ferrum's default status and body.")
         hcm_websocket = _websocket_upgrade(config.get("upgrade_configs"))
-        sanitize_rules, sanitize_refusal = self._request_sanitization(config, route_config, ref, client_cert)
+        sanitize_rules, written, sanitize_refusal = self._request_sanitization(config, route_config, ref, client_cert)
         if sanitize_refusal and filter_refusal is None:
             filter_refusal = sanitize_refusal
         shared = {"request_sanitize": sanitize_rules,
+                  "request_written": written,
                   "internal_only": frozenset(name.lower() for name in seq(route_config.get("internal_only_headers"))
                                              if isinstance(name, str)),
                   "request_add": seq(route_config.get("request_headers_to_add")),
@@ -759,13 +760,14 @@ class _Envoy:
                                 "WebSocket upgrades to the backend.")
         return None
 
-    def _request_sanitization(self, config: dict, route_config: dict, ref: str,
-                              client_cert: bool) -> tuple[list[tuple[str, str, str | None]], str | None]:
+    def _request_sanitization(self, config: dict, route_config: dict, ref: str, client_cert: bool
+                              ) -> tuple[list[tuple[str, str, str | None]], tuple[str, ...], str | None]:
         """Reproduce the request headers Envoy's connection manager strips or overwrites before routing.
 
         Returns ``(operation, header, value)`` triples applied to every route of the connection manager before its
-        own header operations, and a refusal reason when Envoy writes a header Ferrum cannot produce. Envoy decides
-        per request whether it is internal (``internal_address_config``); Ferrum treats every request as external.
+        own header operations, the headers it writes that need no rule, and a refusal reason when Envoy writes a header
+        Ferrum cannot produce. Envoy decides per request whether it is internal (``internal_address_config``); Ferrum
+        treats every request as external.
         """
         ops: list[tuple[str, str, str | None]] = []
         refusal = None
@@ -846,7 +848,7 @@ class _Envoy:
                               "these routes on Envoy.")
         # FORWARD_ONLY on a client-certificate listener (Ferrum requires the certificate) and ALWAYS_FORWARD_ONLY
         # pass the header through unchanged in both gateways.
-        return ops, refusal
+        return ops, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS if edge else (), refusal
 
     def _vhost(self, vhost: dict, index: int, listener_ref: str, listen_port: int | None, tls: bool,
                cors_enabled: bool, filter_refusal: str | None, buffer_limit: int | None, shared: dict) -> None:
@@ -1459,31 +1461,31 @@ class _Envoy:
     def _headers(self, spec: RouteSpec, raw: dict, vhost: dict, shared: dict, ref: str) -> None:
         request_rules: list[dict] = []
         response_rules: list[dict] = []
-        sanitized: set[str] = set()
+        # Request headers that are no longer the client's when Envoy evaluates %REQ(<name>)%.
+        rewritten = set(shared.get("request_written", ()))
         for op, name, value in shared.get("request_sanitize", ()):
             rule, problem = request_header_rule(op, name, value)
             request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
             if rule:
-                sanitized.add(rule["key"])
-
-        def reads_sanitized(rule: dict) -> bool:
-            # Ferrum resolves $(header.<name>) against the client's original request headers, whereas Envoy's
-            # %REQ(<name>)% sees them after the connection manager removed or overwrote them.
-            value = rule.get("value")
-            return (isinstance(value, str) and value.startswith("$(header.") and value.endswith(")")
-                    and value[len("$(header."):-1] in sanitized)
+                rewritten.add(rule["key"])
 
         sources = (shared, vhost, raw)
+        # Envoy evaluates the most specific level first unless most_specific_header_mutations_wins is set. Each level
+        # removes headers, evaluates the values it adds and then writes them (source/common/router/header_parser.cc).
+        gone: dict[int, frozenset[str]] = {}
+        for source in sources if shared.get("most_specific_header_mutations_wins") is True else reversed(sources):
+            names = source.get("request_remove") if source is shared else source.get("request_headers_to_remove")
+            rewritten.update(name.lower() for name in seq(names) if isinstance(name, str))
+            gone[id(source)] = frozenset(rewritten)
+            added = source.get("request_add") if source is shared else source.get("request_headers_to_add")
+            names = [mapping(mapping(entry).get("header")).get("key") for entry in seq(added)]
+            rewritten.update(name.lower() for name in names if isinstance(name, str))
         for source in sources:
             for name in seq(source.get("request_remove") if source is shared else source.get("request_headers_to_remove")):
                 rule, problem = request_header_rule("remove", name)
                 request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
             for entry in seq(source.get("request_add") if source is shared else source.get("request_headers_to_add")):
-                rule, problem = self._header_entry(entry, True)
-                if rule and reads_sanitized(rule):
-                    spec.refuse("request header value copies a request header Envoy removes or overwrites before "
-                                "routing, which Ferrum would read from the client's original request")
-                    continue
+                rule, problem = self._header_entry(entry, True, gone[id(source)])
                 request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
             for name in seq(source.get("response_remove") if source is shared else source.get("response_headers_to_remove")):
                 rule, _ = response_header_rule("remove", name)
@@ -1491,8 +1493,6 @@ class _Envoy:
                     response_rules.append(rule)
             for entry in seq(source.get("response_add") if source is shared else source.get("response_headers_to_add")):
                 rule, problem = self._header_entry(entry, False)
-                if rule and reads_sanitized(rule):
-                    rule, problem = None, "it copies a request header Envoy removes or overwrites before routing"
                 if rule:
                     response_rules.append(rule)
                 else:
@@ -1583,7 +1583,8 @@ class _Envoy:
             return
         apply_termination_response_headers(spec, ops, default_content_type=default_content_type)
 
-    def _header_entry(self, entry: Any, request: bool) -> tuple[dict | None, str | None]:
+    def _header_entry(self, entry: Any, request: bool,
+                      rewritten: Collection[str] = ()) -> tuple[dict | None, str | None]:
         entry = mapping(entry)
         header = mapping(entry.get("header"))
         key, value = header.get("key"), header.get("value", "")
@@ -1591,11 +1592,9 @@ class _Envoy:
         if action is None:
             append = entry.get("append")
             action = "APPEND_IF_EXISTS_OR_ADD" if append is None or append is True else "OVERWRITE_IF_EXISTS_OR_ADD"
-        if not isinstance(value, str):
-            return None, "header value is not a string"
-        translated = _envoy_value(value)
+        translated, problem = envoy_header_value(value, request=request, rewritten=rewritten)
         if translated is None:
-            return None, "header value uses Envoy format specifiers Ferrum cannot reproduce"
+            return None, problem
         if action == "OVERWRITE_IF_EXISTS_OR_ADD":
             op = "update"
         elif action == "ADD_IF_ABSENT":
@@ -2662,17 +2661,6 @@ def _parse_envoy_fault(typed: dict, *, has_runtime: bool = False) -> tuple[str, 
                               "whereas Ferrum matches any individual header line)")
     cfg, err = fault_injection_config(abort=abort_cfg, delay=delay_cfg)
     return ("plugin", cfg) if cfg is not None else ("refuse", err)
-
-
-def _envoy_value(value: str) -> str | None:
-    if "%" not in value:
-        return literal_value(value)
-    if value in ("%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%", "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"):
-        return "$(client_ip)"
-    match = re.fullmatch(r"%REQ\(([A-Za-z0-9-]+)\)%", value)
-    if match and not is_edge_sensitive_template_header(match.group(1)):
-        return f"$(header.{match.group(1).lower()})"
-    return None
 
 
 def translate(text: str, fmt: str, ctx: SourceContext) -> Plan:
