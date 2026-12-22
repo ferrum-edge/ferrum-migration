@@ -63,6 +63,9 @@ Fail-closed rules applied here (see ``docs/design.md``):
    refused (fail closed) instead of forwarding them.
 11. Emitted proxy and upstream names are unique (compared trimmed and
    case-folded, within Ferrum's byte limit), deterministic and readable.
+12. A route whose source does not pass WebSocket upgrades to the backend
+   answers them with 403 (``RouteSpec.websocket``): Ferrum tunnels them on
+   every HTTP route otherwise.
 """
 
 from __future__ import annotations
@@ -84,6 +87,10 @@ PLACEHOLDER_HOST = "ferrum-migration-refused.invalid"
 PLACEHOLDER_PORT = 9
 REFUSED_TERMINATION = {"status_code": 503, "content_type": "application/json", "message": "Route not migrated"}
 NOT_FOUND_TERMINATION = {"status_code": 404, "content_type": "application/json", "message": "Not found"}
+WEBSOCKET_TERMINATION = {"status_code": 403, "content_type": "application/json",
+                         "message": "WebSocket upgrades are not enabled on this route"}
+#: PluginConfig-level trigger: run the instance only for WebSocket upgrades, whatever the HTTP version.
+WEBSOCKET_TRIGGER = {"when": {"match": {"protocol": ["websocket"]}}}
 LABEL_SOURCE = "ferrum-migration/source"
 LABEL_REF = "ferrum-migration/ref"
 LABEL_STATUS = "ferrum-migration/status"
@@ -2729,6 +2736,7 @@ def _fingerprint(cand: _Cand) -> str:
         "backend_path": route.backend_path, "strip": route.strip, "preserve_host": route.preserve_host,
         "plugins": [[p.name, p.config, p.shared_key] for p in route.plugins],
         "termination": cand.termination, "methods": route.methods, "retry": route.retry,
+        "websocket": route.websocket,
         "timeouts": [route.connect_timeout_ms, route.read_timeout_ms, route.write_timeout_ms],
     }
     return json.dumps(data, sort_keys=True, default=str)
@@ -3096,6 +3104,7 @@ class _Builder:
         self.secrets_emitted = 0
         self.emitted_consumers = 0
         self.guard_count = 0
+        self.websocket_blocks = 0
 
     def labels(self, ref: str, status: str | None = None) -> dict[str, str]:
         labels = {LABEL_SOURCE: self.plan.platform, LABEL_REF: safe_label(ref, 500)}
@@ -3110,6 +3119,13 @@ class _Builder:
             self.plugin_configs.append(self._plugin_entry(pid, plugin.name, plugin.config, "global", None, plugin.ref))
         upstreams = self._build_upstreams(candidates)
         proxies = [self._build_proxy(cand) for cand in candidates]
+        if self.websocket_blocks:
+            self.report.info("websocket-upgrades-blocked", "websocket upgrades",
+                             f"The source does not pass WebSocket upgrades on {self.websocket_blocks} migrated route(s) "
+                             "to the backend, whereas Ferrum tunnels them on every HTTP route. Those routes answer a "
+                             "WebSocket upgrade with 403 (request_termination with a websocket protocol trigger).",
+                             "If one of these routes must serve WebSocket clients, remove the plugin association from "
+                             "that proxy.")
         self._scope_outlier_detection(upstreams, proxies)
         self._report_kubernetes_discovery(upstreams, proxies)
         consumers = self._build_consumers()
@@ -3133,12 +3149,14 @@ class _Builder:
             self.basic_auth_used = True
 
     def _plugin_entry(self, pid: str, name: str, config: dict, scope: str, proxy_id: str | None,
-                      ref: str) -> dict[str, Any]:
+                      ref: str, trigger: dict | None = None) -> dict[str, Any]:
         entry: dict[str, Any] = {"id": pid, "plugin_name": name, "scope": scope}
         if proxy_id:
             entry["proxy_id"] = proxy_id
         entry["enabled"] = True
         entry["config"] = copy.deepcopy(config)
+        if trigger:
+            entry["trigger"] = copy.deepcopy(trigger)
         entry["labels"] = self.labels(ref)
         return entry
 
@@ -3333,8 +3351,27 @@ class _Builder:
             self.guard_count += 1
         for plugin in route.plugins:
             associations.append(self._attach_plugin(proxy_id, plugin))
+        if not route.websocket:
+            associations.append(self._websocket_block())
         proxy["plugins"] = [{"plugin_config_id": pid} for pid in associations]
         return proxy
+
+    def _websocket_block(self) -> str:
+        """The shared proxy_group instance that answers WebSocket upgrades with 403.
+
+        The plugin-level ``trigger`` (Edge ``src/config/plugin_trigger.rs``) selects requests by their wire protocol,
+        so it covers the HTTP/1.1 ``Upgrade`` handshake and the HTTP/2 and HTTP/3 extended CONNECT, and leaves every
+        other request alone. Scoped ``request_termination`` instances of one proxy coexist (``src/plugin_cache.rs``).
+        """
+        self.websocket_blocks += 1
+        key = "websocket-block"
+        if key not in self.group_ids:
+            pid = self.plugin_ids.take(self.plan.platform, "group", key)
+            self.group_ids[key] = pid
+            self.plugin_configs.append(self._plugin_entry(pid, "request_termination", WEBSOCKET_TERMINATION,
+                                                          "proxy_group", None, "websocket upgrades",
+                                                          WEBSOCKET_TRIGGER))
+        return self.group_ids[key]
 
     def _attach_plugin(self, proxy_id: str, plugin: PluginSpec) -> str:
         self._note_plugin(plugin.name)
