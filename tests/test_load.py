@@ -94,6 +94,16 @@ class LoadTest(unittest.TestCase):
         result = self.timed("istio", yaml.safe_dump_all([gateway, vs]))
         self.assertEqual(result.stats["migrated_routes"], 500)
 
+    def test_large_kong_overlapping_routes(self):
+        # Every route overlaps the root and its own area; the order check must not compare every pair.
+        count = 500
+        routes = [{"name": "root", "paths": ["/"]}]
+        routes += [{"name": f"site-{i}", "hosts": [f"h{i}.example.test"], "paths": [f"/area/{i}"]} for i in range(count)]
+        routes += [{"name": f"path-{i}", "paths": [f"/area/{i}/reports"]} for i in range(count)]
+        doc = {"_format_version": "3.0", "services": [{"name": "s", "url": "http://s.internal", "routes": routes}]}
+        result = self.timed("kong", yaml.safe_dump(doc), limits=Limits(max_precedence_routes=100))
+        self.assertNotIn("refused", {p["labels"]["ferrum-migration/status"] for p in result.config["proxies"]})
+
 
 class HostileInputTest(unittest.TestCase):
     def assert_fast_rejection(self, platform, text, fmt="yaml", limits=None):
@@ -122,16 +132,6 @@ class HostileInputTest(unittest.TestCase):
             {"name": "s", "url": "http://s.internal", "routes": [{"name": f"r{i}", "paths": [f"/r{i}"]}
                                                                for i in range(60)]}]}
         self.assert_fast_rejection("kong", yaml.safe_dump(doc), limits=Limits(max_routes=50))
-
-    def test_large_kong_overlapping_routes(self):
-        # Every route overlaps the root and its own area; the order check must not compare every pair.
-        count = 500
-        routes = [{"name": "root", "paths": ["/"]}]
-        routes += [{"name": f"site-{i}", "hosts": [f"h{i}.example.test"], "paths": [f"/area/{i}"]} for i in range(count)]
-        routes += [{"name": f"path-{i}", "paths": [f"/area/{i}/reports"]} for i in range(count)]
-        doc = {"_format_version": "3.0", "services": [{"name": "s", "url": "http://s.internal", "routes": routes}]}
-        result = self.timed("kong", yaml.safe_dump(doc), limits=Limits(max_precedence_routes=100))
-        self.assertNotIn("refused", {p["labels"]["ferrum-migration/status"] for p in result.config["proxies"]})
 
     def test_kong_route_order_budget(self):
         routes = [{"name": f"r{i}", "hosts": [f"h{i}.example.test", "*.example.test"], "paths": [f"/r{i}"]}
