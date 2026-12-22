@@ -183,7 +183,7 @@ _SENSITIVE_WORDS = (
     "csrf",
     "xsrf",
 )
-#: Additional stems Ferrum Edge v1.1.0 rejects in ``$(header.<name>)`` templates
+#: Additional stems Ferrum Edge v1.2.0 rejects in ``$(header.<name>)`` templates
 #: (``request_transformer::template_source_name_is_sensitive`` / ``metadata_redaction::is_sensitive_header_name``).
 _EDGE_TEMPLATE_EXTRA_STEMS = (
     "passw",
@@ -445,7 +445,7 @@ def _has_edge_key_material(tokens: list[str]) -> bool:
 
 
 def is_edge_sensitive_template_header(name: str) -> bool:
-    """Whether Ferrum Edge v1.1.0 rejects ``$(header.<name>)`` for this header name.
+    """Whether Ferrum Edge v1.2.0 rejects ``$(header.<name>)`` for this header name.
 
     Mirrors ``request_transformer::template_source_name_is_sensitive`` (built-in credential headers plus
     ``metadata_redaction::is_sensitive_header_name``): blocks credential stems, credential-class tokens,
@@ -951,7 +951,7 @@ _CORS_MAX_COMPILED_COST = 512
 
 
 def _cors_regex_problem(pattern: str) -> str | None:
-    """Validate that a CORS origin regex stays within Ferrum Edge v1.1.0's Rust regex limits.
+    """Validate that a CORS origin regex stays within Ferrum Edge v1.2.0's Rust regex limits.
 
     Ferrum wraps each origin regex as ``^(?:<pattern>)$`` and compiles it with
     ``nest_limit(24)``, ``size_limit(64 KiB)``, and ``dfa_size_limit(64 KiB)``.
@@ -1680,7 +1680,7 @@ def is_loopback_ip_literal(host: str) -> bool:
 
 
 def correlation_id_header_ok(name: Any) -> bool:
-    """Whether ``name`` is accepted by Ferrum Edge v1.1.0 ``correlation_id.header_name``."""
+    """Whether ``name`` is accepted by Ferrum Edge v1.2.0 ``correlation_id.header_name``."""
     if not isinstance(name, str):
         return False
     trimmed = name.strip()
@@ -1706,7 +1706,7 @@ def compression_config(
     remove_accept_encoding: bool | None = None,
     weaken_strong_etag: bool | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.1.0 ``compression`` plugin config, rejecting unsupported values."""
+    """Build a Ferrum Edge v1.2.0 ``compression`` plugin config, rejecting unsupported values."""
     config: dict[str, Any] = {}
     if algorithms is not None:
         if not isinstance(algorithms, list) or not algorithms:
@@ -1790,7 +1790,7 @@ def fault_injection_config(
     delay: dict[str, Any] | None = None,
     match_headers: dict[str, str] | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.1.0 ``fault_injection`` config."""
+    """Build a Ferrum Edge v1.2.0 ``fault_injection`` config."""
     config: dict[str, Any] = {}
     if abort is not None:
         status = util.as_int(abort.get("status_code"))
@@ -1844,7 +1844,7 @@ def fault_injection_config(
 
 
 def _is_valid_mirror_host(norm_host: str) -> bool:
-    """Mirror Ferrum Edge v1.1.0 ``request_mirror::parse_mirror_host`` host rules.
+    """Mirror Ferrum Edge v1.2.0 ``request_mirror::parse_mirror_host`` host rules.
 
     Accepts canonical IPv4/IPv6 literals (without IPv6 ``%`` zone identifiers) and plain ASCII DNS
     domain names whose labels avoid IDNA/Punycode (``xn--``) UTS #46 edge cases and whose final
@@ -1882,10 +1882,12 @@ def request_mirror_config(
     mirror_request_body: bool | None = None,
     max_body_bytes: int | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.1.0 ``request_mirror`` config."""
+    """Build a Ferrum Edge v1.2.0 ``request_mirror`` config."""
     norm_host = util.normalize_backend_host(host)
     if norm_host is None or not _is_valid_mirror_host(norm_host):
         return None, "mirror_host is not a valid hostname or IP address"
+    if util.blocked_backend_address(norm_host):
+        return None, f"mirror_host {util.BLOCKED_BACKEND_REASON}"
     parsed_port = util.parse_port(port)
     if parsed_port is None:
         return None, "mirror_port must be 1-65535"
@@ -2097,19 +2099,18 @@ def apply_first_match_order(routes: list[RouteSpec], report: Report) -> None:
 # ------------------------------------------------------------ outlier detection / connection pools
 
 #: Ferrum Edge limits for passive health checks (``src/config/types.rs``: ``MAX_RECENT_FAILURES_PER_TARGET``,
-#: ``MAX_TIMEOUT_SECONDS``).
+#: ``MAX_CONSECUTIVE_OUTLIER_THRESHOLD``, ``MAX_TIMEOUT_SECONDS``).
 MAX_PASSIVE_THRESHOLD = 1000
+MAX_GATEWAY_THRESHOLD = 16_777_215
 MAX_PASSIVE_SECONDS = 86_400
 #: Envoy's consecutive_5xx detector counts every 5xx response and, with split_external_local_origin_errors off,
 #: locally originated connection failures, which Ferrum's consecutive mode also counts.
 FIVE_XX = list(range(500, 600))
 #: Envoy's default max_ejection_time (``OutlierDetection.max_ejection_time``); Istio does not set it.
 ENVOY_DEFAULT_MAX_EJECTION_MS = 300_000
-#: Istio outlierDetection fields Ferrum Edge parses but does not enforce
-#: (``DEFERRED_OUTLIER_DETECTION_FIELDS`` in Edge ``src/config_sources/k8s/istio.rs``).
-ISTIO_DEFERRED_OUTLIER_FIELDS = ("consecutiveGatewayErrors", "consecutiveLocalOriginFailures", "minHealthPercent")
-ISTIO_OUTLIER_FIELDS = {"consecutive5xxErrors", "consecutiveErrors", "interval", "baseEjectionTime",
-                        "maxEjectionPercent", "splitExternalLocalOriginErrors", *ISTIO_DEFERRED_OUTLIER_FIELDS}
+ISTIO_OUTLIER_FIELDS = {"consecutive5xxErrors", "consecutiveErrors", "consecutiveGatewayErrors", "interval",
+                        "baseEjectionTime", "maxEjectionPercent", "minHealthPercent",
+                        "splitExternalLocalOriginErrors", "consecutiveLocalOriginFailures"}
 #: Envoy outlier_detection fields this translator reads; any other configured field is reported by name.
 ENVOY_OUTLIER_FIELDS = {"consecutive_5xx", "enforcing_consecutive_5xx", "interval", "base_ejection_time",
                         "max_ejection_percent", "max_ejection_time", "max_ejection_time_jitter",
@@ -2149,30 +2150,34 @@ def endpoints_are_hosts(targets: list, logical_dns: bool = False) -> bool:
     return True
 
 
-def passive_from_outlier(source: str, consecutive: int | None, interval_ms: int | None, ejection_ms: int | None,
-                         max_ejection_ms: int, max_percent: int | None, exact_hosts: bool, split: bool,
-                         report: Report, ref: str) -> dict | None:
-    """A consecutive-5xx outlier detector as Ferrum passive health, only when Ferrum reproduces it exactly.
+def passive_from_outlier(source: str, consecutive: int | None, gateway: int, interval_ms: int | None,
+                         ejection_ms: int | None, max_ejection_ms: int, max_percent: int | None, min_health: int,
+                         exact_hosts: bool, split: bool, report: Report, ref: str) -> dict | None:
+    """The consecutive-error outlier detectors as Ferrum passive health, only when Ferrum reproduces them exactly.
 
     The emitted policy follows Edge's own DestinationRule projection (``apply_outlier_detection_to_passive`` in
-    Edge ``src/modes/mesh/mod.rs``): the threshold is a STREAK (``consecutive_error_mode``), the base ejection
+    Edge ``src/modes/mesh/mod.rs``): a threshold is a STREAK (``consecutive_error_mode``), the base ejection
     time is ``healthy_after_seconds`` and the cap is ``max_ejection_percent`` (Edge applies Envoy's
-    ``(ejected + 1) * 100 / hosts <= max`` gate). Every 5xx counts. Nothing is emitted, and the reason is
+    ``(ejected + 1) * 100 / hosts <= max`` gate). ``consecutive`` counts every 5xx (None: the default 5, 0: off),
+    ``gateway`` only 502, 503 and 504 (0: off); both count connection failures. ``min_health`` is the healthy share
+    of the hosts, in percent, below which ejections are suspended (0: never). Nothing is emitted, and the reason is
     reported, when Ferrum would behave differently: split local-origin counting, ejection times that grow with
     repeated ejections, or targets that are not individual source hosts. The emitter additionally requires
     that one proxy uses the upstream, because Ferrum keeps the streak per proxy.
     """
     code = f"{source}-outlier"
     threshold = 5 if consecutive is None else consecutive
-    if threshold == 0:
-        report.info(code, ref, "Outlier detection on consecutive 5xx errors is disabled in the source (0); no "
+    if threshold == 0 and gateway == 0:
+        report.info(code, ref, "Outlier detection on consecutive errors is disabled in the source (0); no "
                                "passive health check is emitted.")
         return None
     if split:
         report.warning(f"{source}-outlier-split", ref,
-                       "Local-origin failures are counted separately in the source, so connection failures never "
-                       "eject a host through the 5xx detector; Ferrum counts them in its consecutive streak. "
-                       "Outlier detection was not migrated.")
+                       "Local-origin failures are counted separately in the source, and they include response "
+                       "timeouts and connections that end after the request was sent; Ferrum's separate counter "
+                       "holds only failures to connect. Outlier detection was not migrated.",
+                       "Review split_external_local_origin_errors and consecutive_local_origin_failures in the "
+                       "upstream's health_checks.passive if that difference is acceptable.")
         return None
     base = 30_000 if ejection_ms is None else ejection_ms
     if base < max_ejection_ms:
@@ -2188,9 +2193,10 @@ def passive_from_outlier(source: str, consecutive: int | None, interval_ms: int 
                        "DNS name (or service), so ejection and the ejection cap would apply to whole names. Outlier "
                        "detection was not migrated; list the endpoints' addresses to migrate it.")
         return None
-    if threshold > MAX_PASSIVE_THRESHOLD:
-        report.warning(code, ref, f"The consecutive-error threshold exceeds Ferrum's {MAX_PASSIVE_THRESHOLD}; outlier "
-                                  "detection was not migrated.")
+    if threshold > MAX_PASSIVE_THRESHOLD or gateway > MAX_GATEWAY_THRESHOLD:
+        report.warning(code, ref, f"A consecutive-error threshold exceeds Ferrum's limit ({MAX_PASSIVE_THRESHOLD} for "
+                                  f"5xx errors, {MAX_GATEWAY_THRESHOLD} for gateway errors); outlier detection was not "
+                                  "migrated.")
         return None
     healthy_after, changed = _whole_seconds(base, 1, MAX_PASSIVE_SECONDS)
     if changed:
@@ -2199,13 +2205,23 @@ def passive_from_outlier(source: str, consecutive: int | None, interval_ms: int 
         return None
     interval, _ = _whole_seconds(10_000 if interval_ms is None else interval_ms, 1, MAX_PASSIVE_SECONDS)
     passive: dict[str, Any] = {
-        "unhealthy_status_codes": list(FIVE_XX), "consecutive_error_mode": True, "unhealthy_threshold": threshold,
+        "unhealthy_status_codes": list(FIVE_XX), "consecutive_error_mode": True,
+        "unhealthy_threshold": threshold or 5,  # Ferrum requires a value even when the detector is off
         "unhealthy_window_seconds": interval,  # the source's analysis sweep; inert in consecutive mode
         "healthy_after_seconds": healthy_after,
         "max_ejection_percent": min(max(10 if max_percent is None else max_percent, 0), 100)}
-    report.warning(code, ref, "Outlier detection maps to Ferrum passive health on consecutive 5xx errors and "
-                              f"connection failures. The source re-admits an ejected host at its next {interval}s "
-                              "analysis sweep after the ejection time; Ferrum re-admits it exactly at the ejection time.")
+    if threshold == 0:
+        passive["consecutive_5xx_ejection_disabled"] = True
+    if gateway:
+        passive["consecutive_gateway_errors"] = gateway
+    if min_health:
+        passive["min_health_percent"] = min_health
+    counted = " and ".join(name for name, on in (("5xx errors", threshold), ("gateway errors (502, 503, 504)", gateway))
+                           if on)
+    report.warning(code, ref, f"Outlier detection maps to Ferrum passive health on consecutive {counted}, connection "
+                              f"failures included. The source re-admits an ejected host at its next {interval}s "
+                              "analysis sweep after the ejection time; Ferrum re-admits it exactly at the ejection "
+                              "time, or earlier when a request that still reached it succeeds.")
     return passive
 
 
@@ -2224,38 +2240,42 @@ def _proto_true(value: Any) -> bool:
 
 
 def istio_outlier_passive(od: dict, exact_hosts: bool, report: Report, ref: str) -> dict | None:
-    """Istio ``trafficPolicy.outlierDetection`` (Edge ``translate_outlier_detection`` semantics)."""
-    deferred = [field for field in ISTIO_DEFERRED_OUTLIER_FIELDS if od.get(field) is not None]
+    """Istio ``trafficPolicy.outlierDetection`` (Edge ``translate_outlier_detection`` semantics).
+
+    ``consecutiveLocalOriginFailures`` has an effect only with ``splitExternalLocalOriginErrors``, which is not
+    migrated.
+    """
     unknown = sorted(set(od) - ISTIO_OUTLIER_FIELDS)
-    if deferred or unknown:
+    if unknown:
         report.warning("istio-outlier-unsupported", ref,
-                       "outlierDetection " + ", ".join(deferred + unknown) + " have no Ferrum equivalent and were not "
-                       "migrated" + (" (Ferrum Edge parses the first ones but does not apply them)" if deferred else "")
-                       + ".")
+                       "outlierDetection " + ", ".join(unknown) + " have no Ferrum equivalent and were not migrated.")
     raw = od.get("consecutive5xxErrors", od.get("consecutiveErrors"))
     consecutive = _uint(raw) if raw is not None else None
     interval = util.parse_go_duration_ms(od["interval"]) if isinstance(od.get("interval"), str) else None
     ejection = util.parse_go_duration_ms(od["baseEjectionTime"]) \
         if isinstance(od.get("baseEjectionTime"), str) else None
     percent = _uint(od.get("maxEjectionPercent")) if od.get("maxEjectionPercent") is not None else None
-    if (raw is not None and consecutive is None) or (od.get("interval") is not None and not interval) \
+    gateway, min_health = (0 if od.get(field) is None else _uint(od[field])
+                           for field in ("consecutiveGatewayErrors", "minHealthPercent"))
+    if (raw is not None and consecutive is None) or gateway is None or min_health is None or min_health > 100 \
+            or (od.get("interval") is not None and not interval) \
             or (od.get("baseEjectionTime") is not None and not ejection) \
             or (od.get("maxEjectionPercent") is not None and (percent is None or percent > 100)):
         report.warning("istio-outlier", ref, "outlierDetection has an invalid value; outlier detection was not "
                                              "migrated.")
         return None
-    return passive_from_outlier("istio", consecutive, interval, ejection, ENVOY_DEFAULT_MAX_EJECTION_MS, percent,
-                                exact_hosts, od.get("splitExternalLocalOriginErrors") is True, report, ref)
+    return passive_from_outlier("istio", consecutive, gateway, interval, ejection, ENVOY_DEFAULT_MAX_EJECTION_MS,
+                                percent, min_health, exact_hosts, od.get("splitExternalLocalOriginErrors") is True,
+                                report, ref)
 
 
-def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Report, ref: str) -> dict | None:
-    """Envoy cluster ``outlier_detection``: only the consecutive-5xx detector has a Ferrum equivalent."""
+def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Report, ref: str,
+                          panic_percent: int = 50) -> dict | None:
+    """Envoy cluster ``outlier_detection``: the consecutive-5xx and gateway-failure detectors have an equivalent.
+
+    ``panic_percent``: the healthy share of the hosts below which Envoy balances over all of them, ejected or not.
+    """
     unsupported = sorted(set(od) - ENVOY_OUTLIER_FIELDS)
-    if (_uint(od.get("enforcing_consecutive_gateway_failure")) or 0) > 0:
-        unsupported.append("consecutive_gateway_failure")
-    if (_uint(od.get("enforcing_consecutive_local_origin_failure")) or 0) > 0 \
-            and _proto_true(od.get("split_external_local_origin_errors")):
-        unsupported.append("consecutive_local_origin_failure")
     success_rate = _uint(od.get("enforcing_success_rate"))
     minimum_hosts = _uint(od.get("success_rate_minimum_hosts"))
     exact_hosts = endpoints_are_hosts(targets, logical_dns)
@@ -2270,14 +2290,17 @@ def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Re
         report.warning("envoy-outlier-unsupported", ref,
                        "outlier_detection " + ", ".join(unsupported) + " have no Ferrum equivalent and were not "
                        "migrated.")
-    enforcing = _uint(od.get("enforcing_consecutive_5xx"))
-    if enforcing is not None and enforcing == 0:
+    # Envoy's defaults: the 5xx detector is enforced, the gateway-failure detector is not.
+    enforcing, gateway_enforcing = (default if od.get(field) is None else _uint(od[field]) for field, default in (
+        ("enforcing_consecutive_5xx", 100), ("enforcing_consecutive_gateway_failure", 0)))
+    if enforcing == 0 and gateway_enforcing == 0:
         report.info("envoy-outlier", ref, "enforcing_consecutive_5xx is 0: the consecutive 5xx detector never "
                                           "ejects; no passive health check is emitted.")
         return None
-    if enforcing is not None and enforcing < 100:
-        report.warning("envoy-outlier", ref, "enforcing_consecutive_5xx below 100% ejects only some of the time, "
-                                             "which Ferrum cannot reproduce; outlier detection was not migrated.")
+    if enforcing not in (0, 100) or gateway_enforcing not in (0, 100):
+        report.warning("envoy-outlier", ref, "enforcing_consecutive_5xx or enforcing_consecutive_gateway_failure "
+                                             "between 0 and 100% ejects only some of the time, which Ferrum cannot "
+                                             "reproduce; outlier detection was not migrated.")
         return None
     if _proto_true(od.get("always_eject_one_host")):
         report.warning("envoy-outlier", ref, "always_eject_one_host lets the source eject one host whatever "
@@ -2290,22 +2313,27 @@ def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Re
         report.warning("envoy-outlier", ref, "max_ejection_time_jitter randomizes the ejection time in the source; "
                                              "outlier detection was not migrated.")
         return None
-    raw = od.get("consecutive_5xx")
+    raw = od.get("consecutive_5xx") if enforcing else 0
     consecutive = _uint(raw) if raw is not None else None
+    gateway: int | None = 0
+    if gateway_enforcing:
+        gateway = 5 if od.get("consecutive_gateway_failure") is None else _uint(od["consecutive_gateway_failure"])
     interval = util.proto_duration_ms(od.get("interval")) if od.get("interval") is not None else None
     ejection = util.proto_duration_ms(od.get("base_ejection_time")) if od.get("base_ejection_time") is not None \
         else None
     max_ejection = util.proto_duration_ms(od.get("max_ejection_time")) if od.get("max_ejection_time") is not None \
         else ENVOY_DEFAULT_MAX_EJECTION_MS
     percent = _uint(od.get("max_ejection_percent")) if od.get("max_ejection_percent") is not None else None
-    if (raw is not None and consecutive is None) or (od.get("interval") is not None and not interval) \
+    if (raw is not None and consecutive is None) or gateway is None \
+            or (od.get("interval") is not None and not interval) \
             or (od.get("base_ejection_time") is not None and not ejection) or max_ejection is None \
             or (od.get("max_ejection_percent") is not None and (percent is None or percent > 100)):
         report.warning("envoy-outlier", ref, "outlier_detection has an invalid value; outlier detection was not "
                                              "migrated.")
         return None
-    return passive_from_outlier("envoy", consecutive, interval, ejection, max_ejection, percent, exact_hosts,
-                                _proto_true(od.get("split_external_local_origin_errors")), report, ref)
+    return passive_from_outlier("envoy", consecutive, gateway, interval, ejection, max_ejection, percent,
+                                panic_percent, exact_hosts, _proto_true(od.get("split_external_local_origin_errors")),
+                                report, ref)
 
 
 def istio_connection_pool(pool: dict, report: Report, ref: str) -> dict:

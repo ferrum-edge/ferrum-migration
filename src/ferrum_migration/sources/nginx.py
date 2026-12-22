@@ -10,7 +10,6 @@ migrated; ``stream``/``mail`` contexts and static file serving are reported.
 from __future__ import annotations
 
 import ipaddress
-import itertools
 import re
 from dataclasses import dataclass, field, replace
 
@@ -208,7 +207,7 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
 NGINX_BUILTIN_TYPES = {"html": "text/html", "gif": "image/gif", "jpg": "image/jpeg"}
 # Ferrum Edge verifies frontend client certificates with rustls' WebPkiClientVerifier (src/tls/mod.rs), and
 # rustls-webpki builds paths with at most this many intermediate CAs (MAX_SUB_CA_COUNT, src/verify_cert.rs, 0.103.16
-# in Ferrum Edge v1.1.1). There is no setting to lower it.
+# in Ferrum Edge v1.2.0). There is no setting to lower it.
 FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES = 6
 #: NGINX's default proxy_/grpc_ connect, read and send timeouts (60s each).
 NGINX_DEFAULT_TIMEOUT_MS = 60_000
@@ -3081,7 +3080,8 @@ class _Nginx:
 
     def _headers(self, route: RouteSpec, scope: _Scope, grpc: bool, ref: str) -> None:
         entries = scope.arrays.get("grpc_set_header" if grpc else "proxy_set_header", [])
-        request_rules = self._underscore_rules(route, [entry[0] for entry in entries if len(entry) == 2])
+        request_rules: list[dict] = []
+        self._report_underscore_headers()
         host_value: str | None = None
         route.websocket = not grpc and _forwards_websocket_upgrade(entries)
         for entry in entries:
@@ -3162,31 +3162,30 @@ class _Nginx:
         if response_rules:
             route.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, ref))
 
-    def _underscore_rules(self, route: RouteSpec, names: list[str]) -> list[dict]:
-        """Remove the underscore spellings of the headers NGINX sets or clears.
+    def _report_underscore_headers(self) -> None:
+        """Report what happens to request headers with an underscore in their name, once per conversion.
 
-        NGINX drops request headers with an underscore in their name by default, so ``X_Role`` never reached the
-        backend beside the configured ``X-Role``. Ferrum passes it on, and backends that turn header names into
-        variables (CGI, WSGI, Rack) read both as the same header.
+        NGINX drops them by default. Ferrum passes them on, except one that differs from a header named by a rule only
+        in ``_`` and ``-``: a rule for ``X-Role`` also removes the client's ``X_Role`` (Edge
+        ``remove_other_header_spellings``), which CGI, WSGI and Rack backends read as the same variable.
         """
+        if self.underscore_names_reported:
+            return
+        self.underscore_names_reported = True
         if self.underscore_names_kept:
-            return []
-        if not self.underscore_names_reported:
-            self.underscore_names_reported = True
-            self.report.warning(
+            self.report.info(
                 "nginx-underscore-headers", HTTP_REF,
-                "NGINX drops request headers with an underscore in their name (underscores_in_headers off, its "
-                "default); Ferrum has no such setting and passes them on. The migrated routes remove the underscore "
-                "spellings of every header that proxy_set_header or grpc_set_header names. Other headers with an "
-                "underscore now reach the backends.",
-                "Check that backends which read X_Name and X-Name as one variable (CGI, WSGI, Rack) do not rely on "
-                "NGINX to drop such headers.")
-        spellings = _underscore_spellings(names)
-        if spellings is None:
-            route.refuse(f"a proxy_set_header name has more than {MAX_SPELLED_HYPHENS} hyphens, too many to remove "
-                         "each spelling with underscores")
-            return []
-        return [{"operation": "remove", "target": "header", "key": name} for name in spellings]
+                "Ferrum passes request headers with an underscore in their name on, as this input does, except one that "
+                "differs from a header named in proxy_set_header or grpc_set_header only in '_' and '-': it is removed.")
+            return
+        self.report.warning(
+            "nginx-underscore-headers", HTTP_REF,
+            "NGINX drops request headers with an underscore in their name (underscores_in_headers off, its default); "
+            "Ferrum has no such setting and passes them on. It removes only the spellings of the headers that "
+            "proxy_set_header or grpc_set_header names (X_Role for X-Role). Other headers with an underscore now reach "
+            "the backends.",
+            "Check that backends which read X_Name and X-Name as one variable (CGI, WSGI, Rack) do not rely on NGINX to "
+            "drop such headers.")
 
     def _server_port(self, route: RouteSpec) -> str | None:
         """``$server_port`` when NGINX served the route on one port only."""
@@ -3688,28 +3687,6 @@ def _keeps_underscore_names(http: list[Directive]) -> bool:
     common = accepted(http, ("off", "on"))
     servers = [accepted(d.block, common) for d in http if d.name == "server" and d.block is not None]
     return bool(servers) and all(underscores == "on" or invalid == "off" for underscores, invalid in servers)
-
-
-#: Most hyphens in a header name whose underscore spellings are all removed (2 ** 6 - 1 rules).
-MAX_SPELLED_HYPHENS = 6
-
-
-def _underscore_spellings(names: list[str]) -> list[str] | None:
-    """The spellings of ``names`` with an underscore for one or more hyphens, or None for a name with too many.
-
-    A spelling that is itself in ``names`` has its own rule.
-    """
-    own = {name.lower(): None for name in names}
-    found: dict[str, None] = {}
-    for name in own:
-        first, *rest = re.split("[-_]", name)
-        if len(rest) > MAX_SPELLED_HYPHENS:
-            return None
-        for separators in itertools.product("-_", repeat=len(rest)):
-            spelling = first + "".join(separator + part for separator, part in zip(separators, rest))
-            if "_" in separators and spelling not in own:
-                found[spelling] = None
-    return list(found)
 
 
 def _cidr_overlaps(a: str, b: str) -> bool:

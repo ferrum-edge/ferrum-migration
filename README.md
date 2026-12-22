@@ -12,7 +12,7 @@
   <a href="https://github.com/ferrum-edge/ferrum-migration/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue?logo=python&logoColor=white" alt="Python 3.11, 3.12, 3.13" />
   <img src="https://img.shields.io/badge/migrates%20from-Kong%20%7C%20NGINX%20%7C%20Traefik%20%7C%20Envoy%20%7C%20Istio-orange" alt="Migrates from Kong, NGINX, Traefik, Envoy, Istio" />
-  <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Ferrum%20Edge-v1.1.0-brightgreen" alt="Mappings verified against Ferrum Edge v1.1.0" /></a>
+  <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/Ferrum%20Edge-v1.2.0-brightgreen" alt="Mappings verified against Ferrum Edge v1.2.0" /></a>
 </p>
 
 Offline, best-effort, **fail-closed** migration of existing gateway, reverse-proxy and
@@ -41,10 +41,11 @@ It writes, into a private output directory:
 * `ferrum.env`: the same settings as environment variables (`KEY=value`, no quoting), for
   `docker run --env-file`, Compose `env_file` and Kubernetes `envFrom`. **Ferrum Edge reads `ferrum.conf` only for
   settings the environment does not set**, and the official Ferrum Edge image sets
-  `FERRUM_MODE=database`, `FERRUM_PROXY_HTTP_PORT=8000` and `FERRUM_PROXY_HTTPS_PORT=8443` in its
-  environment. Run with `ferrum.conf` alone, even with the mode selected on the command line
-  (`--mode file`), that image would reopen a listener the profile disables, for example serving
-  HTTPS-only (including mTLS) routes over plaintext without a client certificate. Apply
+  `FERRUM_MODE=database` and `FERRUM_LOG_LEVEL=warn` in its environment. Images before `v1.2.0`, and
+  many Compose and Kubernetes definitions, also set `FERRUM_PROXY_HTTP_PORT` or
+  `FERRUM_PROXY_HTTPS_PORT`. Run with `ferrum.conf` alone, even with the mode selected on the command
+  line (`--mode file`), such an environment reopens a listener the profile disables, for example
+  serving HTTPS-only (including mTLS) routes over plaintext without a client certificate. Apply
   `ferrum.env` to the Ferrum process (see [Run the output](#run-the-output)). Env files have no
   portable quoting or escaping (Compose's default parser interpolates `$`, handles `\`, strips
   quotes and drops ` #` comments; Docker and Kubernetes keep every character), so a value containing
@@ -54,8 +55,8 @@ It writes, into a private output directory:
 * `migration-report.md` and `migration-report.json`: every caveat, refusal and safe omission,
   plus next steps. These never contain credential values.
 
-Mappings were verified against Ferrum Edge `v1.1.0` at
-`2835498fa6b0f270ea3e1110553fed55e2fc3c0c` (config structs, plugin validators, and the settings
+Mappings were verified against Ferrum Edge `v1.2.0` at
+`409d89d65fa3df52f014e669d43735337dbd9865` (config structs, plugin validators, and the settings
 inventory). See [docs/mappings.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/mappings.md).
 
 ## Install
@@ -144,7 +145,7 @@ cd ferrum-out && ferrum-edge run --mode file --settings ferrum.conf --spec resou
 ```
 
 In a container, apply `ferrum.env` so its values replace the image's built-in `FERRUM_MODE` and
-`FERRUM_PROXY_*` environment. The output directory and files are private to you (modes 0700 and
+`FERRUM_LOG_LEVEL` environment. The output directory and files are private to you (modes 0700 and
 0600) and the image runs as UID 65532 by default, so run the container as your user. This assumes
 the container sees the files with their host owner, as with rootful Docker and an unmapped bind
 mount; with rootless Docker or `userns-remap`, IDs are translated, so make the mounted files
@@ -152,7 +153,7 @@ privately readable by the user the container actually runs as:
 
 ```bash
 docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \
-    -v "$PWD/ferrum-out":/cfg:ro docker.io/ferrumedge/ferrum-edge:v1.1.0 \
+    -v "$PWD/ferrum-out":/cfg:ro docker.io/ferrumedge/ferrum-edge:v1.2.0 \
     run --mode file --settings /cfg/ferrum.conf --spec /cfg/resources.yaml
 ```
 
@@ -391,7 +392,7 @@ rather than opening routes or downgrading security:
   holds even when the source's HTTPS listener was not migrated (Envoy RDS, skipped listeners). A route
   without that information refuses the whole plan (`frontend-protocol-unknown`). The rendered `ferrum.conf`
   is checked against the decision before anything is written, and `ferrum.env` carries exactly the same
-  settings, because environment variables (including the official image's) override `ferrum.conf`.
+  settings, because environment variables override `ferrum.conf`.
 * **Traefik controls outside the input are never assumed.** The file provider input is dynamic configuration
   only. The entryPoints a router is attached to can add TLS, client certificate options, prepended middlewares,
   redirections, forwarded-header trust and bind restrictions; another provider can define the `default` TLS
@@ -439,7 +440,7 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
 * This is a starting point for trying Ferrum, not a production-readiness check. **Review every
   error in the report** before serving real traffic.
 * Behavior has been checked only with original synthetic fixtures: unit tests, `ferrum-edge
-  validate` admission, and loopback runtime acceptance against Ferrum Edge v1.1.0. It has not
+  validate` admission, and loopback runtime acceptance against Ferrum Edge v1.2.0. It has not
   been validated against real deployments, so equivalence with your source configuration is not
   established.
 * Only HTTP(S) reverse proxying is migrated. TCP/UDP/TLS-passthrough, mail, static file serving,
@@ -454,8 +455,10 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
   resources to JSON and drop the file-mode-only `resource_counts` key first. Then choose:
   `POST /batch` is an **additive**, all-or-nothing import next to existing configuration
   (1 MiB request limit). `POST /restore?confirm=true` **replaces** the namespace's whole
-  configuration, so take `GET /backup` first. Neither import path is runtime-tested by this
-  project.
+  configuration, so take `GET /backup` first. On gateways that already serve traffic, send it
+  with `If-Match` (from `GET /backup?conditional=true`); without it, a gateway that reloads while
+  the restore runs can answer 404 on every route until its next reload. Neither import path is
+  runtime-tested by this project.
 * Istio output is an ingress projection only; it makes no claim about mesh behavior.
   `*.svc.cluster.local` destinations are emitted as plain DNS names that must resolve from the
   Ferrum host, unless `--kubernetes-service-discovery` is given (see Options).
@@ -474,13 +477,13 @@ python -m unittest discover -s acceptance/tests -v      # runtime harness self-t
 # optional, against Ferrum itself:
 FERRUM_EDGE_SRC=../refs/ferrum-edge python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
 FERRUM_EDGE_BIN=/path/to/ferrum-edge python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
-# runtime acceptance on loopback against a checksum-verified ferrum-edge v1.1.0:
+# runtime acceptance on loopback against a checksum-verified ferrum-edge v1.2.0:
 python acceptance/run.py --ferrum-bin /path/to/ferrum-edge --converter-env PYTHONPATH="$PWD/src"
 ```
 
 The binary admission test generates a throwaway synthetic CA with `openssl` for fixtures that
 name operator-supplied backend CA files. See [acceptance/README.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/acceptance/README.md) for
-the runtime harness. CI runs it on Linux against the pinned published v1.1.0 binary.
+the runtime harness. CI runs it on Linux against the pinned published v1.2.0 binary.
 
 Test fixtures under `tests/fixtures/` are original synthetic configurations; every credential
 in them is a fake test string. See [CONTRIBUTING.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/CONTRIBUTING.md).
@@ -501,7 +504,7 @@ Limitations).
   [changelog](https://github.com/ferrum-edge/ferrum-migration/blob/main/CHANGELOG.md). Fail-closed
   safety fixes are never considered breaking changes.
 * **One target Edge release per version.** The output of this version targets Ferrum Edge
-  **v1.1.0** (`2835498fa6b0f270ea3e1110553fed55e2fc3c0c`). CI validates it against that
+  **v1.2.0** (`409d89d65fa3df52f014e669d43735337dbd9865`). CI validates it against that
   exact release binary, verified against the release's checksum and a digest pinned in CI:
   every fixture's output must pass `ferrum-edge validate`, and the loopback runtime acceptance
   suite serves it with that binary. Other Edge versions are not validated; output may use

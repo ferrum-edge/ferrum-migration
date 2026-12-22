@@ -4618,8 +4618,7 @@ class NginxWeightBlindAlgorithmTest(unittest.TestCase):
         return upstream_of(result.config, proxy), report
 
     def test_unequal_weights_with_weight_blind_algorithm_are_reported(self):
-        for directive, algorithm in (("random;", "random"), ("least_conn;", "least_connections"),
-                                     ("ip_hash;", "consistent_hashing")):
+        for directive, algorithm in (("random;", "random"), ("least_conn;", "least_connections")):
             with self.subTest(directive=directive):
                 upstream, report = self._convert(directive)
                 self.assertEqual(upstream["algorithm"], algorithm)
@@ -4634,6 +4633,15 @@ class NginxWeightBlindAlgorithmTest(unittest.TestCase):
         for directive in ("random;", "least_conn;"):
             with self.subTest(directive=directive):
                 _upstream, report = self._convert(directive, 3, 3)
+                self.assertNotIn("upstream-weights-ignored", codes(report))
+
+    def test_hashing_by_weight_is_not_reported(self):
+        # Ferrum gives a target a share of the hash ring in proportion to its weight, as NGINX does.
+        for directive in ("ip_hash;", "hash $remote_addr;", "hash $remote_addr consistent;"):
+            with self.subTest(directive=directive):
+                upstream, report = self._convert(directive)
+                self.assertEqual((upstream["algorithm"], upstream["hash_on"]), ("consistent_hashing", "ip"))
+                self.assertEqual([t["weight"] for t in upstream["targets"]], [9, 1])
                 self.assertNotIn("upstream-weights-ignored", codes(report))
 
     def test_default_weighted_round_robin_is_not_reported(self):
@@ -4974,28 +4982,27 @@ class NginxRequestHeaderTest(unittest.TestCase):
                  if item["plugin_name"] == "request_transformer" for rule in item["config"]["rules"]]
         return status, rules, report
 
-    def removed(self, rules):
-        return sorted(key for operation, key, _value in rules if operation == "remove")
+    def underscore_severities(self, report):
+        return [c.severity for c in report.caveats if c.code == "nginx-underscore-headers"]
 
-    def test_underscore_spellings_of_named_headers_are_removed(self):
-        status, rules, report = self.convert('X-Remote-User ""', "X-Role public")
+    def test_one_rule_covers_the_underscore_spellings(self):
+        # Ferrum removes X_Role when a rule names X-Role, so no rule per spelling is needed.
+        status, rules, report = self.convert('X-Remote-User ""', "X-Role public", 'X-A-B-C-D-E-F-G ""')
         self.assertEqual(status, "migrated")
-        self.assertEqual(self.removed(rules),
-                         ["x-remote-user", "x-remote_user", "x_remote-user", "x_remote_user", "x_role"])
-        self.assertIn(("update", "x-role", "public"), rules)
-        self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-underscore-headers"], ["warning"])
+        self.assertEqual(rules, [("remove", "x-remote-user", None), ("update", "x-role", "public"),
+                                 ("remove", "x-a-b-c-d-e-f-g", None)])
+        self.assertEqual(self.underscore_severities(report), ["warning"])
 
-    def test_underscore_spellings_of_headers_ferrum_sets_are_removed(self):
+    def test_headers_ferrum_sets_need_no_rule(self):
         status, rules, _report = self.convert("X-Forwarded-For $proxy_add_x_forwarded_for", "X-Real-IP $remote_addr")
-        self.assertEqual(status, "migrated")
-        self.assertEqual(self.removed(rules), ["x-forwarded_for", "x-real_ip", "x_forwarded-for", "x_forwarded_for",
-                                               "x_real-ip", "x_real_ip"])
+        self.assertEqual((status, rules), ("migrated", []))
 
     def test_spelling_with_its_own_directive_keeps_its_value(self):
-        _status, rules, _report = self.convert("X-Role public", "X_Role internal")
-        self.assertEqual(sorted(rules), [("update", "x-role", "public"), ("update", "x_role", "internal")])
+        _status, rules, report = self.convert("X-Role public", "X_Role internal")
+        self.assertEqual(rules, [("update", "x-role", "public"), ("update", "x_role", "internal")])
+        self.assertNotIn("request-header-spellings", codes(report))
 
-    def test_accepted_underscore_names_stay(self):
+    def test_accepted_underscore_names_are_reported_as_a_note(self):
         for http, server, other in (
             ("underscores_in_headers on;", "listen 80;", ""),
             ("ignore_invalid_headers off;", "listen 80;", ""),
@@ -5004,22 +5011,14 @@ class NginxRequestHeaderTest(unittest.TestCase):
             with self.subTest(http=http, server=server):
                 _status, rules, report = self.convert('X-Remote-User ""', http=http, server=server, other=other)
                 self.assertEqual(rules, [("remove", "x-remote-user", None)])
-                self.assertNotIn("nginx-underscore-headers", codes(report))
+                self.assertEqual(self.underscore_severities(report), ["info"])
         # One server that drops them decides for all: NGINX may read the default server's setting.
         for http, setting in (("", ""), ("underscores_in_headers on;", "underscores_in_headers off;")):
             other = f"server {{ listen 80; server_name b.example.test; {setting} return 204; }}"
             with self.subTest(http=http, other=other):
-                _status, rules, report = self.convert('X-Remote-User ""', http=http, other=other,
-                                                      server="listen 80; underscores_in_headers on;")
-                self.assertIn("x_remote_user", self.removed(rules))
-                self.assertIn("nginx-underscore-headers", codes(report, "warning"))
-
-    def test_name_with_too_many_hyphens_is_refused(self):
-        self.assertEqual(self.convert('X-A-B-C-D-E-F ""')[0], "migrated")
-        status, _rules, report = self.convert('X-A-B-C-D-E-F-G ""')
-        self.assertEqual(status, "refused")
-        self.assertIn("route-refused", codes(report, "error"))
-        self.assertEqual(self.convert('X-A-B-C-D-E-F-G ""', http="underscores_in_headers on;")[0], "migrated")
+                _status, _rules, report = self.convert('X-Remote-User ""', http=http, other=other,
+                                                       server="listen 80; underscores_in_headers on;")
+                self.assertEqual(self.underscore_severities(report), ["warning"])
 
     def test_forwarding_headers_ferrum_does_not_generate_are_translated(self):
         for header, rule in (

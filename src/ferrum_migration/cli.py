@@ -22,9 +22,8 @@ from typing import Sequence
 
 import yaml
 
-from . import FERRUM_EDGE_REFERENCE_COMMIT, __version__
-from .envprofile import (DATA_PLANE_LISTENERS, ENV_FILE_NAME, IMAGE_ENVIRONMENT_TEXT, RUN_MODES, next_steps, render,
-                          render_env)
+from . import FERRUM_EDGE_REFERENCE_COMMIT, __version__, util
+from .envprofile import (DATA_PLANE_LISTENERS, ENV_FILE_NAME, RUN_MODES, next_steps, render, render_env)
 from .errors import InputError, OutputError
 from .ferrum import EmitOptions, emit
 from .limits import ABSOLUTE_MAX_INPUT_BYTES, Limits
@@ -138,7 +137,7 @@ def _detect_format(path: str, platform: str, requested: str) -> str:
     return "yaml"
 
 
-#: Ferrum Edge v1.1.0 file-loader hard limits (`stable_file.rs::MAX_CONFIG_FILE_BYTES`,
+#: Ferrum Edge v1.2.0 file-loader hard limits (`stable_file.rs::MAX_GATEWAY_CONFIG_FILE_BYTES`,
 #: `yaml_alias_budget.rs::MAX_YAML_EVENTS_PER_PASS`).
 MAX_FERRUM_RESOURCES_BYTES = 64 * 1024 * 1024
 MAX_FERRUM_YAML_EVENTS = 1_000_000
@@ -163,7 +162,22 @@ def _count_yaml_events(root: object) -> int:
     return events
 
 
+def _pattern_costs(config: dict) -> list[list[int]]:
+    """The estimated compile cost of every regular expression in the resources, per route and per plugin config."""
+    paths = [proxy.get("listen_path") or "" for proxy in config["proxies"]]
+    costs = [[util.regex_compile_cost(path[1:])] for path in paths if path.startswith("~")]
+    for plugin in config["plugin_configs"]:
+        if plugin["plugin_name"] == "cors":
+            costs.append([util.regex_compile_cost(origin["regex"]) for origin in plugin["config"]["allowed_origins"]
+                          if isinstance(origin, dict) and "regex" in origin])
+    return costs
+
+
 def _dump_resources(config: dict, fmt: str, platform: str) -> str:
+    problem = util.pattern_budget_problem(_pattern_costs(config))
+    if problem:
+        raise OutputError(f"{problem}; split the input or simplify the patterns (\\w, \\p{{..}} and case-insensitive "
+                          "classes are the most expensive)")
     if fmt == "json":
         rendered = json.dumps(config, indent=2, ensure_ascii=False) + "\n"
     else:
@@ -211,7 +225,7 @@ def _report_settings_precedence(report: Report, run_mode: str, frontend_protocol
         # The control plane opens no proxy listener: the requirement falls on every data plane's own environment.
         message = (f"These resources must be served by data planes that open only the "
                    f"{DATA_PLANE_LISTENERS[frontend_protocols]}. A data plane's environment overrides its settings "
-                   f"file, and the official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}.")
+                   "file.")
         action = (f"{ENV_FILE_NAME} configures the control plane only. Repeat this conversion with the same input and "
                   "options (for example --tls-only), changing only --run-mode cp to --run-mode dp, and apply that run's "
                   f"{ENV_FILE_NAME} to every data plane (listeners, frontend TLS and any client CA).")
@@ -229,14 +243,14 @@ def _report_settings_precedence(report: Report, run_mode: str, frontend_protocol
                        "The profile disables Ferrum's plaintext listener (FERRUM_PROXY_HTTP_PORT=0) because the "
                        "migrated routes are to be served over HTTPS only (because the source served them that way, "
                        "or --tls-only), but environment variables override ferrum.conf. "
-                       f"The official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}: run with ferrum.conf "
-                       "alone, even with the mode selected on the command line (`--mode file`), it "
-                       "serves these routes over plaintext HTTP as well, without TLS and without any client "
-                       "certificate the source required.", action)
+                       "Where the environment sets FERRUM_PROXY_HTTP_PORT to a port (a Compose or Kubernetes "
+                       "definition, or an official Ferrum Edge image before v1.2.0), Ferrum started with "
+                       "ferrum.conf alone serves these routes over plaintext HTTP as well, without TLS and without "
+                       "any client certificate the source required.", action)
     else:
         report.info("settings-env-precedence", "ferrum.conf",
                     "The profile disables Ferrum's HTTPS listener (FERRUM_PROXY_HTTPS_PORT=0), but environment "
-                    f"variables override ferrum.conf (the official Ferrum Edge image sets {IMAGE_ENVIRONMENT_TEXT}).",
+                    "variables override ferrum.conf (an official Ferrum Edge image before v1.2.0 sets this port).",
                     action)
 
 

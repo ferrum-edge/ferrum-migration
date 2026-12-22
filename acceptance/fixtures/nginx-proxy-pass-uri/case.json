@@ -17,7 +17,7 @@
     "a WebSocket upgrade is not tunnelled by a location that does not set the Upgrade and Connection headers"
   ],
   "not_claimed": [
-    "/dbl/x under location /dbl with proxy_pass URI /deep/: NGINX forwards /deep//x, Ferrum Edge v1.1.0 joins backend_path and the rest with one slash and forwards /deep/x (reported as nginx-slash-mismatch)",
+    "/dbl/x under location /dbl with proxy_pass URI /deep/: NGINX forwards /deep//x, Ferrum Edge v1.2.0 joins backend_path and the rest with one slash and forwards /deep/x (reported as nginx-slash-mismatch)",
     "default_server / server_name fallback for other Host values (all probes use the configured name)",
     "relative vs absolute Location header and query-string preservation on the automatic 301 for /svc",
     "upstream Host header ($proxy_host vs Ferrum target authority)"

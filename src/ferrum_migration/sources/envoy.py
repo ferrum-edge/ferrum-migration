@@ -797,7 +797,7 @@ class _Envoy:
             hcm_plugins.append(PluginSpec("compression", hcm_compressors[0], ref))
             self.report.warning("envoy-compressor", ref,
                                 "Envoy compresses responses without a Content-Type header and strips strong ETag "
-                                "validators when compressing, whereas Ferrum Edge v1.1.0 requires a matching Content-Type "
+                                "validators when compressing, whereas Ferrum Edge v1.2.0 requires a matching Content-Type "
                                 "and skips strong-ETag responses by default.")
         if buffer_limit is not None and grpc_web_index is not None:
             # After grpc_web, Envoy's buffer measures the decoded gRPC body, not the base64 text on the wire, so
@@ -1977,7 +1977,7 @@ class _Envoy:
                                         "left out here.")
             elif isinstance(outlier, dict):
                 passive = envoy_outlier_passive(raw["outlier_detection"], targets, cluster_type == "LOGICAL_DNS",
-                                                self.report, ref)
+                                                self.report, ref, _envoy_panic_percent(raw))
                 if passive:
                     spec.health_checks = {**(spec.health_checks or {}), "passive": passive}
                     spec.outlier_scoped = True
@@ -2560,6 +2560,18 @@ def _envoy_panic_threshold(value: Any) -> int | None:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0.0 <= raw <= 100.0:
         return None
     return int(raw + 0.5)
+
+
+def _envoy_panic_percent(raw: dict) -> int:
+    """The healthy share of a cluster's hosts, in percent, below which Envoy balances over all of them.
+
+    Panic also needs an availability under 100, and that is the healthy share times the overprovisioning factor
+    (``load_balancer_impl.cc``), so a higher threshold has no effect above ``100 / factor``.
+    """
+    policy = mapping(mapping(raw.get("load_assignment")).get("policy"))
+    factor = _proto_uint32(policy.get("overprovisioning_factor")) or 140
+    threshold = _envoy_panic_threshold(mapping(raw.get("common_lb_config")).get("healthy_panic_threshold"))
+    return min(50 if threshold is None else threshold, 10_000 // factor)
 
 
 def _envoy_fractional_percent(value: Any) -> float | None:

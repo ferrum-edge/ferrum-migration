@@ -87,7 +87,7 @@ from .model import (DEFAULT_KEY_EXCHANGE_GROUPS, KEY_EXCHANGE_GROUPS, TLS12_SUIT
                     PluginSpec, RouteSpec, TlsSpec, UpstreamSpec)
 from .redact import safe_label
 from .report import Report
-from .sources.common import MAX_COOKIE_TTL_SECONDS, cookie_domain_ok, cookie_path_ok, hash_on_value
+from .sources.common import MAX_COOKIE_TTL_SECONDS, cookie_domain_ok, cookie_path_ok, fold, hash_on_value
 
 PLACEHOLDER_HOST = "ferrum-migration-refused.invalid"
 PLACEHOLDER_PORT = 9
@@ -541,6 +541,9 @@ def _validate_backend(route: RouteSpec, plan: Plan, options: EmitOptions, report
             if host is None or util.parse_port(target.port) is None:
                 route.refuse(f"upstream target {safe_label(target.host)} is not a valid host/port")
                 return
+            if util.blocked_backend_address(host):
+                route.refuse(f"upstream target {safe_label(host)} {util.BLOCKED_BACKEND_REASON}")
+                return
             target.host = host
         _fit_upstream_weights(upstream, report)
         if backend.scheme == "https":
@@ -561,6 +564,9 @@ def _validate_backend(route: RouteSpec, plan: Plan, options: EmitOptions, report
     host = util.normalize_backend_host(backend.host)
     if host is None or util.parse_port(backend.port) is None:
         route.refuse(f"backend {safe_label(backend.host)} is not a valid host/port")
+        return
+    if util.blocked_backend_address(host):
+        route.refuse(f"backend {safe_label(host)} {util.BLOCKED_BACKEND_REASON}")
         return
     backend.host = host
     if backend.scheme == "https":
@@ -899,7 +905,7 @@ def _resolve_listener_tls(plan: Plan, report: Report, mode: str) -> None:
 
 
 def _hosts_merge_in_slot(a: list[str], b: list[str], *, host_only: bool) -> bool:
-    """Whether Ferrum Edge v1.1.0 rejects two proxies sharing the same slot.
+    """Whether Ferrum Edge v1.2.0 rejects two proxies sharing the same slot.
 
     Mirrors ``hosts_overlap`` (host-only slots) and ``ambiguous_path_host_overlap`` (path slots) in
     ``src/config/types.rs``: empty ``hosts`` (catch-all) conflicts with every host list on both slot kinds;
@@ -2108,7 +2114,7 @@ def _components(members: list[_Cand], *, host_only: bool = True) -> list[list[_C
         if ra != rb:
             parent[ra] = rb
 
-    # Ferrum Edge v1.1.0 rejects any catch-all + named or catch-all + catch-all pair on the same slot
+    # Ferrum Edge v1.2.0 rejects any catch-all + named or catch-all + catch-all pair on the same slot
     # (both hosts_overlap and ambiguous_path_host_overlap return true when either host list is empty).
     first_catchall = next((i for i, m in enumerate(members) if not m.hosts), None)
     if first_catchall is not None:
@@ -2263,7 +2269,7 @@ def _refuse_nested_wildcard_scopes(plan: Plan, candidates: list[_Cand], report: 
 
 
 class _PortHostIndex:
-    """Per-port hash index for O(|hosts| * labels) slot-conflict queries mirroring Ferrum Edge v1.1.0."""
+    """Per-port hash index for O(|hosts| * labels) slot-conflict queries mirroring Ferrum Edge v1.2.0."""
 
     def __init__(self) -> None:
         self.all_by_port: dict[int | None, list[_Cand]] = {}
@@ -2422,7 +2428,7 @@ class _PortHostIndex:
 
     def query(self, port: int | None, scope_hosts: list[str], *, path_slot: bool = False) -> list[_Cand]:
         if not scope_hosts:
-            # Empty hosts (catch-all) conflicts with every proxy on the same slot in Ferrum Edge v1.1.0.
+            # Empty hosts (catch-all) conflicts with every proxy on the same slot in Ferrum Edge v1.2.0.
             return list(self.all_by_port.get(port, ()))
         found: list[_Cand] = []
         seen_ids: set[int] = set()
@@ -3240,9 +3246,27 @@ _PROXY_POOL_KEYS = frozenset({"backend_connect_timeout_ms", "pool_idle_timeout_s
 _COOKIE_KEYS = {"path", "ttl_seconds", "session_cookie", "domain", "http_only", "secure", "same_site"}
 
 
-#: Ferrum Edge algorithms whose selection never reads target weights (``src/load_balancer.rs``: only weighted round
-#: robin and locality distribution use them).
-WEIGHT_BLIND_ALGORITHMS = frozenset({"random", "least_connections", "least_latency", "consistent_hashing"})
+#: Ferrum Edge algorithms whose selection never reads target weights (``src/load_balancer.rs``: weighted round robin,
+#: consistent hashing and locality distribution use them).
+WEIGHT_BLIND_ALGORITHMS = frozenset({"random", "least_connections", "least_latency"})
+
+
+def _dropped_spellings(rules: list[dict]) -> list[str]:
+    """Names that an add or rename rule reads although an earlier rule has another ``_``/``-`` spelling of them.
+
+    Ferrum removes such a client header before it applies the rules (``remove_other_header_spellings`` in Edge
+    ``src/plugins/utils/route_header_transform.rs``). Rules that set or remove a header end the same either way.
+    """
+    first: dict[str, str] = {}
+    dropped: list[str] = []
+    for rule in rules:
+        if rule["target"] != "header":
+            continue
+        if first.setdefault(fold(rule["key"]), rule["key"]) != rule["key"] and rule["operation"] in ("add", "rename"):
+            dropped.append(rule["key"])
+        if rule.get("new_key"):
+            first.setdefault(fold(rule["new_key"]), rule["new_key"])
+    return dropped
 
 
 def _admissible_hash_policy(spec: UpstreamSpec, report: Report) -> tuple[str | None, dict | None]:
@@ -3393,6 +3417,14 @@ class _Builder:
             entry["proxy_id"] = proxy_id
         entry["enabled"] = True
         entry["config"] = copy.deepcopy(config)
+        dropped = _dropped_spellings(config["rules"]) if name == "request_transformer" else []
+        if dropped:
+            self.report.warning("request-header-spellings", ref,
+                                "Header rules name two spellings of one header that differ only in '_' and '-'. Before "
+                                "it applies the rules, Ferrum removes a request header that is spelled differently from "
+                                "the first name, so these rules never see the client's header: "
+                                + ", ".join(safe_label(header, 40) for header in dropped) + ".",
+                                "Use one spelling in all rules, or rename the client's header first.")
         if trigger:
             entry["trigger"] = copy.deepcopy(trigger)
         entry["labels"] = self.labels(ref)
@@ -3836,9 +3868,10 @@ _SOURCE_READ_TIMEOUT = {
     "istio": "the VirtualService http timeout bounds the complete upstream response; Ferrum's value is not a total "
              "deadline, so a response that keeps streaming can outlive it",
 }
-_EDGE_READ_TIMEOUT = ("In Ferrum Edge v1.1.0, backend_read_timeout_ms is one setting applied separately to three "
-                      "phases: waiting for response headers, idle time between streamed response frames, and the "
-                      "total deadline for collecting a buffered client request body before dispatch "
+_EDGE_READ_TIMEOUT = ("In Ferrum Edge v1.2.0, backend_read_timeout_ms is one setting applied separately to three "
+                      "phases: waiting for response headers (including the time the client takes to send a streamed "
+                      "request body), idle time between streamed response frames, and the total deadline for "
+                      "collecting a buffered client request body before dispatch "
                       "(backend_write_timeout_ms separately bounds idle time while writing the request body to the "
                       "backend).")
 
