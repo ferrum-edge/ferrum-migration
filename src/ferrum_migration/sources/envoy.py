@@ -24,6 +24,7 @@ from ..safe_load import load_structured
 from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_outlier_passive,
+                     envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
                      header_name_ok, header_value_ok, is_edge_sensitive_template_header,
                      is_gateway_owned_request_header,
@@ -36,23 +37,6 @@ PLATFORM = "envoy"
 _REDIRECT_CODES = {"MOVED_PERMANENTLY": 301, "FOUND": 302, "SEE_OTHER": 303, "TEMPORARY_REDIRECT": 307,
                    "PERMANENT_REDIRECT": 308}
 
-# Request headers Envoy's connection manager removes from every request it does not consider internal
-# (ConnectionManagerUtility::mutateRequestHeaders / cleanInternalHeaders, source/common/http/conn_manager_utility.cc).
-# Ferrum has no internal-request distinction and forwards client-supplied values unchanged, so the migrated routes
-# remove them from every request.
-_ENVOY_EXTERNAL_SANITIZED_HEADERS = (
-    "x-envoy-internal", "x-envoy-retriable-status-codes", "x-envoy-retriable-header-names", "x-envoy-retry-on",
-    "x-envoy-retry-grpc-on", "x-envoy-max-retries", "x-envoy-upstream-alt-stat-name",
-    "x-envoy-upstream-rq-timeout-ms", "x-envoy-upstream-rq-per-try-timeout-ms",
-    "x-envoy-upstream-rq-timeout-alt-response", "x-envoy-expected-rq-timeout-ms", "x-envoy-force-trace",
-    "x-envoy-ip-tags", "x-envoy-original-url", "x-envoy-hedge-on-per-try-timeout",
-    "x-envoy-upstream-stream-duration-ms",
-)
-# Additionally removed from edge requests (use_remote_address: true and not internal).
-_ENVOY_EDGE_SANITIZED_HEADERS = (
-    "x-envoy-decorator-operation", "x-envoy-downstream-service-cluster", "x-envoy-downstream-service-node",
-    "x-envoy-original-path", "x-envoy-original-host",
-)
 # Request headers a migrated Ferrum plugin reads before request_transformer runs. Envoy strips
 # internal_only_headers before any HTTP filter sees the request, so removing one of these only in
 # request_transformer would let the plugin act on a header the Envoy filter never saw.
@@ -632,13 +616,7 @@ class _Envoy:
             else:
                 refusal = "bootstrap header_prefix is not a valid header name prefix"
 
-        def envoy_header(name: str) -> str:
-            return prefix + name[len("x-envoy"):]
-
-        names = [envoy_header(name) for name in _ENVOY_EXTERNAL_SANITIZED_HEADERS]
-        if edge:
-            names.extend(envoy_header(name) for name in _ENVOY_EDGE_SANITIZED_HEADERS)
-        ops.extend(("remove", name, None) for name in names)
+        ops.extend(("remove", name, None) for name in envoy_sanitized_headers(edge, prefix))
         internal_only = route_config.get("internal_only_headers")
         if internal_only is not None and not isinstance(internal_only, list):
             refusal = "route_config internal_only_headers is not a list of header names"
@@ -652,7 +630,7 @@ class _Envoy:
         if edge:
             # Envoy overwrites x-envoy-external-address with the client address on edge requests, after removing
             # internal_only_headers.
-            ops.append(("update", envoy_header("x-envoy-external-address"), "$(client_ip)"))
+            ops.append(("update", f"{prefix}-external-address", "$(client_ip)"))
         if _proto_bool(config.get("add_user_agent")) is True:
             self.report.warning("envoy-user-agent", ref,
                                 "add_user_agent is not migrated: Envoy sets x-envoy-downstream-service-cluster, "
