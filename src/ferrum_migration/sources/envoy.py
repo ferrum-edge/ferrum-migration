@@ -6,7 +6,9 @@ safe_regex, path_separated_prefix), clusters with static/DNS endpoints, upstream
 TLS from file paths, weighted clusters, prefix rewrites, timeouts, retries,
 header add/remove, CORS and direct responses. Dynamic xDS (RDS/EDS/ADS) is not
 read. HTTP filters other than router/cors/grpc_stats/health_check refuse every
-route of their connection manager (fail closed).
+route of their connection manager (fail closed), and so does any field that
+``envoy_fields`` does not list: it refuses the listener, routes or cluster it
+belongs to.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from ..safe_load import load_structured
 from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_outlier_passive,
+                     envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
                      header_name_ok, header_value_ok, is_edge_sensitive_template_header,
                      is_gateway_owned_request_header,
@@ -31,29 +34,17 @@ from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, apply_first_mat
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, response_header_rule, retry_from_policy, seq, split_csv, str_list,
                      streaming_body_limit_message)
+from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
+                           ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
+                           LISTENER_FILTER, LOAD_ASSIGNMENT, LOCALITY_ENDPOINTS, REDIRECT, ROUTE, ROUTE_ACTION,
+                           ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, UPGRADE, UPSTREAM_HTTP_OPTIONS,
+                           VIRTUAL_HOST, WEIGHTED_CLUSTERS, MessageFields, field_names)
 from .listener_tls import record_listener_tls, restricts_ferrum, version_range
 
 PLATFORM = "envoy"
 _REDIRECT_CODES = {"MOVED_PERMANENTLY": 301, "FOUND": 302, "SEE_OTHER": 303, "TEMPORARY_REDIRECT": 307,
                    "PERMANENT_REDIRECT": 308}
 
-# Request headers Envoy's connection manager removes from every request it does not consider internal
-# (ConnectionManagerUtility::mutateRequestHeaders / cleanInternalHeaders, source/common/http/conn_manager_utility.cc).
-# Ferrum has no internal-request distinction and forwards client-supplied values unchanged, so the migrated routes
-# remove them from every request.
-_ENVOY_EXTERNAL_SANITIZED_HEADERS = (
-    "x-envoy-internal", "x-envoy-retriable-status-codes", "x-envoy-retriable-header-names", "x-envoy-retry-on",
-    "x-envoy-retry-grpc-on", "x-envoy-max-retries", "x-envoy-upstream-alt-stat-name",
-    "x-envoy-upstream-rq-timeout-ms", "x-envoy-upstream-rq-per-try-timeout-ms",
-    "x-envoy-upstream-rq-timeout-alt-response", "x-envoy-expected-rq-timeout-ms", "x-envoy-force-trace",
-    "x-envoy-ip-tags", "x-envoy-original-url", "x-envoy-hedge-on-per-try-timeout",
-    "x-envoy-upstream-stream-duration-ms",
-)
-# Additionally removed from edge requests (use_remote_address: true and not internal).
-_ENVOY_EDGE_SANITIZED_HEADERS = (
-    "x-envoy-decorator-operation", "x-envoy-downstream-service-cluster", "x-envoy-downstream-service-node",
-    "x-envoy-original-path", "x-envoy-original-host",
-)
 # Request headers a migrated Ferrum plugin reads before request_transformer runs. Envoy strips
 # internal_only_headers before any HTTP filter sees the request, so removing one of these only in
 # request_transformer would let the plugin act on a header the Envoy filter never saw.
@@ -68,6 +59,20 @@ _ENVOY_XFCC_MODES = {"SANITIZE": "SANITIZE", "FORWARD_ONLY": "FORWARD_ONLY", "AP
                      "SANITIZE_SET": "SANITIZE_SET", "ALWAYS_FORWARD_ONLY": "ALWAYS_FORWARD_ONLY",
                      0: "SANITIZE", 1: "FORWARD_ONLY", 2: "APPEND_FORWARD", 3: "SANITIZE_SET",
                      4: "ALWAYS_FORWARD_ONLY"}
+_UNSUPPORTED_FIELD_ACTION = ("Check what the setting restricts. Configure an equivalent control in Ferrum or keep "
+                             "these routes on Envoy; if nothing depends on it, remove it from a copy of the input and "
+                             "convert again.")
+# VirtualHost.TlsRequirementType (enum names and numbers).
+_ENVOY_REQUIRE_TLS = {"NONE": "NONE", "EXTERNAL_ONLY": "EXTERNAL_ONLY", "ALL": "ALL",
+                      0: "NONE", 1: "EXTERNAL_ONLY", 2: "ALL"}
+# HttpProtocolOptions.HeadersWithUnderscoresAction values that forward such headers, as Ferrum does.
+_ENVOY_UNDERSCORES_ALLOWED = (None, "ALLOW", 0)
+# Typed load_balancing_policy extensions that pick among all of the cluster's endpoints.
+_ENVOY_WHOLE_CLUSTER_LB_POLICIES = frozenset({
+    "round_robin", "least_request", "random", "ring_hash", "maglev", "client_side_weighted_round_robin",
+})
+_ENVOY_UPSTREAM_HTTP_OPTIONS = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
+_ENVOY_LB_POLICY_TYPE_RE = re.compile(r"envoy\.extensions\.load_balancing_policies\.([a-z_]+)\.v3\.[A-Za-z]+")
 
 
 # Map fields whose direct keys are user-chosen identifiers while their values are protobuf messages.
@@ -195,6 +200,10 @@ _EXACT_TYPE_KINDS = {
     "envoy.extensions.transport_sockets.tls.v3.upstreamtlscontext": "tls",
     "envoy.api.v2.auth.downstreamtlscontext": "tls",
     "envoy.api.v2.auth.upstreamtlscontext": "tls",
+    "envoy.extensions.transport_sockets.raw_buffer.v3.rawbuffer": "raw_buffer",
+    "envoy.api.v2.core.rawbuffer": "raw_buffer",
+    "envoy.extensions.filters.http.upstream_codec.v3.upstreamcodec": "upstream_codec",
+    "envoy.extensions.http.original_ip_detection.xff.v3.xffconfig": "xff",
     "envoy.extensions.filters.listener.proxy_protocol.v3.proxyprotocol": "proxy_protocol",
     "envoy.extensions.filters.listener.tls_inspector.v3.tlsinspector": "tls_inspector",
     "envoy.extensions.filters.listener.http_inspector.v3.httpinspector": "http_inspector",
@@ -219,6 +228,10 @@ _EXACT_NAME_KINDS = {
     "envoy.filters.http.health_check": "health_check",
     "envoy.health_check": "health_check",
     "envoy.transport_sockets.tls": "tls",
+    "envoy.transport_sockets.raw_buffer": "raw_buffer",
+    "raw_buffer": "raw_buffer",
+    "envoy.filters.http.upstream_codec": "upstream_codec",
+    "envoy.http.original_ip_detection.xff": "xff",
     "envoy.filters.listener.proxy_protocol": "proxy_protocol",
     "envoy.listener.proxy_protocol": "proxy_protocol",
     "envoy.filters.listener.tls_inspector": "tls_inspector",
@@ -247,12 +260,31 @@ def _kind(item: Any) -> str:
     return _EXACT_NAME_KINDS.get(name.lower(), name or "unknown")
 
 
+def _websocket_upgrade(configs: Any) -> dict | None:
+    """The ``upgrade_configs`` entry for WebSocket, if any. Envoy compares upgrade types without case."""
+    for entry in seq(configs):
+        entry = mapping(entry)
+        if str(entry.get("upgrade_type", "")).strip().lower() == "websocket":
+            return entry
+    return None
+
+
+def _upgrade_enabled(entry: dict) -> bool:
+    """``enabled`` is a BoolValue that defaults to true; an unreadable value counts as disabled."""
+    return entry.get("enabled") is None or _proto_bool(entry["enabled"]) is True
+
+
+def _only_upstream_codec(filters: Any) -> bool:
+    """Whether an upstream HTTP filter chain is empty or holds nothing but Envoy's own terminal codec filter."""
+    return all(_kind(item) == "upstream_codec" for item in seq(filters))
+
+
 class _Envoy:
     def __init__(self, root: dict, ctx: SourceContext) -> None:
         self.root = root
         self.ctx = ctx
         self.report = ctx.report
-        self.plan = Plan(platform=PLATFORM)
+        self.plan = Plan(platform=PLATFORM, hosts_first=True)
         self.clusters: dict[str, dict] = {}
         self.has_runtime = bool(root.get("layered_runtime") or root.get("runtime"))
         self.redirect_vhosts: list[tuple[str, list[str] | None, int | None, list[RouteSpec]]] = []
@@ -286,7 +318,48 @@ class _Envoy:
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         return self.plan
 
+    def _fields_problem(self, fields: MessageFields, message: dict, ref: str) -> str | None:
+        """Why ``message`` cannot be migrated because of a field the translator does not know, if it cannot.
+
+        Known fields whose behaviour is not reproduced are reported as a warning on ``ref``.
+        """
+        dropped = fields.dropped(message)
+        if dropped:
+            self.report.warning("envoy-fields-omitted", ref,
+                                f"{fields.label} field(s) {field_names(dropped)} are not migrated: Ferrum keeps its own "
+                                "behaviour there.",
+                                "Check whether a client or backend depends on them.")
+        unsupported = fields.unsupported(message)
+        if not unsupported:
+            return None
+        return (f"{fields.label} field(s) {field_names(unsupported)} are not supported and can change which requests "
+                "are served or what the backend receives")
+
     # -------------------------------------------------------------- listeners
+
+    def _listener_problem(self, listener: dict, chain: dict, ref: str) -> str | None:
+        """A listener or filter-chain setting that decides which connections it serves and that Ferrum cannot keep."""
+        problem = (self._fields_problem(LISTENER, listener, ref) or self._fields_problem(FILTER_CHAIN, chain, ref)
+                   or self._fields_problem(SOCKET_ADDRESS,
+                                           mapping(mapping(listener.get("address")).get("socket_address")), ref))
+        if problem:
+            return problem
+        if listener.get("bind_to_port") is not None and _proto_bool(listener["bind_to_port"]) is not True:
+            return "bind_to_port is off: the listener only takes connections another listener hands over"
+        if listener.get("use_original_dst") is not None and _proto_bool(listener["use_original_dst"]) is not False:
+            return "use_original_dst hands connections over to other listeners"
+        options = [mapping(option) for option in seq(listener.get("socket_options"))]
+        if any(not option or option.get("buf_value") is not None for option in options):
+            # A buffer value carries an interface name (SO_BINDTODEVICE) or a socket filter; an integer is tuning.
+            return "socket_options with a buf_value can restrict the listener to an interface or a socket filter"
+        socket = chain.get("transport_socket")
+        if socket:
+            problem = self._fields_problem(EXTENSION, mapping(socket), ref)
+            if problem:
+                return f"transport_socket: {problem}"
+            if _kind(socket) not in ("tls", "raw_buffer"):
+                return f"transport_socket {safe_label(_kind(socket), 80)} is not supported"
+        return None
 
     def _listener_info(self, listener: dict, index: int) -> dict:
         name = listener.get("name") or f"listener-{index + 1}"
@@ -368,6 +441,12 @@ class _Envoy:
                                   "Listener filter uses dynamic config_discovery (ECDS), which is not migrated; "
                                   "listener skipped (fail closed).")
                 return
+            unsupported = LISTENER_FILTER.unsupported(listener_filter)
+            if unsupported:
+                self.report.error("envoy-listener-filter-unsupported", ref,
+                                  f"Listener filter field(s) {field_names(unsupported)} are not migrated; listener "
+                                  "skipped (fail closed).")
+                return
             kind = _kind(listener_filter)
             if kind == "proxy_protocol":
                 if listener_filter.get("filter_disabled") is not None:
@@ -394,6 +473,14 @@ class _Envoy:
             self.report.error("envoy-filter-chains", ref, "Only listeners with exactly one filter chain are migrated.")
             return
         chain = info["chains"][0]
+        problem = self._listener_problem(listener, chain, ref)
+        if problem:
+            self.report.error("envoy-unsupported-field", ref, f"{problem}. Listener skipped (fail closed).",
+                              _UNSUPPORTED_FIELD_ACTION)
+            return
+        if _proto_bool(chain.get("use_proxy_proto")) is True and not proxy_protocol_configs:
+            # Deprecated spelling of the proxy_protocol listener filter with its default configuration.
+            self._proxy_protocol({}, ref)
         if chain.get("filter_chain_match"):
             self.report.error("envoy-filter-chain-match", ref, "filter_chain_match (SNI/ALPN selection) is not "
                               "migrated; listener skipped.")
@@ -416,6 +503,11 @@ class _Envoy:
         if len(hcms) != 1 or len(filters) != 1:
             self.report.error("envoy-network-filters", ref, "Only a single HTTP connection manager filter is "
                               "migrated (TCP proxying and other network filters are not).")
+            return
+        problem = self._fields_problem(EXTENSION, hcms[0], ref)
+        if problem:
+            self.report.error("envoy-unsupported-field", ref, f"Network filter: {problem}. Listener skipped (fail "
+                              "closed).", _UNSUPPORTED_FIELD_ACTION)
             return
         config = mapping(hcms[0].get("typed_config"))
         start = len(self.plan.routes)
@@ -517,11 +609,20 @@ class _Envoy:
         if config.get("rds") or config.get("scoped_routes"):
             self.report.error("envoy-rds", ref, "RDS/scoped routes are dynamic and not migrated.")
             return
-        if config.get("use_remote_address") or config.get("xff_num_trusted_hops"):
-            self.report.warning("envoy-xff", ref, "Client-IP trust settings (use_remote_address/xff_num_trusted_hops) "
-                                "are not migrated; configure FERRUM_TRUSTED_PROXIES.")
+        detection = seq(config.get("original_ip_detection_extensions"))
+        if config.get("use_remote_address") or config.get("xff_num_trusted_hops") \
+                or any(_kind(extension) == "xff" for extension in detection):
+            self.report.warning("envoy-xff", ref, "Client-IP trust settings (use_remote_address/xff_num_trusted_hops/"
+                                "original_ip_detection_extensions) are not migrated; configure "
+                                "FERRUM_TRUSTED_PROXIES.")
         cors_enabled = False
-        filter_refusal = None
+        route_config = mapping(config.get("route_config"))
+        filter_refusal = self._hcm_problem(config, detection, ref) \
+            or self._fields_problem(ROUTE_CONFIGURATION, route_config, ref)
+        if filter_refusal:
+            self.report.error("envoy-unsupported-field", ref,
+                              f"{filter_refusal}. The connection manager's routes were refused (fail closed).",
+                              _UNSUPPORTED_FIELD_ACTION)
         buffer_limit = None
         hcm_plugins: list[PluginSpec] = []
         hcm_compressors: list[dict[str, Any]] = []
@@ -540,6 +641,9 @@ class _Envoy:
             if raw_filter.get("config_discovery") is not None:
                 filter_refusal = "HTTP filter uses dynamic config_discovery, which is not migrated"
                 continue
+            entry_problem = self._fields_problem(HTTP_FILTER, raw_filter, ref)
+            if entry_problem:
+                filter_refusal = entry_problem
             kind = _kind(http_filter)
             fname = raw_filter.get("name")
             if isinstance(fname, str) and fname:
@@ -560,6 +664,11 @@ class _Envoy:
                 continue
             typed = mapping(raw_filter.get("typed_config"))
             if kind == "router":
+                router_problem = self._fields_problem(ROUTER, typed, ref)
+                if router_problem:
+                    filter_refusal = router_problem
+                elif not _only_upstream_codec(typed.get("upstream_http_filters")):
+                    filter_refusal = "router upstream_http_filters change every request sent to a backend"
                 continue
             if kind == "cors":
                 cors_enabled = True
@@ -638,13 +747,13 @@ class _Envoy:
                                 streaming_body_limit_message("Envoy HTTP filter buffer (max_request_bytes)",
                                                              buffer_limit),
                                 STREAMING_BODY_LIMIT_ACTION)
-        route_config = mapping(config.get("route_config"))
         has_local_reply = bool(config.get("local_reply_config"))
         if has_local_reply:
             self.report.warning("envoy-local-reply", ref,
                                 "HCM local_reply_config is not migrated; direct_response, redirect, and active fault "
                                 "aborts are refused, while gateway-generated errors on forwarding routes (such as "
                                 "upstream timeouts) will use Ferrum's default status and body.")
+        hcm_websocket = _websocket_upgrade(config.get("upgrade_configs"))
         sanitize_rules, sanitize_refusal = self._request_sanitization(config, route_config, ref, client_cert)
         if sanitize_refusal and filter_refusal is None:
             filter_refusal = sanitize_refusal
@@ -666,10 +775,50 @@ class _Envoy:
                   "fault_index": fault_index,
                   "cors_index": cors_index,
                   "grpc_web_index": grpc_web_index,
-                  "has_local_reply": has_local_reply}
+                  "has_local_reply": has_local_reply,
+                  "websocket": hcm_websocket is not None and _upgrade_enabled(hcm_websocket),
+                  "websocket_filters": hcm_websocket is not None and bool(seq(hcm_websocket.get("filters")))}
         for index, vhost in enumerate(seq(route_config.get("virtual_hosts"))):
             if isinstance(vhost, dict):
                 self._vhost(vhost, index, ref, listen_port, tls, cors_enabled, filter_refusal, buffer_limit, shared)
+
+    def _hcm_problem(self, config: dict, detection: list, ref: str) -> str | None:
+        """A connection-manager setting that no migrated route can keep; it refuses all of them."""
+        common = mapping(config.get("common_http_protocol_options"))
+        problem = (self._fields_problem(HCM, config, ref)
+                   or self._fields_problem(COMMON_HTTP_OPTIONS, common, ref)
+                   or self._fields_problem(HTTP1_OPTIONS, mapping(config.get("http_protocol_options")), ref)
+                   or self._upgrades_problem(config.get("upgrade_configs"), ref))
+        if problem:
+            return problem
+        action = common.get("headers_with_underscores_action")
+        if isinstance(action, (dict, list, bool)) or action not in _ENVOY_UNDERSCORES_ALLOWED:
+            return ("common_http_protocol_options headers_with_underscores_action rejects or drops request headers "
+                    "with an underscore in their name, which Ferrum forwards to the backend")
+        if any(_kind(extension) != "xff" for extension in detection):
+            return ("original_ip_detection_extensions other than the x-forwarded-for one can reject requests or take "
+                    "the client address from another header")
+        return None
+
+    def _upgrades_problem(self, configs: Any, ref: str) -> str | None:
+        """Check ``upgrade_configs`` entries, and report the enabled upgrade types Ferrum does not carry over.
+
+        WebSocket is handled per route (``RouteSpec.websocket``). Ferrum passes no other ``Upgrade`` on.
+        """
+        others = []
+        for entry in seq(configs):
+            entry = mapping(entry)
+            problem = self._fields_problem(UPGRADE, entry, ref)
+            if problem:
+                return problem
+            kind = str(entry.get("upgrade_type", "")).strip()
+            if kind.lower() != "websocket" and _upgrade_enabled(entry):
+                others.append(kind)
+        if others:
+            self.report.warning("envoy-upgrade-type", ref,
+                                f"upgrade_configs type(s) {field_names(others)} are not migrated: Ferrum only passes "
+                                "WebSocket upgrades to the backend.")
+        return None
 
     def _request_sanitization(self, config: dict, route_config: dict, ref: str,
                               client_cert: bool) -> tuple[list[tuple[str, str, str | None]], str | None]:
@@ -693,13 +842,7 @@ class _Envoy:
             else:
                 refusal = "bootstrap header_prefix is not a valid header name prefix"
 
-        def envoy_header(name: str) -> str:
-            return prefix + name[len("x-envoy"):]
-
-        names = [envoy_header(name) for name in _ENVOY_EXTERNAL_SANITIZED_HEADERS]
-        if edge:
-            names.extend(envoy_header(name) for name in _ENVOY_EDGE_SANITIZED_HEADERS)
-        ops.extend(("remove", name, None) for name in names)
+        ops.extend(("remove", name, None) for name in envoy_sanitized_headers(edge, prefix))
         internal_only = route_config.get("internal_only_headers")
         if internal_only is not None and not isinstance(internal_only, list):
             refusal = "route_config internal_only_headers is not a list of header names"
@@ -713,7 +856,12 @@ class _Envoy:
         if edge:
             # Envoy overwrites x-envoy-external-address with the client address on edge requests, after removing
             # internal_only_headers.
-            ops.append(("update", envoy_header("x-envoy-external-address"), "$(client_ip)"))
+            ops.append(("update", f"{prefix}-external-address", "$(client_ip)"))
+        if config.get("append_x_forwarded_port") is not None and _proto_bool(config["append_x_forwarded_port"]) \
+                is not False:
+            # Envoy writes its listener port over a client's x-forwarded-port. Ferrum has no such header and passes a
+            # client's value on, so the migrated routes remove it (envoy-fields-omitted reports the lost header).
+            ops.append(("remove", "x-forwarded-port", None))
         if _proto_bool(config.get("add_user_agent")) is True:
             self.report.warning("envoy-user-agent", ref,
                                 "add_user_agent is not migrated: Envoy sets x-envoy-downstream-service-cluster, "
@@ -767,10 +915,17 @@ class _Envoy:
         ref = f"envoy virtual_host '{safe_label(name)}' on {listener_ref}"
         raw_domains = str_list(vhost.get("domains"))
         hosts: list[str] | None = []
+        #: Domains this virtual host owns that its Ferrum routes cannot keep in their own host tier.
+        unrepresented: list[str] = []
         host_problem = None
         if raw_domains is None or not raw_domains:
             host_problem = "domains missing or invalid"
-        elif "*" not in raw_domains:
+            hosts = None
+        elif "*" in raw_domains:
+            # Ferrum has no route for some hosts and for any host at once: the catch-all routes serve every domain,
+            # but a route of another virtual host for a wildcard over one of the names would come before them.
+            unrepresented = [domain for domain in raw_domains if domain != "*"]
+        else:
             seen_hosts: set[str] = set()
             for domain in raw_domains:
                 host = domain.lower()
@@ -778,20 +933,33 @@ class _Envoy:
                     base, _, port_text = host.rpartition(":")
                     if util.parse_port(port_text) is None:
                         host_problem = "domain with an invalid port"
-                        break
+                        unrepresented.append(domain)
+                        continue
                     host = base
                 if host.endswith("*") or ("*" in host and not host.startswith("*.")):
                     host_problem = "prefix/embedded wildcard domain"
-                    break
+                    unrepresented.append(domain)
+                    continue
                 if host not in seen_hosts:
                     seen_hosts.add(host)
                     hosts.append(host)
+            hosts = hosts or None
         if host_problem:
-            self.report.error("envoy-domains", ref, f"Domains not representable ({host_problem}).")
-            hosts = None
-        requires_tls = tls or str(vhost.get("require_tls", "NONE")).upper() == "ALL"
-        if not tls and str(vhost.get("require_tls", "NONE")).upper() == "EXTERNAL_ONLY":
-            requires_tls = True
+            others = " Its other domains keep their routes as placeholders." if hosts else ""
+            self.report.error("envoy-domains", ref, f"Domains not representable ({host_problem}).{others}")
+        vhost_problem = self._fields_problem(VIRTUAL_HOST, vhost, ref)
+        raw_require_tls = vhost.get("require_tls")
+        require_tls = "NONE" if raw_require_tls is None else (
+            _ENVOY_REQUIRE_TLS.get(raw_require_tls.upper() if isinstance(raw_require_tls, str) else raw_require_tls)
+            if isinstance(raw_require_tls, (str, int)) and not isinstance(raw_require_tls, bool) else None)
+        if require_tls is None:
+            vhost_problem = vhost_problem or "require_tls has an unknown value"
+        if vhost_problem:
+            self.report.error("envoy-unsupported-field", ref,
+                              f"{vhost_problem}. The virtual host's routes were refused (fail closed).",
+                              _UNSUPPORTED_FIELD_ACTION)
+        requires_tls = tls or require_tls != "NONE"
+        if not tls and require_tls == "EXTERNAL_ONLY":
             self.report.warning("envoy-require-tls", ref, "require_tls EXTERNAL_ONLY is treated as HTTPS-only.")
         routes: list[RouteSpec] = []
         for route_index, raw in enumerate(seq(vhost.get("routes"))):
@@ -799,8 +967,13 @@ class _Envoy:
                 continue
             spec = self._route(raw, route_index, name, ref, hosts, listen_port, requires_tls, tls, cors_enabled,
                                vhost, shared)
+            spec.unrepresented_hosts = list(unrepresented)
+            if host_problem and hosts is not None:
+                spec.refuse(f"some virtual host domains are not representable ({host_problem})")
             if filter_refusal:
                 spec.refuse(filter_refusal)
+            if vhost_problem:
+                spec.refuse(vhost_problem)
             if buffer_limit and buffer_limit > 0:
                 if spec.termination is not None:
                     spec.refuse("active Envoy buffer filter can return HTTP 413 before a direct_response or static "
@@ -896,11 +1069,19 @@ class _Envoy:
         # exactly one source frontend. require_tls on a plaintext listener only redirects (requires_tls removes it).
         spec = RouteSpec(ref=ref, name=name, hosts=None if hosts is None else list(hosts),
                          listen_port=listen_port, requires_tls=requires_tls,
-                         protocols=frozenset({"https" if tls else "http"}))
+                         protocols=frozenset({"https" if tls else "http"}), websocket=False)
         if hosts is None:
             spec.extra_conditions = True
             spec.refuse("virtual host domains are not representable")
+        route_problem = self._fields_problem(ROUTE, raw, ref)
+        if route_problem:
+            spec.refuse(route_problem)
         match = mapping(raw.get("match"))
+        match_problem = self._fields_problem(ROUTE_MATCH, match, ref)
+        if match_problem:
+            # An unknown matcher narrows the route, so later routes also receive some of its requests.
+            spec.extra_conditions = True
+            spec.refuse(match_problem)
         if "prefix" in match:
             spec.kind, spec.path = "prefix", match.get("prefix") or "/"
             spec.empty_source_prefix = match.get("prefix") == ""
@@ -933,11 +1114,11 @@ class _Envoy:
                                 "case_sensitive: false: Ferrum matches this path case-sensitively. Only the "
                                 "exact-case path is routed here; other case variants answer 404 or a fail-closed "
                                 "response, and routes that could receive them were refused.")
-        for key in ("headers", "query_parameters", "grpc", "runtime_fraction", "tls_context", "dynamic_metadata",
-                    "filter_state", "cel_expr"):
-            # Repeated matchers (headers, query_parameters...) add no condition when empty. A message matcher is a
-            # condition as soon as it is present: `grpc: {}` restricts the route to gRPC requests. (An empty
-            # tls_context sets neither of its checks and so matches everything.)
+        for key in ("headers", "query_parameters", "cookies", "grpc", "runtime_fraction", "tls_context",
+                    "dynamic_metadata", "filter_state", "cel_expr"):
+            # Repeated matchers (headers, query_parameters, cookies...) add no condition when empty. A message
+            # matcher is a condition as soon as it is present: `grpc: {}` restricts the route to gRPC requests. (An
+            # empty tls_context sets neither of its checks and so matches everything.)
             value = match.get(key)
             if value or (key in _ENVOY_MESSAGE_MATCHERS and value is not None):
                 spec.extra_conditions = True
@@ -1036,7 +1217,7 @@ class _Envoy:
             spec.refuse(f"{fault_label} typed_per_filter_config for HTTP filter(s) {safe_label(fault_key, 80)} "
                         "can enable or change a filter for this route, which is not migrated")
         if raw.get("direct_response") is not None:
-            self._direct_response(spec, mapping(raw.get("direct_response")))
+            self._direct_response(spec, mapping(raw.get("direct_response")), ref)
             default_ct = None if (spec.termination is None or spec.termination.get("status_code") in (204, 205, 304)) else "text/plain"
             self._apply_local_response_headers(spec, raw, vhost, shared, default_content_type=default_ct)
             if shared.get("has_local_reply"):
@@ -1047,7 +1228,7 @@ class _Envoy:
                             "answers before fault_injection")
             return spec
         if raw.get("redirect") is not None:
-            self._redirect(spec, mapping(raw.get("redirect")), tls)
+            self._redirect(spec, mapping(raw.get("redirect")), tls, ref)
             self._apply_local_response_headers(spec, raw, vhost, shared, default_content_type=None)
             if shared.get("has_local_reply"):
                 spec.refuse("redirect under HCM local_reply_config cannot be proven equivalent "
@@ -1084,9 +1265,14 @@ class _Envoy:
                             "runs in before_proxy")
         return spec
 
-    def _direct_response(self, spec: RouteSpec, response: dict) -> None:
+    def _direct_response(self, spec: RouteSpec, response: dict, ref: str) -> None:
         status = util.as_int(response.get("status"))
         body = mapping(response.get("body"))
+        problem = self._fields_problem(DIRECT_RESPONSE, response, ref) \
+            or self._fields_problem(DIRECT_RESPONSE_BODY, body, ref)
+        if problem:
+            spec.refuse(problem)
+            return
         if status is None or not 200 <= status <= 599:
             spec.refuse("direct response status outside 200-599")
             return
@@ -1099,7 +1285,11 @@ class _Envoy:
         else:
             spec.termination = {"status_code": status, "content_type": "text/plain", "body": str(text)}
 
-    def _redirect(self, spec: RouteSpec, redirect: dict, tls: bool) -> None:
+    def _redirect(self, spec: RouteSpec, redirect: dict, tls: bool, ref: str) -> None:
+        problem = self._fields_problem(REDIRECT, redirect, ref)
+        if problem:
+            spec.refuse(problem)
+            return
         raw_port = redirect.get("port_redirect")
         port_redir: int | None = None
         if raw_port is not None:
@@ -1142,6 +1332,11 @@ class _Envoy:
         spec.termination = {"status_code": code, "headers": {"location": location}, "body": ""}
 
     def _action(self, spec: RouteSpec, action: dict, vhost: dict, shared: dict, ref: str) -> None:
+        action_problem = (self._fields_problem(ROUTE_ACTION, action, ref)
+                          or self._upgrades_problem(action.get("upgrade_configs"), ref))
+        if action_problem:
+            spec.refuse(action_problem)
+        spec.websocket = self._websocket_allowed(action, shared, ref)
         hash_on = None
         for policy in seq(action.get("hash_policy")):
             policy = mapping(policy)
@@ -1233,6 +1428,22 @@ class _Envoy:
                        or [])
         if raw_mirrors:
             self._mirror_policies(spec, raw_mirrors, ref)
+
+    def _websocket_allowed(self, action: dict, shared: dict, ref: str) -> bool:
+        """Whether Envoy passes this route's WebSocket upgrades to the backend, through the same HTTP filters.
+
+        Envoy answers an upgrade with 403 unless the connection manager enables its type; a route's own entry for the
+        type wins either way (``HttpConnectionManagerConfig::createUpgradeFilterChain``).
+        """
+        entry = _websocket_upgrade(action.get("upgrade_configs"))
+        allowed = shared["websocket"] if entry is None else _upgrade_enabled(entry)
+        if allowed and shared["websocket_filters"]:
+            self.report.error("envoy-upgrade-filters", ref,
+                              "The connection manager's websocket upgrade_configs entry sends upgrades through its own "
+                              "HTTP filters, which are not migrated. WebSocket upgrades on this route answer 403.",
+                              "Configure the equivalent Ferrum plugins before allowing WebSocket upgrades here.")
+            return False
+        return allowed
 
     def _retry_unmapped(self, retry: dict, envoy_retries: bool, ferrum_retries: bool, ref: str) -> None:
         """Warn for each Envoy retry_policy setting the Ferrum retry config cannot carry."""
@@ -1347,6 +1558,13 @@ class _Envoy:
                     response_rules.append(rule)
                 else:
                     self.report.warning("envoy-response-header", ref, f"Response header not migrated ({problem}).")
+        raw_attempts = vhost.get("include_request_attempt_count")
+        if raw_attempts is not None and _proto_bool(raw_attempts) is not False:
+            # Envoy writes the attempt number over a client's value when it sends the request. Ferrum has no attempt
+            # number to send, so the header is removed (envoy-fields-omitted reports it).
+            prefix = str(self.root.get("header_prefix") or "x-envoy").lower()
+            rule, problem = request_header_rule("remove", f"{prefix}-attempt-count")
+            request_rules.append(rule) if rule else spec.refuse(problem or "invalid header")
         if request_rules:
             spec.plugins.append(PluginSpec("request_transformer", {"rules": request_rules}, ref))
         if response_rules:
@@ -1674,9 +1892,10 @@ class _Envoy:
         if raw.get("cluster_type") or cluster_type not in ("STATIC", "STRICT_DNS", "LOGICAL_DNS"):
             return {"problems": [f"cluster {safe_label(name, 48)} uses dynamic or custom discovery"]}
         targets, problems, left_out, health_refused, locality_dropped = self._endpoints(raw, ref)
-        tls, scheme, tls_problems = self._upstream_tls(raw, ref)
-        problems += tls_problems
-        result: dict[str, Any] = {"problems": problems, "health_refused": health_refused and not tls_problems}
+        tls, scheme, setting_problems = self._upstream_tls(raw, ref)
+        setting_problems += self._cluster_problems(raw, ref)
+        problems += setting_problems
+        result: dict[str, Any] = {"problems": problems, "health_refused": health_refused and not setting_problems}
         connect = util.proto_duration_ms(raw.get("connect_timeout")) if raw.get("connect_timeout") else 5_000
         result["connect"] = connect
         if problems:
@@ -1737,6 +1956,41 @@ class _Envoy:
         result["tls_key"] = tls.key() + scheme
         result["targets"] = targets
         return result
+
+    def _cluster_problems(self, raw: dict, ref: str) -> list[str]:
+        """Cluster settings that decide which endpoints a request reaches or what is sent to them."""
+        problems = [self._fields_problem(CLUSTER, raw, ref),
+                    self._fields_problem(EXTENSION, mapping(raw.get("transport_socket")), ref)]
+        assignment = mapping(raw.get("load_assignment"))
+        problems.append(self._fields_problem(LOAD_ASSIGNMENT, assignment, ref))
+        for locality in seq(assignment.get("endpoints")):
+            problems.append(self._fields_problem(LOCALITY_ENDPOINTS, mapping(locality), ref))
+            for lb_endpoint in seq(mapping(locality).get("lb_endpoints")):
+                endpoint = mapping(mapping(lb_endpoint).get("endpoint"))
+                socket = mapping(mapping(endpoint.get("address")).get("socket_address"))
+                problems += [self._fields_problem(LB_ENDPOINT, mapping(lb_endpoint), ref),
+                             self._fields_problem(ENDPOINT, endpoint, ref),
+                             self._fields_problem(SOCKET_ADDRESS, socket, ref)]
+        policies = [mapping(mapping(policy).get("typed_extension_config"))
+                    for policy in seq(mapping(raw.get("load_balancing_policy")).get("policies"))]
+        if raw.get("load_balancing_policy") is not None:
+            matches = [_ENVOY_LB_POLICY_TYPE_RE.fullmatch(
+                str(mapping(policy.get("typed_config")).get("@type", "")).rsplit("/", 1)[-1]) for policy in policies]
+            if not matches or any(m is None or m.group(1) not in _ENVOY_WHOLE_CLUSTER_LB_POLICIES for m in matches):
+                problems.append("cluster load_balancing_policy is not supported: it can limit a request to a subset of "
+                                "the endpoints")
+            else:
+                self.report.warning("envoy-lb-policy", ref, "The typed load_balancing_policy is not read; the cluster's "
+                                    "lb_policy (round robin when unset) is used.")
+        for options in mapping(raw.get("typed_extension_protocol_options")).values():
+            options = mapping(options)
+            if str(options.get("@type", "")).rsplit("/", 1)[-1] != _ENVOY_UPSTREAM_HTTP_OPTIONS:
+                problems.append("cluster typed_extension_protocol_options has an unsupported type")
+                continue
+            problems.append(self._fields_problem(UPSTREAM_HTTP_OPTIONS, options, ref))
+            if not _only_upstream_codec(options.get("http_filters")):
+                problems.append("upstream HttpProtocolOptions http_filters change every request sent to the cluster")
+        return list(dict.fromkeys(problem for problem in problems if problem))
 
     def _circuit_breakers(self, raw: Any, ref: str) -> None:
         """Envoy cluster ``circuit_breakers`` thresholds are concurrency limits on the cluster (connections,
@@ -2125,9 +2379,15 @@ class _Envoy:
         keys = set()
         connects = set()
         problems: list[str] = []
+        weighted_problem = self._fields_problem(WEIGHTED_CLUSTERS, weighted, spec.ref)
+        if weighted_problem:
+            problems.append(weighted_problem)
         first = None
         for child in seq(weighted.get("clusters")):
             child = mapping(child)
+            child_problem = self._fields_problem(CLUSTER_WEIGHT, child, spec.ref)
+            if child_problem:
+                problems.append(child_problem)
             if any(child.get(k) for k in ("request_headers_to_add", "request_headers_to_remove",
                                           "response_headers_to_add", "response_headers_to_remove",
                                           "typed_per_filter_config", "per_filter_config", "host_rewrite_literal")):

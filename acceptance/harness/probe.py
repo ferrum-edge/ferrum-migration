@@ -18,7 +18,10 @@ def send(
     headers: Mapping[str, str],
     timeout: float,
 ) -> dict:
-    """Send one request to 127.0.0.1:port. Returns status/headers or a transport error."""
+    """Send one request to 127.0.0.1:port. Returns status/headers or a transport error.
+
+    The probe asks for ``Connection: close`` unless its own headers name ``Connection`` (a WebSocket handshake).
+    """
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
@@ -27,7 +30,8 @@ def send(
             conn.putheader(name, value)
         if method.upper() in _BODY_METHODS:
             conn.putheader("Content-Length", "0")
-        conn.putheader("Connection", "close")
+        if not any(name.lower() == "connection" for name in headers):
+            conn.putheader("Connection", "close")
         conn.endheaders()
         response = conn.getresponse()
         body = response.read(_MAX_READ)

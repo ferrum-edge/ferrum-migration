@@ -11,7 +11,7 @@ from typing import Any
 from .. import matching, util
 from ..errors import InputError
 from ..limits import Limits
-from ..model import RouteSpec, Target
+from ..model import PluginSpec, RouteSpec, Target
 from ..redact import contains_secret_reference, safe_label
 from ..report import Report
 
@@ -129,12 +129,28 @@ def choose_main_port(counts: dict[int, int]) -> int | None:
 
 # ------------------------------------------------------------ header rules
 
+#: Headers no migrated rule sets. Of the forwarding headers Ferrum generates only X-Forwarded-For, -Proto and -Host
+#: (``PROXY_GENERATED_FORWARDING_HEADER_NAMES`` in Edge ``src/proxy/headers.rs``); it passes X-Forwarded-Port,
+#: -Prefix and Forwarded on as the client sent them, so rules may set and remove those.
 GATEWAY_OWNED_REQUEST_HEADERS = frozenset({
-    "host", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port",
-    "x-forwarded-prefix", "forwarded", "via", "x-real-ip", "connection", "keep-alive",
-    "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "content-length",
+    "host", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "via", "x-real-ip", "connection",
+    "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "content-length",
 })
 GATEWAY_OWNED_PREFIXES = ("x-consumer-", "x-path-param-", "x-ferrum-")
+# Request headers Envoy's connection manager removes from every request it does not consider internal
+# (ConnectionManagerUtility::mutateRequestHeaders / cleanInternalHeaders, source/common/http/conn_manager_utility.cc).
+# Ferrum has no internal-request distinction and forwards client-supplied values unchanged, so migrated routes remove
+# them from every request. An Istio ingress gateway is an Envoy with the same connection manager.
+_ENVOY_EXTERNAL_SANITIZED_SUFFIXES = (
+    "internal", "retriable-status-codes", "retriable-header-names", "retry-on", "retry-grpc-on", "max-retries",
+    "upstream-alt-stat-name", "upstream-rq-timeout-ms", "upstream-rq-per-try-timeout-ms",
+    "upstream-rq-timeout-alt-response", "expected-rq-timeout-ms", "force-trace", "ip-tags", "original-url",
+    "hedge-on-per-try-timeout", "upstream-stream-duration-ms",
+)
+# Additionally removed from edge requests (use_remote_address: true and not internal).
+_ENVOY_EDGE_SANITIZED_SUFFIXES = (
+    "decorator-operation", "downstream-service-cluster", "downstream-service-node", "original-path", "original-host",
+)
 PROTOCOL_MANAGED_RESPONSE_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer",
     "transfer-encoding", "upgrade", "content-length",
@@ -367,6 +383,15 @@ def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tupl
     return hash_on, config
 
 
+def envoy_sanitized_headers(edge: bool, prefix: str = "x-envoy") -> list[str]:
+    """The ``x-envoy-*`` request headers Envoy removes from external requests (``edge``: ``use_remote_address: true``).
+
+    ``prefix`` is the bootstrap ``header_prefix``, which replaces ``x-envoy`` in every Envoy header name.
+    """
+    suffixes = _ENVOY_EXTERNAL_SANITIZED_SUFFIXES + (_ENVOY_EDGE_SANITIZED_SUFFIXES if edge else ())
+    return [f"{prefix}-{suffix}" for suffix in suffixes]
+
+
 def is_gateway_owned_request_header(name: str) -> bool:
     folded = fold(name)
     return folded in GATEWAY_OWNED_REQUEST_HEADERS or folded.startswith(GATEWAY_OWNED_PREFIXES)
@@ -516,6 +541,34 @@ def request_header_rule(op: str, key: Any, value: Any = None, new_key: Any = Non
             return None, f"header {destination} is owned by Ferrum and cannot be a rename destination"
         return {"operation": "rename", "target": "header", "key": name, "new_key": destination}, None
     return None, f"unsupported header operation {op}"
+
+
+def forwarded_header_rules(removed: tuple[str, ...], prefix: str | None) -> list[dict]:
+    """Rules for the forwarding headers a source gateway replaces and Ferrum passes on from the client.
+
+    ``prefix`` is the path the route strips, which the source sends as X-Forwarded-Prefix (None: it sends none).
+    """
+    rules = [{"operation": "remove", "target": "header", "key": name} for name in (*removed, "x-forwarded-prefix")]
+    if prefix:
+        rule, _problem = request_header_rule("update", "x-forwarded-prefix", literal_value(prefix))
+        if rule:
+            rules[-1] = rule
+    return rules
+
+
+def add_request_rules(plugins: list[PluginSpec], rules: list[dict], ref: str, *, first: bool) -> None:
+    """Add request rules to a route, before or after the rules of its own request_transformer.
+
+    One instance keeps the order: Ferrum orders several instances of a plugin by their ids. Routes without one share
+    an instance per rule list.
+    """
+    for index, plugin in enumerate(plugins):
+        if plugin.name == "request_transformer":
+            own = plugin.config["rules"]
+            plugins[index] = PluginSpec(plugin.name, {"rules": [*rules, *own] if first else [*own, *rules]},
+                                        plugin.ref, plugin.shared_key)
+            return
+    plugins.append(PluginSpec("request_transformer", {"rules": rules}, ref, shared_key="forwarded-headers"))
 
 
 def query_rule(op: str, key: Any, value: Any = None, new_key: Any = None) -> tuple[dict | None, str | None]:

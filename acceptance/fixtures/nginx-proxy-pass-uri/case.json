@@ -13,7 +13,8 @@
     "proxy_pass with URI /deep/ under location /dbl forwards /dbl as /deep/",
     "the converter reports nginx-slash-mismatch for proxy_pass URI /deep/ under location /dbl",
     "location = /exact forwards only the exact path",
-    "a server without location / does not gain a broad fallback route"
+    "a server without location / does not gain a broad fallback route",
+    "a WebSocket upgrade is not tunnelled by a location that does not set the Upgrade and Connection headers"
   ],
   "not_claimed": [
     "/dbl/x under location /dbl with proxy_pass URI /deep/: NGINX forwards /deep//x, Ferrum Edge v1.1.0 joins backend_path and the rest with one slash and forwards /deep/x (reported as nginx-slash-mismatch)",
@@ -38,6 +39,11 @@
     {"id": "exact-miss", "path": "/exact/sub",
      "expect": {"deny": true, "status": [404]}},
     {"id": "no-fallback", "path": "/elsewhere",
-     "expect": {"deny": true, "status": [404]}}
+     "expect": {"deny": true, "status": [404]}},
+    {"id": "websocket-not-forwarded", "path": "/exact", "ferrum_only": true,
+     "note": "NGINX drops the hop-by-hop Upgrade header and forwards a plain GET; the migrated route answers 403",
+     "headers": {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+                 "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="},
+     "expect": {"deny": true, "status": [403]}}
   ]
 }
