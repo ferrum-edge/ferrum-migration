@@ -60,6 +60,7 @@ from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, Source
                      forwarded_header_rules, hash_on_value, literal_value, mapping, merge_weighted_targets,
                      parse_percentage, request_header_rule, request_mirror_config, response_header_rule, seq,
                      str_list, streaming_body_limit_message)
+from .listener_tls import record_listener_tls, version_range
 
 PLATFORM = "traefik"
 REPRESENTABLE_MATCHERS = {"Host", "HostHeader", "Path", "PathPrefix", "Method"}
@@ -806,11 +807,11 @@ class _Traefik:
                 and "BEGIN" not in default["certFile"] + default["keyFile"]:
             self.plan.settings.frontend_cert_pairs.append((default["certFile"], default["keyFile"]))
         if tls.get("options"):
-            # clientAuth and sniStrict are not part of this note: both are admission controls of the one global
+            # The settings that decide which handshakes succeed are not part of this note: they belong to the one global
             # handshake policy (see _https_handshake_policy), carried over or refusing every HTTPS route, never dropped.
-            self.report.info("traefik-tls-options", "traefik tls", "TLS option settings other than clientAuth and "
-                             "sniStrict (versions, ciphers, curves, ALPN) are not migrated; set FERRUM_TLS_* settings "
-                             "manually. HTTPS routers are translated only under the 'default' TLS options: their "
+            self.report.info("traefik-tls-options", "traefik tls", "ALPN protocols and session tickets of TLS options "
+                             "are not migrated. HTTPS routers are translated only under the 'default' TLS options: "
+                             "their versions, cipher suites and curves become FERRUM_TLS_* settings, their "
                              "clientAuth is applied to every HTTPS route or refuses them all, enabled sniStrict refuses "
                              "them all, and any other TLS options refuse them all (traefik-tls-options-scope).")
 
@@ -1114,7 +1115,14 @@ class _Traefik:
             return
         cas, client_auth_problem = self._default_client_auth()
         strict_problem = self._default_sni_strict()
+        option = mapping(mapping(mapping(self.root.get("tls")).get("options")).get(DEFAULT_TLS_OPTIONS))
+        tls_problem = record_listener_tls(
+            self.report, self.plan.settings, "traefik", f"traefik tls options '{DEFAULT_TLS_OPTIONS}'",
+            version_range(option.get("minVersion"), option.get("maxVersion")),
+            option.get("cipherSuites"), option.get("curvePreferences"))
         for spec in https:
+            if tls_problem:
+                spec.refuse(tls_problem)
             spec.client_cas = list(cas)
             if client_auth_problem:
                 spec.refuse(client_auth_problem)

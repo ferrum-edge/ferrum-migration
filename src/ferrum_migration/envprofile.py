@@ -40,6 +40,7 @@ KNOWN_SETTINGS = frozenset({
     "FERRUM_DP_CP_GRPC_URLS", "FERRUM_ENABLE_HTTP3", "FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP",
     "FERRUM_FRONTEND_PROXY_PROTOCOL_HTTPS", "FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS",
     "FERRUM_K8S_CONTROLLER_ENABLED", "FERRUM_K8S_WATCH_ISTIO_CRDS",
+    "FERRUM_TLS_MIN_VERSION", "FERRUM_TLS_CIPHER_SUITES", "FERRUM_TLS_KEY_EXCHANGE_GROUPS",
 })
 
 
@@ -150,6 +151,11 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
                     "REQUIRED with the same value on every CP and DP: the control plane refuses data planes whose "
                     "FERRUM_REAL_IP_HEADER differs from its own.")
         out.blank()
+    if run_mode == "cp" and settings.tls_settings:
+        out.comment("REQUIRED on every data plane that loads these resources: the TLS limits of the source listeners.")
+        for key, value in settings.tls_settings.items():
+            out.suggest(key, value, "Data plane setting.")
+        out.blank()
     if run_mode != "cp":
         out.comment("Listeners")
         if protocols == "https":
@@ -198,6 +204,9 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
             out.comment("were refused. Do NOT concatenate the bundles. Use a separately configured Ferrum frontend")
             out.comment("per trust boundary, each with its own FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH, and review")
             out.comment("and validate each one. See migration-report.md.")
+        for key, value in settings.tls_settings.items():
+            out.put(key, value, "TLS limit of the source listeners. It applies to every TLS connection, also to "
+                    "backends.")
         if settings.max_request_body_bytes:
             out.put("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", settings.max_request_body_bytes,
                     "Largest request body any source route accepted; smaller per-route limits use request_size_limiting.")

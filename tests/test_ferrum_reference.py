@@ -404,6 +404,43 @@ class FerrumBinaryValidateTest(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             self.assertIn("Validation passed", completed.stdout)
 
+    def test_listener_tls_settings_pass_ferrum_validate(self):
+        """Edge admits the FERRUM_TLS_* settings the profile takes over from the source's HTTPS listeners."""
+        import contextlib
+        import io
+        from ferrum_migration.cli import main as cli_main
+
+        binary = os.environ["FERRUM_EDGE_BIN"]
+        for limits, names in (
+            ("ssl_protocols TLSv1.3;", ["FERRUM_TLS_MIN_VERSION=1.3"]),
+            ("ssl_ciphers AES256+EECDH; ssl_ecdh_curve secp384r1:prime256v1;",
+             ["FERRUM_TLS_CIPHER_SUITES=TLS_AES_128_GCM_SHA256,", "FERRUM_TLS_KEY_EXCHANGE_GROUPS=secp256r1,secp384r1"]),
+        ):
+            with self.subTest(limits=limits), tempfile.TemporaryDirectory() as directory:
+                ca = make_synthetic_ca(directory)
+                if ca is None:
+                    missing_synthetic_ca(self, "openssl unavailable for synthetic frontend TLS cert")
+                source, out = os.path.join(directory, "nginx.conf"), os.path.join(directory, "out")
+                with open(source, "w", encoding="utf-8") as handle:
+                    handle.write(f"""http {{ server {{ listen 8443 ssl; server_name app.example.test; {limits}
+                        ssl_certificate {ca['cert']}; ssl_certificate_key {ca['key']};
+                        location / {{ proxy_pass http://127.0.0.1:19090; }} }} }}""")
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                    code = cli_main(["convert", source, "--from", "nginx", "--out", out])
+                self.assertEqual(code, 0, output.getvalue())
+                settings = os.path.join(out, "ferrum.conf")
+                with open(settings, encoding="utf-8") as handle:
+                    profile = handle.read()
+                for name in names:
+                    self.assertIn(f"\n{name}", profile)
+                completed = subprocess.run(
+                    [binary, "validate", "--settings", settings, "--spec", os.path.join(out, "resources.yaml")],
+                    cwd=out, env={"PATH": os.environ.get("PATH", ""), "HOME": directory}, capture_output=True, text=True,
+                    timeout=300, check=False)
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                self.assertIn("Validation passed", completed.stdout)
+
     def test_repeated_source_names_pass_ferrum_validate(self):
         """Admission regression: one route and one host scope projected twice must not repeat proxy names.
 
