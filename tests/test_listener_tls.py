@@ -37,10 +37,12 @@ def statuses(result) -> set:
 
 
 def nginx(*servers, http=""):
+    # A path per server: the first one is the default server, whose routes serve any host, and Ferrum has one route per
+    # path for those.
     blocks = " ".join(
         f"server {{ listen 443 ssl; server_name s{index}.example.test; ssl_certificate /etc/synthetic/s.crt; "
         f"ssl_certificate_key /etc/synthetic/s.key; {tls} "
-        f"location / {{ proxy_pass http://s{index}.internal:8080; }} }}" for index, tls in enumerate(servers))
+        f"location /s{index}/ {{ proxy_pass http://s{index}.internal:8080; }} }}" for index, tls in enumerate(servers))
     return migrate("nginx", f"http {{ {http} {blocks} }}", fmt="nginx")
 
 
