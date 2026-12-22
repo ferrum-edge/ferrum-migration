@@ -123,7 +123,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   reported at all.
 
 - A refused route now stays closed for every host and path it matched. **More overlapping routes are refused, or get a
-  404 guard, in such conversions** (all of them already exited 4); the report says what happened to each route.
+  404 guard, in such conversions** (most of them already exited 4); the report says what happened to each route.
   - One host name Ferrum cannot represent (`app.*`, a name with an underscore, some Envoy `domains`) no longer discards
     the route's other hosts: they keep their 503 placeholder (and an Envoy virtual host its 404 closure), and the routes
     that could receive requests for that name are refused. Before, the route got no placeholder at all.
