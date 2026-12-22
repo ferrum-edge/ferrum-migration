@@ -133,8 +133,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   name the character Traefik matched. Before, only the backslash was dropped. A rule with an invalid escape or a
   single-quoted string, which Traefik rejects, is refused. Backquoted strings stay raw.
 - Ten or more `headers` middlewares on one Traefik router run in the order of the router. Ferrum runs instances of one
-  plugin in the textual order of their ids, in which `...-10` came before `...-2`. **The tenth and later ids and names
-  of the same base, for every source and resource type, now end in `-a10`, `-a11`, ...** (`-b100` from the hundredth).
+  plugin in the textual order of their ids, in which `...-10` came before `...-2`. **The tenth and later ids of the
+  same base, for every source and resource type, now end in `-a10`, `-a11`, ...** (`-b100` from the hundredth). Names
+  are unchanged.
 
 - Istio: every forwarding route of a Gateway now removes the request headers an Istio ingress gateway removes or
   overwrites itself, as `--from envoy` already did for an equivalent connection manager. Each route gets
