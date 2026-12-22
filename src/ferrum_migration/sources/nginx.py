@@ -24,6 +24,7 @@ from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, SourceContext, c
                      compression_config, header_name_ok, header_value_ok, is_edge_sensitive_template_header,
                      literal_value, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, response_header_rule, retry_buffering_message)
+from .listener_tls import record_listener_tls
 
 PLATFORM = "nginx"
 
@@ -158,8 +159,8 @@ SAFE_IGNORED = {
     "proxy_max_temp_file_size", "proxy_temp_path", "client_body_buffer_size",
     "client_header_buffer_size", "large_client_header_buffers", "client_body_timeout", "client_header_timeout",
     "send_timeout", "resolver", "resolver_timeout", "ssl_session_cache", "ssl_session_timeout",
-    "ssl_session_tickets", "ssl_prefer_server_ciphers", "ssl_ciphers", "ssl_protocols", "ssl_dhparam",
-    "ssl_ecdh_curve", "ssl_stapling", "ssl_stapling_verify", "ssl_trusted_certificate", "ssl_buffer_size",
+    "ssl_session_tickets", "ssl_prefer_server_ciphers", "ssl_dhparam",
+    "ssl_stapling", "ssl_stapling_verify", "ssl_trusted_certificate", "ssl_buffer_size",
     "gzip_vary",
     "gzip_buffers", "open_file_cache", "open_file_cache_valid", "open_file_cache_min_uses",
     "open_file_cache_errors", "reset_timedout_connection", "index", "absolute_redirect", "port_in_redirect",
@@ -193,6 +194,7 @@ DEFINITIONS = {"map", "geo", "split_clients", "limit_conn_zone", "proxy_cache_pa
 STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc_pass", "return", "if",
               "ssl_certificate", "ssl_certificate_key", "ssl_client_certificate", "ssl_verify_client",
               "ssl_crl", "ssl_ocsp", "ssl_reject_handshake", "ssl_conf_command", "ssl_verify_depth",
+              "ssl_protocols", "ssl_ciphers", "ssl_ecdh_curve",
               "set_real_ip_from", "real_ip_header", "http2", "http3", "quic", "ssl", "include", "satisfy",
               "client_max_body_size", "proxy_connect_timeout", "proxy_read_timeout", "proxy_send_timeout",
               "grpc_connect_timeout", "grpc_read_timeout", "grpc_send_timeout", "auth_basic",
@@ -1816,6 +1818,10 @@ class _Nginx:
             base["source_on_tls"] = False
             base["requires_tls"] = False
             self.dropped_tls_servers.add(info["index"])
+        if on_tls and reject_hs in (None, "off"):  # a server that rejects every handshake accepts no TLS version
+            tls_problem = self._listener_tls(server, ref)
+            if tls_problem:
+                scope.problems.append(tls_problem)
         dropped_tls_exact = (
             list(https_live_hosts)
             if ((dropped_tls_for_ssl_conf or (ssl_conf_refuse and host_problem)) and https_live_hosts)
@@ -2537,6 +2543,23 @@ class _Nginx:
             if value is not None:
                 return value
         return None
+
+    def _listener_tls(self, server: Directive, ref: str) -> str | None:
+        """Record the server's TLS versions, cipher suites and groups; a refusal reason when Ferrum has none of them.
+
+        Every server of the main HTTPS port counts, also the default one: NGINX may apply its ssl_protocols to the
+        other servers of the same address.
+        """
+        protocols: set[str] = set()
+        for block in (server.block or [], self.http_directives):
+            protocols = protocols or {arg.lower() for d in block if d.name == "ssl_protocols" for arg in d.args}
+        protocols = protocols or {"tlsv1.2", "tlsv1.3"}
+        versions = None
+        if protocols <= {"sslv2", "sslv3", "tlsv1", "tlsv1.1", "tlsv1.2", "tlsv1.3"}:
+            versions = "tlsv1.2" in protocols, "tlsv1.3" in protocols
+        return record_listener_tls(self.report, self.plan.settings, "nginx", ref, versions,
+                                   self._tls_setting(server, "ssl_ciphers"),
+                                   self._tls_setting(server, "ssl_ecdh_curve"))
 
     def _client_trust(self, server: Directive, ref: str, on_tls: bool) -> tuple[list[str], str | None]:
         """Client CA bundle this server required on Ferrum's TLS listener, or a refusal reason.

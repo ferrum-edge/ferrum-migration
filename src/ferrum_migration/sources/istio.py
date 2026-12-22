@@ -33,6 +33,7 @@ from .common import (SourceContext, apply_first_match_order, apply_termination_r
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
                      replaced_prefix_keeps_double_slash, request_header_rule, response_header_rule,
                      retry_from_policy, seq, str_list)
+from .listener_tls import record_listener_tls, version_range
 
 PLATFORM = "istio"
 ROOT_NAMESPACE = "istio-system"
@@ -419,6 +420,13 @@ class _Istio:
                     # HTTPS traffic without its TLS requirements; refuse its routes instead (fail closed).
                     self.report.error("istio-server-tls", server["ref"], f"{problem}; the routes bound to this "
                                       "server are refused (fail closed).")
+                else:
+                    tls = server["tls_config"]
+                    problem = record_listener_tls(
+                        self.report, settings, "istio", server["ref"],
+                        version_range(tls.get("minProtocolVersion"), tls.get("maxProtocolVersion")),
+                        tls.get("cipherSuites"), None)
+                if problem:
                     refusal = f"the HTTPS gateway server's TLS settings cannot be reproduced ({problem})"
                 client_ca = server.get("client_ca")
                 key: tuple = (None, True, client_ca, refusal)

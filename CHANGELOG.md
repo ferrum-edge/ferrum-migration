@@ -191,6 +191,18 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   a new key in Ferrum and remove it when it should expire. Keys without a `ttl`, or with Kong's "never expires" value
   `0`, are migrated as before. The count in `credentials-withheld` no longer includes expiring keys.
 
+- NGINX, Envoy, Istio and Traefik: the TLS versions, cipher suites and key exchange groups of the source's HTTPS listeners
+  are kept. A listener that accepted only TLS 1.3, or only some suites, was migrated to Ferrum's defaults, which accept TLS
+  1.2; NGINX, Envoy and Istio conversions did not mention it. The profile now sets `FERRUM_TLS_MIN_VERSION`,
+  `FERRUM_TLS_CIPHER_SUITES` or `FERRUM_TLS_KEY_EXCHANGE_GROUPS` when Ferrum's defaults accept more than the source did
+  (warning `listener-tls-policy`). **They apply to the whole gateway, also to connections to backends.**
+  - Listeners with different limits get the strictest combination and an error (exit 4).
+  - Limits Ferrum cannot keep refuse the routes (`<source>-listener-tls`, exit 4), among them Envoy's `require_sni: true`,
+    `signature_algorithms`, `compliance_policies` and TLS context fields the converter does not know. An NGINX cipher
+    string that cannot be evaluated (`PROFILE=SYSTEM`) is an error and leaves the routes live.
+  - Envoy clusters whose `tls_params` accept less than Ferrum's defaults are refused; they were ignored.
+  - A source listener without TLS 1.3 is reported (warning `listener-tls-max-version`).
+
 - Istio: a `ServiceEntry` the ingress gateway cannot see no longer shapes the migrated destination. The translator
   used the first `ServiceEntry` in input order whose `hosts` covered a destination host, without reading
   `spec.exportTo`, so an entry exported only to its own or other namespaces, or to none (`["~"]`), could supply the
