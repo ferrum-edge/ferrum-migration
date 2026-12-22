@@ -122,6 +122,19 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Envoy fields the converter does not know are no longer left out without a report. Every field that may appear in a
+  listener, filter chain, connection manager, route configuration, virtual host, route, match, route action or
+  cluster is now listed. A field that is set and not listed refuses what it belongs to (error
+  `envoy-unsupported-field`, exit 4), and a known field whose behaviour Ferrum does not reproduce is named in a
+  warning (`envoy-fields-omitted`). Inputs with such fields can now exit 4 where they exited 0: check what the
+  field does, then remove it from a copy of the input if nothing depends on it. Headers that
+  `append_x_forwarded_port` and `include_request_attempt_count` overwrite are removed from client requests.
+
+- Envoy and NGINX routes that do not pass WebSocket upgrades to the backend no longer do so after the conversion.
+  Ferrum tunnels them on every HTTP route, so those routes now answer a WebSocket upgrade with 403 (info
+  `websocket-upgrades-blocked`). Envoy routes with an enabled `websocket` entry in `upgrade_configs`, and NGINX
+  locations that set both `Upgrade` and `Connection`, are unchanged.
+
 - Istio: a `ServiceEntry` the ingress gateway cannot see no longer shapes the migrated destination. The translator
   used the first `ServiceEntry` in input order whose `hosts` covered a destination host, without reading
   `spec.exportTo`, so an entry exported only to its own or other namespaces, or to none (`["~"]`), could supply the
