@@ -14,7 +14,7 @@ __version__ = "1.2.0"
 
 #: Ferrum Edge commit whose config structs, plugin validators and settings
 #: inventory the mappings were verified against.
-FERRUM_EDGE_REFERENCE_COMMIT = "@@EDGE_COMMIT@@"
+FERRUM_EDGE_REFERENCE_COMMIT = "409d89d65fa3df52f014e669d43735337dbd9865"
 
 #: Schema version of ``migration-report.json`` (and ``ferrum-migrate check --json``).
 #: Additive changes stay within schema version ``"1"``; breaking layout changes bump it.

@@ -10,9 +10,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
-## [1.2.0] - @@RELEASE_DATE@@
+## [1.2.0] - 2026-12-22
 
-Targets **Ferrum Edge `v1.2.0`** (`@@EDGE_COMMIT@@`), replacing `v1.1.0`. Use this release's output with
+Targets **Ferrum Edge `v1.2.0`** (`409d89d65fa3df52f014e669d43735337dbd9865`), replacing `v1.1.0`. Use this release's output with
 Ferrum Edge `v1.2.0`: it can contain passive health settings that older versions refuse. Convert again after
 upgrading, and read the report: some inputs that converted with exit 0 now exit 4.
 

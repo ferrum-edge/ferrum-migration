@@ -56,7 +56,7 @@ It writes, into a private output directory:
   plus next steps. These never contain credential values.
 
 Mappings were verified against Ferrum Edge `v1.2.0` at
-`@@EDGE_COMMIT@@` (config structs, plugin validators, and the settings
+`409d89d65fa3df52f014e669d43735337dbd9865` (config structs, plugin validators, and the settings
 inventory). See [docs/mappings.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/mappings.md).
 
 ## Install
@@ -504,7 +504,7 @@ Limitations).
   [changelog](https://github.com/ferrum-edge/ferrum-migration/blob/main/CHANGELOG.md). Fail-closed
   safety fixes are never considered breaking changes.
 * **One target Edge release per version.** The output of this version targets Ferrum Edge
-  **v1.2.0** (`@@EDGE_COMMIT@@`). CI validates it against that
+  **v1.2.0** (`409d89d65fa3df52f014e669d43735337dbd9865`). CI validates it against that
   exact release binary, verified against the release's checksum and a digest pinned in CI:
   every fixture's output must pass `ferrum-edge validate`, and the loopback runtime acceptance
   suite serves it with that binary. Other Edge versions are not validated; output may use

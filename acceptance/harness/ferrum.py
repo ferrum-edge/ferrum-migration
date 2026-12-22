@@ -1,6 +1,6 @@
 """Drive the Ferrum Edge v1.2.0 CLI: ``version``, ``validate`` and file-mode ``run``.
 
-Runtime contract (verified by reading ferrum-edge @ @@EDGE_COMMIT_SHORT@@, Cargo version 1.2.0):
+Runtime contract (verified by reading ferrum-edge @ 409d89d6, Cargo version 1.2.0):
 
 * ``ferrum-edge version --json`` prints ``{"version":"…","target":"…"}``
   (src/cli.rs ``execute_version``).
