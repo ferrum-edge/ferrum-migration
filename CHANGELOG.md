@@ -122,6 +122,17 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   Before, it fired only for an explicit `hide_groups_header: false`, and the other headers were not
   reported at all.
 
+- Istio: every forwarding route of a Gateway now removes the request headers an Istio ingress gateway removes or
+  overwrites itself, as `--from envoy` already did for an equivalent connection manager. Each route gets
+  `request_transformer` rules, ahead of the VirtualService's own header operations, that remove
+  `x-forwarded-client-cert`, Envoy's `x-envoy-*` control headers, `x-envoy-attempt-count` and
+  `x-envoy-peer-metadata(-id)`, and set `x-envoy-external-address` to the client address. Before, the converter
+  emitted nothing for them, and Ferrum forwards such headers unchanged. **A server that verifies client
+  certificates (`MUTUAL`, `OPTIONAL_MUTUAL`) now also reports the error `istio-forward-client-cert` (exit 4)**: Istio
+  writes the verified certificate into `x-forwarded-client-cert`, which Ferrum cannot, so the backend no longer
+  receives the client's identity. Move that check to Ferrum (for example `mtls_auth`), or confirm that no backend
+  reads the header.
+
 - Envoy fields the converter does not know are no longer left out without a report. Every field that may appear in a
   listener, filter chain, connection manager, route configuration, virtual host, route, match, route action or
   cluster is now listed. A field that is set and not listed refuses what it belongs to (error

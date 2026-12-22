@@ -185,9 +185,12 @@ def _evaluate_probe(p: Probe, resp: dict, records: list[dict]) -> dict:
                 r["backend"] == p.forward_backend and r["path"] == p.forward_path and r["method"] == p.method
                 for r in records
             )
-            out["outcome"] = "pass" if good and resp["status"] in p.statuses else "fail"
+            leaked = sorted({name for r in records for name in p.absent_headers if name in r["header_names"]})
+            out["outcome"] = "pass" if good and not leaked and resp["status"] in p.statuses else "fail"
             if not good:
                 out["reason"] = "forwarded to the wrong backend, path or method"
+            elif leaked:
+                out["reason"] = "the backend received request header(s) it must not get: " + ", ".join(leaked)
             elif resp["status"] not in p.statuses:
                 out["reason"] = "client status differs from the backend response"
         elif resp["status"] in REFUSAL_STATUSES:

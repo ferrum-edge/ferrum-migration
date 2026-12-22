@@ -150,6 +150,8 @@ No case claims Istio mesh behavior, database-mode import (`/batch` additive or
 
 `fixtures/<id>/case.json` plus one source file. The loader is strict (unknown
 keys fail). Positive probes: `{"forward": {"backend": "a|b", "path": "…"}}`.
+`forward.absent_headers` lists (lower-case) request header names the backend must
+not receive, for headers a probe sends and the source removes.
 Deny probes: `{"deny": true, "status": [...]}`. Mark migration-policy probes
 that the source product would answer differently with `"ferrum_only": true`.
 Only add a claim when the request-target and backend are exactly determined by

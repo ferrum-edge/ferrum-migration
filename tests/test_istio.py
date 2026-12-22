@@ -673,6 +673,96 @@ class IstioFrontendScopeTest(unittest.TestCase):
         self.assertIn("extra-listener-refused", codes(report, "error"))
 
 
+class IstioGatewayRequestHeadersTest(unittest.TestCase):
+    """An ingress gateway removes or overwrites Envoy's control and identity request headers on every server."""
+
+    # Synthetic hosts and file paths only; no certificate material is read or needed.
+    DOC = textwrap.dedent("""
+        apiVersion: networking.istio.io/v1
+        kind: Gateway
+        metadata: {name: gw, namespace: default}
+        spec:
+          servers:
+            - SERVER
+              hosts: ["app.example.test"]
+        ---
+        apiVersion: networking.istio.io/v1
+        kind: VirtualService
+        metadata: {name: app, namespace: default}
+        spec:
+          hosts: [app.example.test]
+          gateways: [gw]
+          http:
+            - name: api
+              match: [{uri: {prefix: /api/}}]
+              route: [{destination: {host: web, port: {number: 80}}}]
+              HEADERS
+            - name: down
+              match: [{uri: {exact: /down}}]
+              directResponse: {status: 503, body: {string: down}}
+            - name: rest
+              route: [{destination: {host: web, port: {number: 80}}}]
+    """)
+    PLAIN = "port: {number: 80, name: http, protocol: HTTP}"
+    TLS = ("port: {number: 443, name: https, protocol: HTTPS}\n"
+           "      tls: {mode: MODE, serverCertificate: /etc/synthetic/server.crt, "
+           "privateKey: /etc/synthetic/server.key, caCertificates: /etc/synthetic/client-ca.pem}")
+    REMOVED = {"x-forwarded-client-cert", "x-envoy-internal", "x-envoy-retry-on", "x-envoy-max-retries",
+               "x-envoy-upstream-rq-timeout-ms", "x-envoy-original-path", "x-envoy-original-host",
+               "x-envoy-decorator-operation", "x-envoy-downstream-service-cluster", "x-envoy-attempt-count",
+               "x-envoy-peer-metadata", "x-envoy-peer-metadata-id"}
+
+    def convert(self, server, headers=""):
+        result, report, plan = migrate("istio", self.DOC.replace("SERVER", server).replace("HEADERS", headers))
+        assert_structurally_valid(self, result.config)
+        return result, report, plan
+
+    def rules(self, result, path):
+        proxy = one_proxy(self, result.config, path, "app.example.test")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        attached = [p for p in plugins_of(result.config, proxy) if p["plugin_name"] == "request_transformer"]
+        self.assertEqual(len(attached), 1)
+        return attached[0]["config"]["rules"]
+
+    def test_every_forwarding_route_removes_the_headers_the_gateway_removed(self):
+        for name, server in (("plaintext", self.PLAIN), ("https", self.TLS.replace("MODE", "SIMPLE"))):
+            with self.subTest(server=name):
+                result, report, _plan = self.convert(server)
+                for path in ("/api", "/"):
+                    rules = self.rules(result, path)
+                    removed = {r["key"] for r in rules if r["operation"] == "remove"}
+                    self.assertLessEqual(self.REMOVED, removed)
+                    self.assertIn({"operation": "update", "target": "header", "key": "x-envoy-external-address",
+                                   "value": "$(client_ip)"}, rules)
+                # A direct response never reaches a backend.
+                down = one_proxy(self, result.config, "=/down", "app.example.test")
+                self.assertNotIn("request_transformer", [p["plugin_name"] for p in plugins_of(result.config, down)])
+                self.assertNotIn("istio-forward-client-cert", codes(report))
+
+    def test_virtual_service_operations_run_after_the_gateways_own(self):
+        result, _report, _plan = self.convert(
+            self.PLAIN, "headers: {request: {set: {X-Envoy-Internal: 'false', x-tenant: blue}, remove: [x-debug]}}")
+        rules = self.rules(result, "/api")
+        self.assertEqual([(r["operation"], r.get("value")) for r in rules if r["key"] == "x-envoy-internal"],
+                         [("remove", None), ("update", "false")])
+        self.assertIn({"operation": "update", "target": "header", "key": "x-tenant", "value": "blue"}, rules)
+        self.assertIn({"operation": "remove", "target": "header", "key": "x-debug"}, rules)
+
+    def test_client_certificate_server_reports_the_header_it_cannot_write(self):
+        for mode in ("MUTUAL", "OPTIONAL_MUTUAL"):
+            with self.subTest(mode=mode):
+                result, report, plan = self.convert(self.TLS.replace("MODE", mode))
+                self.assertIn("x-forwarded-client-cert",
+                              {r["key"] for r in self.rules(result, "/api") if r["operation"] == "remove"})
+                self.assertIn("istio-forward-client-cert", codes(report, "error"))
+                self.assertEqual(plan.settings.client_ca_paths, ["/etc/synthetic/client-ca.pem"])
+
+    def test_malformed_headers_section_still_refuses(self):
+        result, _report, _plan = self.convert(self.PLAIN, "headers: [x-tenant]")
+        proxy = one_proxy(self, result.config, "/api", "app.example.test")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+
+
 class IstioWeightedPoolIdentityTest(unittest.TestCase):
     """#37: an unnamed route's generated name can equal a later route's explicit name; each route must still keep
     its own weighted pool."""
@@ -1376,7 +1466,7 @@ class IstioCaseAndNamesTest(unittest.TestCase):
         hp_res, hp_rep, _ = migrate("istio", huge_doc)
         hp_api = one_proxy(self, hp_res.config, "=/api", "api.example.test")
         self.assertEqual(hp_api["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(plugins_of(hp_res.config, hp_api), [])
+        self.assertEqual([p["plugin_name"] for p in plugins_of(hp_res.config, hp_api)], ["request_transformer"])
         self.assertIn("istio-dropped", codes(hp_rep, "warning"))
 
         # Gateway httpsRedirect server alongside plaintext servers: Ferrum's exact-host tier already isolates an
