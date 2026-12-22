@@ -7,6 +7,7 @@
   "claims": [
     "a Gateway-bound http route with uri prefix /api/ and rewrite.uri /v1/ forwards /api/x?q=1 to backend a as /v1/x?q=1",
     "an exact uri match /status forwards exactly /status to backend b",
+    "Envoy's control and client-certificate request headers sent by a client do not reach the backend",
     "a sub-path of the exact match is not forwarded",
     "a request for a Host the VirtualService does not serve through the Gateway is not forwarded",
     "an unrouted path is not forwarded"
@@ -19,12 +20,18 @@
   "not_established": [
     "Behavior under a real Istio ingress gateway (no upstream differential exists for Istio in this harness)"
   ],
-  "source_semantics": "Istio networking v1: a VirtualService bound to a Gateway serves its hosts on that Gateway's servers; http routes are evaluated in order; rewrite.uri replaces the matched prefix; uri exact matches exactly; ServiceEntry STATIC endpoints supply the destination addresses and per-port endpoint ports; unmatched requests get 404. Documentation-inferred.",
+  "source_semantics": "Istio networking v1: a VirtualService bound to a Gateway serves its hosts on that Gateway's servers; http routes are evaluated in order; rewrite.uri replaces the matched prefix; uri exact matches exactly; ServiceEntry STATIC endpoints supply the destination addresses and per-port endpoint ports; unmatched requests get 404. An ingress gateway's connection manager removes Envoy's control headers and x-forwarded-client-cert from requests without a verified client certificate, and writes its own peer metadata. Documentation-inferred.",
   "probes": [
     {"id": "uri-rewrite", "host": "app.example.test", "path": "/api/x?q=1",
      "expect": {"forward": {"backend": "a", "path": "/v1/x?q=1"}}},
     {"id": "exact", "host": "app.example.test", "path": "/status",
      "expect": {"forward": {"backend": "b", "path": "/status"}}},
+    {"id": "gateway-request-headers", "host": "app.example.test", "path": "/status",
+     "headers": {"x-forwarded-client-cert": "synthetic", "x-envoy-internal": "true", "x-envoy-retry-on": "5xx",
+                 "x-envoy-original-path": "/synthetic", "x-envoy-peer-metadata-id": "synthetic"},
+     "expect": {"forward": {"backend": "b", "path": "/status",
+                            "absent_headers": ["x-forwarded-client-cert", "x-envoy-internal", "x-envoy-retry-on",
+                                               "x-envoy-original-path", "x-envoy-peer-metadata-id"]}}},
     {"id": "exact-sub-path", "host": "app.example.test", "path": "/status/x",
      "expect": {"deny": true, "status": [404]}},
     {"id": "other-host", "host": "other.example.test", "path": "/status",
