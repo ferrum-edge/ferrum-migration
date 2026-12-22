@@ -254,7 +254,7 @@ class _Envoy:
         self.root = root
         self.ctx = ctx
         self.report = ctx.report
-        self.plan = Plan(platform=PLATFORM)
+        self.plan = Plan(platform=PLATFORM, hosts_first=True)
         self.clusters: dict[str, dict] = {}
         self.has_runtime = bool(root.get("layered_runtime") or root.get("runtime"))
         self.redirect_vhosts: list[tuple[str, list[str] | None, int | None, list[RouteSpec]]] = []
@@ -854,10 +854,17 @@ class _Envoy:
         ref = f"envoy virtual_host '{safe_label(name)}' on {listener_ref}"
         raw_domains = str_list(vhost.get("domains"))
         hosts: list[str] | None = []
+        #: Domains this virtual host owns that its Ferrum routes cannot keep in their own host tier.
+        unrepresented: list[str] = []
         host_problem = None
         if raw_domains is None or not raw_domains:
             host_problem = "domains missing or invalid"
-        elif "*" not in raw_domains:
+            hosts = None
+        elif "*" in raw_domains:
+            # Ferrum has no route for some hosts and for any host at once: the catch-all routes serve every domain,
+            # but a route of another virtual host for a wildcard over one of the names would come before them.
+            unrepresented = [domain for domain in raw_domains if domain != "*"]
+        else:
             seen_hosts: set[str] = set()
             for domain in raw_domains:
                 host = domain.lower()
@@ -865,17 +872,20 @@ class _Envoy:
                     base, _, port_text = host.rpartition(":")
                     if util.parse_port(port_text) is None:
                         host_problem = "domain with an invalid port"
-                        break
+                        unrepresented.append(domain)
+                        continue
                     host = base
                 if host.endswith("*") or ("*" in host and not host.startswith("*.")):
                     host_problem = "prefix/embedded wildcard domain"
-                    break
+                    unrepresented.append(domain)
+                    continue
                 if host not in seen_hosts:
                     seen_hosts.add(host)
                     hosts.append(host)
+            hosts = hosts or None
         if host_problem:
-            self.report.error("envoy-domains", ref, f"Domains not representable ({host_problem}).")
-            hosts = None
+            others = " Its other domains keep their routes as placeholders." if hosts else ""
+            self.report.error("envoy-domains", ref, f"Domains not representable ({host_problem}).{others}")
         vhost_problem = self._fields_problem(VIRTUAL_HOST, vhost, ref)
         raw_require_tls = vhost.get("require_tls")
         require_tls = "NONE" if raw_require_tls is None else (
@@ -896,6 +906,9 @@ class _Envoy:
                 continue
             spec = self._route(raw, route_index, name, ref, hosts, listen_port, requires_tls, tls, cors_enabled,
                                vhost, shared)
+            spec.unrepresented_hosts = list(unrepresented)
+            if host_problem and hosts is not None:
+                spec.refuse(f"some virtual host domains are not representable ({host_problem})")
             if filter_refusal:
                 spec.refuse(filter_refusal)
             if vhost_problem:

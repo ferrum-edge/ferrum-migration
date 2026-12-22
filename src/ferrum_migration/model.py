@@ -82,8 +82,12 @@ class RouteSpec:
     """One Ferrum proxy candidate.
 
     ``kind`` is ``prefix``, ``exact``, ``regex`` (Ferrum pattern, auto-anchored)
-    or ``hostonly``. ``hosts=None`` means the source host match is not
-    representable. ``extra_conditions`` means the source matched on something
+    or ``hostonly``. ``hosts=None`` means that no host of the source match is
+    representable. ``unrepresented_hosts`` lists the source's host names and
+    patterns Ferrum cannot represent (the emitter adds those it finds in
+    ``hosts``); such a route is refused, keeps its placeholder on the other
+    hosts, and every route that could receive requests for these names is
+    refused with it. ``extra_conditions`` means the source matched on something
     Ferrum cannot express (headers, queries, SNI...), so the route is refused
     and every overlapping route is refused with it.
 
@@ -122,6 +126,7 @@ class RouteSpec:
     ref: str
     name: str
     hosts: list[str] | None = field(default_factory=list)
+    unrepresented_hosts: list[str] = field(default_factory=list)
     kind: str = "prefix"
     path: str | None = "/"
     prefix_semantics: str = "string"
@@ -317,6 +322,8 @@ class HostOwnershipIndex:
 @dataclass
 class Plan:
     platform: str
+    #: The source picks the most specific host (exact name, then longest leading wildcard) before it looks at routes.
+    hosts_first: bool = False
     routes: list[RouteSpec] = field(default_factory=list)
     upstreams: dict[str, UpstreamSpec] = field(default_factory=dict)
     consumers: list[ConsumerSpec] = field(default_factory=list)

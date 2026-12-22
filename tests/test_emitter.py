@@ -1,8 +1,9 @@
+import itertools
 import unittest
 
 import yaml
 
-from helpers import assert_structurally_valid, codes, plugins_of
+from helpers import answer, assert_structurally_valid, codes, plugins_of
 
 from ferrum_migration import matching, util
 from ferrum_migration.ferrum import EmitOptions, emit
@@ -193,6 +194,121 @@ class EmitterTest(unittest.TestCase):
                               route("root", "/", hosts=["a.example.test", "b.example.test"])])
         self.assertEqual(guards(result), ["/admin"])
         self.assertIn("prefix-divergence-refused", codes(report, "error"))
+
+    def test_unrepresentable_host_keeps_the_other_hosts_closed(self):
+        result, report = run([route("admin", "/admin", hosts=["app.example.test", "app.*", "a_b.example.test"]),
+                              route("main", "/", hosts=["app.example.test"])])
+        assert_structurally_valid(self, result.config)
+        for path in ("/admin", "/admin/users"):
+            self.assertEqual(answer(result.config, "app.example.test", path), "refused")
+        self.assertEqual(answer(result.config, "app.example.test", "/admin.php"), "guard")
+        self.assertEqual(answer(result.config, "app.example.test", "/shop"), "migrated")
+        refusals = [c.message for c in report.caveats if c.code == "route-refused"]
+        self.assertEqual(len(refusals), 1)
+        self.assertIn("placeholder answering HTTP 503 was emitted for its other hosts", refusals[0])
+
+    def test_routes_that_could_receive_an_unrepresentable_host_are_refused(self):
+        # (name, other route's hosts, refused?, refused when the source picks the most specific host first?)
+        for name, hosts, refused, hosts_first in (
+            ("a_b.example.test", ["*.example.test"], True, True),
+            ("a_b.example.test", ["x.example.test"], False, False),
+            ("app.*", ["app.example.test"], True, False),
+            ("app.*", ["*.example.test"], True, False),
+            ("app.*", ["www.example.test"], False, False),
+            ("app.*", [], True, True),
+            ("*-app.example.test", ["*.example.test"], True, True),
+            ("*-app.example.test", ["x-app.example.test"], True, False),
+            ("*-app.example.test", ["*.example.org"], False, False),
+            ("app.example.test:8443", ["app.example.test"], True, True),
+        ):
+            for first, expected in ((False, refused), (True, hosts_first)):
+                with self.subTest(name=name, hosts=hosts, hosts_first=first):
+                    other = route("other", "/", hosts=hosts)
+                    shop = route("shop", "/shop", hosts=hosts)
+                    plan = Plan(platform="test", hosts_first=first,
+                                routes=[route("bad", "/admin", hosts=[name]), other, shop])
+                    result = emit(plan, EmitOptions(), Report("test", "synthetic"))
+                    assert_structurally_valid(self, result.config)
+                    self.assertEqual(bool(other.refusals), expected)
+                    self.assertFalse(shop.refusals)  # no path in common
+
+    def test_names_of_a_route_for_any_host_are_not_served_by_a_wildcard_route(self):
+        # The route serves any host in Ferrum; the source also preferred it for one name to the wildcard.
+        own = route("own", "/", unrepresented_hosts=["admin.example.test"])
+        own_api = route("own-api", "/api", unrepresented_hosts=["admin.example.test"])
+        wildcard = route("wildcard", None, kind="hostonly", hosts=["*.example.test"])
+        named = route("named", None, kind="hostonly", hosts=["www.example.org"])
+        result, report = run([own, own_api, wildcard, named])
+        self.assertEqual([bool(r.refusals) for r in (own, own_api, wildcard, named)], [False, False, True, False])
+        self.assertEqual(answer(result.config, "admin.example.test", "/"), "refused")
+        self.assertIn("route-refused", codes(report, "error"))
+
+    def test_merged_placeholder_covers_every_member_in_any_order(self):
+        specs = {"dir": "/admin/", "plain": "/admin", "root": "/"}
+        for order in itertools.permutations(specs):
+            with self.subTest(order=order):
+                result, _ = run([route(name, specs[name], hosts=["app.example.test"]) for name in order])
+                assert_structurally_valid(self, result.config)
+                self.assertEqual([answer(result.config, "app.example.test", path)
+                                  for path in ("/admin", "/admin/x", "/admin.php", "/shop")],
+                                 ["refused", "refused", "guard", "migrated"])
+
+    def test_named_hosts_merged_with_any_host_stay_closed(self):
+        for kind, path, others, probes in (
+            ("prefix", "/", {"api": "/api/"}, ["/", "/api/users"]),
+            ("prefix", "/api", {"v1": "/api/v1", "sibling": "/apix", "root": "/"}, ["/api", "/api/v1/x", "/apix"]),
+            ("prefix", "/api/", {"v1": "/api/v1", "root": "/"}, ["/api/x", "/api/v1/x"]),
+        ):
+            with self.subTest(path=path):
+                live = [route(name, other) for name, other in others.items()]
+                result, _ = run([route("named", path, kind=kind, hosts=["admin.example.test"]),
+                                 route("any", path, kind=kind), *live])
+                assert_structurally_valid(self, result.config)
+                self.assertFalse([r.ref for r in live if r.refusals])
+                for probe in probes:
+                    self.assertEqual(answer(result.config, "admin.example.test", probe), "refused", probe)
+                self.assertEqual(answer(result.config, "www.example.test", probes[-1]), "migrated")
+
+    def test_named_hosts_merged_with_any_host_without_a_regex_placeholder(self):
+        # A regex path, or a prefix too long for the regex: the routes Ferrum prefers to the placeholder are refused.
+        long_path = "/" + "a" * 497
+        for kind, path, more_specific in (("regex", "/items/[0-9]+", "/items"),
+                                          ("prefix", long_path, long_path + "/b")):
+            with self.subTest(kind=kind):
+                other, unrelated = route("other", more_specific), route("unrelated", "/shop")
+                result, _ = run([route("named", path, kind=kind, hosts=["admin.example.test"]),
+                                 route("any", path, kind=kind), other, unrelated])
+                assert_structurally_valid(self, result.config)
+                self.assertTrue(other.refusals)
+                self.assertFalse(unrelated.refusals)
+
+    def test_sibling_paths_of_a_named_route_do_not_reach_a_route_for_any_host(self):
+        backend = BackendRef(scheme="http", host="same.internal", port=8080)
+        for label, extra in (("refused", {"refusals": ["synthetic"]}), ("live", {}), ("methods", {"methods": ["GET"]})):
+            with self.subTest(case=label):
+                docs = route("docs", "/api-docs")
+                result, _ = run([route("api", "/api", hosts=["app.example.test"], **extra), docs])
+                assert_structurally_valid(self, result.config)
+                self.assertEqual(answer(result.config, "app.example.test", "/api-docs/x"), "prefix-guard")
+                self.assertEqual(answer(result.config, "www.example.test", "/api-docs/x"), "migrated")
+        with self.subTest(case="same forwarding and policy"):
+            result, _ = run([route("api", "/api", hosts=["app.example.test"], backend=backend),
+                             route("docs", "/api-docs", backend=backend)])
+            self.assertEqual(result.stats["prefix_guards"], 0)
+            self.assertEqual(answer(result.config, "app.example.test", "/api-docs"), "migrated")
+        with self.subTest(case="caught by the host's own root"):
+            result, _ = run([route("api", "/api", hosts=["app.example.test"]), route("docs", "/api-docs"),
+                             route("root", "/", hosts=["app.example.test"])])
+            self.assertEqual(answer(result.config, "app.example.test", "/api-docs"), "guard")
+            self.assertEqual(answer(result.config, "www.example.test", "/api-docs"), "migrated")
+        with self.subTest(case="no guard fits"):
+            docs = route("docs", "/api-docs")
+            result, report = run([route("api", "/api", hosts=["app.example.test"], refusals=["synthetic"]), docs,
+                                  route("rx", "/api[0-9]+", kind="regex")])
+            self.assertTrue(docs.refusals)
+            self.assertEqual(answer(result.config, "app.example.test", "/api-docs"), "refused")
+            self.assertEqual(answer(result.config, "app.example.test", "/api1"), "guard")
+            self.assertIn("prefix-divergence-refused", codes(report, "error"))
 
     def test_covering_wildcard_closure_does_not_close_narrower_wildcard_scope(self):
         # Ferrum tries every matching wildcard pattern's path routes before any wildcard host-only route, so the

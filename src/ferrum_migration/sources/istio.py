@@ -104,7 +104,7 @@ class _Istio:
     def __init__(self, objects: list[dict], ctx: SourceContext) -> None:
         self.ctx = ctx
         self.report = ctx.report
-        self.plan = Plan(platform=PLATFORM)
+        self.plan = Plan(platform=PLATFORM, hosts_first=True)
         self.gateways: dict[tuple[str, str], dict] = {}
         self.virtual_services: list[dict] = []
         self.destination_rules: list[dict] = []
@@ -387,8 +387,8 @@ class _Istio:
         groups: dict[tuple, dict] = {}
         refusals = self._gateway_policies(gateway, f"{ref} via {safe_label(gateway_ref)}")
         for server in self._servers(gateway):
-            hosts = _bind_hosts(vs_hosts, namespace, gw_ns, server["hosts"])
-            if hosts is None:
+            hosts, any_host = _bind_hosts(vs_hosts, namespace, gw_ns, server["hosts"])
+            if not hosts and not any_host:
                 continue
             if server["protocol"] not in ("HTTP", "HTTP2", "GRPC", "HTTPS"):
                 self.report.error("istio-server-protocol", server["ref"], "Non-HTTP gateway servers are not migrated.")
@@ -427,7 +427,7 @@ class _Istio:
             group = groups.setdefault(key, {"hosts": [], "any": False, "port": server["port"], "listen_port": key[0],
                                             "requires_tls": key[1], "client_cas": [client_ca] if client_ca else [],
                                             "refusals": [refusal] if refusal else []})
-            if hosts == []:
+            if any_host:
                 group["any"] = True
             for host in hosts:
                 if host not in group["hosts"]:
@@ -452,6 +452,9 @@ class _Istio:
             else:
                 frontends = frozenset({"http"})
             hosts = [] if group["any"] else group["hosts"]
+            # Ferrum has no route for some hosts and for any host at once: the catch-all routes serve every host, but
+            # another VirtualService's routes for a wildcard over one of its own names would come before them.
+            unrepresented = [host for host in group["hosts"] if host in vs_hosts] if group["any"] else []
             server_ports = group.get("shared_ports") or [group["port"]]
             routes: list[RouteSpec] = []
             for index, entry in enumerate(seq(spec.get("http"))):
@@ -460,6 +463,7 @@ class _Istio:
             for route in routes:
                 route.client_cas = list(group["client_cas"])
                 route.protocols = frontends
+                route.unrepresented_hosts = list(unrepresented)
                 for reason in group["refusals"] + refusals:
                     route.refuse(reason)
                 if extra_refusal:
@@ -2062,8 +2066,8 @@ def _is_ip(host: str) -> bool:
     return True
 
 
-def _bind_hosts(vs_hosts: list[str], vs_ns: str, gw_ns: str, server_hosts: list[str]) -> list[str] | None:
-    """Hosts a VirtualService serves through one Gateway server; ``[]`` = any; None = not bound."""
+def _bind_hosts(vs_hosts: list[str], vs_ns: str, gw_ns: str, server_hosts: list[str]) -> tuple[list[str], bool]:
+    """Named hosts a VirtualService serves through one Gateway server, and whether it serves any host there."""
     result: list[str] = []
     any_host = False
     for entry in server_hosts:
@@ -2081,13 +2085,7 @@ def _bind_hosts(vs_hosts: list[str], vs_ns: str, gw_ns: str, server_hosts: list[
                 result.append(vs_host)
             elif matching.host_cover(vs_host, host):
                 result.append(host)
-    if any_host:
-        return []
-    deduped = []
-    for host in result:
-        if host not in deduped:
-            deduped.append(host)
-    return deduped or None
+    return list(dict.fromkeys(result)), any_host
 
 
 def translate(text: str, fmt: str, ctx: SourceContext) -> Plan:

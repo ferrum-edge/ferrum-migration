@@ -153,6 +153,23 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   exit 4), and so are pairs whose order in Kong depends on its `router_flavor` or on creation time, unless both handle
   requests identically. Give the routes the same attributes (for example the same `hosts`) or merge them in a copy of the
   input, then convert again.
+
+- A refused route now stays closed for every host and path it matched. **More overlapping routes are refused, or get a
+  404 guard, in such conversions** (most of them already exited 4); the report says what happened to each route.
+  - One host name Ferrum cannot represent (`app.*`, a name with an underscore, some Envoy `domains`) no longer discards
+    the route's other hosts: they keep their 503 placeholder (and an Envoy virtual host its 404 closure), and the routes
+    that could receive requests for that name are refused. Before, the route got no placeholder at all.
+  - Refused routes that share a host and path are replaced by one placeholder with the widest match among them, whatever
+    their order (`/admin/` and `/admin`). Named hosts merged with a route for any host get a regex placeholder of their
+    own, so a longer path of a route for any host no longer comes before it.
+  - A route for any host on a sibling path of a string prefix (`/api-docs` next to `/api` on a named host) no longer
+    receives that host's requests. This also applies when both routes are migrated.
+  - Traefik: a router whose rule is not translated (over 4096 characters, more than 32 alternatives, nested too deep or
+    not readable) gets a placeholder for the hosts and path the rule can match, or for everything when they cannot be
+    read, and the more specific routes within it are refused.
+  - Envoy and Istio: when a virtual host lists `*` and names of its own, another virtual host's routes for a wildcard
+    over one of those names are refused, because Ferrum would send them that name's requests.
+
 - Istio: a `ServiceEntry` the ingress gateway cannot see no longer shapes the migrated destination. The translator
   used the first `ServiceEntry` in input order whose `hosts` covered a destination host, without reading
   `spec.exportTo`, so an entry exported only to its own or other namespaces, or to none (`["~"]`), could supply the
