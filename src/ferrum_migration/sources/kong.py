@@ -20,8 +20,8 @@ from ..errors import InputError
 from ..model import BackendRef, ConsumerSpec, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..safe_load import load_structured
-from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, check_route_budget, cookie_path_ok,
-                     correlation_id_header_ok, cors_config, hash_on_value,
+from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules, check_route_budget, cookie_path_ok,
+                     correlation_id_header_ok, cors_config, forwarded_header_rules, hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
                      is_canonical_http_origin, mapping, query_rule, request_header_rule, response_header_rule, seq,
                      retry_buffering_message, str_list, streaming_body_limit_message)
@@ -175,6 +175,7 @@ class _Kong:
         self.global_cors: PluginSpec | None = None
         self.global_cors_refusal: str | None = None
         self.has_global_termination: bool = False
+        self.forwarded_headers_replaced = False
         self.global_termination: tuple[str, dict] | None = None
         self.stream_only_plugins_reported: set[int] = set()
         # Per regex RouteSpec (by id): (route_index, (match_weight, plain_host_only, regex_priority)).
@@ -255,6 +256,15 @@ class _Kong:
         self._note_certificates()
         # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
         self.plan.final_route_reports.append(self._report_retries)
+        if self.forwarded_headers_replaced:
+            self.report.warning(
+                "kong-forwarded-headers", "kong forwarding headers",
+                "Kong sends the backend its own X-Forwarded-Port, X-Forwarded-Path and, for a stripped path, "
+                "X-Forwarded-Prefix. Ferrum generates none of them, so the migrated routes set X-Forwarded-Prefix to "
+                "the path they strip and remove the other values a client or proxy sent (also those of a proxy in "
+                "trusted_ips, which Kong passes on).",
+                "Check that no backend needs X-Forwarded-Port or X-Forwarded-Path; X-Forwarded-Proto and "
+                "X-Forwarded-Host are still sent.")
         if self.client_ip_asserted_used:
             self.report.warning(
                 "kong-trusted-ips-asserted", "kong client address",
@@ -1736,7 +1746,23 @@ class _Kong:
                                         "Add health checks to the Ferrum upstream so failed targets leave the "
                                         "rotation.")
                 spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in plugins]
+                self._replace_forwarded_headers(spec, strip)
             self.plan.routes.append(spec)
+
+    def _replace_forwarded_headers(self, spec: RouteSpec, strip: bool) -> None:
+        """Keep a client's X-Forwarded-Port, -Path and -Prefix from the backend, as Kong does.
+
+        Kong computes them for every request that does not come from ``trusted_ips`` (kong/runloop/handler.lua) and
+        sends its own values after every plugin has run (kong/templates/nginx_kong.lua), so these rules come last.
+        """
+        if not any(plugin.name == "request_transformer" for plugin in spec.plugins):
+            # In Ferrum a route's own request_transformer replaces the global one, so the route keeps those rules.
+            spec.plugins.extend(PluginSpec(plugin.name, plugin.config, plugin.ref, "global-request-transformer")
+                                for plugin in self.plan.global_plugins if plugin.name == "request_transformer")
+        prefix = spec.path if strip and spec.kind == "prefix" and spec.path != "/" else None
+        add_request_rules(spec.plugins, forwarded_header_rules(("x-forwarded-port", "x-forwarded-path"), prefix),
+                          spec.ref, first=False)
+        self.forwarded_headers_replaced = True
 
     def _report_retries(self) -> None:
         """Once per conversion, report what the migrated service retries do not reproduce."""

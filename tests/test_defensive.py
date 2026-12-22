@@ -24,6 +24,7 @@ from helpers import codes, fixture_path, migrate, one_proxy, plugins_of, read_fi
 from ferrum_migration.cli import main
 from ferrum_migration.envprofile import next_steps
 from ferrum_migration.ferrum import _assert_backend_tls_verified
+from ferrum_migration.sources.common import request_header_rule
 
 ALL_FIXTURES = [("kong", ("kong", "kong.yaml"), "yaml"), ("nginx", ("nginx", "nginx.conf"), "nginx"),
                 ("traefik", ("traefik", "dynamic.yaml"), "yaml"), ("traefik", ("traefik", "dynamic.toml"), "toml"),
@@ -300,7 +301,7 @@ class CredentialHandlingTest(unittest.TestCase):
         self.assertEqual(status(self, result.config, "/q"), "migrated")
         rules = [r for p in plugins_of(result.config, one_proxy(self, result.config, "/q"))
                  for r in p["config"].get("rules", [])]
-        self.assertEqual(sorted(r["key"] for r in rules),
+        self.assertEqual(sorted(r["key"] for r in rules if not r["key"].startswith("x-forwarded-")),
                          ["keyword", "lang", "x-design-version", "x-gateway", "x-keyboard-layout"])
 
     def test_benign_auth_prefix_and_challenge_names_are_not_flagged(self):
@@ -344,7 +345,7 @@ class CredentialHandlingTest(unittest.TestCase):
         self.assertEqual(status(self, kong_result.config, "/docs"), "migrated")
         kong_rules = [r for p in plugins_of(kong_result.config, one_proxy(self, kong_result.config, "/docs"))
                       for r in p.get("config", {}).get("rules", [])]
-        self.assertEqual(sorted(r["key"] for r in kong_rules),
+        self.assertEqual(sorted(r["key"] for r in kong_rules if not r["key"].startswith("x-forwarded-")),
                          ["author", "x-author", "x-authority", "x-correlation-id", "x-request-id", "x-tenant-id"])
 
     def test_camel_case_digit_and_bracket_credential_names_are_refused_not_copied(self):
@@ -641,6 +642,17 @@ class ImportGuidanceTest(unittest.TestCase):
             self.assertIn(needle, text)
         file_text = " ".join(next_steps("file", "resources.yaml", False, False, 0))
         self.assertNotIn("/restore", file_text)
+
+
+class ForwardedHeaderRuleTest(unittest.TestCase):
+    def test_only_the_forwarding_headers_ferrum_generates_are_refused(self):
+        for name in ("X-Forwarded-Port", "X-Forwarded-Prefix", "Forwarded"):
+            rule, problem = request_header_rule("update", name, "synthetic")
+            self.assertIsNone(problem)
+            self.assertEqual(rule["key"], name.lower())
+        for name in ("X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "x_forwarded_host", "Host"):
+            self.assertIsNone(request_header_rule("update", name, "synthetic")[0])
+            self.assertIsNotNone(request_header_rule("remove", name)[0])
 
 
 if __name__ == "__main__":

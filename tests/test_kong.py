@@ -4,7 +4,8 @@ import unittest
 
 import yaml
 
-from helpers import assert_structurally_valid, codes, migrate, one_proxy, plugin, plugins_of, read_fixture, upstream_of
+from helpers import assert_structurally_valid, codes, migrate, one_proxy, own_plugins_of, plugin, plugins_of, \
+    read_fixture, upstream_of
 
 
 class KongFixtureTest(unittest.TestCase):
@@ -938,7 +939,7 @@ class KongExtendedPluginsAndConsumersTest(unittest.TestCase):
         # proxy-cache safely omitted (MIME allow-list mismatch / scoped override safety).
         cache_proxy = one_proxy(self, result.config, "/cache")
         self.assertEqual(cache_proxy["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(plugins_of(result.config, cache_proxy), [])
+        self.assertEqual(own_plugins_of(result.config, cache_proxy), [])
         self.assertIn("kong-plugin-omitted", codes(report, "warning"))
 
         # Global correlation-id is resolved per route so an omitted scoped override (e.g. reserved header_name
@@ -965,7 +966,7 @@ class KongExtendedPluginsAndConsumersTest(unittest.TestCase):
         override_p = one_proxy(self, sc_res.config, "/overridden")
         self.assertEqual(plugin(self, sc_res.config, inherit_p, "correlation_id")["config"],
                          {"header_name": "x-audit-id", "echo_downstream": True, "inbound_policy": "preserve"})
-        self.assertEqual(plugins_of(sc_res.config, override_p), [])
+        self.assertEqual(own_plugins_of(sc_res.config, override_p), [])
         self.assertFalse(any(p["plugin_name"] == "correlation_id" and p["scope"] == "global"
                              for p in sc_res.config["plugin_configs"]))
         self.assertIn("kong-correlation-id", codes(sc_rep, "warning"))
@@ -993,13 +994,13 @@ class KongExtendedPluginsAndConsumersTest(unittest.TestCase):
                     paths: [/tls/]
         """)
         pc_res, pc_rep, _ = migrate("kong", proto_cid)
-        self.assertEqual(plugins_of(pc_res.config, one_proxy(self, pc_res.config, "/plain")), [])
-        self.assertEqual(plugins_of(pc_res.config, one_proxy(self, pc_res.config, "/both")), [])
+        self.assertEqual(own_plugins_of(pc_res.config, one_proxy(self, pc_res.config, "/plain")), [])
+        self.assertEqual(own_plugins_of(pc_res.config, one_proxy(self, pc_res.config, "/both")), [])
         self.assertIn("kong-correlation-id", codes(pc_rep, "warning"))
         tls_res, tls_rep, _ = migrate("kong", proto_cid, tls_only=True)
         tls_p = one_proxy(self, tls_res.config, "/tls")
         self.assertEqual(tls_p["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(plugins_of(tls_res.config, tls_p), [])
+        self.assertEqual(own_plugins_of(tls_res.config, tls_p), [])
         self.assertIn("kong-correlation-id", codes(tls_rep, "warning"))
 
         # Default-protocol correlation-id migrates without any Ferrum trigger (Ferrum Edge v1.1.0 rejects triggers
@@ -1045,7 +1046,7 @@ class KongExtendedPluginsAndConsumersTest(unittest.TestCase):
         self.assertNotIn("trigger", http_pl)
         narrow_p = one_proxy(self, dc_res.config, "/narrow")
         self.assertEqual(narrow_p["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(plugins_of(dc_res.config, narrow_p), [])
+        self.assertEqual(own_plugins_of(dc_res.config, narrow_p), [])
         tcp_p = one_proxy(self, dc_res.config, "/tcp-noop")
         self.assertEqual(plugin(self, dc_res.config, tcp_p, "correlation_id")["config"]["header_name"], "x-global-id")
         self.assertIn("kong-correlation-id", codes(dc_rep, "warning"))
@@ -1562,7 +1563,7 @@ class KongAuditFixesTest(unittest.TestCase):
         broad_p = res.config["proxies"][1]
         self.assertEqual(admin_p["labels"]["ferrum-migration/status"], "migrated")
         self.assertEqual(broad_p["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual([p["plugin_name"] for p in plugins_of(res.config, admin_p)], ["key_auth"])
+        self.assertEqual([p["plugin_name"] for p in own_plugins_of(res.config, admin_p)], ["key_auth"])
 
         # Equal regex_priority on overlapping regex routes cannot be proven equivalent -> both refused.
         tied = repro.replace("regex_priority: 100", "regex_priority: 0")
@@ -1827,10 +1828,10 @@ class KongAuditFixesTest(unittest.TestCase):
         # Route /a skipped its stream-only ip-restriction and rate-limiting (leaving no route plugins).
         pa = one_proxy(self, res.config, "/a")
         self.assertEqual(pa["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(plugins_of(res.config, pa), [])
+        self.assertEqual(own_plugins_of(res.config, pa), [])
         # Route /b kept its HTTP-eligible ip-restriction.
         pb = one_proxy(self, res.config, "/b")
-        self.assertEqual([p["plugin_name"] for p in plugins_of(res.config, pb)], ["ip_restriction"])
+        self.assertEqual([p["plugin_name"] for p in own_plugins_of(res.config, pb)], ["ip_restriction"])
 
         # Malformed or unrecognized plugin.protocols fails closed.
         for bad_protos in ([], ["bogus"], 42):
@@ -2046,7 +2047,7 @@ class KongClientIpTest(unittest.TestCase):
 
     def status(self, result, path):
         proxy = next(p for p in result.config["proxies"] if p["listen_path"].rstrip("/") == path)
-        names = [plugin["plugin_name"] for plugin in plugins_of(result.config, proxy)]
+        names = [plugin["plugin_name"] for plugin in own_plugins_of(result.config, proxy)]
         return proxy["labels"]["ferrum-migration/status"], names
 
     def test_ip_restriction_without_the_statement_is_refused(self):
@@ -2314,3 +2315,52 @@ class KongHashFallbackTest(unittest.TestCase):
             with self.subTest(fields=fields):
                 _, report, _ = self._convert(**fields)
                 self.assertNotIn("kong-hash-fallback", codes(report))
+
+
+class KongForwardedHeadersTest(unittest.TestCase):
+    """Kong replaces the client's X-Forwarded-Port, -Path and -Prefix for every backend; Ferrum passes them on."""
+
+    def convert(self, route, plugins=(), global_plugins=()):
+        doc = {"_format_version": "3.0", "plugins": list(global_plugins), "services": [{
+            "name": "s", "url": "http://s.internal:8080",
+            "routes": [{"name": "r", "plugins": list(plugins), **route}]}]}
+        result, report, _ = migrate("kong", json.dumps(doc), fmt="json")
+        assert_structurally_valid(self, result.config)
+        [proxy] = [p for p in result.config["proxies"] if p.get("backend_host") == "s.internal"]
+        transformers = [p for p in plugins_of(result.config, proxy) if p["plugin_name"] == "request_transformer"]
+        self.assertEqual(len(transformers), 1)
+        return [(r["operation"], r["key"], r.get("value")) for r in transformers[0]["config"]["rules"]], result, report
+
+    REMOVED = [("remove", "x-forwarded-port", None), ("remove", "x-forwarded-path", None)]
+
+    def test_values_of_the_client_are_replaced(self):
+        for route, prefix in (
+            ({"paths": ["/api/"]}, ("update", "x-forwarded-prefix", "/api/")),
+            ({"paths": ["/api/"], "strip_path": False}, ("remove", "x-forwarded-prefix", None)),
+            ({"paths": ["/"]}, ("remove", "x-forwarded-prefix", None)),
+            ({"hosts": ["app.example.test"]}, ("remove", "x-forwarded-prefix", None)),
+            ({"paths": ["~/v[0-9]+$"], "strip_path": False}, ("remove", "x-forwarded-prefix", None)),
+        ):
+            with self.subTest(route=route):
+                rules, _result, report = self.convert(route)
+                self.assertEqual(rules, [*self.REMOVED, prefix])
+                self.assertIn("kong-forwarded-headers", codes(report, "warning"))
+
+    def test_rules_follow_the_transformer_of_the_route(self):
+        # Kong writes these headers after its plugins ran, so a plugin's own value never reaches the backend.
+        plugin_config = {"name": "request-transformer", "config": {
+            "add": {"headers": ["X-Forwarded-Port:8443", "X-Gateway:kong"]}}}
+        expected = [("add", "x-forwarded-port", "8443"), ("add", "x-gateway", "kong"), *self.REMOVED,
+                    ("remove", "x-forwarded-prefix", None)]
+        rules, _result, _report = self.convert({"paths": ["/"]}, plugins=[plugin_config])
+        self.assertEqual(rules, expected)
+        # A route's transformer replaces a global one in Ferrum, so the global rules move to the route.
+        rules, _result, _report = self.convert({"paths": ["/"]}, global_plugins=[plugin_config])
+        self.assertEqual(rules, expected)
+
+    def test_routes_share_one_instance(self):
+        doc = {"_format_version": "3.0", "services": [{"name": "s", "url": "http://s.internal:8080", "routes": [
+            {"name": f"r{i}", "paths": [f"/r{i}/"], "strip_path": False} for i in range(3)]}]}
+        result, _report, _ = migrate("kong", json.dumps(doc), fmt="json")
+        self.assertEqual([p["scope"] for p in result.config["plugin_configs"]
+                          if p["plugin_name"] == "request_transformer"], ["proxy_group"])
