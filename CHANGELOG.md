@@ -12,10 +12,28 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ### Fixed
 
+- NGINX and Kong: a regular expression that ends in a `(?x)` comment keeps its prefix match. The converter appended `.*`
+  inside the comment, so `~ "^(?x)/api # note"` matched only `/api` and not `/api/orders`. The comment is now removed.
+- Envoy outlier detection: with separately counted local-origin failures, failure-percentage ejection is reported only
+  when the cluster can have enough hosts for it, and an enforcement value the tool cannot read counts as enforced.
 - Envoy and Istio outlier detection: a policy that ejects only on separately counted local-origin failures
   (`split_external_local_origin_errors` or `splitExternalLocalOriginErrors`, with the consecutive 5xx and gateway
   detectors off) is reported again, as warning `envoy-outlier-split` or `istio-outlier-split`. 1.2.0 said that outlier
   detection was disabled in the source, and `--strict` exited 0.
+- Envoy and Istio outlier detection: `max_ejection_percent` and `min_health_percent` are chosen for the number of hosts,
+  because Ferrum rounds the ejected share down and knows no overprovisioning factor. A cap of 33% let Ferrum eject one of
+  three hosts, which Envoy does not. A policy is no longer migrated when no percentage gives the same result, with
+  `weighted_priority_health` where unequal weights matter, with `fail_traffic_on_panic` (warnings `envoy-outlier-limits`
+  and `istio-outlier-limits`), or with failover endpoints (`envoy-outlier-priority`).
+- Istio outlier detection: `maxEjectionPercent: 0` means the default of 10%, as in Istio. A wildcard `DestinationRule`
+  is evaluated for each destination, so the result no longer depends on the order of the routes.
+- The compile limit of a regular expression counts `\w {90}` in a `(?x)` pattern as 90 copies of the class. It counted 90
+  spaces, so the output could contain a pattern for which Ferrum refuses the whole file.
+- `request-header-spellings` also names the destination of a rename when the source and the destination differ only in `_`
+  and `-` (`x_tenant` to `x-tenant`): Ferrum removes the client's `x-tenant` even when there is no `x_tenant` to rename.
+- Traefik: a mirror to an address that Ferrum does not connect to refuses its route with the reason, as documented. It was
+  reported as dropped without one.
+- `nginx-underscore-headers` names the spellings that Ferrum always removes, such as `Content_Type` and `X_Forwarded_For`.
 - A `\U` escape above `10FFFF` in the comment of a `(?x)` pattern no longer stops the run with an internal error.
 
 ## [1.2.0] - 2026-12-22
