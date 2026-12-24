@@ -1566,6 +1566,17 @@ class KongV3HardeningTest(unittest.TestCase):
 
 
 class KongAuditFixesTest(unittest.TestCase):
+    def test_a_verbose_comment_does_not_swallow_the_prefix_match(self):
+        res, _rep, _ = migrate("kong", textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+              - name: svc
+                url: http://app.internal:8080
+                routes:
+                  - { name: api, paths: ['~^(?x)/api # orders|items'], strip_path: false }
+        """))
+        self.assertEqual([p["listen_path"] for p in res.config["proxies"]], ["~(?x)/api .*"])
+
     def test_regex_priority_reorders_and_refuses_conflicting_overlaps(self):
         # GHSA-758v-c4f9-2hhx live repro: broad-regex (priority 0) declared before admin-regex (priority 100,
         # key-auth). Ferrum evaluates regexes in config array order, so admin-regex must be emitted first.

@@ -1691,7 +1691,9 @@ class _Traefik:
             main_result = self._service(main_base, depth + 1)
             if main_result.get("problems"):
                 return main_result
-            mirror_plugins, dropped = self._mirror_plugins(mirroring, ref)
+            mirror_plugins, dropped, problem = self._mirror_plugins(mirroring, ref)
+            if problem:
+                return {"problems": [problem]}
             if mirror_plugins:
                 main_result = dict(main_result)
                 main_result["plugins"] = list(main_result.get("plugins", [])) + mirror_plugins
@@ -1706,19 +1708,20 @@ class _Traefik:
             return main_result
         return {"problems": ["service type (failover or nested weighted) is not supported"]}
 
-    def _mirror_plugins(self, mirroring: dict, ref: str) -> tuple[list[PluginSpec], int]:
+    def _mirror_plugins(self, mirroring: dict, ref: str) -> tuple[list[PluginSpec], int, str | None]:
+        """The mirrors, how many were dropped, and why the route is refused (a mirror to a blocked address)."""
         plugins: list[PluginSpec] = []
         dropped = 0
         raw_mirrors = seq(mirroring.get("mirrors"))
         raw_body = mirroring.get("mirrorBody")
         if raw_body is not None and not isinstance(raw_body, bool):
-            return [], len(raw_mirrors)
+            return [], len(raw_mirrors), None
         mirror_body = True if raw_body is None else raw_body
         if mirror_body:
             # Traefik forwards oversized bodies to the primary service unmirrored, whereas Ferrum's body-mirroring
             # ceiling is applied during request collection and can return 413 on sampled chunked uploads. Only
             # header-only mirrors (mirrorBody: false) preserve primary-route availability identically.
-            return [], len(raw_mirrors)
+            return [], len(raw_mirrors), None
         max_body: int | None = None
         for entry in raw_mirrors:
             if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
@@ -1788,10 +1791,12 @@ class _Traefik:
                 percentage=pct, mirror_request_body=mirror_body, max_body_bytes=max_body,
             )
             if built is None:
+                if util.BLOCKED_BACKEND_REASON in (problem or ""):
+                    return [], 0, f"mirror target {safe_label(targets[0].host)} {util.BLOCKED_BACKEND_REASON}"
                 dropped += 1
                 continue
             plugins.append(PluginSpec("request_mirror", built, ref))
-        return plugins, dropped
+        return plugins, dropped, None
 
     def _transport(self, name: Any, ref: str) -> tuple[TlsSpec, dict, list[str]]:
         """Backend TLS, forwarding timeouts and refusal reasons for one ``serversTransport`` reference.

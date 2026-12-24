@@ -12,7 +12,7 @@ from helpers import codes, migrate, read_fixture
 
 from ferrum_migration.model import Target
 from ferrum_migration.report import Report
-from ferrum_migration.sources.common import FIVE_XX, endpoints_are_hosts, envoy_outlier_passive, \
+from ferrum_migration.sources.common import FIVE_XX, PanicRule, endpoints_are_hosts, envoy_outlier_passive, \
     istio_connection_pool, istio_outlier_passive
 
 IPS = [Target("10.0.0.1", 80, 1), Target("10.0.0.2", 80, 1)]
@@ -52,7 +52,8 @@ class EnvoyOutlierTest(unittest.TestCase):
             "unhealthy_window_seconds": 5, "healthy_after_seconds": 300, "max_ejection_percent": 50,
             "min_health_percent": 50})  # Envoy's default healthy_panic_threshold
 
-        # Envoy panics only while its availability (healthy share x overprovisioning factor) is below 100%.
+        # Envoy panics only while its availability (healthy share x overprovisioning factor) is below 100%. The
+        # threshold is the nearest one that gives the same result for one of two healthy hosts.
         cluster = envoy["static_resources"]["clusters"][0]
         for threshold, factor, expected in ((0, None, None), (30, None, 30), (90, None, 71), (90, 100, 90)):
             with self.subTest(threshold=threshold, factor=factor):
@@ -62,6 +63,78 @@ class EnvoyOutlierTest(unittest.TestCase):
                 result, _report, _plan = migrate("envoy", yaml.safe_dump(envoy))
                 passive = upstream_for(result.config, "10.0.0.1")["health_checks"]["passive"]
                 self.assertEqual(passive.get("min_health_percent"), expected)
+
+    def test_ejection_limits_keep_the_same_hosts_out(self):
+        def edge(hosts, passive, healthy):
+            """How many hosts Ferrum still uses (``apply_health_to_mask`` in Edge ``src/load_balancer.rs``)."""
+            kept_out = min(hosts - healthy, min((hosts * (passive["max_ejection_percent"] + 1) - 1) // 100, hosts))
+            left = hosts - kept_out
+            return hosts if left * 100 < hosts * passive.get("min_health_percent", 0) or not left else left
+
+        def envoy(hosts, percent, panic, healthy):
+            ejected = 0
+            while ejected < hosts - healthy and 100.0 * (ejected + 1) / hosts <= percent:
+                ejected += 1
+            left = hosts - ejected
+            panics = min(100, panic.factor * left // hosts) < 100 and 100.0 * left / hosts < panic.threshold
+            return hosts if panics or not left else left
+
+        for hosts in range(1, 41):
+            targets = [Target(f"10.0.0.{n}", 80, 1) for n in range(hosts)]
+            for percent in (0, 10, 33, 50, 66, 99, 100):
+                for panic in (PanicRule(0), PanicRule(), PanicRule(72), PanicRule(90, 124), PanicRule(100, 100)):
+                    with self.subTest(hosts=hosts, percent=percent, panic=panic):
+                        passive = envoy_outlier_passive(dict(EXACT, max_ejection_percent=percent), targets, False,
+                                                        Report("envoy", "input"), "c", panic)
+                        self.assertEqual([edge(hosts, passive, healthy) for healthy in range(hosts + 1)],
+                                         [envoy(hosts, percent, panic, healthy) for healthy in range(hosts + 1)])
+
+    def test_ejection_limits_without_an_equivalent(self):
+        import yaml
+
+        def convert(hosts=3, weights=(), priority=0, **cluster):
+            envoy = yaml.safe_load(read_fixture("resilience", "envoy.yaml"))
+            static = envoy["static_resources"]
+            vhost = static["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]["route_config"][
+                "virtual_hosts"][0]
+            vhost["routes"] = [route for route in vhost["routes"] if route.get("name") != "split"]
+            assignment = static["clusters"][0]["load_assignment"]
+            [locality] = assignment["endpoints"]
+            locality["lb_endpoints"] = [
+                {"endpoint": {"address": {"socket_address": {"address": f"10.0.0.{n + 1}", "port_value": 80}}},
+                 "load_balancing_weight": weights[n] if weights else 1} for n in range(hosts)]
+            if priority:
+                assignment["endpoints"].append({"priority": priority, "lb_endpoints": [
+                    {"endpoint": {"address": {"socket_address": {"address": "10.9.0.1", "port_value": 80}}}}]})
+            assignment.update(cluster.pop("load_assignment", {}))
+            static["clusters"][0].update(cluster)
+            static["clusters"][0]["outlier_detection"].update(EXACT, max_ejection_percent=100)
+            result, report, _plan = migrate("envoy", yaml.safe_dump(envoy))
+            [upstream] = [u for u in result.config["upstreams"] if u["targets"][0]["host"] == "10.0.0.1"]
+            return upstream.get("health_checks"), codes(report, "warning")
+
+        fails = {"zone_aware_lb_config": {"fail_traffic_on_panic": True}}
+        weighted = {"policy": {"weighted_priority_health": True}}
+        typed = {"policies": [{"typed_extension_config": {"name": "rr", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.load_balancing_policies.round_robin.v3.RoundRobin",
+            "locality_lb_config": fails}}}]}
+        self.assertTrue(convert()[0])
+        for code, fields in (("envoy-outlier-limits", {"common_lb_config": fails}),
+                             ("envoy-outlier-limits", {"load_balancing_policy": typed}),
+                             ("envoy-outlier-limits", {"weights": (8, 1, 1), "load_assignment": weighted}),
+                             ("envoy-outlier-priority", {"priority": 1})):
+            with self.subTest(fields=fields):
+                health_checks, found = convert(**fields)
+                self.assertIsNone(health_checks)
+                self.assertIn(code, found)
+        # Equal weights make no difference, and Envoy never panics with a threshold of 0.
+        self.assertTrue(convert(weights=(2, 2, 2), load_assignment=weighted)[0])
+        self.assertTrue(convert(common_lb_config=dict(fails, healthy_panic_threshold={"value": 0}))[0])
+
+        report = Report("envoy", "input")
+        many = [Target(f"10.0.{n // 200}.{n % 200}", 80, 1) for n in range(150)]
+        self.assertIsNone(envoy_outlier_passive(EXACT, many, False, report, "c"))  # 14 or 16 hosts, and not 15
+        self.assertIn("envoy-outlier-limits", codes(report, "warning"))
 
     def test_gateway_failure_detector(self):
         def convert(**fields):
@@ -157,11 +230,13 @@ class EnvoyOutlierTest(unittest.TestCase):
                        {**off, "enforcing_consecutive_local_origin_failure": 100},
                        {**split, "enforcing_consecutive_5xx": 100, "consecutive_5xx": 0},
                        {**off, "enforcing_local_origin_success_rate": 100, "success_rate_minimum_hosts": 1},
-                       {**off, "enforcing_failure_percentage_local_origin": 100}):
+                       {**off, "enforcing_failure_percentage_local_origin": 100, "failure_percentage_minimum_hosts": 2},
+                       {**off, "enforcing_failure_percentage_local_origin": "1e2", "failure_percentage_minimum_hosts": 2}):
             with self.subTest(fields=fields):
                 self.assertIn("envoy-outlier-split", codes(convert(**fields), "warning"))
-        # Without the split, or with every local-origin detector off, nothing ejects.
+        # Without the split, with every local-origin detector off, or with too few hosts, nothing ejects.
         for fields in ({}, {"consecutive_local_origin_failure": 3}, off,
+                       {**off, "enforcing_failure_percentage_local_origin": 100},
                        {**off, "enforcing_consecutive_local_origin_failure": 100, "consecutive_local_origin_failure": 0}):
             with self.subTest(fields=fields):
                 self.assertFalse(codes(convert(**fields), "warning"))
@@ -281,6 +356,57 @@ class IstioResilienceTest(unittest.TestCase):
                 passive, report = convert(**fields)
                 self.assertIsNone(passive)
                 self.assertIn("istio-outlier", codes(report, "warning"))
+
+    def test_a_cap_of_zero_is_the_default(self):
+        def convert(hosts, **fields):
+            report = Report("istio", "input")
+            od = {"baseEjectionTime": "300s", **fields}
+            return istio_outlier_passive(od, True, report, "dr", hosts), messages(report, "istio-outlier")
+
+        self.assertEqual(convert(10, maxEjectionPercent=0), convert(10))
+        self.assertEqual(convert(10)[0]["max_ejection_percent"], 10)
+        # Envoy's availability stays at 100% with four of five hosts, whatever the threshold is.
+        self.assertEqual(convert(5, maxEjectionPercent=20, minHealthPercent=90)[0]["min_health_percent"], 71)
+        self.assertNotIn("some numbers of endpoints", convert(10)[1])
+        self.assertIn("some numbers of endpoints", convert(None)[1])
+        self.assertIn("answers 503", convert(None, maxEjectionPercent=100)[1])
+
+    def test_a_wildcard_rule_is_evaluated_for_each_destination(self):
+        import yaml
+
+        def entry(name, resolution, addresses):
+            return {"apiVersion": "networking.istio.io/v1", "kind": "ServiceEntry",
+                    "metadata": {"name": name, "namespace": "shop"},
+                    "spec": {"hosts": [f"{name}.example.test"], "location": "MESH_EXTERNAL", "resolution": resolution,
+                             "ports": [{"number": 80, "name": "http", "protocol": "HTTP"}],
+                             "endpoints": [{"address": address} for address in addresses]}}
+
+        def convert(paths):
+            documents = [
+                {"apiVersion": "networking.istio.io/v1", "kind": "Gateway",
+                 "metadata": {"name": "edge", "namespace": "istio-system"},
+                 "spec": {"selector": {"istio": "ingressgateway"}, "servers": [
+                     {"port": {"number": 80, "name": "http", "protocol": "HTTP"}, "hosts": ["*"]}]}},
+                {"apiVersion": "networking.istio.io/v1", "kind": "DestinationRule",
+                 "metadata": {"name": "all", "namespace": "istio-system"},
+                 "spec": {"host": "*.example.test", "trafficPolicy": {"outlierDetection": {
+                     "consecutive5xxErrors": 0, "consecutiveGatewayErrors": 1, "baseEjectionTime": "300s",
+                     "maxEjectionPercent": 100}}}},
+                entry("a", "STATIC", ["10.0.0.1", "10.0.0.2"]),
+                entry("b", "DNS", ["one.example.net", "two.example.net"]),
+                {"apiVersion": "networking.istio.io/v1", "kind": "VirtualService",
+                 "metadata": {"name": "all", "namespace": "istio-system"},
+                 "spec": {"hosts": ["api.example.com"], "gateways": ["edge"], "http": [
+                     {"match": [{"uri": {"prefix": f"/{name}"}}],
+                      "route": [{"destination": {"host": f"{name}.example.test", "port": {"number": 80}}}]}
+                     for name in paths]}}]
+            result, report, _plan = migrate("istio", yaml.safe_dump_all(documents))
+            return ({u["targets"][0]["host"]: bool(u.get("health_checks")) for u in result.config["upstreams"]},
+                    "istio-outlier-endpoints" in codes(report, "warning"))
+
+        expected = ({"10.0.0.1": True, "one.example.net": False}, True)
+        self.assertEqual(convert("ab"), expected)
+        self.assertEqual(convert("ba"), expected)
 
     def test_connection_pool_invalid_connect_timeout(self):
         report = Report("istio", "input")

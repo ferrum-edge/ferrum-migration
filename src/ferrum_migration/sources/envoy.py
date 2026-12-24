@@ -24,7 +24,7 @@ from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, 
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
-                     STREAMING_BODY_LIMIT_ACTION, EnvoyHeaderRules, SourceContext,
+                     STREAMING_BODY_LIMIT_ACTION, EnvoyHeaderRules, PanicRule, SourceContext,
                      apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
@@ -1963,8 +1963,15 @@ class _Envoy:
                 self.report.warning("envoy-lb-policy", ref, "Load-balancing policy has no equivalent; round robin.")
             spec.health_checks = self._health(raw, ref)
             outlier = raw.get("outlier_detection")
-            if isinstance(outlier, dict) and (left_out or locality_dropped):
+            failover = any(util.as_int(mapping(locality).get("priority", 0))
+                           for locality in seq(mapping(raw.get("load_assignment")).get("endpoints")))
+            if isinstance(outlier, dict) and (left_out or locality_dropped or failover):
                 # Envoy's ejection cap and success-rate minimum count every host, the left-out ones included.
+                if failover:
+                    self.report.warning("envoy-outlier-priority", ref,
+                                        "outlier_detection is not migrated: Envoy counts the failover endpoints toward "
+                                        "its ejection limits and sends them the load that ejected hosts leave, and "
+                                        "they are not migrated.")
                 if left_out:
                     self.report.warning("envoy-outlier-health-status", ref,
                                         "outlier_detection is not migrated: Envoy counts the endpoints left out "
@@ -1977,7 +1984,7 @@ class _Envoy:
                                         "left out here.")
             elif isinstance(outlier, dict):
                 passive = envoy_outlier_passive(raw["outlier_detection"], targets, cluster_type == "LOGICAL_DNS",
-                                                self.report, ref, _envoy_panic_percent(raw))
+                                                self.report, ref, _envoy_panic_rule(raw))
                 if passive:
                     spec.health_checks = {**(spec.health_checks or {}), "passive": passive}
                     spec.outlier_scoped = True
@@ -2562,16 +2569,25 @@ def _envoy_panic_threshold(value: Any) -> int | None:
     return int(raw + 0.5)
 
 
-def _envoy_panic_percent(raw: dict) -> int:
-    """The healthy share of a cluster's hosts, in percent, below which Envoy balances over all of them.
-
-    Panic also needs an availability under 100, and that is the healthy share times the overprovisioning factor
-    (``load_balancer_impl.cc``), so a higher threshold has no effect above ``100 / factor``.
-    """
-    policy = mapping(mapping(raw.get("load_assignment")).get("policy"))
-    factor = _proto_uint32(policy.get("overprovisioning_factor")) or 140
-    threshold = _envoy_panic_threshold(mapping(raw.get("common_lb_config")).get("healthy_panic_threshold"))
-    return min(50 if threshold is None else threshold, 10_000 // factor)
+def _envoy_panic_rule(raw: dict) -> PanicRule:
+    """When a cluster whose endpoints all have priority 0 balances over all of them, the ejected ones included."""
+    assignment, common = mapping(raw.get("load_assignment")), mapping(raw.get("common_lb_config"))
+    policy = mapping(assignment.get("policy"))
+    threshold = _envoy_panic_threshold(common.get("healthy_panic_threshold"))
+    weights: tuple[int, ...] = ()
+    if _proto_bool(policy.get("weighted_priority_health")) is True:
+        weights = tuple(_proto_uint32(mapping(endpoint).get("load_balancing_weight")) or 1
+                        for locality in seq(assignment.get("endpoints"))
+                        for endpoint in seq(mapping(locality).get("lb_endpoints")))
+    # A typed policy has the setting in its own locality_lb_config.
+    localities = [common] + [
+        mapping(mapping(mapping(mapping(entry).get("typed_extension_config")).get("typed_config")).get(
+            "locality_lb_config")) for entry in seq(mapping(raw.get("load_balancing_policy")).get("policies"))]
+    fails = any(_proto_bool(mapping(locality.get("zone_aware_lb_config")).get("fail_traffic_on_panic")) is True
+                for locality in localities)
+    return PanicRule(50 if threshold is None else threshold,
+                     _proto_uint32(policy.get("overprovisioning_factor")) or 140, weights, fails,
+                     bool(raw.get("health_checks")))
 
 
 def _envoy_fractional_percent(value: Any) -> float | None:

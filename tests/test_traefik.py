@@ -1718,6 +1718,19 @@ class TraefikHardeningTest(unittest.TestCase):
                 if label == "disable-http2-mirror":
                     msgs = [c.message for c in mr_rep.caveats if c.code == "traefik-mirroring"]
                     self.assertTrue(any("disableHTTP2" in m for m in msgs), msgs)
+        # A mirror to an address Ferrum does not connect to refuses the route, as one does for a backend.
+        blocked_res, blocked_rep, _ = asserted(yaml.safe_dump({"http": {
+            "routers": {"r": {"rule": "Host(`a.example.test`) && PathPrefix(`/api/`)", "service": "m"}},
+            "services": {
+                "m": {"mirroring": {"service": "main", "mirrorBody": False,
+                                    "mirrors": [{"name": "shadow", "percent": 25}]}},
+                "main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}},
+                "shadow": {"loadBalancer": {"passHostHeader": False,
+                                            "servers": [{"url": "http://169.254.169.254:80"}]}}}}}))
+        blocked = one_proxy(self, blocked_res.config, "/api", "a.example.test")
+        self.assertEqual(blocked["labels"]["ferrum-migration/status"], "refused")
+        self.assertTrue(any("mirror target 169.254.169.254" in c.message for c in blocked_rep.caveats
+                            if c.severity == "error"))
         # Equivalent zero durations (0m, +0s, 0μs) on zero-default fields do NOT refuse primary routes or drop
         # eligible mirrors; disableRequestBuffer/disableResponseBuffer: true keep buffering limits inactive.
         for zero_dur in ("0m", "+0s", "0\u03bcs"):

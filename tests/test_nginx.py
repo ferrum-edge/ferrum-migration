@@ -92,6 +92,15 @@ class NginxSemanticsTest(unittest.TestCase):
             self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
         self.assertIn("route-refused", codes(report, "error"))
 
+    def test_a_verbose_comment_does_not_swallow_the_prefix_match(self):
+        result, _report, _ = nginx("""
+            server {
+                listen 80;
+                location ~ "^(?x)/api # orders|items" { proxy_pass http://app.internal:8080; }
+            }
+        """)
+        self.assertEqual(live_routes(result.config), [("~(?x)/api .*", [])])
+
     def test_include_is_never_followed(self):
         result, _report, _ = nginx("""
             server {

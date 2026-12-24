@@ -8,7 +8,7 @@ import re
 from collections import Counter
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from .. import matching, util
 from ..errors import InputError
@@ -2150,22 +2150,72 @@ def endpoints_are_hosts(targets: list, logical_dns: bool = False) -> bool:
     return True
 
 
+class PanicRule(NamedTuple):
+    """When Envoy balances over all hosts of a cluster, the ejected ones included (``load_balancer_impl.cc``).
+
+    It does while fewer than ``threshold`` percent of the hosts are healthy and their availability, the healthy share
+    times ``factor``, is below 100%.
+    """
+    threshold: int = 50
+    factor: int = 140
+    weights: tuple[int, ...] = ()  #: the host weights, when the availability counts them and not the hosts
+    fails: bool = False  #: Envoy sends the request to no host instead (``fail_traffic_on_panic``)
+    active_checks: bool = False  #: health checks can take out hosts beyond the ejection cap
+
+
+def _ejection_limits(hosts: int | None, max_percent: int, panic: PanicRule) -> tuple[int, int] | str:
+    """``max_ejection_percent`` and ``min_health_percent`` with which Ferrum keeps the same number of hosts out as
+    Envoy, or why there are none.
+
+    Envoy ejects while ``100.0 * (ejected + 1) / hosts <= max_percent``, Ferrum rounds that share down
+    (``passive_readmit_count_by_max`` in Edge ``src/load_balancer.rs``), and Ferrum's health floor knows neither
+    availability nor weights. The values are therefore chosen for the number of ``hosts``. None: it changes at run
+    time, and the source's percentages are used.
+    """
+    wanted = min(panic.threshold, 10_000 // panic.factor)
+    if hosts is None:
+        return max_percent, wanted
+    ejectable = hosts * max_percent // 100
+    cap = next((cap for cap in range(max_percent, -1, -1)
+                if min((hosts * (cap + 1) - 1) // 100, hosts) == ejectable), None)
+    if cap is None:
+        return f"no max_ejection_percent of Ferrum allows exactly {ejectable} ejected hosts out of {hosts}"
+    weights = sorted(panic.weights) or [1] * hosts
+    panics: dict[int, bool] = {}
+    for healthy in range(0 if panic.active_checks else hosts - ejectable, hosts + 1):
+        available = {panic.factor * sum(some) // sum(weights) >= 100
+                     for some in (weights[:healthy], weights[hosts - healthy:])}
+        below = healthy * 100 < hosts * panic.threshold
+        if below and len(available) > 1:
+            return ("with weighted_priority_health it depends on the weights of the ejected hosts whether Envoy uses "
+                    "them again, and Ferrum counts hosts")
+        panics[healthy] = below and available == {False}
+    if panic.fails and any(panics.values()):
+        return ("fail_traffic_on_panic makes Envoy refuse requests when too many hosts are out, and Ferrum uses the "
+                "ejected hosts again")
+    floor = next((floor for floor in sorted(range(101), key=lambda value: abs(value - wanted))
+                  if all((healthy * 100 < hosts * floor) == panic_on for healthy, panic_on in panics.items())), None)
+    if floor is None:
+        return f"no min_health_percent of Ferrum matches the source's panic threshold for {hosts} hosts"
+    return cap, floor
+
+
 def passive_from_outlier(source: str, consecutive: int | None, gateway: int, interval_ms: int | None,
-                         ejection_ms: int | None, max_ejection_ms: int, max_percent: int | None, min_health: int,
-                         exact_hosts: bool, split: bool, local_origin: bool, report: Report,
+                         ejection_ms: int | None, max_ejection_ms: int, max_percent: int | None, panic: PanicRule,
+                         exact_hosts: bool, hosts: int | None, split: bool, local_origin: bool, report: Report,
                          ref: str) -> dict | None:
     """The consecutive-error outlier detectors as Ferrum passive health, only when Ferrum reproduces them exactly.
 
     The emitted policy follows Edge's own DestinationRule projection (``apply_outlier_detection_to_passive`` in
     Edge ``src/modes/mesh/mod.rs``): a threshold is a STREAK (``consecutive_error_mode``), the base ejection
-    time is ``healthy_after_seconds`` and the cap is ``max_ejection_percent`` (Edge applies Envoy's
-    ``(ejected + 1) * 100 / hosts <= max`` gate). ``consecutive`` counts every 5xx (None: the default 5, 0: off),
-    ``gateway`` only 502, 503 and 504 (0: off); both count connection failures. ``min_health`` is the healthy share
-    of the hosts, in percent, below which ejections are suspended (0: never). ``split``: local-origin failures are
+    time is ``healthy_after_seconds``, and ``_ejection_limits`` gives the cap and the health floor. ``consecutive``
+    counts every 5xx (None: the default 5, 0: off), ``gateway`` only 502, 503 and 504 (0: off); both count connection
+    failures. ``hosts`` is the number of hosts (None: it changes). ``split``: local-origin failures are
     counted separately; ``local_origin``: a detector ejects on that count, also when the other two are off. Nothing is
     emitted, and the reason is reported, when Ferrum would behave differently: split local-origin counting, ejection
-    times that grow with repeated ejections, or targets that are not individual source hosts. The emitter additionally
-    requires that one proxy uses the upstream, because Ferrum keeps the streak per proxy.
+    times that grow with repeated ejections, ejection limits that Ferrum cannot express, or targets that are not
+    individual source hosts. The emitter additionally requires that one proxy uses the upstream, because Ferrum keeps
+    the streak per proxy.
     """
     code = f"{source}-outlier"
     threshold = 5 if consecutive is None else consecutive
@@ -2205,13 +2255,19 @@ def passive_from_outlier(source: str, consecutive: int | None, gateway: int, int
         report.warning(code, ref, "The base ejection time is not a whole number of seconds within 86400s; outlier "
                                   "detection was not migrated.")
         return None
+    percent = min(10 if max_percent is None else max_percent, 100)
+    limits = _ejection_limits(hosts, percent, panic)
+    if isinstance(limits, str):
+        report.warning(f"{source}-outlier-limits", ref, f"Outlier detection was not migrated: {limits}.")
+        return None
+    cap, min_health = limits
     interval, _ = _whole_seconds(10_000 if interval_ms is None else interval_ms, 1, MAX_PASSIVE_SECONDS)
     passive: dict[str, Any] = {
         "unhealthy_status_codes": list(FIVE_XX), "consecutive_error_mode": True,
         "unhealthy_threshold": threshold or 5,  # Ferrum requires a value even when the detector is off
         "unhealthy_window_seconds": interval,  # the source's analysis sweep; inert in consecutive mode
         "healthy_after_seconds": healthy_after,
-        "max_ejection_percent": min(max(10 if max_percent is None else max_percent, 0), 100)}
+        "max_ejection_percent": cap}
     if threshold == 0:
         passive["consecutive_5xx_ejection_disabled"] = True
     if gateway:
@@ -2220,10 +2276,16 @@ def passive_from_outlier(source: str, consecutive: int | None, gateway: int, int
         passive["min_health_percent"] = min_health
     counted = " and ".join(name for name, on in (("5xx errors", threshold), ("gateway errors (502, 503, 504)", gateway))
                            if on)
+    notes = ""
+    if percent == 100 and panic.threshold == 0:
+        notes += " When all hosts are ejected, the source answers 503 and Ferrum uses all of them."
+    if hosts is None and 0 < percent < 100:
+        notes += (" Ferrum rounds the ejected share down to a whole percentage, so with some numbers of endpoints it "
+                  "ejects one more than the source.")
     report.warning(code, ref, f"Outlier detection maps to Ferrum passive health on consecutive {counted}, connection "
                               f"failures included. The source re-admits an ejected host at its next {interval}s "
                               "analysis sweep after the ejection time; Ferrum re-admits it exactly at the ejection "
-                              "time, or earlier when a request that still reached it succeeds.")
+                              f"time, or earlier when a request that still reached it succeeds.{notes}")
     return passive
 
 
@@ -2241,9 +2303,13 @@ def _proto_true(value: Any) -> bool:
     return value is True
 
 
-def istio_outlier_passive(od: dict, exact_hosts: bool, report: Report, ref: str) -> dict | None:
+def istio_outlier_passive(od: dict, exact_hosts: bool, report: Report, ref: str,
+                          hosts: int | None = None) -> dict | None:
     """Istio ``trafficPolicy.outlierDetection`` (Edge ``translate_outlier_detection`` semantics).
 
+    ``hosts``: the number of endpoints, None when Ferrum discovers them. Istio passes on a ``maxEjectionPercent``
+    above 0 only (``applyOutlierDetection`` in pilot/pkg/networking/core/cluster_traffic_policy.go), so 0 means Envoy's
+    default of 10, while ``minHealthPercent`` 0, also its default, turns the panic threshold off.
     ``consecutiveLocalOriginFailures`` has an effect only with ``splitExternalLocalOriginErrors``, which is not
     migrated. With it the detector always runs: Istio leaves Envoy's default (5, enforced) in place for 0 or no value.
     """
@@ -2268,23 +2334,23 @@ def istio_outlier_passive(od: dict, exact_hosts: bool, report: Report, ref: str)
         return None
     split = od.get("splitExternalLocalOriginErrors") is True
     return passive_from_outlier("istio", consecutive, gateway, interval, ejection, ENVOY_DEFAULT_MAX_EJECTION_MS,
-                                percent, min_health, exact_hosts, split, split, report, ref)
+                                percent or None, PanicRule(min_health), exact_hosts, hosts, split, split, report, ref)
 
 
 def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Report, ref: str,
-                          panic_percent: int = 50) -> dict | None:
-    """Envoy cluster ``outlier_detection``: the consecutive-5xx and gateway-failure detectors have an equivalent.
-
-    ``panic_percent``: the healthy share of the hosts below which Envoy balances over all of them, ejected or not.
-    """
+                          panic: PanicRule = PanicRule()) -> dict | None:
+    """Envoy cluster ``outlier_detection``: the consecutive-5xx and gateway-failure detectors have an equivalent."""
     unsupported = sorted(set(od) - ENVOY_OUTLIER_FIELDS)
     success_rate = _uint(od.get("enforcing_success_rate"))
-    minimum_hosts = _uint(od.get("success_rate_minimum_hosts"))
     exact_hosts = endpoints_are_hosts(targets, logical_dns)
     # STRICT_DNS names can resolve to more hosts than the input lists, so the success-rate minimum may be met.
     host_count_known = exact_hosts
-    enough_hosts = not host_count_known or len(targets) >= (5 if minimum_hosts is None else minimum_hosts)
-    if (100 if success_rate is None else success_rate) > 0 and enough_hosts:
+
+    def enough_hosts(field: str) -> bool:
+        minimum = _uint(od.get(field))
+        return not host_count_known or len(targets) >= (5 if minimum is None else minimum)
+
+    if (100 if success_rate is None else success_rate) > 0 and enough_hosts("success_rate_minimum_hosts"):
         unsupported.append("success-rate ejection (on by default once the cluster has enough hosts)")
     if (_uint(od.get("enforcing_failure_percentage")) or 0) > 0:
         unsupported.append("failure_percentage")
@@ -2297,12 +2363,15 @@ def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Re
         ("enforcing_consecutive_5xx", 100), ("enforcing_consecutive_gateway_failure", 0)))
     # The detectors on separately counted local-origin failures: two are enforced by default, failure percentage is not.
     split = _proto_true(od.get("split_external_local_origin_errors"))
-    failures, failures_enforcing, rate_enforcing, percentage_enforcing = (
-        default if _uint(od.get(field)) is None else _uint(od[field]) for field, default in (
-            ("consecutive_local_origin_failure", 5), ("enforcing_consecutive_local_origin_failure", 100),
-            ("enforcing_local_origin_success_rate", 100), ("enforcing_failure_percentage_local_origin", 0)))
-    local_origin = split and bool((failures and failures_enforcing) or (rate_enforcing and enough_hosts)
-                                  or percentage_enforcing)
+    # A value this tool cannot read counts as enforced.
+    consecutive_off, rate_off = (any(_uint(od.get(field)) == 0 for field in fields) for fields in (
+        ("consecutive_local_origin_failure", "enforcing_consecutive_local_origin_failure"),
+        ("enforcing_local_origin_success_rate",)))
+    percentage = od.get("enforcing_failure_percentage_local_origin")
+    percentage_off = percentage is None or _uint(percentage) == 0
+    local_origin = split and (
+        not consecutive_off or (not rate_off and enough_hosts("success_rate_minimum_hosts"))
+        or (not percentage_off and enough_hosts("failure_percentage_minimum_hosts")))
     if enforcing == 0 and gateway_enforcing == 0 and not local_origin:
         report.info("envoy-outlier", ref, "enforcing_consecutive_5xx is 0: the consecutive 5xx detector never "
                                           "ejects; no passive health check is emitted.")
@@ -2342,7 +2411,7 @@ def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Re
                                              "migrated.")
         return None
     return passive_from_outlier("envoy", consecutive, gateway, interval, ejection, max_ejection, percent,
-                                panic_percent, exact_hosts, split, local_origin, report, ref)
+                                panic, exact_hosts, len(targets), split, local_origin, report, ref)
 
 
 def istio_connection_pool(pool: dict, report: Report, ref: str) -> dict:

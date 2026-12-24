@@ -417,12 +417,30 @@ class MatchingTest(unittest.TestCase):
                 self.assertIsNone(util.regex_problem(f"(?x)^/api$ # {comment}"))
         self.assertIsNone(util.regex_problem("/users/(?P<id>[0-9]+)"))
 
+    def test_without_trailing_comment(self):
+        for pattern, expected in (
+                ("(?x)^/api # note", "(?x)^/api "), ("(?x)^/api$ # a|b (c [d", "(?x)^/api$ "),
+                (r"(?ix)^/a\#b # \U00110000", r"(?ix)^/a\#b "), ("(?x)^/a(?-x:#)b", "(?x)^/a(?-x:#)b"),
+                ("^/a#b", "^/a#b"), ("(?i)^/a#b", "(?i)^/a#b"), ("(?x)^/api", "(?x)^/api")):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(util.without_trailing_comment(pattern), expected)
+
     def test_regex_compile_cost(self):
         # Ferrum's per-pattern limit: a Unicode \\w costs 54,304 bytes per copy, so 77 fit and 78 do not.
         self.assertIsNone(util.regex_problem(r"^/items/\w{1,77}$"))
         self.assertIn("compile limit for one pattern", util.regex_problem(r"^/items/\w{1,78}$"))
         self.assertIsNone(util.regex_problem(r"^/items/[a-z]{1,1000}$"))
+        # Whitespace that (?x) ignores is no atom, wherever the flag is on.
+        for pattern in (r"^/items/(?x:\w {%d})$", r"(?x)^/items/\w {%d}$",
+                        r"(?x)^/items/(?-i:\w  {%d})$"):
+            with self.subTest(pattern=pattern):
+                self.assertIsNone(util.regex_problem(pattern % 77))
+                self.assertIn("compile limit for one pattern", util.regex_problem(pattern % 78))
+        for pattern in (r"(?x)^/items/(?-x:\w {90})$", r"^/items/(?x:a)\w {90}$", r"(?x)^/items/\w\ {90}$"):
+            with self.subTest(pattern=pattern):
+                self.assertIsNone(util.regex_problem(pattern))
         cost = util.regex_compile_cost
+        self.assertEqual(cost(r"(?x)^/a # \w{77}"), cost(r"(?x)^/a"))
         self.assertGreaterEqual(cost(r"/\w+/\w+"), 2 * (54_272 + 8_192))
         # Named classes in brackets are folded code point by code point in a case-insensitive pattern, wherever the
         # flag stands among others; a plain negated class is not.
@@ -477,7 +495,10 @@ class MatchingTest(unittest.TestCase):
             with self.subTest(later=later):
                 [message] = reported(rule("remove", "x-tenant"), later)
                 self.assertIn("x_tenant", message)
-        self.assertEqual(reported(rule("rename", "x_tenant", new_key="x-tenant")), [])
+        # A client's x-tenant is gone, also when there is no x_tenant to rename.
+        [message] = reported(rule("rename", "x_tenant", new_key="x-tenant"))
+        self.assertIn(": x-tenant.", message)
+        self.assertEqual(reported(rule("rename", "x_tenant", new_key="x-owner")), [])
         self.assertEqual(reported(rule("update", "x-tenant", value="a"), rule("remove", "x_tenant")), [])
         self.assertIsNone(util.normalize_host("api.-team.example.test"))
         self.assertIsNone(util.normalize_host("a" * 64 + ".example.test"))
