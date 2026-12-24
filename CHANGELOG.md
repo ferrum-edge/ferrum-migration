@@ -10,6 +10,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- Envoy and Istio outlier detection: a policy that ejects only on separately counted local-origin failures
+  (`split_external_local_origin_errors` or `splitExternalLocalOriginErrors`, with the consecutive 5xx and gateway
+  detectors off) is reported again, as warning `envoy-outlier-split` or `istio-outlier-split`. 1.2.0 said that outlier
+  detection was disabled in the source, and `--strict` exited 0.
+- A `\U` escape above `10FFFF` in the comment of a `(?x)` pattern no longer stops the run with an internal error.
+
 ## [1.2.0] - 2026-12-22
 
 Targets **Ferrum Edge `v1.2.0`** (`409d89d65fa3df52f014e669d43735337dbd9865`), replacing `v1.1.0`. Use this release's output with

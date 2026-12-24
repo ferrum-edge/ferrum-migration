@@ -593,8 +593,7 @@ def _atom_char(atom: str) -> str | None:
     if len(atom) == 1:
         return atom
     if atom[1] in _HEX_ESCAPE_WIDTH and len(atom) > 2:
-        code = int(atom[2:], 16)
-        return chr(code) if code <= 0x10FFFF else None
+        return chr(min(int(atom[2:], 16), 0x10FFFF))  # a larger code can only stand in a (?x) comment
     return None if atom[1] in _UNICODE_CLASS_ESCAPES else atom[1]
 
 
