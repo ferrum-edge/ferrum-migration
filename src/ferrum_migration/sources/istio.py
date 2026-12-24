@@ -1820,14 +1820,15 @@ class _Istio:
         Discovered targets are individual pods, the hosts Istio's outlier detection ejects."""
         if rule is None:
             return None, {}
-        cache_key = (id(rule), port, discovered)
+        # A wildcard rule serves several destinations, and what it becomes depends on their endpoints.
+        cache_key = (id(rule), port, discovered, ref, tuple(target.host for target in targets))
         if cache_key in self.resilience_cache:  # one report per destination, however many routes use it
             return self.resilience_cache[cache_key]
         policy = self._effective_policy(rule, port)
         passive = None
         if isinstance(policy.get("outlierDetection"), dict):
             passive = istio_outlier_passive(policy["outlierDetection"], discovered or endpoints_are_hosts(targets),
-                                            self.report, ref)
+                                            self.report, ref, None if discovered else len(targets))
         settings = {}
         if isinstance(policy.get("connectionPool"), dict):
             settings = istio_connection_pool(policy["connectionPool"], self.report, ref)
