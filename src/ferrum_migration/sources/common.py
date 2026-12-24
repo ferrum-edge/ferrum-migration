@@ -2152,7 +2152,8 @@ def endpoints_are_hosts(targets: list, logical_dns: bool = False) -> bool:
 
 def passive_from_outlier(source: str, consecutive: int | None, gateway: int, interval_ms: int | None,
                          ejection_ms: int | None, max_ejection_ms: int, max_percent: int | None, min_health: int,
-                         exact_hosts: bool, split: bool, report: Report, ref: str) -> dict | None:
+                         exact_hosts: bool, split: bool, local_origin: bool, report: Report,
+                         ref: str) -> dict | None:
     """The consecutive-error outlier detectors as Ferrum passive health, only when Ferrum reproduces them exactly.
 
     The emitted policy follows Edge's own DestinationRule projection (``apply_outlier_detection_to_passive`` in
@@ -2160,14 +2161,15 @@ def passive_from_outlier(source: str, consecutive: int | None, gateway: int, int
     time is ``healthy_after_seconds`` and the cap is ``max_ejection_percent`` (Edge applies Envoy's
     ``(ejected + 1) * 100 / hosts <= max`` gate). ``consecutive`` counts every 5xx (None: the default 5, 0: off),
     ``gateway`` only 502, 503 and 504 (0: off); both count connection failures. ``min_health`` is the healthy share
-    of the hosts, in percent, below which ejections are suspended (0: never). Nothing is emitted, and the reason is
-    reported, when Ferrum would behave differently: split local-origin counting, ejection times that grow with
-    repeated ejections, or targets that are not individual source hosts. The emitter additionally requires
-    that one proxy uses the upstream, because Ferrum keeps the streak per proxy.
+    of the hosts, in percent, below which ejections are suspended (0: never). ``split``: local-origin failures are
+    counted separately; ``local_origin``: a detector ejects on that count, also when the other two are off. Nothing is
+    emitted, and the reason is reported, when Ferrum would behave differently: split local-origin counting, ejection
+    times that grow with repeated ejections, or targets that are not individual source hosts. The emitter additionally
+    requires that one proxy uses the upstream, because Ferrum keeps the streak per proxy.
     """
     code = f"{source}-outlier"
     threshold = 5 if consecutive is None else consecutive
-    if threshold == 0 and gateway == 0:
+    if threshold == 0 and gateway == 0 and not local_origin:
         report.info(code, ref, "Outlier detection on consecutive errors is disabled in the source (0); no "
                                "passive health check is emitted.")
         return None
@@ -2243,7 +2245,7 @@ def istio_outlier_passive(od: dict, exact_hosts: bool, report: Report, ref: str)
     """Istio ``trafficPolicy.outlierDetection`` (Edge ``translate_outlier_detection`` semantics).
 
     ``consecutiveLocalOriginFailures`` has an effect only with ``splitExternalLocalOriginErrors``, which is not
-    migrated.
+    migrated. With it the detector always runs: Istio leaves Envoy's default (5, enforced) in place for 0 or no value.
     """
     unknown = sorted(set(od) - ISTIO_OUTLIER_FIELDS)
     if unknown:
@@ -2264,9 +2266,9 @@ def istio_outlier_passive(od: dict, exact_hosts: bool, report: Report, ref: str)
         report.warning("istio-outlier", ref, "outlierDetection has an invalid value; outlier detection was not "
                                              "migrated.")
         return None
+    split = od.get("splitExternalLocalOriginErrors") is True
     return passive_from_outlier("istio", consecutive, gateway, interval, ejection, ENVOY_DEFAULT_MAX_EJECTION_MS,
-                                percent, min_health, exact_hosts, od.get("splitExternalLocalOriginErrors") is True,
-                                report, ref)
+                                percent, min_health, exact_hosts, split, split, report, ref)
 
 
 def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Report, ref: str,
@@ -2281,8 +2283,8 @@ def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Re
     exact_hosts = endpoints_are_hosts(targets, logical_dns)
     # STRICT_DNS names can resolve to more hosts than the input lists, so the success-rate minimum may be met.
     host_count_known = exact_hosts
-    if (100 if success_rate is None else success_rate) > 0 and (
-            not host_count_known or len(targets) >= (5 if minimum_hosts is None else minimum_hosts)):
+    enough_hosts = not host_count_known or len(targets) >= (5 if minimum_hosts is None else minimum_hosts)
+    if (100 if success_rate is None else success_rate) > 0 and enough_hosts:
         unsupported.append("success-rate ejection (on by default once the cluster has enough hosts)")
     if (_uint(od.get("enforcing_failure_percentage")) or 0) > 0:
         unsupported.append("failure_percentage")
@@ -2293,7 +2295,15 @@ def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Re
     # Envoy's defaults: the 5xx detector is enforced, the gateway-failure detector is not.
     enforcing, gateway_enforcing = (default if od.get(field) is None else _uint(od[field]) for field, default in (
         ("enforcing_consecutive_5xx", 100), ("enforcing_consecutive_gateway_failure", 0)))
-    if enforcing == 0 and gateway_enforcing == 0:
+    # The detectors on separately counted local-origin failures: two are enforced by default, failure percentage is not.
+    split = _proto_true(od.get("split_external_local_origin_errors"))
+    failures, failures_enforcing, rate_enforcing, percentage_enforcing = (
+        default if _uint(od.get(field)) is None else _uint(od[field]) for field, default in (
+            ("consecutive_local_origin_failure", 5), ("enforcing_consecutive_local_origin_failure", 100),
+            ("enforcing_local_origin_success_rate", 100), ("enforcing_failure_percentage_local_origin", 0)))
+    local_origin = split and bool((failures and failures_enforcing) or (rate_enforcing and enough_hosts)
+                                  or percentage_enforcing)
+    if enforcing == 0 and gateway_enforcing == 0 and not local_origin:
         report.info("envoy-outlier", ref, "enforcing_consecutive_5xx is 0: the consecutive 5xx detector never "
                                           "ejects; no passive health check is emitted.")
         return None
@@ -2332,8 +2342,7 @@ def envoy_outlier_passive(od: dict, targets: list, logical_dns: bool, report: Re
                                              "migrated.")
         return None
     return passive_from_outlier("envoy", consecutive, gateway, interval, ejection, max_ejection, percent,
-                                panic_percent, exact_hosts, _proto_true(od.get("split_external_local_origin_errors")),
-                                report, ref)
+                                panic_percent, exact_hosts, split, local_origin, report, ref)
 
 
 def istio_connection_pool(pool: dict, report: Report, ref: str) -> dict:

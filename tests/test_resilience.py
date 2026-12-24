@@ -144,6 +144,28 @@ class EnvoyOutlierTest(unittest.TestCase):
                                                 report, "cluster"))
         self.assertIn("envoy-outlier-split", codes(report))
 
+    def test_local_origin_detectors_are_reported_without_the_other_detectors(self):
+        def convert(**fields):
+            report = Report("envoy", "input")
+            self.assertIsNone(envoy_outlier_passive({**EXACT, "enforcing_consecutive_5xx": 0, **fields}, IPS, False,
+                                                    report, "c"))
+            return report
+
+        split = {"split_external_local_origin_errors": True}
+        off = {**split, "enforcing_consecutive_local_origin_failure": 0, "enforcing_local_origin_success_rate": 0}
+        for fields in (split, {**split, "consecutive_local_origin_failure": 3},
+                       {**off, "enforcing_consecutive_local_origin_failure": 100},
+                       {**split, "enforcing_consecutive_5xx": 100, "consecutive_5xx": 0},
+                       {**off, "enforcing_local_origin_success_rate": 100, "success_rate_minimum_hosts": 1},
+                       {**off, "enforcing_failure_percentage_local_origin": 100}):
+            with self.subTest(fields=fields):
+                self.assertIn("envoy-outlier-split", codes(convert(**fields), "warning"))
+        # Without the split, or with every local-origin detector off, nothing ejects.
+        for fields in ({}, {"consecutive_local_origin_failure": 3}, off,
+                       {**off, "enforcing_consecutive_local_origin_failure": 100, "consecutive_local_origin_failure": 0}):
+            with self.subTest(fields=fields):
+                self.assertFalse(codes(convert(**fields), "warning"))
+
     def test_unknown_and_override_fields_are_reported(self):  # F10
         report = Report("envoy", "input")
         self.assertIsNone(envoy_outlier_passive(dict(EXACT, always_eject_one_host=True), IPS, False, report, "c"))
@@ -244,7 +266,15 @@ class IstioResilienceTest(unittest.TestCase):
         self.assertNotIn("istio-outlier-unsupported", codes(report))
         passive, _report = convert(consecutive5xxErrors=0, consecutiveGatewayErrors=2)
         self.assertTrue(passive["consecutive_5xx_ejection_disabled"])
-        self.assertIsNone(convert(consecutive5xxErrors=0, consecutiveGatewayErrors=0)[0])
+        passive, report = convert(consecutive5xxErrors=0, consecutiveGatewayErrors=0, consecutiveLocalOriginFailures=3)
+        self.assertIsNone(passive)
+        self.assertFalse(codes(report, "warning"))
+        # Istio keeps the local-origin detector on with the split, also for 0.
+        for fields in ({}, {"consecutiveLocalOriginFailures": 3}, {"consecutiveLocalOriginFailures": 0}):
+            with self.subTest(fields=fields):
+                passive, report = convert(consecutive5xxErrors=0, splitExternalLocalOriginErrors=True, **fields)
+                self.assertIsNone(passive)
+                self.assertIn("istio-outlier-split", codes(report, "warning"))
         for fields in ({"minHealthPercent": 101}, {"minHealthPercent": "x"}, {"consecutiveGatewayErrors": -1},
                        {"consecutiveGatewayErrors": 2 ** 24}):
             with self.subTest(fields=fields):
