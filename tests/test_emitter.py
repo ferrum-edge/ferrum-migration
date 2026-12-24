@@ -412,6 +412,9 @@ class MatchingTest(unittest.TestCase):
         self.assertIsNone(util.regex_problem(r"^/api/a}b$"))
         self.assertIsNone(util.regex_problem(r"^/api[\\0]$"))
         self.assertIsNone(util.regex_problem(r"(?x)^/api$ # (?xx:[ab])"))
+        for comment in (r"\U00110000", r"[\UFFFFFFFF]", r"[a-\U00110000]"):  # no such character, but only a comment
+            with self.subTest(comment=comment):
+                self.assertIsNone(util.regex_problem(f"(?x)^/api$ # {comment}"))
         self.assertIsNone(util.regex_problem("/users/(?P<id>[0-9]+)"))
 
     def test_regex_compile_cost(self):
