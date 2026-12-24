@@ -1770,7 +1770,7 @@ class _Kong:
                 else:
                     spec.kind, spec.path = "prefix", "/"
             elif path.startswith("~"):
-                pattern = path[1:]
+                pattern = util.without_trailing_comment(path[1:])
                 if util.has_top_level_alternation(pattern):
                     spec.kind, spec.path = "regex", pattern
                     spec.refuse("regex with top-level alternation cannot be anchored faithfully")

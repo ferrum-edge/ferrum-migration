@@ -3252,10 +3252,11 @@ WEIGHT_BLIND_ALGORITHMS = frozenset({"random", "least_connections", "least_laten
 
 
 def _dropped_spellings(rules: list[dict]) -> list[str]:
-    """Names that an add or rename rule reads although an earlier rule has another ``_``/``-`` spelling of them.
+    """Names that an add or rename rule uses although an earlier name has another ``_``/``-`` spelling of them.
 
     Ferrum removes such a client header before it applies the rules (``remove_other_header_spellings`` in Edge
-    ``src/plugins/utils/route_header_transform.rs``). Rules that set or remove a header end the same either way.
+    ``src/plugins/utils/route_header_transform.rs``). Rules that set or remove a header end the same either way. A
+    rename writes its new name only when the old one is present; without it, the source keeps the client's header.
     """
     first: dict[str, str] = {}
     dropped: list[str] = []
@@ -3264,9 +3265,10 @@ def _dropped_spellings(rules: list[dict]) -> list[str]:
             continue
         if first.setdefault(fold(rule["key"]), rule["key"]) != rule["key"] and rule["operation"] in ("add", "rename"):
             dropped.append(rule["key"])
-        if rule.get("new_key"):
-            first.setdefault(fold(rule["new_key"]), rule["new_key"])
-    return dropped
+        new_key = rule.get("new_key")
+        if new_key and first.setdefault(fold(new_key), new_key) != new_key:
+            dropped.append(new_key)
+    return list(dict.fromkeys(dropped))
 
 
 def _admissible_hash_policy(spec: UpstreamSpec, report: Report) -> tuple[str | None, dict | None]:
@@ -3422,7 +3424,7 @@ class _Builder:
             self.report.warning("request-header-spellings", ref,
                                 "Header rules name two spellings of one header that differ only in '_' and '-'. Before "
                                 "it applies the rules, Ferrum removes a request header that is spelled differently from "
-                                "the first name, so these rules never see the client's header: "
+                                "the first name, so neither the rules nor the backend see the client's header: "
                                 + ", ".join(safe_label(header, 40) for header in dropped) + ".",
                                 "Use one spelling in all rules, or rename the client's header first.")
         if trigger:

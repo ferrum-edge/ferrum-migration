@@ -3176,14 +3176,16 @@ class _Nginx:
             self.report.info(
                 "nginx-underscore-headers", HTTP_REF,
                 "Ferrum passes request headers with an underscore in their name on, as this input does, except one that "
-                "differs from a header named in proxy_set_header or grpc_set_header only in '_' and '-': it is removed.")
+                "differs only in '_' and '-' from a header named in proxy_set_header or grpc_set_header, or from a "
+                "header Ferrum handles itself (Content_Type, Content_Encoding, X_Real_IP, X_Forwarded_For, "
+                "X_Forwarded_Proto, X_Forwarded_Host and hop-by-hop headers): it is removed.")
             return
         self.report.warning(
             "nginx-underscore-headers", HTTP_REF,
             "NGINX drops request headers with an underscore in their name (underscores_in_headers off, its default); "
             "Ferrum has no such setting and passes them on. It removes only the spellings of the headers that "
-            "proxy_set_header or grpc_set_header names (X_Role for X-Role). Other headers with an underscore now reach "
-            "the backends.",
+            "proxy_set_header or grpc_set_header names (X_Role for X-Role) and of some it handles itself (Content_Type, "
+            "X_Real_IP, X_Forwarded_For and others). Other headers with an underscore now reach the backends.",
             "Check that backends which read X_Name and X-Name as one variable (CGI, WSGI, Rack) do not rely on NGINX to "
             "drop such headers.")
 
@@ -3528,6 +3530,7 @@ def _is_https_redirect_if(directive: Directive, literal_redirect_host: str | Non
 
 
 def _nginx_regex(pattern: str, case_insensitive: bool) -> str | None:
+    pattern = util.without_trailing_comment(pattern)
     if util.has_top_level_alternation(pattern):
         return None
     body = pattern

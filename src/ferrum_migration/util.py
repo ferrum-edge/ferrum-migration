@@ -593,7 +593,7 @@ def _atom_char(atom: str) -> str | None:
     if len(atom) == 1:
         return atom
     if atom[1] in _HEX_ESCAPE_WIDTH and len(atom) > 2:
-        return chr(min(int(atom[2:], 16), 0x10FFFF))  # a larger code can only stand in a (?x) comment
+        return chr(int(atom[2:], 16))
     return None if atom[1] in _UNICODE_CLASS_ESCAPES else atom[1]
 
 
@@ -603,12 +603,13 @@ def regex_compile_cost(pattern: str) -> int:
     Follows ``hir_cost`` and ``ClassWork`` in Edge ``src/config/config_pattern.rs``: 32 bytes per literal byte, a price
     per class, a full copy of the repeated expression per counted repetition, 8 KiB of work per named class, and a
     quarter byte per code point that case folding visits. Where the exact value depends on Unicode tables, the
-    largest one is used. The anchors Ferrum adds are included, and a ``(?x)`` comment counts like the pattern text.
+    largest one is used. The anchors Ferrum adds are included.
     """
     folds = "i" in "".join(_INLINE_FLAGS.findall(pattern))
     work = 0  # charged once per class in the text, however often it is repeated
     folded = 0
-    frames = [[256, 0]]  # per open group: total and the last atom, which a repetition multiplies
+    # Per open group: total, the last atom, which a repetition multiplies, and whether (?x) is on.
+    frames: list[list[int]] = [[256, 0, False]]
 
     def charge(cost: int) -> None:
         frames[-1][0] += cost
@@ -627,7 +628,12 @@ def regex_compile_cost(pattern: str) -> int:
     i, n = 0, len(pattern)
     while i < n:
         ch = pattern[i]
-        if ch == "[":
+        if frames[-1][2] and ch.isspace():
+            i += 1  # "\\w {9}" repeats the class, not the space
+        elif frames[-1][2] and ch == "#":
+            end = pattern.find("\n", i)
+            i = n if end == -1 else end + 1
+        elif ch == "[":
             i += 1
             negated = pattern.startswith("^", i)
             i += negated
@@ -664,8 +670,12 @@ def regex_compile_cost(pattern: str) -> int:
             opened = _GROUP_OPEN.match(pattern, i)
             assert opened is not None
             i = opened.end()
-            if not opened.group().endswith(")"):  # "(?i)" opens no group
-                frames.append([136, 0])
+            enabled, _, disabled = opened.group().partition("-") if "<" not in opened.group() else ("", "", "")
+            verbose = "x" in enabled or (frames[-1][2] and "x" not in disabled)
+            if opened.group().endswith(")"):  # "(?x)" opens no group
+                frames[-1][2] = verbose
+            else:
+                frames.append([136, 0, verbose])
         elif ch == ")":
             i += 1
             if len(frames) > 1:
@@ -730,6 +740,16 @@ def regex_problem(pattern: object, *, max_bytes: int = MAX_REGEX_LENGTH) -> str 
     if regex_compile_cost(pattern) > MAX_PATTERN_COST:
         return f"regex exceeds Ferrum's compile limit for one pattern ({MAX_PATTERN_COST} bytes, estimated)"
     return None
+
+
+def without_trailing_comment(pattern: str) -> str:
+    """``pattern`` without the ``(?x)`` comment that ends it; anything appended after one would be part of it."""
+    if len(pattern) <= MAX_REGEX_LENGTH and "x" in "".join(_INLINE_FLAGS.findall(pattern)):
+        for mark in re.finditer("#", pattern):
+            # An open group is an error unless the "#" comments it out. A pattern with another error is refused later.
+            if _rust_regex_syntax_problem(pattern[:mark.end()] + "(")[0] is None:
+                return pattern[:mark.start()]
+    return pattern
 
 
 def ends_with_unescaped_dollar(pattern: str) -> bool:
