@@ -25,7 +25,7 @@ from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, 
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE, EnvoyHeaderRules,
-                     SourceContext, apply_first_match_order,
+                     WEIGHTS_ROUNDED, SourceContext, apply_first_match_order,
                      apply_termination_response_headers,
                      check_route_budget, choose_main_port, cors_config,
                      cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
@@ -1280,7 +1280,7 @@ class _Istio:
             return
         targets, approximate = merged
         if approximate:
-            self.report.warning("istio-weights", spec.ref, "Weighted split was rounded to integer target weights.")
+            self.report.warning("istio-weights", spec.ref, *WEIGHTS_ROUNDED)
         first = self.plan.upstreams[live[0][1]["backend"].upstream_key]
         members = [self.plan.upstreams[item[1]["backend"].upstream_key] for item in live]
         settings = members[0].proxy_settings

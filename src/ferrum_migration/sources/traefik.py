@@ -55,7 +55,7 @@ from ..errors import InputError
 from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules,
+from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, SourceContext, add_request_rules,
                      check_route_budget, compression_config, cookie_domain_ok, cookie_path_ok, cors_config,
                      forwarded_header_rules, hash_on_value, literal_value, mapping, merge_weighted_targets,
                      parse_percentage, request_header_rule, request_mirror_config, response_header_rule, seq,
@@ -2127,7 +2127,7 @@ class _Traefik:
             return {"problems": ["weighted service sends no traffic anywhere"]}
         targets, approximate = merged
         if approximate:
-            self.report.warning("traefik-weights", ref, "Weighted split was rounded to integer target weights.")
+            self.report.warning("traefik-weights", ref, *WEIGHTS_ROUNDED)
         key = f"weighted:{name}"
         self.plan.upstreams[key] = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls_value,
                                                 algorithm="weighted_round_robin")

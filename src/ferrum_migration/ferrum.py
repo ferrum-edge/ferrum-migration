@@ -3523,6 +3523,17 @@ class _Builder:
                                 "target weights: traffic is not split by weight as it was in the source.",
                                 "If the weighted split matters more than the selection strategy, set the upstream "
                                 "algorithm to weighted_round_robin.")
+        if algorithm == "weighted_round_robin" and spec.targets:
+            exact = [t.weight for t in spec.targets]
+            if util.share_deviation_ppm(exact, util.weight_cycle(exact)) > util.WEIGHT_TOLERANCE_PPM:
+                self.report.warning("upstream-weights-cycle", spec.ref,
+                                    f"Ferrum's weighted round robin repeats after at most {util.MAX_WEIGHT_CYCLE} "
+                                    "requests and gives every target at least one of them, so it cannot reproduce "
+                                    "these target weights: at least one target receives a share that differs by more "
+                                    "than 1% of its share in the source (a very small share becomes larger).",
+                                    "Check the smallest target weights, and leave out a target that must not receive "
+                                    f"more than its share. Weights that add up to at most {util.MAX_WEIGHT_CYCLE} are "
+                                    "served exactly.")
         entry: dict[str, Any] = {
             "id": uid,
             "name": self.upstream_names.take(spec.name, uid),

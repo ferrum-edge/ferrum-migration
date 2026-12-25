@@ -43,7 +43,7 @@ if _TESTS_DIR not in sys.path:
 
 from helpers import ROOT, fixture_path, migrate, read_fixture
 
-from ferrum_migration import FERRUM_EDGE_REFERENCE_COMMIT
+from ferrum_migration import FERRUM_EDGE_REFERENCE_COMMIT, util
 from ferrum_migration.envprofile import KNOWN_SETTINGS, render
 
 CASES = [("kong", ("kong", "kong.yaml"), "yaml"), ("nginx", ("nginx", "nginx.conf"), "nginx"),
@@ -161,6 +161,18 @@ class FerrumSourceSchemaTest(unittest.TestCase):
         self.assertEqual(self.pinned_commit, source_commit())
         if not os.environ.get("FERRUM_EDGE_SRC_COMMIT"):
             self.assertEqual(self.pinned_commit, FERRUM_EDGE_REFERENCE_COMMIT)
+
+    def test_numeric_limits_match_the_source(self):
+        balancer = self.read_source("src/load_balancer.rs")
+        for source, name, value in (
+                (self.types, "MAX_TARGET_WEIGHT", util.MAX_TARGET_WEIGHT), (self.types, "MAX_RETRIES", util.MAX_RETRIES),
+                (self.types, "MAX_TIMEOUT_MS", util.MAX_TIMEOUT_MS),
+                (balancer, "WRR_MAX_SCHEDULE_LEN", util.MAX_WEIGHT_CYCLE),
+                (balancer, "MAX_BITSET_TARGETS", util.WEIGHT_CYCLE_TARGETS)):
+            with self.subTest(name=name):
+                found = re.search(rf"const {name}: \w+ = ([0-9_]+);", source)
+                self.assertIsNotNone(found)
+                self.assertEqual(int(found.group(1).replace("_", "")), value)
 
     def test_emitted_keys_are_accepted_struct_fields(self):
         top = self.fields("GatewayConfig") | {"resource_counts"}

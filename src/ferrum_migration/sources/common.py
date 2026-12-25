@@ -1931,30 +1931,31 @@ def split_csv(value: Any) -> list[str]:
 
 # ---------------------------------------------------------- weights/retry
 
+#: Message and action when a merged split's weights miss the tolerance (``util.WEIGHT_TOLERANCE_PPM``).
+WEIGHTS_ROUNDED = (
+    "Weighted split was rounded to integer target weights within Ferrum's limits: at least one target receives a share "
+    "that differs by more than 1% of its share in the source.",
+    "Check the emitted target weights, the smallest first.")
+
+
 def merge_weighted_targets(parts: list[tuple[int, list[Target]]]) -> tuple[list[Target], bool] | None:
-    """Merge weighted destinations into one target list; None if nothing receives traffic."""
-    positive = [(weight, targets) for weight, targets in parts if weight > 0]
-    total = sum(weight for weight, _ in positive)
-    if total <= 0:
+    """Merge weighted destinations into one target list; None if nothing receives traffic.
+
+    The second value says that the integer weights change some target's share by more than the documented tolerance.
+    """
+    live = [(weight, [target for target in targets if target.weight > 0]) for weight, targets in parts if weight > 0]
+    totals = [(weight, targets, sum(target.weight for target in targets)) for weight, targets in live if targets]
+    if not totals:
         return None
-    shares: dict[tuple[str, int], float] = {}
-    order: list[tuple[str, int]] = []
-    for weight, targets in positive:
-        target_total = sum(t.weight for t in targets if t.weight > 0)
-        if target_total <= 0:
-            continue
+    # Exact integer shares: a target gets destination weight * target weight / the destination's target weights.
+    common = math.lcm(*(target_total for _weight, _targets, target_total in totals))
+    shares: dict[tuple[str, int], int] = {}
+    for weight, targets, target_total in totals:
         for target in targets:
-            if target.weight <= 0:
-                continue
             key = (target.host, target.port)
-            if key not in shares:
-                shares[key] = 0.0
-                order.append(key)
-            shares[key] += (weight / total) * (target.weight / target_total)
-    if not order:
-        return None
-    weights, approximate = util.scale_shares([shares[key] for key in order])
-    return [Target(host, port, weight) for (host, port), weight in zip(order, weights)], approximate
+            shares[key] = shares.get(key, 0) + weight * target.weight * (common // target_total)
+    weights, approximate = util.scale_shares(list(shares.values()))
+    return [Target(host, port, weight) for (host, port), weight in zip(shares, weights)], approximate
 
 
 RETRY_ON_5XX = list(range(500, 600))

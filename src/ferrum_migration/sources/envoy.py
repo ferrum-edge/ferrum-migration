@@ -24,7 +24,7 @@ from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, 
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
-                     STREAMING_BODY_LIMIT_ACTION, EnvoyHeaderRules, PanicRule, SourceContext,
+                     STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, EnvoyHeaderRules, PanicRule, SourceContext,
                      apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
@@ -2471,7 +2471,7 @@ class _Envoy:
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
         targets, approximate = merged
         if approximate:
-            self.report.warning("envoy-weights", spec.ref, "Weighted split was rounded to integer target weights.")
+            self.report.warning("envoy-weights", spec.ref, *WEIGHTS_ROUNDED)
         base = self.plan.upstreams[first["backend"].upstream_key]
         destinations = set().union(*(self.plan.upstreams[r["backend"].upstream_key].source_destinations for r in live))
         # Keyed by the pool's content, not the route's ref: refs come from route names, which can repeat (a generated
