@@ -245,6 +245,21 @@ def _json_constant(_name):
     raise InputError("JSON NaN/Infinity values are not supported")
 
 
+def _no_constant(_name):
+    raise ValueError
+
+
+def is_json(text: str) -> bool:
+    """Whether ``text`` is a JSON object or array (YAML flow syntax that is not JSON is not)."""
+    if not text.lstrip().startswith(("{", "[")):
+        return False
+    try:
+        json.loads(text, parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
 def load_json(text: str) -> Any:
     try:
         return json.loads(text, object_pairs_hook=_json_pairs, parse_constant=_json_constant)

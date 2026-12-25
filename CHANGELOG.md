@@ -10,8 +10,29 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Traefik and case-insensitive Envoy and Istio routes: the precedence checks compare only routes whose hosts (and, for
+  case variants, paths) can overlap. Results are unchanged (#90, #93).
+- `--version`, `--help` and `platforms` load no translator, and a conversion loads only the selected one (#89).
+- Documentation: exit codes 1 and 5 can leave files behind and exit code 4 from `check` writes nothing (#88), the example
+  conversions use separate directories (#91), and the 4096-byte `ferrum.env` line limit is the converter's own (#94).
+
 ### Fixed
 
+- Traefik, Envoy and Istio weighted splits keep their exact ratio when Ferrum can serve it. An `8000:1` split became
+  `1000:1` without a caveat. A target whose share changes by more than 1% of itself is reported (`traefik-weights`,
+  `envoy-weights`, `istio-weights`) (#95).
+- Every source: warning `upstream-weights-cycle` when Ferrum's round-robin cycle of at most 8,192 requests changes a
+  target's share by more than 1% of itself (#95).
+- Kong: invalid `retries`, timeouts and `port` refuse the service's routes. `retries: -1` was written as is and Ferrum
+  refused the file. Retries above 100 (`kong-retries-capped`), a timeout of 0 (`kong-timeout-zero`), a service port of 0
+  (`kong-port-zero`), invalid target weights and unusable health check numbers are reported. A rate limit above 1,000,000
+  requests per window is written as 1,000,000 per Ferrum node, Ferrum's maximum (`kong-rate-limit-capped`) (#92).
+- JSON on standard input is read as JSON without `--input-format json`, for every source. It was read as YAML, which
+  took numbers such as `3e4` for strings (#92).
+- Envoy: a numeric `lb_policy` (for example `3` for `RANDOM`) means the same as its name. It became round robin with
+  warning `envoy-lb-policy` (#95).
 - NGINX and Kong: a regular expression that ends in a `(?x)` comment keeps its prefix match. The converter appended `.*`
   inside the comment, so `~ "^(?x)/api # note"` matched only `/api` and not `/api/orders`. The comment is now removed.
 - Envoy outlier detection: with separately counted local-origin failures, failure-percentage ejection is reported only

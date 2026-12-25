@@ -40,7 +40,7 @@ class EnvoyFixtureTest(unittest.TestCase):
         self.assertTrue(proxy["strip_listen_path"])
         self.assertEqual(proxy["backend_path"], "/api/orders")
         upstream = upstream_of(self.config, proxy)
-        self.assertEqual([(t["host"], t["weight"]) for t in upstream["targets"]], [("10.0.1.10", 1000), ("10.0.1.20", 250)])
+        self.assertEqual([(t["host"], t["weight"]) for t in upstream["targets"]], [("10.0.1.10", 4), ("10.0.1.20", 1)])
 
     def test_direct_response_and_header_match(self):
         health = one_proxy(self, self.config, "=/healthz", "api.example.com")
@@ -1955,7 +1955,7 @@ class EnvoyAuditFixesTest(unittest.TestCase):
         self.assertEqual(split_p["retry"]["max_retries"], 4)
         split_up = next(u for u in res.config["upstreams"] if u["id"] == split_p["upstream_id"])
         weights_by_host = {t["host"]: t["weight"] for t in split_up["targets"]}
-        self.assertEqual(weights_by_host, {"10.0.0.2": 1000, "c.internal": 111})
+        self.assertEqual(weights_by_host, {"10.0.0.2": 9, "c.internal": 1})
 
         c2_p = one_proxy(self, res.config, "/c2")
         self.assertNotIn("retry", c2_p)  # explicit num_retries: {value: 0} disables retries

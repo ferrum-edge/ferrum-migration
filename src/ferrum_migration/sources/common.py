@@ -13,7 +13,7 @@ from typing import Any, NamedTuple
 from .. import matching, util
 from ..errors import InputError
 from ..limits import Limits
-from ..model import PluginSpec, RouteSpec, Target
+from ..model import PluginSpec, RouteSpec, Target, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..report import Report
 
@@ -1931,30 +1931,71 @@ def split_csv(value: Any) -> list[str]:
 
 # ---------------------------------------------------------- weights/retry
 
-def merge_weighted_targets(parts: list[tuple[int, list[Target]]]) -> tuple[list[Target], bool] | None:
-    """Merge weighted destinations into one target list; None if nothing receives traffic."""
-    positive = [(weight, targets) for weight, targets in parts if weight > 0]
-    total = sum(weight for weight, _ in positive)
-    if total <= 0:
+#: Message and action when a merged split's weights miss the tolerance (``util.WEIGHT_TOLERANCE_PERCENT``).
+WEIGHTS_ROUNDED = (
+    "Weighted split was rounded to integer target weights within Ferrum's limits: at least one target receives a share "
+    "that differs by more than 1% of its share in the source.",
+    "Check the emitted target weights, the smallest first.")
+
+
+#: Bits kept of a source weight and of the common denominator of a split. Ferrum's weights have 16 bits: a share that
+#: these bounds round is either far closer to its source than the tolerance, or so small that it is reported anyway.
+_WEIGHT_BITS = 128
+_SHARE_BITS = 1024
+
+
+def _reduced_weights(weights: list[int]) -> list[int]:
+    """The same ratios in small numbers: divided by the common divisor, then shortened if still absurdly large."""
+    divisor = math.gcd(*weights)
+    reduced = [weight // divisor for weight in weights]
+    excess = max(reduced).bit_length() - _WEIGHT_BITS
+    return [max(1, weight >> excess) for weight in reduced] if excess > 0 else reduced
+
+
+class MergedTargets(NamedTuple):
+    targets: list[Target]
+    #: The integer weights change some target's share by more than the documented tolerance.
+    approximate: bool
+    #: The weights are close enough, but Ferrum's round-robin cycle for them is not (``UpstreamSpec.cycle_distorts``).
+    cycle_distorts: bool
+
+
+def selection_targets(upstream: UpstreamSpec) -> list[Target]:
+    """The targets of a destination with the weights its source selection applies (none for Envoy's RANDOM)."""
+    if not upstream.source_ignores_weights:
+        return upstream.targets
+    return [Target(target.host, target.port, 1) for target in upstream.targets if target.weight > 0]
+
+
+def merge_weighted_targets(parts: list[tuple[int, list[Target]]]) -> MergedTargets | None:
+    """Merge weighted destinations into one target list; None if nothing receives traffic.
+
+    More targets than Ferrum accepts are returned unweighted: the emitter refuses the upstream.
+    """
+    live = [(weight, [target for target in targets if target.weight > 0]) for weight, targets in parts if weight > 0]
+    live = [(weight, targets) for weight, targets in live if targets]
+    if not live:
         return None
-    shares: dict[tuple[str, int], float] = {}
-    order: list[tuple[str, int]] = []
-    for weight, targets in positive:
-        target_total = sum(t.weight for t in targets if t.weight > 0)
-        if target_total <= 0:
-            continue
-        for target in targets:
-            if target.weight <= 0:
-                continue
-            key = (target.host, target.port)
-            if key not in shares:
-                shares[key] = 0.0
-                order.append(key)
-            shares[key] += (weight / total) * (target.weight / target_total)
-    if not order:
-        return None
-    weights, approximate = util.scale_shares([shares[key] for key in order])
-    return [Target(host, port, weight) for (host, port), weight in zip(order, weights)], approximate
+    endpoints = dict.fromkeys((target.host, target.port) for _weight, targets in live for target in targets)
+    if len(endpoints) > util.MAX_TARGETS_PER_UPSTREAM:
+        return MergedTargets([Target(host, port, 1) for host, port in endpoints], False, False)
+    # Integer shares: a target gets destination weight * target weight / the destination's target weights.
+    destination_weights = _reduced_weights([weight for weight, _targets in live])
+    target_weights = [_reduced_weights([target.weight for target in targets]) for _weight, targets in live]
+    common = 1
+    for weights in target_weights:
+        common = math.lcm(common, sum(weights))
+        if common.bit_length() > _SHARE_BITS:
+            common = 1 << _SHARE_BITS  # no small common denominator: fixed-point shares instead of exact ones
+            break
+    shares = dict.fromkeys(endpoints, 0)
+    for destination_weight, (_weight, targets), weights in zip(destination_weights, live, target_weights):
+        total = sum(weights)
+        for target, weight in zip(targets, weights):
+            shares[(target.host, target.port)] += destination_weight * weight * common // total
+    fitted, approximate, cycle_distorts = util.scale_shares(list(shares.values()))
+    return MergedTargets([Target(host, port, weight) for (host, port), weight in zip(shares, fitted)], approximate,
+                         cycle_distorts)
 
 
 RETRY_ON_5XX = list(range(500, 600))

@@ -75,6 +75,9 @@ class UpstreamSpec:
     #: The source's own selection already ignores target weights (Envoy/Istio RANDOM), so a weight-blind Ferrum
     #: algorithm loses nothing and the emitter does not report ``upstream-weights-ignored``.
     source_ignores_weights: bool = False
+    #: Ferrum's round-robin cycle for the weights changes a target's share by more than the tolerance. Set where the
+    #: source's own shares are known: by a merge, otherwise by the emitter before it fits the weights.
+    cycle_distorts: bool | None = None
 
 
 @dataclass

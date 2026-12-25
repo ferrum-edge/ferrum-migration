@@ -5,6 +5,7 @@ import os
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -13,6 +14,7 @@ from helpers import fixture_path
 from ferrum_migration.cli import main
 from ferrum_migration.envprofile import KNOWN_SETTINGS, RUN_MODES, active_settings, conf_value
 from ferrum_migration.errors import InputError
+from ferrum_migration.safe_load import is_json
 
 OUTPUT_FILES = ("resources.yaml", "ferrum.conf", "ferrum.env", "migration-report.json", "migration-report.md")
 FIXTURES = {
@@ -59,6 +61,34 @@ class CliTest(unittest.TestCase):
     def read(self, directory, name):
         with open(os.path.join(directory, name), encoding="utf-8") as handle:
             return handle.read()
+
+    def test_json_on_stdin_keeps_json_numbers(self):
+        def convert(service, weight, *args):
+            text = """{"_format_version": "3.0", "services": [{"name": "s", "host": "pool", %s,
+                "routes": [{"name": "r", "paths": ["/"]}]}], "upstreams": [{"name": "pool", "targets": [
+                {"target": "a.internal:80", "weight": %s}, {"target": "b.internal:80", "weight": 1}]}]}"""
+            out = tempfile.mkdtemp(dir=self.temp.name)
+            stdin = io.TextIOWrapper(io.BytesIO((text % (service, weight)).encode()))
+            with mock.patch("sys.stdin", stdin):
+                code, _, stderr = run_cli("convert", "-", "--from", "kong", "--out", os.path.join(out, "o"), *args)
+            self.assertIn(code, (0, 4), stderr)
+            return yaml.safe_load(self.read(os.path.join(out, "o"), "resources.yaml"))
+
+        numbers = '"read_timeout": 3e4, "retries": 2E0, "port": 8.08e3'
+        config = convert(numbers, "1e1")
+        self.assertEqual(config, convert(numbers, "1e1", "--input-format", "json"))
+        proxy, = config["proxies"]
+        self.assertEqual((proxy["labels"]["ferrum-migration/status"], proxy["backend_read_timeout_ms"],
+                          proxy["retry"]["max_retries"]), ("migrated", 30_000, 2))
+        self.assertEqual([t["weight"] for t in config["upstreams"][0]["targets"]], [10, 1])
+        for fractional in ('"read_timeout": 1.5e0', '"retries": 25e-1', '"port": 80.5'):
+            proxy, = convert(fractional, "1")["proxies"]
+            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused", fractional)
+
+    def test_only_json_is_detected_as_json(self):
+        for text, expected in (('{"a": 3e4}', True), (' [1]\n', True), ("{a: 1}", False), ("a: 1", False), ("3", False),
+                               ('{"a": NaN}', False), ("", False), ("[" * 100_000, False)):
+            self.assertEqual(is_json(text), expected, text[:20])
 
     def test_platforms(self):
         code, out, _ = run_cli("platforms")
@@ -438,7 +468,7 @@ class CliTest(unittest.TestCase):
         from unittest import mock
 
         out_pre = self.out_dir("err-pre")
-        with mock.patch("ferrum_migration.cli.emit", side_effect=RuntimeError("boom")):
+        with mock.patch("ferrum_migration.ferrum.emit", side_effect=RuntimeError("boom")):
             code, _out, err = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out_pre)
         self.assertEqual(code, 1)
         self.assertIn("no output was written", err)
@@ -450,6 +480,27 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("output may be incomplete", err)
         self.assertNotIn("boom", err)
+
+    def test_a_failed_publication_can_leave_files_behind(self):
+        # The exit-code table: codes 1 and 5 do not promise an empty directory once publication started.
+        from unittest import mock
+
+        from ferrum_migration import writer
+        from ferrum_migration.errors import OutputError
+
+        write_one = writer._write_one_dir_fd
+        for error, expected in ((OutputError("failed"), 5), (RuntimeError("boom"), 1)):
+            def fail_on_profile(dir_fd, name, content, force, error=error):
+                if name == "ferrum.conf":
+                    raise error
+                write_one(dir_fd, name, content, force)
+
+            out = self.out_dir(f"partial-{expected}")
+            with self.subTest(code=expected), mock.patch.object(writer, "_write_one_dir_fd", fail_on_profile):
+                code, _out, _err = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx",
+                                           "--out", out)
+                self.assertEqual(code, expected)
+                self.assertEqual(os.listdir(out), ["resources.yaml"])
 
     def test_check_prints_report_without_writing(self):
         code, stdout, _ = run_cli("check", fixture_path("envoy", "envoy.yaml"), "--from", "envoy", "--json")
@@ -732,8 +783,8 @@ class CliTest(unittest.TestCase):
                       render_env("FERRUM_MODE=file\nFERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH=/etc/ca-1.pem\n", "file"))
 
     def test_env_file_lines_are_bounded_for_every_loader(self):
-        # kubectl create configmap --from-env-file drops a line over Go's 64 KiB scanner buffer (and every line after
-        # it) without an error; lines are capped at 4096 bytes, newline included.
+        # kubectl create configmap --from-env-file can drop an over-long line (and every line after it) without an
+        # error. The converter's own limit is 4096 bytes, newline included.
         from ferrum_migration.envprofile import MAX_ENV_LINE_BYTES, render_env
         from ferrum_migration.errors import InputError
         key = "FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH"

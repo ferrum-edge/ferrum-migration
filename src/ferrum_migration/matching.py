@@ -11,7 +11,11 @@ segment-boundary prefix matching, so overlap answers are conservative.
 
 from __future__ import annotations
 
+import bisect
+from collections.abc import Iterable
+
 from . import util
+from .model import MAX_INDEXED_HOST_DOTS, MAX_INDEXED_HOST_LEN
 
 
 def host_cover(outer: str, inner: str) -> bool:
@@ -40,6 +44,102 @@ def hosts_overlap(a: list[str] | None, b: list[str] | None) -> bool:
     if not a or not b:
         return True
     return any(host_overlap(x, y) for x in a for y in b)
+
+
+#: Part of an index bucket: its positions between two offsets.
+Span = tuple[list[int], int, int]
+
+
+def span_size(spans: list[Span]) -> int:
+    """How many positions ``spans`` hold, known before any is copied."""
+    return sum(high - low for _positions, low, high in spans)
+
+
+def span_positions(spans: list[Span], start: int = 0) -> list[int]:
+    """The distinct positions of ``spans`` from ``start`` on, ascending."""
+    return sorted({position for positions, low, high in spans for position in positions[low:high] if position >= start})
+
+
+def _prefixed(names: list[str], prefix: str) -> tuple[int, int]:
+    """The offsets of the names that start with ``prefix`` in a sorted list."""
+    def cut(name: str) -> str:
+        return name[:len(prefix)]
+
+    return bisect.bisect_left(names, prefix, key=cut), bisect.bisect_right(names, prefix, key=cut)
+
+
+def _parent_domains(name: str, start: int) -> Iterable[str]:
+    """Every dot-prefixed suffix of ``name`` that begins at index ``start`` or later."""
+    dot = name.find(".", start)
+    while dot != -1:
+        yield name[dot:]
+        dot = name.find(".", dot + 1)
+
+
+def _indexable(host: str) -> bool:
+    return len(host) <= MAX_INDEXED_HOST_LEN and host.count(".") <= MAX_INDEXED_HOST_DOTS
+
+
+class HostOverlapIndex:
+    """The positions of host lists by name, to find the lists that ``hosts_overlap`` a given one.
+
+    No overlapping list is ever left out. Names too long to index (they may not be validated yet) are candidates for
+    every list, so callers still decide with the predicate.
+    """
+
+    def __init__(self, host_lists: Iterable[list[str] | None]) -> None:
+        self._any_host: list[int] = []
+        self._unknown: list[int] = []
+        self._unindexed: list[int] = []
+        self._exact: dict[str, list[int]] = {}
+        #: Wildcards by suffix (``*.example.com`` under ``.example.com``).
+        self._wildcard: dict[str, list[int]] = {}
+        # Every name (a wildcard without its ``*``) reversed, so the names below a domain are neighbors.
+        reversed_names: list[tuple[str, int]] = []
+        count = 0
+        for position, hosts in enumerate(host_lists):
+            count += 1
+            if hosts is None:
+                self._unknown.append(position)
+            elif not hosts:
+                self._any_host.append(position)
+            elif not all(map(_indexable, hosts)):
+                self._unindexed.append(position)
+            else:
+                for host in dict.fromkeys(hosts):
+                    wildcard = host.startswith("*.")
+                    name = host[1:] if wildcard else host
+                    (self._wildcard if wildcard else self._exact).setdefault(name, []).append(position)
+                    reversed_names.append((name[::-1], position))
+        self._all = list(range(count))
+        reversed_names.sort()
+        self._reversed = [name for name, _position in reversed_names]
+        self._reversed_positions = [position for _name, position in reversed_names]
+
+    def spans(self, hosts: list[str] | None, start: int = 0) -> list[Span]:
+        """Where the positions of the lists that can overlap ``hosts`` are; ``start`` only narrows them."""
+        spans: list[Span] = []
+        if hosts is None:
+            buckets = [self._any_host, self._unknown]
+        elif not hosts or not all(map(_indexable, hosts)):
+            buckets = [self._all]
+        else:
+            buckets = [self._any_host, self._unindexed]
+            for host in hosts:
+                wildcard = host.startswith("*.")
+                name = host[1:] if wildcard else host
+                if wildcard:
+                    spans.append((self._reversed_positions, *_prefixed(self._reversed, name[::-1])))
+                elif name in self._exact:
+                    buckets.append(self._exact[name])
+                buckets += [self._wildcard[parent] for parent in _parent_domains(name, 0 if wildcard else 1)
+                            if parent in self._wildcard]
+        spans += [(bucket, bisect.bisect_left(bucket, start), len(bucket)) for bucket in buckets]
+        return [span for span in spans if span[1] < span[2]]
+
+    def overlapping(self, hosts: list[str] | None, start: int = 0) -> list[int]:
+        """The positions from ``start`` on of the lists that can overlap ``hosts``, ascending."""
+        return span_positions(self.spans(hosts, start), start)
 
 
 def hosts_cover(outer: list[str] | None, inner: list[str] | None) -> bool:
@@ -301,6 +401,39 @@ def receives_case_variants(source, other) -> bool:
     # other's literal is a proper literal prefix of source's: it matches source's variants when the rest of
     # source's literal has letters whose case can differ.
     return _has_letters(p[len(q):])
+
+
+class CaseVariantIndex:
+    """Routes by case-folded literal path, to leave out those ``receives_case_variants`` rejects for their path."""
+
+    def __init__(self, routes: Iterable) -> None:
+        #: Routes without a known literal path (regular expressions included) are always candidates.
+        self._uncertain: list[int] = []
+        self._by_path: dict[str, list[int]] = {}
+        folded: list[tuple[str, int]] = []
+        count = 0
+        for position, route in enumerate(routes):
+            count += 1
+            if route.path_ok and route.kind in ("prefix", "exact") and isinstance(route.path, str):
+                self._by_path.setdefault(route.path.lower(), []).append(position)
+                folded.append((route.path.lower(), position))
+            else:
+                self._uncertain.append(position)
+        self._all = list(range(count))
+        self._lengths = sorted(set(map(len, self._by_path)))
+        folded.sort()
+        self._paths = [path for path, _position in folded]
+        self._positions = [position for _path, position in folded]
+
+    def spans(self, source) -> list[Span]:
+        """Where the positions of the routes whose path can overlap the variants of ``source`` are."""
+        if not source.path_ok or source.kind not in ("prefix", "exact") or not isinstance(source.path, str):
+            return [(self._all, 0, len(self._all))]
+        path = source.path.lower()
+        buckets = [self._uncertain]
+        shorter = self._lengths[:bisect.bisect_left(self._lengths, len(path))]
+        buckets += [self._by_path[path[:length]] for length in shorter if path[:length] in self._by_path]
+        return [(self._positions, *_prefixed(self._paths, path)), *((bucket, 0, len(bucket)) for bucket in buckets)]
 
 
 def _segment_exact_disjoint(a, b) -> bool:

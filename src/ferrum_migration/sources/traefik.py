@@ -55,7 +55,9 @@ from ..errors import InputError
 from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
-from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules,
+from . import CONTROLS_ASSERTION_FLAG
+from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, SourceContext,
+                     add_request_rules,
                      check_route_budget, compression_config, cookie_domain_ok, cookie_path_ok, cors_config,
                      forwarded_header_rules, hash_on_value, literal_value, mapping, merge_weighted_targets,
                      parse_percentage, request_header_rule, request_mirror_config, response_header_rule, seq,
@@ -74,12 +76,7 @@ DEFAULT_TLS_OPTIONS = "default"
 VERIFYING_CLIENT_AUTH = ("RequireAndVerifyClientCert", "VerifyClientCertIfGiven")
 # clientAuthType values that ask for client certificates without verifying them against a CA.
 UNVERIFIED_CLIENT_AUTH = ("RequestClientCert", "RequireAnyClientCert")
-#: The one CLI opt-in (Traefik only). With it the operator states, after verifying the Traefik deployment, that the
-#: input includes every effective routing, TLS and access control within the converted scope (static entryPoints,
-#: this dynamic configuration and every other provider), or that no additional control applies. It is the operator's
-#: scoped representation; the converter cannot check it and never treats it as a validation.
-CONTROLS_ASSERTION_FLAG = "--assert-traefik-input-includes-effective-controls"
-#: What the operator states with that flag (shared by the report and refusal texts).
+#: What the operator states with ``CONTROLS_ASSERTION_FLAG`` (shared by the report and refusal texts).
 CONTROLS_ASSERTION_STATEMENT = (
     "the input includes every effective routing, TLS and access control that applies within the converted scope, "
     "whether it is set in the static configuration, in this dynamic configuration or by another provider, or no "
@@ -2125,12 +2122,12 @@ class _Traefik:
         merged = merge_weighted_targets(parts)
         if merged is None:
             return {"problems": ["weighted service sends no traffic anywhere"]}
-        targets, approximate = merged
+        targets, approximate, cycle_distorts = merged
         if approximate:
-            self.report.warning("traefik-weights", ref, "Weighted split was rounded to integer target weights.")
+            self.report.warning("traefik-weights", ref, *WEIGHTS_ROUNDED)
         key = f"weighted:{name}"
         self.plan.upstreams[key] = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls_value,
-                                                algorithm="weighted_round_robin")
+                                                algorithm="weighted_round_robin", cycle_distorts=cycle_distorts)
         connect, read = next(iter(timeout_keys))
         return {"problems": [], "backend": BackendRef(scheme=next(iter(schemes)), upstream_key=key),
                 "preserve_host": next(iter(preserve)), "connect": connect, "read": read}
@@ -2142,8 +2139,11 @@ class _Traefik:
                  if id(spec) in self.priority and not spec.skip]
         if len(items) > self.ctx.limits.max_precedence_routes:
             raise InputError(f"more than {self.ctx.limits.max_precedence_routes} Traefik routes for precedence analysis")
+        # Only routes whose hosts overlap can compete. Refusals change the routes, so the pairs keep their order.
+        hosts = matching.HostOverlapIndex(spec.hosts for spec, _priority, _router in items)
         for index, (a, priority_a, router_a) in enumerate(items):
-            for b, priority_b, router_b in items[index + 1:]:
+            for position in hosts.overlapping(a.hosts, index + 1):
+                b, priority_b, router_b = items[position]
                 if router_a == router_b or a.skip or b.skip or a.extra_conditions or b.extra_conditions:
                     continue
                 # Traefik evaluates TLS routers and plaintext routers in separate router tables; a router on one

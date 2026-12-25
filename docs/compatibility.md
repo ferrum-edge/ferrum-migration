@@ -46,7 +46,7 @@ Exit codes `0` through `5` are part of the `1.x` stability contract:
 | Code | Meaning |
 |---|---|
 | `0` | Migrated; no error-level caveats (warnings allowed unless `--strict`). |
-| `1` | Unexpected internal error. Exception text is never printed. Files are written individually by atomic rename, so an internal error before the write phase writes nothing, while an unexpected failure mid-write could leave already-renamed files behind. |
+| `1` | Unexpected internal error. Exception text is never printed. Files are written individually by atomic rename, so an internal error before the write phase writes nothing, while an unexpected failure during or after it can leave already-renamed files behind. |
 | `2` | Usage error (invalid CLI arguments or scoped flag used with wrong platform). |
 | `3` | Input rejected (syntax, duplicate keys, size/node/depth/alias limits, unsupported shape, value unrepresentable in `ferrum.conf` or `ferrum.env`); nothing written. |
 | `4` | Output written (or printed by `check`), but review is required: error-level caveats are present (or warnings when `--strict` is set). |

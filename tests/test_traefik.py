@@ -210,7 +210,7 @@ class TraefikFixtureTest(unittest.TestCase):
         self.assertEqual(v2["upstream_id"], beta["upstream_id"])
         upstream = upstream_of(self.config, v2)
         self.assertEqual(upstream["algorithm"], "weighted_round_robin")
-        self.assertEqual([t["weight"] for t in upstream["targets"]], [1000, 111])
+        self.assertEqual([t["weight"] for t in upstream["targets"]], [9, 1])
 
     def test_header_matcher_and_internal_service_refused(self):
         admin = one_proxy(self, self.config, "/admin", "app.example.com")
@@ -401,18 +401,18 @@ class TraefikWeightedChildWeightTest(unittest.TestCase):
         omitted, config, report = self._convert([{"name": "blue", "weight": 3}, {"name": "green"}])
         explicit, explicit_config, _ = self._convert([{"name": "blue", "weight": 3}, {"name": "green", "weight": 1}])
         self.assertEqual(omitted["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(self._targets(config, omitted), {"blue.internal": 1000, "green.internal": 333})
+        self.assertEqual(self._targets(config, omitted), {"blue.internal": 3, "green.internal": 1})
         self.assertEqual(self._targets(config, omitted), self._targets(explicit_config, explicit))
         self.assertNotIn("route-refused", codes(report))
 
     def test_all_weights_omitted_split_evenly(self):
         proxy, config, _ = self._convert([{"name": "blue"}, {"name": "green"}])
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
-        self.assertEqual(self._targets(config, proxy), {"blue.internal": 1000, "green.internal": 1000})
+        self.assertEqual(self._targets(config, proxy), {"blue.internal": 1, "green.internal": 1})
 
     def test_explicit_null_weight_defaults_to_one(self):
         proxy, config, _ = self._convert([{"name": "blue", "weight": 3}, {"name": "green", "weight": None}])
-        self.assertEqual(self._targets(config, proxy), {"blue.internal": 1000, "green.internal": 333})
+        self.assertEqual(self._targets(config, proxy), {"blue.internal": 3, "green.internal": 1})
 
     def test_explicit_zero_weight_still_excludes_child(self):
         proxy, config, _ = self._convert([{"name": "blue", "weight": 3}, {"name": "green", "weight": 0}])

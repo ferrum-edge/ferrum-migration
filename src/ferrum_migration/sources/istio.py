@@ -25,7 +25,7 @@ from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, 
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE, EnvoyHeaderRules,
-                     SourceContext, apply_first_match_order,
+                     WEIGHTS_ROUNDED, SourceContext, apply_first_match_order,
                      apply_termination_response_headers,
                      check_route_budget, choose_main_port, cors_config,
                      cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
@@ -34,7 +34,7 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
                      replaced_prefix_keeps_double_slash, request_id_plugin,
-                     retry_from_policy, seq, str_list)
+                     retry_from_policy, selection_targets, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
 
 PLATFORM = "istio"
@@ -1274,13 +1274,15 @@ class _Istio:
         if len(keys) > 1:
             spec.refuse("weighted destinations differ in TLS settings")
             return
-        merged = merge_weighted_targets([(weight, item["targets"]) for weight, item in resolved])
+        merged = merge_weighted_targets([
+            (weight, selection_targets(self.plan.upstreams[item["backend"].upstream_key]))
+            for weight, item in resolved])
         if merged is None:
             spec.refuse("weighted destinations send no traffic anywhere")
             return
-        targets, approximate = merged
+        targets, approximate, cycle_distorts = merged
         if approximate:
-            self.report.warning("istio-weights", spec.ref, "Weighted split was rounded to integer target weights.")
+            self.report.warning("istio-weights", spec.ref, *WEIGHTS_ROUNDED)
         first = self.plan.upstreams[live[0][1]["backend"].upstream_key]
         members = [self.plan.upstreams[item[1]["backend"].upstream_key] for item in live]
         settings = members[0].proxy_settings
@@ -1306,7 +1308,10 @@ class _Istio:
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
                                                     targets=targets, tls=first.tls, algorithm="weighted_round_robin",
                                                     health_checks=dict(health) if health else None,
-                                                    proxy_settings=dict(settings), source_destinations=destinations)
+                                                    proxy_settings=dict(settings), source_destinations=destinations,
+                                                    cycle_distorts=False)
+        # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
+        self.plan.upstreams[key].cycle_distorts |= cycle_distorts
         spec.backend = BackendRef(scheme=live[0][1]["backend"].scheme, upstream_key=key)
 
     def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True,

@@ -27,7 +27,7 @@ class IstioFixtureTest(unittest.TestCase):
         self.assertEqual(proxy["retry"]["max_retries"], 3)
         upstream = upstream_of(self.config, proxy)
         self.assertEqual([(t["host"], t["port"], t["weight"]) for t in upstream["targets"]],
-                         [("cart.shop.svc.cluster.local", 8080, 1000), ("cart-next.shop.svc.cluster.local", 8080, 111)])
+                         [("cart.shop.svc.cluster.local", 8080, 9), ("cart-next.shop.svc.cluster.local", 8080, 1)])
 
     def test_retry_attempts_above_ferrum_maximum_warn(self):
         # #45: the shared retry mapping capped the count at Ferrum's 100 without saying so.

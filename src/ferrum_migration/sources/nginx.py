@@ -19,6 +19,7 @@ from ..errors import InputError
 from ..limits import Limits
 from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
+from . import BARE_ADDRESSES_ASSERTION_FLAG
 from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, SourceContext, check_route_budget, choose_main_port,
                      compression_config, correlation_id_header_ok, header_name_ok, header_value_ok,
                      is_edge_sensitive_template_header,
@@ -220,11 +221,8 @@ NGINX_IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"]
 #: NGINX's default client_max_body_size (1m).
 NGINX_DEFAULT_BODY_SIZE = 1024 * 1024
 HTTP_REF = "nginx http"
-#: The operator's statement, made after checking the proxies, that every ``set_real_ip_from`` proxy writes the client
-#: address as one bare IP address: alone in a named ``real_ip_header``, or appended to ``X-Forwarded-For`` as its own
-#: comma-separated entry. The converter cannot check it and never treats it as a validation.
-BARE_ADDRESSES_ASSERTION_FLAG = "--assert-nginx-trusted-proxies-write-bare-addresses"
-#: What the operator checks before giving that statement (shared by the error actions and the warning).
+#: What the operator checks before giving the ``BARE_ADDRESSES_ASSERTION_FLAG`` statement
+#: (shared by the error actions and the warning).
 BARE_ADDRESSES_CHECK = (
     "every proxy in set_real_ip_from writes the client address as one bare IP address on every request: in a named "
     "real_ip_header the header holds that address alone (no list, no brackets around an IPv6 address, no leading "

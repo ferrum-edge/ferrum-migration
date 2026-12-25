@@ -24,7 +24,7 @@ from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, 
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
-                     STREAMING_BODY_LIMIT_ACTION, EnvoyHeaderRules, PanicRule, SourceContext,
+                     STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, EnvoyHeaderRules, PanicRule, SourceContext,
                      apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
@@ -32,7 +32,8 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
                      fault_injection_config, hash_on_value,
                      header_name_ok, header_value_ok, is_gateway_owned_request_header, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
-                     request_header_rule, request_id_plugin, retry_from_policy, seq, split_csv, str_list,
+                     request_header_rule, request_id_plugin, retry_from_policy, selection_targets, seq,
+                     split_csv, str_list,
                      streaming_body_limit_message)
 from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
                            ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
@@ -1946,7 +1947,7 @@ class _Envoy:
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls,
                                 source_destinations={f"envoy:{name}"})
-            policy = str(raw.get("lb_policy", "ROUND_ROBIN")).upper()
+            policy = _envoy_lb_policy(raw)
             spec.algorithm = {"ROUND_ROBIN": "round_robin", "LEAST_REQUEST": "least_connections",
                               "RANDOM": "random"}.get(policy, "round_robin")
             # Envoy's RANDOM picks uniformly among hosts (random_lb.cc), without endpoint weights; with
@@ -2149,10 +2150,7 @@ class _Envoy:
                                     "that fallback is not migrated.")
         if not locality_weighted:
             return eligible, [], left_out, False, False
-        raw_policy = raw.get("lb_policy", "ROUND_ROBIN")
-        # ProtoJSON also accepts the enum number (cluster.proto LbPolicy).
-        policy = _ENVOY_LB_POLICY_NUMBERS.get(raw_policy, "") if isinstance(raw_policy, int) \
-            else str(raw_policy).upper()
+        policy = _envoy_lb_policy(raw)
         if not any(locality_weights.get(key) for key in eligible_localities):
             if policy in ("RING_HASH", "MAGLEV"):
                 # Hash-table balancers normalize host weights by locality weight (thread_aware_lb_impl.cc) and
@@ -2450,7 +2448,7 @@ class _Envoy:
                     problems.append("weighted cluster has an invalid weight")
                     continue
                 weight = parsed_weight
-            parts.append((weight, result["targets"]))
+            parts.append((weight, selection_targets(self.plan.upstreams[result["backend"].upstream_key])))
             if weight > 0:
                 live.append(result)
         if len(keys) > 1:
@@ -2469,9 +2467,9 @@ class _Envoy:
             self.report.warning("envoy-outlier-weighted", spec.ref,
                                 "The weighted clusters' outlier detection applies to each cluster's own hosts; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
-        targets, approximate = merged
+        targets, approximate, cycle_distorts = merged
         if approximate:
-            self.report.warning("envoy-weights", spec.ref, "Weighted split was rounded to integer target weights.")
+            self.report.warning("envoy-weights", spec.ref, *WEIGHTS_ROUNDED)
         base = self.plan.upstreams[first["backend"].upstream_key]
         destinations = set().union(*(self.plan.upstreams[r["backend"].upstream_key].source_destinations for r in live))
         # Keyed by the pool's content, not the route's ref: refs come from route names, which can repeat (a generated
@@ -2482,7 +2480,10 @@ class _Envoy:
         if key not in self.plan.upstreams:
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
                                                     targets=targets, tls=base.tls, algorithm="weighted_round_robin",
-                                                    source_destinations=destinations)
+                                                    source_destinations=destinations,
+                                                    cycle_distorts=False)
+        # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
+        self.plan.upstreams[key].cycle_distorts |= cycle_distorts
         return {"problems": [], "backend": BackendRef(scheme=first["backend"].scheme, upstream_key=key),
                 "connect": first.get("connect")}
 
@@ -2497,6 +2498,14 @@ _DENOMINATOR_ENUM = {0: 100, 1: 10_000, 2: 1_000_000}
 
 _ENVOY_LB_POLICY_NUMBERS = {0: "ROUND_ROBIN", 1: "LEAST_REQUEST", 2: "RING_HASH", 3: "RANDOM", 5: "MAGLEV",
                             6: "CLUSTER_PROVIDED", 7: "LOAD_BALANCING_POLICY_CONFIG"}
+
+
+def _envoy_lb_policy(raw: dict) -> str:
+    """The name of a cluster's ``lb_policy``; ProtoJSON also accepts the enum number (cluster.proto LbPolicy)."""
+    policy = raw.get("lb_policy", "ROUND_ROBIN")
+    if isinstance(policy, int):
+        return "" if isinstance(policy, bool) else _ENVOY_LB_POLICY_NUMBERS.get(policy, "")
+    return str(policy).upper()
 
 
 def _locality_weighted_targets(targets: list[Target], localities: list[str], weights: dict[str, int],
@@ -2542,7 +2551,7 @@ def _envoy_thread_aware(raw: dict) -> bool:
     """Whether the cluster's policy is one of Envoy's hash-table balancers (RING_HASH, MAGLEV). A typed
     ``load_balancing_policy`` takes precedence over ``lb_policy`` in Envoy and is not read here, so it counts as no."""
     return not raw.get("load_balancing_policy") \
-        and str(raw.get("lb_policy", "ROUND_ROBIN")).upper() in ("RING_HASH", "MAGLEV")
+        and _envoy_lb_policy(raw) in ("RING_HASH", "MAGLEV")
 
 
 def _envoy_distribute_load(availability: list[int], total_load: int, normalized: int) -> tuple[list[int], int, int]:

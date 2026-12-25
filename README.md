@@ -49,9 +49,10 @@ It writes, into a private output directory:
   `ferrum.env` to the Ferrum process (see [Run the output](#run-the-output)). Env files have no
   portable quoting or escaping (Compose's default parser interpolates `$`, handles `\`, strips
   quotes and drops ` #` comments; Docker and Kubernetes keep every character), so a value containing
-  whitespace, a quote, `$`, `\`, `#` or a backtick, or a line over 4096 bytes (`kubectl create
-  configmap --from-env-file` silently drops longer lines), cannot be written and rejects the input
-  (exit 3).
+  whitespace, a quote, `$`, `\`, `#` or a backtick, or a line over 4096 bytes, cannot be written and
+  rejects the input (exit 3). The line limit is this tool's own, not a limit of Docker, Compose or
+  Kubernetes: `kubectl create configmap --from-env-file` can silently drop a line that is too long for it together with everything after it,
+  at a length that depends on its version, so the tool stays far below that.
 * `migration-report.md` and `migration-report.json`: every caveat, refusal and safe omission,
   plus next steps. These never contain credential values.
 
@@ -119,20 +120,52 @@ license (see [License](#license)).
 
 ## Use
 
+List the sources, and see what a conversion would report without writing anything:
+
 ```bash
 ferrum-migrate platforms
-ferrum-migrate check   kong.yaml   --from kong                 # report only, writes nothing
-ferrum-migrate convert kong.yaml   --from kong    --out ./ferrum-out \
-    --assert-kong-trusted-ips-empty                           # only if trusted_ips is empty (see Options)
-ferrum-migrate convert nginx.conf  --from nginx   --out ./ferrum-out --tls-only
-ferrum-migrate convert dynamic.yml --from traefik --out ./ferrum-out --run-mode database \
-    --assert-traefik-input-includes-effective-controls       # only after the checklist under Options
-ferrum-migrate convert envoy.yaml  --from envoy   --out ./ferrum-out
-ferrum-migrate convert istio.yaml  --from istio   --out ./ferrum-out
-
-# then, with a ferrum-edge binary:
-cd ferrum-out && ferrum-edge validate --mode file --settings ferrum.conf --spec resources.yaml
+ferrum-migrate check kong.yaml --from kong
+ferrum-migrate check - --from traefik --input-format toml --json < dynamic.toml
 ```
+
+Standard input has no file name to recognize, so name the format of TOML input (without `--input-format`, `-` is read as
+JSON if it is a JSON object or array, otherwise as YAML).
+
+Convert with the command for your source. These are alternatives, each with its own new output directory:
+
+```bash
+# Kong; --assert-kong-trusted-ips-empty only if trusted_ips is empty (see Options)
+ferrum-migrate convert kong.yaml --from kong --out ./ferrum-kong --assert-kong-trusted-ips-empty
+
+# NGINX
+ferrum-migrate convert nginx.conf --from nginx --out ./ferrum-nginx --tls-only
+
+# Traefik; the statement only after the checklist under Options
+ferrum-migrate convert dynamic.yml --from traefik --out ./ferrum-traefik --run-mode database \
+    --assert-traefik-input-includes-effective-controls
+
+# Envoy
+ferrum-migrate convert envoy.yaml --from envoy --out ./ferrum-envoy
+
+# Istio
+ferrum-migrate convert istio.yaml --from istio --out ./ferrum-istio
+```
+
+A conversion that fails leaves the files of an earlier run in place, so validate only what the conversion you just ran
+wrote. With a `ferrum-edge` binary:
+
+```bash
+out=./ferrum-out        # a directory that does not exist yet
+ferrum-migrate convert envoy.yaml --from envoy --out "$out"
+code=$?
+case $code in
+  0|4) (cd "$out" && ferrum-edge validate --mode file --settings ferrum.conf --spec resources.yaml) ;;
+  *)   echo "conversion failed with exit code $code; do not use $out" >&2 ;;
+esac
+```
+
+Exit code 4 means that the output needs review: read `migration-report.md` and resolve its errors before you deploy,
+even when validation passes. The sections below call the output directory `ferrum-out`.
 
 ### Run the output
 
@@ -212,11 +245,14 @@ is refused with exit code 2, and nothing is written.
 | Code | Meaning |
 |---|---|
 | 0 | Migrated; no error-level caveats (warnings allowed unless `--strict`). |
-| 1 | Internal error; nothing written. The exception text is never printed, because it could echo input. |
+| 1 | Internal error. The exception text is never printed, because it could echo input. `no output was written` in the message means that it happened before `convert` started writing; `output may be incomplete` means that some or all files can be there. |
 | 2 | Usage error. |
 | 3 | Input rejected (syntax, duplicate keys, size/node/depth/alias limits, unsupported shape such as a Traefik typed field spelled other than canonically, or a Traefik router whose `parentRefs` is set to anything but an empty list); nothing written. |
-| 4 | Output written, but it contains items that need review: refused or fail-closed routes, unmigrated credentials, or approximations that are less strict (also warnings with `--strict`). |
-| 5 | Output could not be written safely (existing files without `--force`, symlinked target, permissions). |
+| 4 | Review required. `convert` wrote its output, `check` printed its report and wrote nothing. The result contains items that need review: refused or fail-closed routes, unmigrated credentials, or approximations that are less strict (also warnings with `--strict`). |
+| 5 | Output could not be written safely (existing files without `--force`, symlinked target, permissions, or a Ferrum size limit exceeded). Existing files and targets are checked before anything is written, but a failure during writing can leave the files published before it. |
+
+After exit code 1 or 5, do not use the output directory: it can hold files of the failed run or of an earlier one.
+Convert again into a fresh directory (see [Run the output](#run-the-output)).
 
 ## Safety model
 
@@ -448,8 +484,9 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
   discovery is used only with `--kubernetes-service-discovery` (Istio).
 * Ferrum file mode serves one default frontend certificate. With several source certificates
   you must pick one, or use a SAN certificate.
-* Rate limits keep the average rate but not burst/delay semantics. Kong `cluster`/`redis`
-  policies become per-node limits unless you configure Ferrum's Redis sync.
+* Rate limits keep the average rate on each Ferrum node, but not burst/delay semantics. Kong limits above
+  1,000,000 requests per window are lowered to that number. Kong `cluster`/`redis` policies become per-node
+  limits, so several nodes can admit more in total, unless you configure Ferrum's Redis sync.
 * Live databases are never migrated. Export Kong with decK first. For Ferrum database/cp
   mode, validate in file mode, then import through Ferrum's Admin API yourself. Convert the
   resources to JSON and drop the file-mode-only `resource_counts` key first. Then choose:

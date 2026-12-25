@@ -8,6 +8,8 @@ problem so the caller can refuse it instead of emitting an invalid route.
 
 from __future__ import annotations
 
+from collections import Counter
+import functools
 import hashlib
 from decimal import Decimal, DecimalException
 import ipaddress
@@ -25,8 +27,17 @@ MAX_BACKEND_PATH_LENGTH = 2048
 MAX_HOSTS_PER_PROXY = 100
 MAX_TARGETS_PER_UPSTREAM = 1000
 MAX_TARGET_WEIGHT = 65_535
+#: Ferrum's weighted round robin repeats a schedule of at most this many requests (``load_balancer.rs``,
+#: ``WRR_MAX_SCHEDULE_LEN``). Above ``WEIGHT_CYCLE_TARGETS`` targets (``MAX_BITSET_TARGETS``) a longer schedule is not
+#: built; Ferrum then draws targets by weight.
+MAX_WEIGHT_CYCLE = 8_192
+WEIGHT_CYCLE_TARGETS = 128
+#: Largest unreported difference between a target's share of the traffic in the source and in Ferrum, in percent of
+#: its source share, so a small canary share counts as much as a large one.
+WEIGHT_TOLERANCE_PERCENT = 1
 MAX_TIMEOUT_MS = 86_400_000
 MAX_RETRIES = 100
+MAX_RATE_LIMIT_REQUESTS = 1_000_000
 MAX_REGEX_LENGTH = 1024
 MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRIES = 256
 MAX_BACKEND_TLS_SAN_BYTES = 2048
@@ -1224,14 +1235,99 @@ def fit_target_weights(weights: list[int]) -> tuple[list[int], str]:
     return [max(1, (weight * MAX_TARGET_WEIGHT + top // 2) // top) for weight in fitted], "scaled"
 
 
-def scale_shares(shares: list[float]) -> tuple[list[int], bool]:
-    """Integer target weights (1..1000) for traffic shares; flags lossy rounding."""
-    top = max(shares)
-    weights = [max(1, int(round(share / top * 1000))) for share in shares]
-    total_w = sum(weights)
-    total_s = sum(shares)
-    approximate = any(abs(w / total_w - s / total_s) > 0.005 for w, s in zip(weights, shares))
-    return weights, approximate
+def weight_cycle(weights: list[int]) -> list[int]:
+    """How many requests each target gets per cycle of Ferrum's weighted round robin (``bound_wrr_weights``).
+
+    A cycle longer than ``MAX_WEIGHT_CYCLE`` is shortened: every target gets one request, and the rest is apportioned
+    by largest remainder, so a very small weight can receive far more than its share.
+    """
+    divisor = math.gcd(*weights)
+    normalized = [weight // divisor for weight in weights]
+    total = sum(normalized)
+    if total <= MAX_WEIGHT_CYCLE or len(weights) > WEIGHT_CYCLE_TARGETS:
+        return normalized
+    remaining = MAX_WEIGHT_CYCLE - len(weights)
+    cycle = [weight * remaining // total + 1 for weight in normalized]
+    by_remainder = sorted(range(len(weights)), key=lambda index: (-(normalized[index] * remaining % total), index))
+    for index in by_remainder[:MAX_WEIGHT_CYCLE - sum(cycle)]:
+        cycle[index] += 1
+    return cycle
+
+
+def shares_differ(shares: list[int], weights: list[int]) -> bool:
+    """Whether some target's share in ``weights`` differs from its share in ``shares`` by more than the tolerance."""
+    total_shares, total_weights = sum(shares), sum(weights)
+    # Integer cross products: exact at the threshold, and source weights can be beyond float range.
+    return any(abs(weight * total_shares - share * total_weights) * 100
+               > share * total_weights * WEIGHT_TOLERANCE_PERCENT for share, weight in zip(shares, weights))
+
+
+def _share_deviation(shares: list[int], weights: list[int]) -> int:
+    """The largest relative difference of a target's share, in 10^-12: only to rank candidate weights."""
+    total_shares, total_weights = sum(shares), sum(weights)
+    return max(abs(weight * total_shares - share * total_weights) * 10 ** 12 // (share * total_weights)
+               for share, weight in zip(shares, weights))
+
+
+def cycle_distorts(shares: list[int], weights: list[int]) -> bool:
+    """Whether Ferrum's shortened cycle for ``weights`` misses ``shares`` by more than the tolerance.
+
+    False when the cycle serves ``weights`` exactly: any difference then lies in the weights themselves.
+    """
+    cycle = weight_cycle(weights)
+    divisor = math.gcd(*weights)
+    return cycle != [weight // divisor for weight in weights] and shares_differ(shares, cycle)
+
+
+def _cycle_lengths(smallest: int, total: int, targets: int, distinct: int) -> list[int]:
+    """The cycle lengths worth trying, longest first, for a bounded amount of work.
+
+    Lengths above half the maximum are enough, because a shorter cycle can be doubled. With many different shares only
+    the longest are tried, and those that give the smallest share close to a whole number of requests: rounding
+    changes that share the most.
+    """
+    shortest = max(MAX_WEIGHT_CYCLE // 2, MAX_WEIGHT_CYCLE - 32_768 // distinct)
+    lengths = set(range(shortest + 1, MAX_WEIGHT_CYCLE + 1))
+    if shortest > MAX_WEIGHT_CYCLE // 2:
+        for requests in range(1, MAX_WEIGHT_CYCLE * smallest // total + 1):  # at most MAX_WEIGHT_CYCLE // targets
+            nearest = (requests * total + smallest // 2) // smallest
+            lengths.update(range(max(targets, nearest - 2), min(MAX_WEIGHT_CYCLE, nearest + 2) + 1))
+    return sorted(lengths, reverse=True)
+
+
+@functools.lru_cache(maxsize=1024)
+def _closest_weights(shares: tuple[int, ...]) -> tuple[int, ...]:
+    exact = list(shares)
+    weights, _outcome = fit_target_weights(exact)
+    if len(exact) <= WEIGHT_CYCLE_TARGETS and shares_differ(exact, weight_cycle(weights)):
+        # Weights whose own cycle fits are served exactly as written, so look for the cycle closest to the shares.
+        deviation = _share_deviation(exact, weight_cycle(weights))
+        share_total = sum(exact)
+        counts = Counter(exact)  # equal shares get equal weights
+        for length in _cycle_lengths(min(exact), share_total, len(exact), len(counts)):
+            fitted = {share: max(1, (share * length + share_total // 2) // share_total) for share in counts}
+            total = sum(fitted[share] * count for share, count in counts.items())
+            if total > MAX_WEIGHT_CYCLE:
+                continue
+            candidate_deviation = max(abs(weight * share_total - share * total) * 10 ** 12 // (share * total)
+                                      for share, weight in fitted.items())
+            if candidate_deviation < deviation:
+                weights, deviation = [fitted[share] for share in exact], candidate_deviation
+    divisor = math.gcd(*weights)
+    return tuple(weight // divisor for weight in weights)
+
+
+def scale_shares(shares: list[int]) -> tuple[list[int], bool, bool]:
+    """Integer target weights for positive integer traffic shares, and how they miss the tolerance.
+
+    The exact ratio is kept when its weights fit Ferrum's limit and its cycle serves them within the tolerance, or
+    when no other weights come closer. The flags say that the weights themselves miss it, and that Ferrum's cycle
+    does (``cycle_distorts``).
+    """
+    divisor = math.gcd(*shares)
+    reduced = [share // divisor for share in shares]
+    weights = list(_closest_weights(tuple(reduced)))
+    return weights, shares_differ(reduced, weights), cycle_distorts(reduced, weights)
 
 
 def clamp_timeout(value: int | None) -> tuple[int | None, bool]:

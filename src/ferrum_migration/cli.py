@@ -3,13 +3,14 @@
 Exit codes:
 
 * 0 - migrated; no error-level caveats (warnings allowed unless ``--strict``)
-* 1 - internal error (no output written)
+* 1 - internal error (no output written, unless it happened while or after ``convert`` wrote its files)
 * 2 - usage error
 * 3 - input rejected (syntax, limits, unsupported shape; no output written)
-* 4 - output written, but it contains items that require review (error-level
-  caveats: refused or fail-closed routes, unmigrated credentials...), or
-  warnings with ``--strict``
-* 5 - output could not be written safely
+* 4 - output written by ``convert`` (only printed by ``check``), but it contains
+  items that require review (error-level caveats: refused or fail-closed
+  routes, unmigrated credentials...), or warnings with ``--strict``
+* 5 - output could not be written safely (files published before the failure
+  can remain)
 """
 
 from __future__ import annotations
@@ -18,23 +19,19 @@ import argparse
 import json
 import os
 import sys
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 
-import yaml
-
-from . import FERRUM_EDGE_REFERENCE_COMMIT, __version__, util
+from . import FERRUM_EDGE_REFERENCE_COMMIT, __version__
 from .envprofile import (DATA_PLANE_LISTENERS, ENV_FILE_NAME, RUN_MODES, next_steps, render, render_env)
 from .errors import InputError, OutputError
-from .ferrum import EmitOptions, emit
 from .limits import ABSOLUTE_MAX_INPUT_BYTES, Limits
-from .report import Report
-from .safe_load import read_input
-from .sources import DESCRIPTIONS, SOURCES
-from .sources.common import SourceContext
-from .sources.kong import REAL_IP_ASSERTION_FLAG
-from .sources.nginx import BARE_ADDRESSES_ASSERTION_FLAG
-from .sources.traefik import CONTROLS_ASSERTION_FLAG
-from .writer import write_output_files
+from .sources import SOURCES as SOURCES  # not used here; kept importable from this module
+from .sources import (BARE_ADDRESSES_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG, DESCRIPTIONS, REAL_IP_ASSERTION_FLAG,
+                      load_translator)
+
+# Modules only a conversion needs are imported where it starts, so --version, --help and platforms stay light.
+if TYPE_CHECKING:
+    from .report import Report
 
 EXIT_OK = 0
 EXIT_INTERNAL = 1
@@ -60,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
                             ("check", "translate a config and print the report without writing files")):
         command = sub.add_parser(name, help=help_text)
         command.add_argument("input", help="path to one source config file, or '-' for stdin")
-        command.add_argument("--from", dest="platform", required=True, choices=sorted(SOURCES),
+        command.add_argument("--from", dest="platform", required=True, choices=sorted(DESCRIPTIONS),
                              help="source platform")
         command.add_argument("--input-format", choices=("auto", "yaml", "json", "toml", "nginx"), default="auto")
         command.add_argument("--run-mode", choices=RUN_MODES, default="file",
@@ -164,6 +161,8 @@ def _count_yaml_events(root: object) -> int:
 
 def _pattern_costs(config: dict) -> list[list[int]]:
     """The estimated compile cost of every regular expression in the resources, per route and per plugin config."""
+    from . import util
+
     paths = [proxy.get("listen_path") or "" for proxy in config["proxies"]]
     costs = [[util.regex_compile_cost(path[1:])] for path in paths if path.startswith("~")]
     for plugin in config["plugin_configs"]:
@@ -174,6 +173,10 @@ def _pattern_costs(config: dict) -> list[list[int]]:
 
 
 def _dump_resources(config: dict, fmt: str, platform: str) -> str:
+    import yaml
+
+    from . import util
+
     problem = util.pattern_budget_problem(_pattern_costs(config))
     if problem:
         raise OutputError(f"{problem}; split the input or simplify the patterns (\\w, \\p{{..}} and case-insensitive "
@@ -274,18 +277,25 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     if args.max_input_bytes <= 0 or args.max_input_bytes > ABSOLUTE_MAX_INPUT_BYTES:
         print(f"ferrum-migrate: --max-input-bytes must be between 1 and {ABSOLUTE_MAX_INPUT_BYTES}", file=sys.stderr)
         return EXIT_USAGE
+    from .ferrum import EmitOptions, emit
+    from .report import Report
+    from .safe_load import is_json, read_input
+    from .sources.common import SourceContext
+
     limits = Limits(max_input_bytes=args.max_input_bytes)
     label = "stdin" if args.input == "-" else os.path.basename(args.input)
     report = Report(args.platform, label)
     include_secrets = getattr(args, "include_secrets", False)
     fmt = _detect_format(args.input, args.platform, args.input_format)
     text = read_input(args.input, limits)
+    if args.input == "-" and args.input_format == "auto" and fmt == "yaml" and is_json(text):
+        fmt = "json"  # the YAML loader reads JSON too, but takes numbers such as 3e4 for strings
     context = SourceContext(report=report, limits=limits, include_secrets=include_secrets,
                             traefik_controls_asserted=args.traefik_controls_asserted,
                             kong_trusted_ips_empty=args.kong_trusted_ips_empty,
                             nginx_bare_addresses_asserted=args.nginx_bare_addresses_asserted,
                             kubernetes_service_discovery=args.kubernetes_service_discovery)
-    plan = SOURCES[args.platform].translate(text, fmt, context)
+    plan = load_translator(args.platform).translate(text, fmt, context)
     options = EmitOptions(include_secrets=include_secrets, tls_only=args.tls_only)
     result = emit(plan, options, report)
     resources_name = RESOURCES_JSON if getattr(args, "resources_format", "yaml") == "json" else RESOURCES_YAML
@@ -320,6 +330,8 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     # A resources file of the other format left by an earlier run would be stale and ambiguous: Ferrum's spec
     # discovery prefers ./resources.yaml over ./resources.json. It is never replaced or deleted, not even with --force.
     other_format = RESOURCES_YAML if resources_name == RESOURCES_JSON else RESOURCES_JSON
+    from .writer import write_output_files
+
     if state is not None:
         state["write_started"] = True
     directory, _written = write_output_files(args.out, files, args.force, forbidden=(other_format,),
@@ -378,7 +390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
     if args.command == "platforms":
-        for name in sorted(SOURCES):
+        for name in sorted(DESCRIPTIONS):
             print(f"{name:8s} {DESCRIPTIONS[name]}")
         return EXIT_OK
     state = {"write_started": False}
