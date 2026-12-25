@@ -2122,12 +2122,12 @@ class _Traefik:
         merged = merge_weighted_targets(parts)
         if merged is None:
             return {"problems": ["weighted service sends no traffic anywhere"]}
-        targets, approximate = merged
+        targets, approximate, cycle_distorts = merged
         if approximate:
             self.report.warning("traefik-weights", ref, *WEIGHTS_ROUNDED)
         key = f"weighted:{name}"
         self.plan.upstreams[key] = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls_value,
-                                                algorithm="weighted_round_robin")
+                                                algorithm="weighted_round_robin", cycle_distorts=cycle_distorts)
         connect, read = next(iter(timeout_keys))
         return {"problems": [], "backend": BackendRef(scheme=next(iter(schemes)), upstream_key=key),
                 "preserve_host": next(iter(preserve)), "connect": connect, "read": read}

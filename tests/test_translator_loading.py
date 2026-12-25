@@ -51,6 +51,19 @@ class TranslatorLoadingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             sources.load_translator("common")
 
+    def test_sources_is_a_lazy_mapping(self):
+        self.assertEqual(list(sources.SOURCES), list(sources.DESCRIPTIONS))
+        self.assertEqual(len(sources.SOURCES), len(sources.DESCRIPTIONS))
+        self.assertNotIn("common", sources.SOURCES)
+        self.assertIsNone(sources.SOURCES.get("common"))
+        self.assertEqual(set(sources.__all__), {"SOURCES", "DESCRIPTIONS"})
+        script = ("import sys\nfrom ferrum_migration.sources import SOURCES\nassert 'nginx' in SOURCES\n"
+                  "kong = SOURCES['kong']\n"
+                  "print(kong.PLATFORM, *(n for n in SOURCES if 'ferrum_migration.sources.' + n in sys.modules))")
+        done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True,
+                              env={**os.environ, "PYTHONPATH": SRC})
+        self.assertEqual(done.stdout.split(), ["kong", "kong"])
+
     def test_informational_commands_load_no_translator(self):
         for args in (("--version",), ("--help",), ("check", "--help"), ("platforms",)):
             with self.subTest(args=args):

@@ -32,7 +32,8 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
                      fault_injection_config, hash_on_value,
                      header_name_ok, header_value_ok, is_gateway_owned_request_header, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
-                     request_header_rule, request_id_plugin, retry_from_policy, seq, split_csv, str_list,
+                     request_header_rule, request_id_plugin, retry_from_policy, selection_targets, seq,
+                     split_csv, str_list,
                      streaming_body_limit_message)
 from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
                            ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
@@ -2450,7 +2451,7 @@ class _Envoy:
                     problems.append("weighted cluster has an invalid weight")
                     continue
                 weight = parsed_weight
-            parts.append((weight, result["targets"]))
+            parts.append((weight, selection_targets(self.plan.upstreams[result["backend"].upstream_key])))
             if weight > 0:
                 live.append(result)
         if len(keys) > 1:
@@ -2469,7 +2470,7 @@ class _Envoy:
             self.report.warning("envoy-outlier-weighted", spec.ref,
                                 "The weighted clusters' outlier detection applies to each cluster's own hosts; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
-        targets, approximate = merged
+        targets, approximate, cycle_distorts = merged
         if approximate:
             self.report.warning("envoy-weights", spec.ref, *WEIGHTS_ROUNDED)
         base = self.plan.upstreams[first["backend"].upstream_key]
@@ -2482,7 +2483,10 @@ class _Envoy:
         if key not in self.plan.upstreams:
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
                                                     targets=targets, tls=base.tls, algorithm="weighted_round_robin",
-                                                    source_destinations=destinations)
+                                                    source_destinations=destinations,
+                                                    cycle_distorts=False)
+        # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
+        self.plan.upstreams[key].cycle_distorts |= cycle_distorts
         return {"problems": [], "backend": BackendRef(scheme=first["backend"].scheme, upstream_key=key),
                 "connect": first.get("connect")}
 

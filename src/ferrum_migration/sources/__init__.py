@@ -7,6 +7,7 @@ selected, so informational commands load none and a defect in one cannot affect 
 from __future__ import annotations
 
 import importlib
+from collections.abc import Iterator, Mapping
 from types import ModuleType
 
 #: Every source platform; each is translated by the module of the same name in this package.
@@ -37,3 +38,26 @@ def load_translator(platform: str) -> ModuleType:
     if platform not in DESCRIPTIONS:
         raise ValueError("unknown source platform")
     return importlib.import_module(f"{__name__}.{platform}")
+
+
+class _Translators(Mapping[str, ModuleType]):
+    """The translators by platform; looking one up imports it and no other."""
+
+    def __getitem__(self, platform: str) -> ModuleType:
+        if platform not in DESCRIPTIONS:
+            raise KeyError(platform)
+        return load_translator(platform)
+
+    def __contains__(self, platform: object) -> bool:
+        return platform in DESCRIPTIONS
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(DESCRIPTIONS)
+
+    def __len__(self) -> int:
+        return len(DESCRIPTIONS)
+
+
+SOURCES: Mapping[str, ModuleType] = _Translators()
+
+__all__ = ["SOURCES", "DESCRIPTIONS"]

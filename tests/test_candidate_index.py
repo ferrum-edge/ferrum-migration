@@ -3,6 +3,7 @@
 import copy
 import json
 import random
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -23,18 +24,15 @@ class EveryHost:
     def __init__(self, host_lists):
         self.count = len(list(host_lists))
 
-    def overlapping(self, _hosts, start=0):
-        return list(range(start, self.count))
+    def spans(self, _hosts, start=0):
+        return [(list(range(self.count)), start, self.count)]
+
+    def overlapping(self, hosts, start=0):
+        return matching.span_positions(self.spans(hosts, start))
 
 
-class EveryPath:
+class EveryPath(EveryHost):
     """Stands in for ``CaseVariantIndex``."""
-
-    def __init__(self, _routes):
-        pass
-
-    def candidates(self, _source):
-        return None
 
 
 def exhaustive():
@@ -66,14 +64,27 @@ class IndexTest(unittest.TestCase):
                 self.assertEqual(index.overlapping(hosts, start),
                                  [i for i in range(start, len(lists)) if matching.hosts_overlap(hosts, lists[i])], hosts)
 
+    def test_names_too_long_to_index_stay_candidates(self):
+        dotted = "a." * 65_536 + "x.test"
+        lists = [["a.x.test"], [dotted], ["y.test"], None, [], ["*." + dotted], ["*.x.test", dotted]]
+        tracemalloc.start()
+        index = matching.HostOverlapIndex(lists)
+        found = [index.overlapping(hosts) for hosts in lists]
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        self.assertLess(peak, 8_000_000)
+        self.assertEqual(found[0], [0, 1, 4, 5, 6])
+        for hosts, positions in zip(lists, found):
+            for position, other in enumerate(lists):
+                if matching.hosts_overlap(hosts, other):
+                    self.assertIn(position, positions)
+
     def test_path_index_never_drops_a_receiver(self):
         for seed in range(400):
             routes = random_routes(random.Random(seed))
             index = matching.CaseVariantIndex(routes)
             for source in routes:
-                candidates = index.candidates(source)
-                if candidates is None:
-                    continue
+                candidates = matching.span_positions(index.spans(source))
                 for position, other in enumerate(routes):
                     if matching.receives_case_variants(source, other):
                         self.assertIn(position, candidates, (seed, source, other))
@@ -87,12 +98,15 @@ class CaseVariantPoisonTest(unittest.TestCase):
             routes = random_routes(rng)
             scopes = [HostScope(f"s{i}", rng.choice(routes).hosts or [], rng.choice([None, None, 8080]))
                       for i in range(rng.randint(0, 4))]
-            reference = copy.deepcopy(routes)
+            reference, unindexed = copy.deepcopy(routes), copy.deepcopy(routes)
             mode = rng.choice(["both", "http", "https"])
             ferrum._poison_case_variants(Plan("envoy", routes=routes, host_scopes=scopes), routes, mode)
             with exhaustive():
                 ferrum._poison_case_variants(Plan("envoy", routes=reference, host_scopes=scopes), reference, mode)
             self.assertEqual(routes, reference, seed)
+            with mock.patch.object(matching, "MAX_INDEXED_HOST_LEN", 7):
+                ferrum._poison_case_variants(Plan("envoy", routes=unindexed, host_scopes=scopes), unindexed, mode)
+            self.assertEqual(unindexed, reference, seed)
             refused += any(route.refusals for route in routes)
         self.assertGreater(refused, 200)
 
@@ -101,10 +115,17 @@ class CaseVariantPoisonTest(unittest.TestCase):
                             (lambda i: ["app.example.com"], lambda i: f"/api/{i:03}")):
             routes = [RouteSpec(ref=f"r{i}", name=f"r{i}", hosts=hosts(i), path=path(i), kind="exact",
                                 case_insensitive=True) for i in range(300)]
-            with mock.patch.object(matching, "receives_case_variants",
-                                   wraps=matching.receives_case_variants) as visited:
+            copied = []
+
+            def positions(spans, start=0):
+                copied.append(matching.span_size(spans))
+                return span_positions(spans, start)
+
+            span_positions = matching.span_positions
+            with mock.patch.object(matching, "span_positions", side_effect=positions):
                 ferrum._poison_case_variants(Plan("envoy", routes=routes), routes)
-            self.assertEqual(visited.call_count, 0)
+            # Every route finds only itself; the 300 routes that share its host or its path are not even listed.
+            self.assertEqual(copied, [1] * 300)
 
 
 class TraefikPrecedenceTest(unittest.TestCase):
@@ -140,6 +161,8 @@ class TraefikPrecedenceTest(unittest.TestCase):
             routers = self._random_routers(random.Random(seed))
             narrowed = self._convert(routers)
             with exhaustive():
+                self.assertEqual(narrowed, self._convert(routers), seed)
+            with mock.patch.object(matching, "MAX_INDEXED_HOST_LEN", 7):
                 self.assertEqual(narrowed, self._convert(routers), seed)
             shadowed += any(caveat["code"] == "route-shadowed" for caveat in narrowed[1])
         self.assertGreater(shadowed, 5)

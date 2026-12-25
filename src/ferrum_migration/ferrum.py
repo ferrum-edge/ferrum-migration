@@ -505,7 +505,10 @@ def _validate_termination(route: RouteSpec) -> None:
 
 def _fit_upstream_weights(upstream: UpstreamSpec, report: Report) -> None:
     """Bring target weights into Ferrum's range for the whole upstream at once, keeping the split's ratios."""
-    weights, outcome = util.fit_target_weights([target.weight for target in upstream.targets])
+    source_weights = [max(1, int(target.weight)) for target in upstream.targets]
+    weights, outcome = util.fit_target_weights(source_weights)
+    if upstream.cycle_distorts is None:
+        upstream.cycle_distorts = bool(weights) and util.cycle_distorts(source_weights, weights)
     for target, weight in zip(upstream.targets, weights):
         target.weight = weight
     if outcome == "reduced":
@@ -1188,20 +1191,16 @@ def _poison_case_variants(plan: Plan, routes: list[RouteSpec], mode: str = "both
     paths = matching.CaseVariantIndex(routes)
     for source in sources:
         closed = bool(source.hosts) and frozenset(source.hosts) in scopes
-        # Only routes whose hosts and paths overlap the source's can receive the variants.
-        candidates = paths.candidates(source)
-        for position in hosts.overlapping(source.hosts):
-            if candidates is not None and position not in candidates:
-                continue
+        # Only routes whose hosts and paths overlap the source's can receive the variants: visit the fewer of both.
+        narrower = min(hosts.spans(source.hosts), paths.spans(source), key=matching.span_size)
+        for position in matching.span_positions(narrower):
             other = routes[position]
-            if other is source or other.skip:
+            if other is source or other.skip or not matching.receives_case_variants(source, other):
                 continue
             if closed and other.hosts is not None:
                 pairs = matching.overlapping_tier_pairs(source.hosts, other.hosts)
                 if pairs and all(tb > ta for ta, tb in pairs):
                     continue
-            if not matching.receives_case_variants(source, other):
-                continue
             other.refuse(f"it could receive case variants of the path of {source.ref} (for example different "
                          "upper/lower case), which the source matched case-insensitively there; Ferrum matches "
                          "paths case-sensitively, so they would reach this route instead")
@@ -3532,17 +3531,15 @@ class _Builder:
                                 "target weights: traffic is not split by weight as it was in the source.",
                                 "If the weighted split matters more than the selection strategy, set the upstream "
                                 "algorithm to weighted_round_robin.")
-        if algorithm == "weighted_round_robin" and spec.targets:
-            exact = [t.weight for t in spec.targets]
-            if util.share_deviation_ppm(exact, util.weight_cycle(exact)) > util.WEIGHT_TOLERANCE_PPM:
-                self.report.warning("upstream-weights-cycle", spec.ref,
-                                    f"Ferrum's weighted round robin repeats after at most {util.MAX_WEIGHT_CYCLE} "
-                                    "requests and gives every target at least one of them, so it cannot reproduce "
-                                    "these target weights: at least one target receives a share that differs by more "
-                                    "than 1% of its share in the source (a very small share becomes larger).",
-                                    "Check the smallest target weights, and leave out a target that must not receive "
-                                    f"more than its share. Weights that add up to at most {util.MAX_WEIGHT_CYCLE} are "
-                                    "served exactly.")
+        if algorithm == "weighted_round_robin" and spec.cycle_distorts:
+            self.report.warning("upstream-weights-cycle", spec.ref,
+                                f"Ferrum's weighted round robin repeats after at most {util.MAX_WEIGHT_CYCLE} requests "
+                                "and gives every target at least one of them, so it cannot reproduce these target "
+                                "weights: at least one target receives a share that differs by more than 1% of its "
+                                "share in the source (a very small share becomes larger).",
+                                "Check the smallest target weights, and leave out a target that must not receive more "
+                                f"than its share. Weights that add up to at most {util.MAX_WEIGHT_CYCLE} are served "
+                                "exactly.")
         entry: dict[str, Any] = {
             "id": uid,
             "name": self.upstream_names.take(spec.name, uid),

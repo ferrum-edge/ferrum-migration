@@ -15,6 +15,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from .. import matching, util
 from ..errors import InputError
@@ -1432,17 +1433,15 @@ class _Kong:
             except util.UrlProblem as exc:
                 result["problems"].append(f"service url: {exc}")
                 return result
+            port_number = urlsplit(url).port
         else:
             protocol = str(service.get("protocol") or "http")
             host = service.get("host")
             raw_port = service.get("port")
             port_number = util.as_int(raw_port)
             port = util.parse_port(port_number) or (443 if protocol in TLS_PROTOCOLS else 80)
-            # Kong accepts 0, and ignores the port of a service whose host names an upstream.
-            names_upstream = isinstance(host, str) and host in self.upstreams
-            if raw_port is not None and util.parse_port(port_number) is None \
-                    and not (port_number == 0 and names_upstream):
-                result["problems"].append("service port is not an integer in 1-65535")
+            if raw_port is not None and (port_number is None or not 0 <= port_number <= 65535):
+                result["problems"].append("service port is not an integer in 0-65535")
             path = service.get("path") or ""
         scheme = SERVICE_SCHEMES.get(protocol)
         if scheme is None:
@@ -1476,6 +1475,12 @@ class _Kong:
         if host in self.upstreams:
             result["backend"] = BackendRef(scheme=scheme, upstream_key=self._upstream_key(host, tls))
         else:
+            if port_number == 0:
+                self.report.warning("kong-port-zero", ref,
+                                    "The service sets port 0. Kong then uses the port of the host's DNS SRV record, if "
+                                    f"it has one; Ferrum resolves only addresses, so the route uses port {port}.",
+                                    "Set backend_port to the port the backend listens on, or use a Ferrum upstream "
+                                    "with DNS service discovery.")
             result["backend"] = BackendRef(scheme=scheme, host=host, port=port, tls=tls)
         result["path"] = path if isinstance(path, str) and path not in ("", "/") else None
         # Kong's service schema defaults the three timeouts to 60000 ms and retries to 5. Ferrum's defaults differ
@@ -2238,6 +2243,7 @@ def _kong_acl(self: _Kong, config: dict, ref: str) -> tuple:
 
 def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
     windows: dict[str, int] = {}
+    capped: list[str] = []
     for unit, field_name in (("second", "requests_per_second"), ("minute", "requests_per_minute"),
                              ("hour", "requests_per_hour")):
         value = config.get(unit)
@@ -2247,8 +2253,8 @@ def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
         if number is None or number <= 0:
             return ("refuse", f"{unit} limit is not a positive integer")
         if number > util.MAX_RATE_LIMIT_REQUESTS:
-            return ("refuse", f"{unit} limit exceeds Ferrum's maximum of {util.MAX_RATE_LIMIT_REQUESTS} requests")
-        windows[field_name] = number
+            capped.append(f"{number if number < 10 ** 18 else 'more than 10^18'} requests per {unit}")
+        windows[field_name] = min(number, util.MAX_RATE_LIMIT_REQUESTS)
     for unit in ("day", "month", "year"):
         if config.get(unit) is not None:
             return ("refuse", f"{unit} windows cannot be combined with Ferrum's preset windows")
@@ -2267,6 +2273,12 @@ def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
                           f"Kong '{policy}' policy counts across nodes; Ferrum enforces the limit per node unless "
                           "sync_mode: redis is configured (Redis settings and passwords are not migrated).",
                           "Run a single Ferrum node or configure rate_limiting sync_mode: redis.")
+    if capped:
+        self.report.warning("kong-rate-limit-capped", ref,
+                            f"Kong allowed {' and '.join(capped)}; Ferrum accepts at most "
+                            f"{util.MAX_RATE_LIMIT_REQUESTS} per window, so that is the limit written. It is stricter "
+                            "than the source: clients can be limited earlier, never later.",
+                            "Use a shorter window with an equivalent rate if clients can reach the lower limit.")
     plugin_config = {"limit_by": limit_by, "limits": [dict(scope="default", **windows)],
                      "expose_headers": config.get("hide_client_headers") is not True}
     return ("plugin", PluginSpec("rate_limiting", plugin_config, ref))

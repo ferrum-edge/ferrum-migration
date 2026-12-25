@@ -6,13 +6,16 @@ most 8192 requests with at least one for every target (``src/load_balancer.rs``,
 
 import json
 import random
+import tracemalloc
 import unittest
 from fractions import Fraction
 
 from helpers import codes, migrate, one_proxy, upstream_of
 
 from ferrum_migration import util
-from ferrum_migration.model import Target
+from ferrum_migration.ferrum import _fit_upstream_weights
+from ferrum_migration.model import Target, UpstreamSpec
+from ferrum_migration.report import Report
 from ferrum_migration.sources.common import merge_weighted_targets
 
 
@@ -27,7 +30,7 @@ def traefik_split(stable: int, canary: int):
         fmt="json", traefik_controls_asserted=True)
 
 
-def envoy_split(stable: int, canary: int):
+def envoy_split(stable: int, canary: int, canary_fields: dict | None = None):
     def cluster(name):
         return {"name": name, "type": "STRICT_DNS", "load_assignment": {"endpoints": [{"lb_endpoints": [
             {"endpoint": {"address": {"socket_address": {"address": f"{name}.internal", "port_value": 80}}}}]}]}}
@@ -46,10 +49,10 @@ def envoy_split(stable: int, canary: int):
                     "route_config": {"virtual_hosts": [{"name": "app", "domains": ["*"], "routes": [route]}]},
                     "http_filters": [{"name": "envoy.filters.http.router", "typed_config": {
                         "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}]}}]}]}],
-        "clusters": [cluster("stable"), cluster("canary")]}}), fmt="json")
+        "clusters": [cluster("stable"), {**cluster("canary"), **(canary_fields or {})}]}}), fmt="json")
 
 
-def istio_split(stable: int, canary: int):
+def istio_split(stable: int, canary: int, resources: str = "", canary_host: str = "canary"):
     return migrate("istio", f"""
 apiVersion: networking.istio.io/v1
 kind: Gateway
@@ -68,8 +71,8 @@ spec:
   http:
   - route:
     - {{destination: {{host: stable, port: {{number: 8080}}}}, weight: {stable}}}
-    - {{destination: {{host: canary, port: {{number: 8080}}}}, weight: {canary}}}
-""")
+    - {{destination: {{host: {canary_host}, port: {{number: 8080}}}}, weight: {canary}}}
+{resources}""")
 
 
 SPLITS = {"traefik": traefik_split, "envoy": envoy_split, "istio": istio_split}
@@ -116,6 +119,61 @@ class MergedSplitTest(unittest.TestCase):
                 self.assertAlmostEqual(canary / (stable + canary), 100_000 / 1_000_001, places=5)
                 self.assertFalse(warnings & {f"{platform}-weights", "upstream-weights-cycle"})
 
+    def test_cycle_within_the_tolerance_of_the_source_is_not_reported(self):
+        for platform in SPLITS:
+            with self.subTest(platform=platform):
+                _, warnings = self._weights(platform, 655350, 7614)
+                self.assertFalse(warnings & {f"{platform}-weights", "upstream-weights-cycle"})
+        for weights, warned in (([655350, 7614], False), ([655350, 11], True)):
+            upstream = UpstreamSpec(key="u", name="u", ref="u", targets=[
+                Target("a", 80, weights[0]), Target("b", 80, weights[1])])
+            _fit_upstream_weights(upstream, Report("nginx", "x"))
+            _fit_upstream_weights(upstream, Report("nginx", "x"))  # once per route; the source's shares still count
+            self.assertEqual(upstream.cycle_distorts, warned)
+
+    def test_random_destinations_split_evenly(self):
+        # Envoy's RANDOM ignores endpoint weights: 500:1 over one stable and two canary endpoints is 1000:1:1.
+        def endpoint(name, weight):
+            return {"load_balancing_weight": weight, "endpoint": {"address": {"socket_address": {
+                "address": f"{name}.internal", "port_value": 80}}}}
+
+        for policy, expected in (("RANDOM", [1000, 1, 1]), ("ROUND_ROBIN", [1500, 2, 1])):
+            with self.subTest(policy=policy):
+                result, _, _ = envoy_split(500, 1, {"lb_policy": policy, "load_assignment": {"endpoints": [
+                    {"lb_endpoints": [endpoint("canary", 2), endpoint("canary2", 1)]}]}})
+                upstream = upstream_of(result.config, one_proxy(self, result.config, "/"))
+                self.assertEqual([t["weight"] for t in upstream["targets"]], expected)
+        for simple, expected in (("RANDOM", [1000, 1, 1]), ("ROUND_ROBIN", [1500, 2, 1])):
+            with self.subTest(simple=simple):
+                result, _, _ = istio_split(500, 1, f"""
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata: {{name: canary}}
+spec:
+  hosts: [canary.example.org]
+  resolution: STATIC
+  ports: [{{number: 8080, name: http, protocol: HTTP}}]
+  endpoints: [{{address: 192.0.2.1, weight: 2}}, {{address: 192.0.2.2, weight: 1}}]
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata: {{name: canary}}
+spec:
+  host: canary.example.org
+  trafficPolicy: {{loadBalancer: {{simple: {simple}}}}}
+""", canary_host="canary.example.org")
+                upstream = upstream_of(result.config, one_proxy(self, result.config, "/"))
+                self.assertEqual([t["weight"] for t in upstream["targets"]], expected)
+
+    def test_too_many_merged_targets_are_refused(self):
+        services = {f"s{i}": {"loadBalancer": {"servers": [{"url": f"http://s{i}.internal:80"}]}} for i in range(1001)}
+        services["split"] = {"weighted": {"services": [{"name": name, "weight": 1} for name in services]}}
+        result, _, _ = migrate("traefik", json.dumps({"http": {
+            "routers": {"r": {"rule": "PathPrefix(`/`)", "service": "split"}}, "services": services}}),
+            fmt="json", traefik_controls_asserted=True)
+        self.assertEqual(one_proxy(self, result.config, "/")["labels"]["ferrum-migration/status"], "refused")
+
     def test_other_sources_report_the_cycle(self):
         result, report, _ = migrate("kong", json.dumps({
             "_format_version": "3.0",
@@ -131,7 +189,7 @@ class WeightArithmeticTest(unittest.TestCase):
         merged = merge_weighted_targets([(1, [Target("a", 80, 1), Target("b", 80, 2)]),
                                          (1, [Target("c", 80, 1), Target("a", 80, 1)]), (0, [Target("d", 80, 1)])])
         assert merged is not None
-        targets, approximate = merged
+        targets, approximate, _ = merged
         # a: 1/6 + 1/4, b: 1/3, c: 1/4
         self.assertEqual([(t.host, t.weight) for t in targets], [("a", 5), ("b", 4), ("c", 3)])
         self.assertFalse(approximate)
@@ -149,7 +207,7 @@ class WeightArithmeticTest(unittest.TestCase):
         rng = random.Random(95)
         for _ in range(60):
             shares = [rng.randint(1, 10 ** rng.randint(1, 9)) for _ in range(rng.randint(1, 6))]
-            weights, approximate = util.scale_shares(shares)
+            weights, approximate, _ = util.scale_shares(shares)
             with self.subTest(shares=shares):
                 self.assertTrue(all(1 <= weight <= util.MAX_TARGET_WEIGHT for weight in weights))
                 error = max(abs(Fraction(weight, sum(weights)) / Fraction(share, sum(shares)) - 1)
@@ -158,12 +216,51 @@ class WeightArithmeticTest(unittest.TestCase):
 
     def test_weights_the_cycle_would_distort_are_replaced(self):
         # As written, Ferrum's cycle gives the third target 22% to 63% more than its share.
-        weights, approximate = util.scale_shares([5000, 5000, 3])
-        self.assertEqual((weights, approximate), ([3333, 3333, 2], False))
+        self.assertEqual(util.scale_shares([5000, 5000, 3]), ([3333, 3333, 2], False, False))
 
     def test_shares_beyond_float_range(self):
-        weights, approximate = util.scale_shares([10 ** 400, 1])
+        weights, approximate, _ = util.scale_shares([10 ** 400, 1])
         self.assertEqual((weights, approximate), ([65535, 1], True))
+
+    def test_tolerance_is_not_truncated(self):
+        # 51414:629 is served 8092:100, which gives the second target 1.0000838% more than its share.
+        served = util.weight_cycle([51414, 629])
+        self.assertEqual(served, [8092, 100])
+        self.assertTrue(util.shares_differ([51414, 629], served))
+        self.assertFalse(util.shares_differ([100, 100], [101, 99]))  # exactly 1%
+        self.assertTrue(util.cycle_distorts([51414, 629], [51414, 629]))
+
+    def test_cycle_is_compared_with_the_source_shares(self):
+        # 655350:7614 is written as 65535:761 and served as 8097:95. The cycle is more than 1% from the written
+        # weights, but 0.974% from the source.
+        weights, approximate, distorted = util.scale_shares([655350, 7614])
+        self.assertFalse(approximate or distorted)
+        self.assertFalse(util.shares_differ([655350, 7614], util.weight_cycle(weights)))
+        self.assertTrue(util.shares_differ([65535, 761], util.weight_cycle([65535, 761])))
+        self.assertFalse(util.cycle_distorts([655350, 7614], [65535, 761]))
+
+    def test_hostile_weights_use_bounded_memory(self):
+        rng = random.Random(6)
+        weights = [rng.randrange(2 ** 30, 2 ** 31) | 1 for _ in range(20_000)]
+        many = [(1, [Target(f"h{i}", 80, weight)]) for i, weight in enumerate(weights)]
+        pairs = [(weights[i], [Target(f"a{i}", 80, weights[-i - 1]), Target(f"b{i}", 80, 1)]) for i in range(500)]
+        big = 10 ** 4000
+        huge = [(big, [Target("a", 80, big), Target("b", 80, big)]), (big, [Target("c", 80, 7)])]
+        tracemalloc.start()
+        merged = [merge_weighted_targets(parts) for parts in (many, pairs, huge)]
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        self.assertLess(peak, 20_000_000)
+        self.assertEqual([len(result.targets) for result in merged], [20_000, 1_000, 3])
+        self.assertTrue(merged[1].approximate)  # a share of 1 in 2^31 of a destination cannot be kept
+        self.assertEqual([target.weight for target in merged[2].targets], [1, 1, 2])
+
+    def test_fixed_point_shares_are_close(self):
+        # Enough coprime totals to exceed the exact denominator, with shares that Ferrum's weights can hold.
+        parts = [(1, [Target(f"a{i}", 80, 2 ** 31 + 2 * i + 1), Target(f"b{i}", 80, 2 ** 31)]) for i in range(60)]
+        merged = merge_weighted_targets(parts)
+        self.assertEqual({target.weight for target in merged.targets}, {1})
+        self.assertFalse(merged.approximate or merged.cycle_distorts)
 
 
 if __name__ == "__main__":
