@@ -438,7 +438,7 @@ class CliTest(unittest.TestCase):
         from unittest import mock
 
         out_pre = self.out_dir("err-pre")
-        with mock.patch("ferrum_migration.cli.emit", side_effect=RuntimeError("boom")):
+        with mock.patch("ferrum_migration.ferrum.emit", side_effect=RuntimeError("boom")):
             code, _out, err = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out_pre)
         self.assertEqual(code, 1)
         self.assertIn("no output was written", err)

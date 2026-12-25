@@ -15,7 +15,7 @@ from ferrum_migration.envprofile import render  # noqa: E402
 from ferrum_migration.ferrum import EmitOptions, emit  # noqa: E402
 from ferrum_migration.limits import Limits  # noqa: E402
 from ferrum_migration.report import Report  # noqa: E402
-from ferrum_migration.sources import SOURCES  # noqa: E402
+from ferrum_migration.sources import load_translator  # noqa: E402
 from ferrum_migration.sources.common import SourceContext  # noqa: E402
 
 FIXTURES = os.path.join(ROOT, "tests", "fixtures")
@@ -48,7 +48,7 @@ def migrate(platform: str, text: str, fmt: str = "yaml", include_secrets: bool =
                             kubernetes_service_discovery=kubernetes_service_discovery,
                             kong_trusted_ips_empty=kong_trusted_ips_empty,
                             nginx_bare_addresses_asserted=nginx_bare_addresses_asserted)
-    plan = SOURCES[platform].translate(text, fmt, context)
+    plan = load_translator(platform).translate(text, fmt, context)
     result = emit(plan, EmitOptions(include_secrets=include_secrets, tls_only=tls_only), report)
     return result, report, plan
 

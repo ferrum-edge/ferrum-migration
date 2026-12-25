@@ -21,6 +21,7 @@ from ..errors import InputError
 from ..model import BackendRef, ConsumerSpec, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..safe_load import load_structured
+from . import REAL_IP_ASSERTION_FLAG
 from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules, check_route_budget, cookie_path_ok,
                      correlation_id_header_ok, cors_config, forwarded_header_rules, hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
@@ -52,8 +53,6 @@ KNOWN_TOP_LEVEL = {"_format_version", "_transform", "_info", "_workspace", "_kon
                    "acls", "consumer_groups", "consumer_group_consumers", "consumer_group_plugins", "filter_chains",
                    "plugins_partials"}
 _REGEX_HINT = re.compile(r"[\\^$*+?()\[\]{}|]")
-#: The operator's statement that Kong resolved no client address from trusted proxies (see ``_client_ip_control``).
-REAL_IP_ASSERTION_FLAG = "--assert-kong-trusted-ips-empty"
 CLIENT_IP_CHECKLIST = (
     "Check the client-address settings of every Kong node that served this configuration: trusted_ips in kong.conf "
     "or KONG_TRUSTED_IPS, and any set_real_ip_from injected through nginx_http_* / nginx_proxy_* directives or a "
