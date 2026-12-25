@@ -10,6 +10,28 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-25
+
+Targets **Ferrum Edge `v1.4.0`** (`51db83be5d135b3d0351914a5555d52622a98865`), replacing `v1.2.0`. All Ferrum products
+move to version 1.4.0 together, so there is no ferrum-migration 1.3.0.
+
+You do not have to convert again for the new Edge version: Ferrum Edge 1.2.1, 1.3.0 and 1.4.0 refuse nothing in a
+converted file that 1.2.0 accepted. Convert again if one of the fixes below concerns your source, and read the report:
+some inputs that converted with exit 0 now report a warning or refuse a route.
+
+### Changed for Ferrum Edge v1.4.0
+
+- The mappings were checked again against the Edge source. The settings, fields and plugin options that the converter
+  writes are the same as for `v1.2.0`. The container command names the `v1.4.0` image.
+- Routes with retries: the report says that an upload is not sent to another server when the name of the first one does
+  not resolve. The client gets 502. Edge 1.3.0 could send an HTTP/2 upload to the next server without its body.
+- Import into `database` or `cp` mode: the next steps and the README say to keep each proxy in one request with its
+  plugins when you split a large import. Since Edge 1.3.0 a control plane sends an admin write to its data planes soon
+  after the commit, no longer at the next poll, so a proxy can be served before a later request adds its plugins.
+- Edge 1.3.0 and 1.4.0 also change how some malformed or shortened backend responses are handled, and a MySQL server
+  without strict mode no longer cuts a value that is too long: the import fails instead. See Edge's
+  [upgrade guide](https://github.com/ferrum-edge/ferrum-edge/blob/v1.4.0/docs/upgrade_guide.md).
+
 ### Changed
 
 - Traefik and case-insensitive Envoy and Istio routes: the precedence checks compare only routes whose hosts (and, for

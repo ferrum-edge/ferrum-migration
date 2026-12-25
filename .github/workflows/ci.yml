@@ -119,11 +119,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      FERRUM_EDGE_VERSION: v1.2.0
-      FERRUM_EDGE_COMMIT: 409d89d65fa3df52f014e669d43735337dbd9865
+      FERRUM_EDGE_VERSION: v1.4.0
+      FERRUM_EDGE_COMMIT: 51db83be5d135b3d0351914a5555d52622a98865
       FERRUM_EDGE_ASSET: ferrum-edge-linux-x86_64
-      # SHA-256 of ferrum-edge-linux-x86_64 in the v1.2.0 release, cross-checked against the
+      # SHA-256 of ferrum-edge-linux-x86_64 in the v1.4.0 release, cross-checked against the
       # GitHub release asset metadata and the release's published checksum file.
+      # PENDING-EDGE-1.4.0-SHA256: this is still the digest of v1.2.0, so the job fails until it is replaced.
       FERRUM_EDGE_SHA256: "25896c9a86553d36b2c591834fcb799909bf028cc179dfc09ce348834dc6122e"
     steps:
       - name: Checkout
@@ -150,7 +151,7 @@ jobs:
           python scripts/release_check.py fetch-edge-binary --dest "$bin_dir" --version "$FERRUM_EDGE_VERSION" --asset "$FERRUM_EDGE_ASSET" --sha256 "$FERRUM_EDGE_SHA256"
           echo "FERRUM_EDGE_BIN=$bin_dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"
 
-      - name: Fetch pinned ferrum-edge v1.2.0 source for schema checks
+      - name: Fetch pinned ferrum-edge v1.4.0 source for schema checks
         shell: bash
         run: |
           set -euo pipefail

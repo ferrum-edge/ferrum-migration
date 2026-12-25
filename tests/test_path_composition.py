@@ -2,7 +2,7 @@
 
 Ferrum forwards ``backend_path`` followed by the request path after the proxy's listen path, joined with
 exactly one ``/`` (inserted when neither side has one, the remainder's dropped when both do; Ferrum Edge
-v1.2.0 ``with_backend_path_parts`` / ``backend_path_layout`` in ``src/proxy/mod.rs``). The emitter forms
+v1.4.0 ``with_backend_path_parts`` / ``backend_path_layout`` in ``src/proxy/mod.rs``). The emitter forms
 the listen path from a source prefix minus one trailing ``/``. Each source derives the ``backend_path`` that
 reproduces its own composition, and reports a composition it cannot reproduce.
 """
@@ -25,7 +25,7 @@ def join(backend_path: str | None, remaining: str) -> str:
     if not backend and not remaining:
         return "/"
     if backend.endswith("/") and remaining.startswith("/"):
-        remaining = remaining[1:]  # exactly one '/' between them (Ferrum Edge v1.2.0, issue #7567)
+        remaining = remaining[1:]  # exactly one '/' between them (Ferrum Edge v1.4.0, issue #7567)
     combined = backend + ("/" if backend and remaining and not backend.endswith("/")
                           and not remaining.startswith("/") else "") + remaining
     return combined if combined.startswith("/") else "/" + combined
@@ -69,7 +69,7 @@ class ReplacedPrefixTest(unittest.TestCase):
             self.assertFalse(replaced_prefix_keeps_double_slash("prefix", prefix, rewrite), (prefix, rewrite))
 
     def test_kept_double_slash_is_reported_as_inexact(self):
-        # The source keeps both slashes (/v1/ + /x = /v1//x); Ferrum Edge v1.2.0 joins them with one.
+        # The source keeps both slashes (/v1/ + /x = /v1//x); Ferrum Edge v1.4.0 joins them with one.
         for prefix, rewrite in (("/api", "/v1/"), ("/api", "/")):
             with self.subTest(prefix=prefix, rewrite=rewrite):
                 backend, exact = replaced_prefix_backend_path("prefix", prefix, rewrite)
@@ -104,7 +104,7 @@ class NginxPathTest(unittest.TestCase):
         self.assertIn("nginx-slash-mismatch", codes(report))
 
     def test_kept_double_slash_in_uri_is_reported(self):
-        # NGINX forwards /dbl/x as /deep//x; Ferrum Edge v1.2.0 forwards /deep/x.
+        # NGINX forwards /dbl/x as /deep//x; Ferrum Edge v1.4.0 forwards /deep/x.
         result, report, _plan = nginx("""
             server { listen 80; server_name app.example.test;
               location /dbl { proxy_pass http://a.internal:8080/deep/; } }
@@ -128,7 +128,7 @@ class EnvoyPathTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/api", "app.example.test")["backend_path"], "/v1")
         raw = one_proxy(self, result.config, "/raw", "app.example.test")
         self.assertEqual(raw["backend_path"], "/")
-        # Envoy: "/" + "/x" = "//x"; Ferrum Edge v1.2.0 joins with one slash, which is reported.
+        # Envoy: "/" + "/x" = "//x"; Ferrum Edge v1.4.0 joins with one slash, which is reported.
         self.assertEqual(compose("/raw", raw["backend_path"], "/raw/x"), "/x")
         self.assertIn("envoy-rewrite-slash", codes(report))
         self.assertNotIn("envoy-exact-rewrite", codes(report))
@@ -196,7 +196,7 @@ class TraefikPathTest(unittest.TestCase):
         self.assertNotIn("traefik-path-composition", codes(report))
 
     def test_strip_and_add_with_a_trailing_slash_is_reported(self):
-        # Traefik: /api/x -> strip /api -> /x -> add /v1/ -> /v1//x; Ferrum Edge v1.2.0 forwards /v1/x.
+        # Traefik: /api/x -> strip /api -> /x -> add /v1/ -> /v1//x; Ferrum Edge v1.4.0 forwards /v1/x.
         result, report, _plan = self.convert({"strip": {"stripPrefix": {"prefixes": ["/api"]}},
                                               "add": {"addPrefix": {"prefix": "/v1/"}}}, "PathPrefix(`/api`)")
         proxy = one_proxy(self, result.config, "/api")

@@ -376,7 +376,7 @@ class CredentialHandlingTest(unittest.TestCase):
                     self.assertNotIn(value, everything(result, report))
 
     def test_nginx_runtime_template_guard_aligns_with_ferrum_edge(self):
-        # Ferrum Edge v1.2.0 rejects sensitive $(header.<name>) sources at load time while allowing non-credential
+        # Ferrum Edge v1.4.0 rejects sensitive $(header.<name>) sources at load time while allowing non-credential
         # key names such as idempotency-key.
         blocked = (
             "$http_x_hub_signature_256",
@@ -637,7 +637,7 @@ class AuthNeverSilentlySkippedTest(unittest.TestCase):
 class ImportGuidanceTest(unittest.TestCase):
     def test_database_steps_distinguish_additive_batch_from_full_restore(self):
         text = " ".join(next_steps("database", "resources.yaml", False, False, 0))
-        for needle in ("POST /batch", "additive", "POST /restore?confirm=true", "REPLACES", "GET /backup", "If-Match",
+        for needle in ("POST /batch", "additive", "POST /restore?confirm=true", "REPLACES", "GET /backup", "If-Match", "keep each proxy in one request",
                        "resource_counts", "has not runtime-tested"):
             self.assertIn(needle, text)
         file_text = " ".join(next_steps("file", "resources.yaml", False, False, 0))

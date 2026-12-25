@@ -208,7 +208,7 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
 NGINX_BUILTIN_TYPES = {"html": "text/html", "gif": "image/gif", "jpg": "image/jpeg"}
 # Ferrum Edge verifies frontend client certificates with rustls' WebPkiClientVerifier (src/tls/mod.rs), and
 # rustls-webpki builds paths with at most this many intermediate CAs (MAX_SUB_CA_COUNT, src/verify_cert.rs, 0.103.16
-# in Ferrum Edge v1.2.0). There is no setting to lower it.
+# in Ferrum Edge v1.4.0). There is no setting to lower it.
 FERRUM_CLIENT_CHAIN_MAX_INTERMEDIATES = 6
 #: NGINX's default proxy_/grpc_ connect, read and send timeouts (60s each).
 NGINX_DEFAULT_TIMEOUT_MS = 60_000

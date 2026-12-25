@@ -171,7 +171,7 @@ def main(argv):
         return 2
     command = argv[0]
     if command == "version":
-        print(json.dumps({"version": "1.2.0", "target": "selftest-fake"}, separators=(",", ":")))
+        print(json.dumps({"version": "1.4.0", "target": "selftest-fake"}, separators=(",", ":")))
         return 0
     if command == "validate":
         try:
