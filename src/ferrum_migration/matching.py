@@ -11,6 +11,9 @@ segment-boundary prefix matching, so overlap answers are conservative.
 
 from __future__ import annotations
 
+import bisect
+from collections.abc import Iterable
+
 from . import util
 
 
@@ -40,6 +43,76 @@ def hosts_overlap(a: list[str] | None, b: list[str] | None) -> bool:
     if not a or not b:
         return True
     return any(host_overlap(x, y) for x in a for y in b)
+
+
+def _parent_domains(name: str, start: int) -> list[str]:
+    """Every dot-prefixed suffix of ``name`` that begins at index ``start`` or later."""
+    found = []
+    dot = name.find(".", start)
+    while dot != -1:
+        found.append(name[dot:])
+        dot = name.find(".", dot + 1)
+    return found
+
+
+class HostOverlapIndex:
+    """The positions of host lists by name, to find every list that ``hosts_overlap`` a given one.
+
+    ``overlapping`` answers exactly what ``hosts_overlap`` answers for each list, in the order they were added, without
+    visiting the lists on unrelated hosts.
+    """
+
+    def __init__(self, host_lists: Iterable[list[str] | None]) -> None:
+        self._all: list[int] = []
+        self._any_host: list[int] = []
+        self._unknown: list[int] = []
+        self._exact: dict[str, list[int]] = {}
+        #: Wildcards by suffix (``*.example.com`` under ``.example.com``).
+        self._wildcard: dict[str, list[int]] = {}
+        #: Exact names and wildcards by every parent domain a wildcard that covers them can have.
+        self._below: dict[str, list[int]] = {}
+        for position, hosts in enumerate(host_lists):
+            self._all.append(position)
+            if hosts is None:
+                self._unknown.append(position)
+            elif not hosts:
+                self._any_host.append(position)
+            for host in hosts or ():
+                if host.startswith("*."):
+                    self._add(self._wildcard, host[1:], position)
+                    parents = _parent_domains(host[1:], 0)
+                else:
+                    self._add(self._exact, host, position)
+                    parents = _parent_domains(host, 1)
+                for parent in parents:
+                    self._add(self._below, parent, position)
+
+    @staticmethod
+    def _add(table: dict[str, list[int]], name: str, position: int) -> None:
+        positions = table.setdefault(name, [])
+        if not positions or positions[-1] != position:
+            positions.append(position)
+
+    def overlapping(self, hosts: list[str] | None, start: int = 0) -> list[int]:
+        """The positions from ``start`` on whose host list overlaps ``hosts``, ascending."""
+        if hosts is None:
+            groups = [self._any_host, self._unknown]
+        elif not hosts:
+            groups = [self._all]
+        else:
+            groups = [self._any_host]
+            for host in hosts:
+                if host.startswith("*."):
+                    groups.append(self._below.get(host[1:], []))
+                    groups += [self._wildcard.get(parent, []) for parent in _parent_domains(host[1:], 0)]
+                else:
+                    groups.append(self._exact.get(host, []))
+                    groups += [self._wildcard.get(parent, []) for parent in _parent_domains(host, 1)]
+        tails = [group[bisect.bisect_left(group, start):] for group in groups if group]
+        tails = [tail for tail in tails if tail]
+        if len(tails) <= 1:
+            return tails[0] if tails else []
+        return sorted(set().union(*tails))
 
 
 def hosts_cover(outer: list[str] | None, inner: list[str] | None) -> bool:
@@ -301,6 +374,35 @@ def receives_case_variants(source, other) -> bool:
     # other's literal is a proper literal prefix of source's: it matches source's variants when the rest of
     # source's literal has letters whose case can differ.
     return _has_letters(p[len(q):])
+
+
+class CaseVariantIndex:
+    """Routes by case-folded literal path, to leave out those ``receives_case_variants`` rejects for their path."""
+
+    def __init__(self, routes: Iterable) -> None:
+        #: Routes without a known literal path (regular expressions included) are always candidates.
+        self._uncertain: list[int] = []
+        self._by_path: dict[str, list[int]] = {}
+        for position, route in enumerate(routes):
+            if route.path_ok and route.kind in ("prefix", "exact") and isinstance(route.path, str):
+                self._by_path.setdefault(route.path.lower(), []).append(position)
+            else:
+                self._uncertain.append(position)
+        self._paths = sorted(self._by_path)
+
+    def candidates(self, source) -> set[int] | None:
+        """Positions of the routes whose path can overlap the variants of ``source``; ``None`` means every route."""
+        if not source.path_ok or source.kind not in ("prefix", "exact") or not isinstance(source.path, str):
+            return None
+        path = source.path.lower()
+        found = set(self._uncertain)
+        for length in range(len(path)):
+            found.update(self._by_path.get(path[:length], ()))
+        for index in range(bisect.bisect_left(self._paths, path), len(self._paths)):
+            if not self._paths[index].startswith(path):
+                break
+            found.update(self._by_path[self._paths[index]])
+        return found
 
 
 def _segment_exact_disjoint(a, b) -> bool:

@@ -2142,8 +2142,11 @@ class _Traefik:
                  if id(spec) in self.priority and not spec.skip]
         if len(items) > self.ctx.limits.max_precedence_routes:
             raise InputError(f"more than {self.ctx.limits.max_precedence_routes} Traefik routes for precedence analysis")
+        # Only routes whose hosts overlap can compete. Refusals change the routes, so the pairs keep their order.
+        hosts = matching.HostOverlapIndex(spec.hosts for spec, _priority, _router in items)
         for index, (a, priority_a, router_a) in enumerate(items):
-            for b, priority_b, router_b in items[index + 1:]:
+            for position in hosts.overlapping(a.hosts, index + 1):
+                b, priority_b, router_b = items[position]
                 if router_a == router_b or a.skip or b.skip or a.extra_conditions or b.extra_conditions:
                     continue
                 # Traefik evaluates TLS routers and plaintext routers in separate router tables; a router on one

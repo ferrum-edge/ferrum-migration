@@ -1176,15 +1176,24 @@ def _poison_case_variants(plan: Plan, routes: list[RouteSpec], mode: str = "both
     Without such a scope every overlapping route is refused. Unmatched variants answer 404.
     """
     opened = FRONTEND_MODES[mode]
-    scopes = [set(_scope_hosts(scope)) for scope in plan.host_scopes if scope.listen_port is None]
+    scopes = {frozenset(_scope_hosts(scope)) for scope in plan.host_scopes if scope.listen_port is None}
     sources = [
         route for route in routes
         if not route.skip and route.case_insensitive
         and ((protos := _effective_protocols(route)) is None or bool(opened & protos))
     ]
+    if not sources:
+        return
+    hosts = matching.HostOverlapIndex(route.hosts for route in routes)
+    paths = matching.CaseVariantIndex(routes)
     for source in sources:
-        closed = bool(source.hosts) and set(source.hosts) in scopes
-        for other in routes:
+        closed = bool(source.hosts) and frozenset(source.hosts) in scopes
+        # Only routes whose hosts and paths overlap the source's can receive the variants.
+        candidates = paths.candidates(source)
+        for position in hosts.overlapping(source.hosts):
+            if candidates is not None and position not in candidates:
+                continue
+            other = routes[position]
             if other is source or other.skip:
                 continue
             if closed and other.hosts is not None:
