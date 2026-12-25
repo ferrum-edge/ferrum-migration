@@ -8,6 +8,7 @@ problem so the caller can refuse it instead of emitting an invalid route.
 
 from __future__ import annotations
 
+from collections import Counter
 import functools
 import hashlib
 from decimal import Decimal, DecimalException
@@ -1278,23 +1279,40 @@ def cycle_distorts(shares: list[int], weights: list[int]) -> bool:
     return cycle != [weight // divisor for weight in weights] and shares_differ(shares, cycle)
 
 
+def _cycle_lengths(smallest: int, total: int, targets: int, distinct: int) -> list[int]:
+    """The cycle lengths worth trying, longest first, for a bounded amount of work.
+
+    Lengths above half the maximum are enough, because a shorter cycle can be doubled. With many different shares only
+    the longest are tried, and those that give the smallest share close to a whole number of requests: rounding
+    changes that share the most.
+    """
+    shortest = max(MAX_WEIGHT_CYCLE // 2, MAX_WEIGHT_CYCLE - 32_768 // distinct)
+    lengths = set(range(shortest + 1, MAX_WEIGHT_CYCLE + 1))
+    if shortest > MAX_WEIGHT_CYCLE // 2:
+        for requests in range(1, MAX_WEIGHT_CYCLE * smallest // total + 1):  # at most MAX_WEIGHT_CYCLE // targets
+            nearest = (requests * total + smallest // 2) // smallest
+            lengths.update(range(max(targets, nearest - 2), min(MAX_WEIGHT_CYCLE, nearest + 2) + 1))
+    return sorted(lengths, reverse=True)
+
+
 @functools.lru_cache(maxsize=1024)
 def _closest_weights(shares: tuple[int, ...]) -> tuple[int, ...]:
     exact = list(shares)
     weights, _outcome = fit_target_weights(exact)
     if len(exact) <= WEIGHT_CYCLE_TARGETS and shares_differ(exact, weight_cycle(weights)):
         # Weights whose own cycle fits are served exactly as written, so look for the cycle closest to the shares.
-        # Half the lengths are enough (a shorter cycle can be doubled); many targets try fewer, to bound the work.
         deviation = _share_deviation(exact, weight_cycle(weights))
         share_total = sum(exact)
-        shortest = max(MAX_WEIGHT_CYCLE // 2, MAX_WEIGHT_CYCLE - 32_768 // len(exact))
-        for length in range(MAX_WEIGHT_CYCLE, shortest, -1):
-            candidate = [max(1, (share * length + share_total // 2) // share_total) for share in exact]
-            if sum(candidate) > MAX_WEIGHT_CYCLE:
+        counts = Counter(exact)  # equal shares get equal weights
+        for length in _cycle_lengths(min(exact), share_total, len(exact), len(counts)):
+            fitted = {share: max(1, (share * length + share_total // 2) // share_total) for share in counts}
+            total = sum(fitted[share] * count for share, count in counts.items())
+            if total > MAX_WEIGHT_CYCLE:
                 continue
-            candidate_deviation = _share_deviation(exact, candidate)
+            candidate_deviation = max(abs(weight * share_total - share * total) * 10 ** 12 // (share * total)
+                                      for share, weight in fitted.items())
             if candidate_deviation < deviation:
-                weights, deviation = candidate, candidate_deviation
+                weights, deviation = [fitted[share] for share in exact], candidate_deviation
     divisor = math.gcd(*weights)
     return tuple(weight // divisor for weight in weights)
 

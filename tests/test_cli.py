@@ -5,6 +5,7 @@ import os
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -13,6 +14,7 @@ from helpers import fixture_path
 from ferrum_migration.cli import main
 from ferrum_migration.envprofile import KNOWN_SETTINGS, RUN_MODES, active_settings, conf_value
 from ferrum_migration.errors import InputError
+from ferrum_migration.safe_load import is_json
 
 OUTPUT_FILES = ("resources.yaml", "ferrum.conf", "ferrum.env", "migration-report.json", "migration-report.md")
 FIXTURES = {
@@ -59,6 +61,34 @@ class CliTest(unittest.TestCase):
     def read(self, directory, name):
         with open(os.path.join(directory, name), encoding="utf-8") as handle:
             return handle.read()
+
+    def test_json_on_stdin_keeps_json_numbers(self):
+        def convert(service, weight, *args):
+            text = """{"_format_version": "3.0", "services": [{"name": "s", "host": "pool", %s,
+                "routes": [{"name": "r", "paths": ["/"]}]}], "upstreams": [{"name": "pool", "targets": [
+                {"target": "a.internal:80", "weight": %s}, {"target": "b.internal:80", "weight": 1}]}]}"""
+            out = tempfile.mkdtemp(dir=self.temp.name)
+            stdin = io.TextIOWrapper(io.BytesIO((text % (service, weight)).encode()))
+            with mock.patch("sys.stdin", stdin):
+                code, _, stderr = run_cli("convert", "-", "--from", "kong", "--out", os.path.join(out, "o"), *args)
+            self.assertIn(code, (0, 4), stderr)
+            return yaml.safe_load(self.read(os.path.join(out, "o"), "resources.yaml"))
+
+        numbers = '"read_timeout": 3e4, "retries": 2E0, "port": 8.08e3'
+        config = convert(numbers, "1e1")
+        self.assertEqual(config, convert(numbers, "1e1", "--input-format", "json"))
+        proxy, = config["proxies"]
+        self.assertEqual((proxy["labels"]["ferrum-migration/status"], proxy["backend_read_timeout_ms"],
+                          proxy["retry"]["max_retries"]), ("migrated", 30_000, 2))
+        self.assertEqual([t["weight"] for t in config["upstreams"][0]["targets"]], [10, 1])
+        for fractional in ('"read_timeout": 1.5e0', '"retries": 25e-1', '"port": 80.5'):
+            proxy, = convert(fractional, "1")["proxies"]
+            self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused", fractional)
+
+    def test_only_json_is_detected_as_json(self):
+        for text, expected in (('{"a": 3e4}', True), (' [1]\n', True), ("{a: 1}", False), ("a: 1", False), ("3", False),
+                               ('{"a": NaN}', False), ("", False), ("[" * 100_000, False)):
+            self.assertEqual(is_json(text), expected, text[:20])
 
     def test_platforms(self):
         code, out, _ = run_cli("platforms")

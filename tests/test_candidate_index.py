@@ -128,6 +128,27 @@ class CaseVariantPoisonTest(unittest.TestCase):
             self.assertEqual(copied, [1] * 300)
 
 
+    def test_skipped_routes_are_not_indexed(self):
+        names = [f"app{i}.example.com" for i in range(100)]
+        routes = [RouteSpec(ref=f"s{i}", name=f"s{i}", hosts=names, path=f"/API/{i}", kind="exact", skip=True)
+                  for i in range(50)]
+        routes[20:20] = [RouteSpec(ref="source", name="source", hosts=names, path="/api", kind="prefix",
+                                   case_insensitive=True)]
+        routes.append(RouteSpec(ref="other", name="other", hosts=names[:1], path="/API", kind="prefix"))
+        indexed = []
+
+        class Recorded(matching.HostOverlapIndex):
+            def __init__(self, host_lists):
+                lists = list(host_lists)
+                indexed.append(len(lists))
+                super().__init__(lists)
+
+        with mock.patch.object(matching, "HostOverlapIndex", Recorded):
+            ferrum._poison_case_variants(Plan("envoy", routes=routes), routes)
+        self.assertEqual(indexed, [2])
+        self.assertEqual([route.ref for route in routes if route.refusals], ["other"])
+
+
 class TraefikPrecedenceTest(unittest.TestCase):
     def _convert(self, routers):
         result, report, _ = migrate("traefik", json.dumps({"http": {

@@ -1947,7 +1947,7 @@ class _Envoy:
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls,
                                 source_destinations={f"envoy:{name}"})
-            policy = str(raw.get("lb_policy", "ROUND_ROBIN")).upper()
+            policy = _envoy_lb_policy(raw)
             spec.algorithm = {"ROUND_ROBIN": "round_robin", "LEAST_REQUEST": "least_connections",
                               "RANDOM": "random"}.get(policy, "round_robin")
             # Envoy's RANDOM picks uniformly among hosts (random_lb.cc), without endpoint weights; with
@@ -2150,10 +2150,7 @@ class _Envoy:
                                     "that fallback is not migrated.")
         if not locality_weighted:
             return eligible, [], left_out, False, False
-        raw_policy = raw.get("lb_policy", "ROUND_ROBIN")
-        # ProtoJSON also accepts the enum number (cluster.proto LbPolicy).
-        policy = _ENVOY_LB_POLICY_NUMBERS.get(raw_policy, "") if isinstance(raw_policy, int) \
-            else str(raw_policy).upper()
+        policy = _envoy_lb_policy(raw)
         if not any(locality_weights.get(key) for key in eligible_localities):
             if policy in ("RING_HASH", "MAGLEV"):
                 # Hash-table balancers normalize host weights by locality weight (thread_aware_lb_impl.cc) and
@@ -2503,6 +2500,14 @@ _ENVOY_LB_POLICY_NUMBERS = {0: "ROUND_ROBIN", 1: "LEAST_REQUEST", 2: "RING_HASH"
                             6: "CLUSTER_PROVIDED", 7: "LOAD_BALANCING_POLICY_CONFIG"}
 
 
+def _envoy_lb_policy(raw: dict) -> str:
+    """The name of a cluster's ``lb_policy``; ProtoJSON also accepts the enum number (cluster.proto LbPolicy)."""
+    policy = raw.get("lb_policy", "ROUND_ROBIN")
+    if isinstance(policy, int):
+        return "" if isinstance(policy, bool) else _ENVOY_LB_POLICY_NUMBERS.get(policy, "")
+    return str(policy).upper()
+
+
 def _locality_weighted_targets(targets: list[Target], localities: list[str], weights: dict[str, int],
                                unweighted_hosts: bool) -> list[Target]:
     """Fold Envoy locality-weighted balancing into flat target weights.
@@ -2546,7 +2551,7 @@ def _envoy_thread_aware(raw: dict) -> bool:
     """Whether the cluster's policy is one of Envoy's hash-table balancers (RING_HASH, MAGLEV). A typed
     ``load_balancing_policy`` takes precedence over ``lb_policy`` in Envoy and is not read here, so it counts as no."""
     return not raw.get("load_balancing_policy") \
-        and str(raw.get("lb_policy", "ROUND_ROBIN")).upper() in ("RING_HASH", "MAGLEV")
+        and _envoy_lb_policy(raw) in ("RING_HASH", "MAGLEV")
 
 
 def _envoy_distribute_load(availability: list[int], total_load: int, normalized: int) -> tuple[list[int], int, int]:

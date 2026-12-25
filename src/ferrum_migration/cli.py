@@ -25,6 +25,7 @@ from . import FERRUM_EDGE_REFERENCE_COMMIT, __version__
 from .envprofile import (DATA_PLANE_LISTENERS, ENV_FILE_NAME, RUN_MODES, next_steps, render, render_env)
 from .errors import InputError, OutputError
 from .limits import ABSOLUTE_MAX_INPUT_BYTES, Limits
+from .sources import SOURCES as SOURCES  # not used here; kept importable from this module
 from .sources import (BARE_ADDRESSES_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG, DESCRIPTIONS, REAL_IP_ASSERTION_FLAG,
                       load_translator)
 
@@ -278,7 +279,7 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
         return EXIT_USAGE
     from .ferrum import EmitOptions, emit
     from .report import Report
-    from .safe_load import read_input
+    from .safe_load import is_json, read_input
     from .sources.common import SourceContext
 
     limits = Limits(max_input_bytes=args.max_input_bytes)
@@ -287,6 +288,8 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     include_secrets = getattr(args, "include_secrets", False)
     fmt = _detect_format(args.input, args.platform, args.input_format)
     text = read_input(args.input, limits)
+    if args.input == "-" and args.input_format == "auto" and fmt == "yaml" and is_json(text):
+        fmt = "json"  # the YAML loader reads JSON too, but takes numbers such as 3e4 for strings
     context = SourceContext(report=report, limits=limits, include_secrets=include_secrets,
                             traefik_controls_asserted=args.traefik_controls_asserted,
                             kong_trusted_ips_empty=args.kong_trusted_ips_empty,

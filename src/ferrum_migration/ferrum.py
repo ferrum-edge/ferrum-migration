@@ -1187,15 +1187,16 @@ def _poison_case_variants(plan: Plan, routes: list[RouteSpec], mode: str = "both
     ]
     if not sources:
         return
-    hosts = matching.HostOverlapIndex(route.hosts for route in routes)
-    paths = matching.CaseVariantIndex(routes)
+    served = [route for route in routes if not route.skip]
+    hosts = matching.HostOverlapIndex(route.hosts for route in served)
+    paths = matching.CaseVariantIndex(served)
     for source in sources:
         closed = bool(source.hosts) and frozenset(source.hosts) in scopes
         # Only routes whose hosts and paths overlap the source's can receive the variants: visit the fewer of both.
         narrower = min(hosts.spans(source.hosts), paths.spans(source), key=matching.span_size)
         for position in matching.span_positions(narrower):
-            other = routes[position]
-            if other is source or other.skip or not matching.receives_case_variants(source, other):
+            other = served[position]
+            if other is source or not matching.receives_case_variants(source, other):
                 continue
             if closed and other.hosts is not None:
                 pairs = matching.overlapping_tier_pairs(source.hosts, other.hosts)

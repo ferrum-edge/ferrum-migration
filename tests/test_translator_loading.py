@@ -64,6 +64,13 @@ class TranslatorLoadingTest(unittest.TestCase):
                               env={**os.environ, "PYTHONPATH": SRC})
         self.assertEqual(done.stdout.split(), ["kong", "kong"])
 
+    def test_the_registry_is_importable_from_the_cli(self):
+        script = ("import sys\nfrom ferrum_migration.cli import SOURCES\n"
+                  "print(*SOURCES, any('ferrum_migration.sources.' + n in sys.modules for n in SOURCES))")
+        done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True,
+                              env={**os.environ, "PYTHONPATH": SRC})
+        self.assertEqual(done.stdout.split(), [*sources.DESCRIPTIONS, "False"])
+
     def test_informational_commands_load_no_translator(self):
         for args in (("--version",), ("--help",), ("check", "--help"), ("platforms",)):
             with self.subTest(args=args):

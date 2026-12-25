@@ -1945,12 +1945,11 @@ _SHARE_BITS = 1024
 
 
 def _reduced_weights(weights: list[int]) -> list[int]:
-    """The same ratios in small numbers: divided by the common divisor, or shortened when absurdly large."""
-    excess = max(weights).bit_length() - _WEIGHT_BITS
-    if excess > 0:
-        return [max(1, weight >> excess) for weight in weights]
+    """The same ratios in small numbers: divided by the common divisor, then shortened if still absurdly large."""
     divisor = math.gcd(*weights)
-    return [weight // divisor for weight in weights]
+    reduced = [weight // divisor for weight in weights]
+    excess = max(reduced).bit_length() - _WEIGHT_BITS
+    return [max(1, weight >> excess) for weight in reduced] if excess > 0 else reduced
 
 
 class MergedTargets(NamedTuple):

@@ -137,7 +137,8 @@ class MergedSplitTest(unittest.TestCase):
             return {"load_balancing_weight": weight, "endpoint": {"address": {"socket_address": {
                 "address": f"{name}.internal", "port_value": 80}}}}
 
-        for policy, expected in (("RANDOM", [1000, 1, 1]), ("ROUND_ROBIN", [1500, 2, 1])):
+        for policy, expected in (("RANDOM", [1000, 1, 1]), (3, [1000, 1, 1]), ("ROUND_ROBIN", [1500, 2, 1]),
+                                 (0, [1500, 2, 1])):
             with self.subTest(policy=policy):
                 result, _, _ = envoy_split(500, 1, {"lb_policy": policy, "load_assignment": {"endpoints": [
                     {"lb_endpoints": [endpoint("canary", 2), endpoint("canary2", 1)]}]}})
@@ -217,6 +218,33 @@ class WeightArithmeticTest(unittest.TestCase):
     def test_weights_the_cycle_would_distort_are_replaced(self):
         # As written, Ferrum's cycle gives the third target 22% to 63% more than its share.
         self.assertEqual(util.scale_shares([5000, 5000, 3]), ([3333, 3333, 2], False, False))
+
+    def test_many_targets_reach_shorter_cycles(self):
+        # 5010:1 over 20 equal stable servers is 250.5 each to 1; 250 and 251 are equally close (0.2%).
+        weights, approximate, distorted = util.scale_shares([501] * 20 + [2])
+        self.assertIn(weights, ([250] * 20 + [1], [251] * 20 + [1]))
+        self.assertFalse(approximate or distorted)
+        # The same with 20 different stable shares, too many to try every length.
+        shares = [50_100 + i for i in range(20)] + [200]
+        weights, approximate, distorted = util.scale_shares(shares)
+        self.assertFalse(approximate or distorted)
+        self.assertFalse(util.shares_differ(shares, util.weight_cycle(weights)))
+
+    def test_the_search_is_bounded(self):
+        for targets in range(1, util.WEIGHT_CYCLE_TARGETS + 1):
+            for smallest, total in ((1, targets), (1, 10 ** 30), (3, 3 * targets + 1), (2, 10_022)):
+                lengths = util._cycle_lengths(smallest, max(total, targets * smallest), targets, targets)
+                self.assertLessEqual(len(lengths) * targets, 32_768 + 5 * util.MAX_WEIGHT_CYCLE)
+                self.assertLessEqual(max(lengths), util.MAX_WEIGHT_CYCLE)
+
+    def test_common_factors_are_divided_out_before_shortening(self):
+        # A common factor above 128 bits, as Envoy's locality folding can produce.
+        factor = (2 ** 26 + 1) * (2 ** 26 + 3) * (2 ** 26 + 5) * (2 ** 26 + 9) * (2 ** 26 + 13)
+        merged = merge_weighted_targets([
+            (6, [Target(f"t{i}", 80, weight * factor) for i, weight in enumerate((2, 1, 1, 1, 1))]),
+            (1, [Target("other", 80, 1)])])
+        self.assertEqual([target.weight for target in merged.targets], [2, 1, 1, 1, 1, 1])
+        self.assertFalse(merged.approximate or merged.cycle_distorts)
 
     def test_shares_beyond_float_range(self):
         weights, approximate, _ = util.scale_shares([10 ** 400, 1])

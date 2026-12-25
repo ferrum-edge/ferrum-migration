@@ -2274,10 +2274,12 @@ def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
                           "sync_mode: redis is configured (Redis settings and passwords are not migrated).",
                           "Run a single Ferrum node or configure rate_limiting sync_mode: redis.")
     if capped:
+        scope = ("Kong's number applied to all nodes together, so several Ferrum nodes can admit more in total "
+                 "(kong-rate-limit-policy)." if policy in ("cluster", "redis") else
+                 "Both gateways count on each node, so a client can be limited earlier than in Kong.")
         self.report.warning("kong-rate-limit-capped", ref,
                             f"Kong allowed {' and '.join(capped)}; Ferrum accepts at most "
-                            f"{util.MAX_RATE_LIMIT_REQUESTS} per window, so that is the limit written. It is stricter "
-                            "than the source: clients can be limited earlier, never later.",
+                            f"{util.MAX_RATE_LIMIT_REQUESTS} per window, so that lower number is written. {scope}",
                             "Use a shorter window with an equivalent rate if clients can reach the lower limit.")
     plugin_config = {"limit_by": limit_by, "limits": [dict(scope="default", **windows)],
                      "expose_headers": config.get("hide_client_headers") is not True}

@@ -28,7 +28,11 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 - Kong: invalid `retries`, timeouts and `port` refuse the service's routes. `retries: -1` was written as is and Ferrum
   refused the file. Retries above 100 (`kong-retries-capped`), a timeout of 0 (`kong-timeout-zero`), a service port of 0
   (`kong-port-zero`), invalid target weights and unusable health check numbers are reported. A rate limit above 1,000,000
-  requests per window is written as 1,000,000, Ferrum's maximum (`kong-rate-limit-capped`) (#92).
+  requests per window is written as 1,000,000 per Ferrum node, Ferrum's maximum (`kong-rate-limit-capped`) (#92).
+- JSON on standard input is read as JSON without `--input-format json`, for every source. It was read as YAML, which
+  took numbers such as `3e4` for strings (#92).
+- Envoy: a numeric `lb_policy` (for example `3` for `RANDOM`) means the same as its name. It became round robin with
+  warning `envoy-lb-policy` (#95).
 - NGINX and Kong: a regular expression that ends in a `(?x)` comment keeps its prefix match. The converter appended `.*`
   inside the comment, so `~ "^(?x)/api # note"` matched only `/api` and not `/api/orders`. The comment is now removed.
 - Envoy outlier detection: with separately counted local-origin failures, failure-percentage ejection is reported only

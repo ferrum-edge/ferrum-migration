@@ -2034,7 +2034,17 @@ class KongSourceDefaultsTest(unittest.TestCase):
                 self.assertEqual(len(messages), int(capped))
                 if capped:
                     self.assertIn("1000001 requests per hour", messages[0])
-                    self.assertIn("stricter", messages[0])
+                    self.assertIn("lower number", messages[0])
+
+    def test_capped_limit_makes_no_promise_across_nodes(self):
+        for policy, shared in (("local", False), ("cluster", True), ("redis", True)):
+            with self.subTest(policy=policy):
+                _, report, _ = self._convert(plugins=[{"name": "rate-limiting", "config": {
+                    "hour": 1_000_001, "limit_by": "service", "policy": policy}}])
+                message, = (c.message for c in report.ordered() if c.code == "kong-rate-limit-capped")
+                self.assertEqual("several Ferrum nodes can admit more in total" in message, shared)
+                self.assertEqual("limited earlier" in message, not shared)
+                self.assertNotIn("never later", message)
 
     def test_scoped_limit_overrides_a_capped_global_one(self):
         limiter = {"name": "rate-limiting", "config": {"hour": 1_000_001, "limit_by": "service"}}
