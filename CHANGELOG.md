@@ -10,7 +10,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
-## [1.4.0] - 2026-12-25
+## [1.4.0] - 2026-12-26
 
 Targets **Ferrum Edge `v1.4.0`** (`51db83be5d135b3d0351914a5555d52622a98865`), replacing `v1.2.0`. All Ferrum products
 move to version 1.4.0 together, so there is no ferrum-migration 1.3.0.
