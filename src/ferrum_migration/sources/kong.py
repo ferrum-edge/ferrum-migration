@@ -1510,8 +1510,8 @@ class _Kong:
         elif retries:
             if retries > util.MAX_RETRIES:
                 self.report.warning("kong-retries-capped", ref,
-                                    f"The service allows {retries} retries, more than Ferrum's maximum: a migrated "
-                                    f"route retries at most {util.MAX_RETRIES} times.")
+                                    "The service allows more retries than Ferrum's maximum: a migrated route retries "
+                                    f"at most {util.MAX_RETRIES} times.")
             result["retry"] = {"max_retries": min(retries, util.MAX_RETRIES), "retry_on_connect_failure": True,
                                "retryable_status_codes": []}
         return result
