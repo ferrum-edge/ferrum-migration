@@ -278,8 +278,11 @@ settings of `ferrum.conf`, one `KEY=value` per line, for `docker run --env-file`
 and Kubernetes `envFrom`. Env files have no portable quoting or escaping (Docker and Kubernetes keep
 every character; Compose's default parser strips quotes, interpolates `$`, handles `\` and treats
 ` #` as a comment), so a value containing whitespace, a quote, `$`, `\`, `#` or a backtick rejects
-the input with exit 3, as does a line over 4096 bytes (`kubectl create configmap --from-env-file`
-reads lines with Go's 64 KiB scanner and silently drops longer ones and everything after them). A profile that disables a listener reports `settings-env-precedence` (warning
+the input with exit 3, as does a line over 4096 bytes (UTF-8 bytes of `KEY=value` with its newline).
+That limit is this tool's portability policy, not one of the loaders: `kubectl create configmap
+--from-env-file` can silently drop a line that is too long for its reader and everything after it (one
+tested version did so above 64 KiB), and the tool stays far below without relying on a version's
+threshold. A profile that disables a listener reports `settings-env-precedence` (warning
 for the plaintext listener, info for HTTPS), and the next steps pass `--mode file`, `--env-file` and
 the output owner's UID (the files are 0600; the image runs as UID 65532). The README lists the
 other sources that must not set the same variables (Compose `environment:`, Kubernetes `env` and later

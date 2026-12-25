@@ -3,13 +3,14 @@
 Exit codes:
 
 * 0 - migrated; no error-level caveats (warnings allowed unless ``--strict``)
-* 1 - internal error (no output written)
+* 1 - internal error (no output written, unless it happened while or after ``convert`` wrote its files)
 * 2 - usage error
 * 3 - input rejected (syntax, limits, unsupported shape; no output written)
-* 4 - output written, but it contains items that require review (error-level
-  caveats: refused or fail-closed routes, unmigrated credentials...), or
-  warnings with ``--strict``
-* 5 - output could not be written safely
+* 4 - output written by ``convert`` (only printed by ``check``), but it contains
+  items that require review (error-level caveats: refused or fail-closed
+  routes, unmigrated credentials...), or warnings with ``--strict``
+* 5 - output could not be written safely (files published before the failure
+  can remain)
 """
 
 from __future__ import annotations

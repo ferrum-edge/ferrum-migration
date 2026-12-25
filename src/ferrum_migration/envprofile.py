@@ -337,9 +337,10 @@ def render_env(profile: str, run_mode: str) -> str:
 #: interpolation), backslashes (escapes) and ``#``/backticks.
 ENV_UNSAFE = re.compile(r"[\s\"'`$\\#]")
 
-#: Longest ``KEY=value`` line (UTF-8 bytes, newline included) written to ``ferrum.env``. ``kubectl create configmap
-#: --from-env-file`` reads lines with Go's bufio.Scanner (64 KiB default buffer) and silently drops an over-long line
-#: and everything after it; 4096 bytes (PATH_MAX on Linux) keeps every loader well inside its limits.
+#: Longest ``KEY=value`` line (UTF-8 bytes, newline included) written to ``ferrum.env``. This is the converter's own
+#: portability policy: ``kubectl create configmap --from-env-file`` can silently drop an over-long line and everything
+#: after it, at a length that depends on its version (Go's bufio.Scanner defaults to 64 KiB). 4096 bytes (PATH_MAX on
+#: Linux) stays well below that.
 MAX_ENV_LINE_BYTES = 4096
 
 #: What a data plane must set when a control-plane profile's resources are served on one protocol only.

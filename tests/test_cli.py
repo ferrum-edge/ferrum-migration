@@ -451,6 +451,27 @@ class CliTest(unittest.TestCase):
         self.assertIn("output may be incomplete", err)
         self.assertNotIn("boom", err)
 
+    def test_a_failed_publication_can_leave_files_behind(self):
+        # The exit-code table: codes 1 and 5 do not promise an empty directory once publication started.
+        from unittest import mock
+
+        from ferrum_migration import writer
+        from ferrum_migration.errors import OutputError
+
+        write_one = writer._write_one_dir_fd
+        for error, expected in ((OutputError("failed"), 5), (RuntimeError("boom"), 1)):
+            def fail_on_profile(dir_fd, name, content, force, error=error):
+                if name == "ferrum.conf":
+                    raise error
+                write_one(dir_fd, name, content, force)
+
+            out = self.out_dir(f"partial-{expected}")
+            with self.subTest(code=expected), mock.patch.object(writer, "_write_one_dir_fd", fail_on_profile):
+                code, _out, _err = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx",
+                                           "--out", out)
+                self.assertEqual(code, expected)
+                self.assertEqual(os.listdir(out), ["resources.yaml"])
+
     def test_check_prints_report_without_writing(self):
         code, stdout, _ = run_cli("check", fixture_path("envoy", "envoy.yaml"), "--from", "envoy", "--json")
         self.assertEqual(code, 4)
@@ -732,8 +753,8 @@ class CliTest(unittest.TestCase):
                       render_env("FERRUM_MODE=file\nFERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH=/etc/ca-1.pem\n", "file"))
 
     def test_env_file_lines_are_bounded_for_every_loader(self):
-        # kubectl create configmap --from-env-file drops a line over Go's 64 KiB scanner buffer (and every line after
-        # it) without an error; lines are capped at 4096 bytes, newline included.
+        # kubectl create configmap --from-env-file can drop an over-long line (and every line after it) without an
+        # error. The converter's own limit is 4096 bytes, newline included.
         from ferrum_migration.envprofile import MAX_ENV_LINE_BYTES, render_env
         from ferrum_migration.errors import InputError
         key = "FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH"
