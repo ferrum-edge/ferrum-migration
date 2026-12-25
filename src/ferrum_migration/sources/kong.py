@@ -33,6 +33,7 @@ STREAM_PROTOCOLS = {"tcp", "tls", "udp", "tls_passthrough"}
 #: Kong service schema defaults (kong/db/schema/entities/services.lua).
 KONG_DEFAULT_TIMEOUT_MS = 60_000
 KONG_DEFAULT_RETRIES = 5
+KONG_MAX_RETRIES = 32_767
 TLS_PROTOCOLS = {"https", "grpcs", "wss"}
 SERVICE_SCHEMES = {"http": "http", "grpc": "http", "ws": "http", "https": "https", "grpcs": "https", "wss": "https"}
 OBSERVABILITY_PLUGINS = {
@@ -1435,7 +1436,14 @@ class _Kong:
         else:
             protocol = str(service.get("protocol") or "http")
             host = service.get("host")
-            port = util.parse_port(service.get("port")) or (443 if protocol in TLS_PROTOCOLS else 80)
+            raw_port = service.get("port")
+            port_number = util.as_int(raw_port)
+            port = util.parse_port(port_number) or (443 if protocol in TLS_PROTOCOLS else 80)
+            # Kong accepts 0, and ignores the port of a service whose host names an upstream.
+            names_upstream = isinstance(host, str) and host in self.upstreams
+            if raw_port is not None and util.parse_port(port_number) is None \
+                    and not (port_number == 0 and names_upstream):
+                result["problems"].append("service port is not an integer in 1-65535")
             path = service.get("path") or ""
         scheme = SERVICE_SCHEMES.get(protocol)
         if scheme is None:
@@ -1476,10 +1484,20 @@ class _Kong:
         for field_name, attr in (("connect_timeout", "connect"), ("read_timeout", "read"), ("write_timeout", "write")):
             raw_value = service.get(field_name)
             value = KONG_DEFAULT_TIMEOUT_MS if raw_value is None else util.as_int(raw_value)
-            if value is not None:
-                result[attr] = value
+            if value is None or value < 0:
+                result["problems"].append(f"service {field_name} is not a non-negative integer")
+                continue
+            if value == 0:
+                self.report.warning("kong-timeout-zero", ref,
+                                    f"The service sets {field_name}: 0, which is not carried over: the route uses "
+                                    "Ferrum's default for this timeout (5 seconds to connect, 30 seconds to read or "
+                                    "write).", f"Set {field_name} to the intended number of milliseconds.")
+            result[attr] = value
         raw_retries = service.get("retries")
         retries = KONG_DEFAULT_RETRIES if raw_retries is None else util.as_int(raw_retries)
+        if retries is None or not 0 <= retries <= KONG_MAX_RETRIES:
+            result["problems"].append(f"service retries is not an integer in 0-{KONG_MAX_RETRIES}")
+            return result
         if retries and protocol in ("grpc", "grpcs"):
             # An effective Ferrum retry block makes Ferrum collect the whole request before the first attempt
             # (ferrum-edge docs/retry.md, Request Body Handling), while Kong streams gRPC: emitting it would stall
@@ -1491,6 +1509,10 @@ class _Kong:
                                 "target fails instead of moving to another target.",
                                 "Add health checks to the Ferrum upstream so failed targets leave the rotation.")
         elif retries:
+            if retries > util.MAX_RETRIES:
+                self.report.warning("kong-retries-capped", ref,
+                                    f"The service allows {retries} retries, more than Ferrum's maximum: a migrated "
+                                    f"route retries at most {util.MAX_RETRIES} times.")
             result["retry"] = {"max_retries": min(retries, util.MAX_RETRIES), "retry_on_connect_failure": True,
                                "retryable_status_codes": []}
         return result
@@ -1507,9 +1529,11 @@ class _Kong:
         for target in seq(raw.get("targets")):
             if not isinstance(target, dict):
                 continue
-            weight = util.as_int(target.get("weight"))
-            weight = 100 if weight is None else weight
-            if weight <= 0:
+            weight = 100 if target.get("weight") is None else util.as_int(target["weight"])
+            if weight is None or weight < 0:
+                self.report.error("kong-target-invalid", ref, "A target's weight is not a non-negative integer; skipped.")
+                continue
+            if weight == 0:
                 continue
             failover = target.get("failover")
             if failover is not None and not isinstance(failover, bool):
@@ -1599,6 +1623,11 @@ class _Kong:
         healthy = mapping(active.get("healthy"))
         unhealthy = mapping(active.get("unhealthy"))
         interval = util.as_int(healthy.get("interval")) or util.as_int(unhealthy.get("interval")) or 0
+        if interval <= 0 and any(side.get("interval") is not None and util.as_int(side["interval"]) != 0
+                                 for side in (healthy, unhealthy)):
+            self.report.warning("kong-health-checks", ref,
+                                "The active health check interval is not a positive whole number of seconds; active "
+                                "health check omitted.")
         if interval > 0:
             probe = {"http": "http", "https": "http", "tcp": "tcp", "grpc": "grpc", "grpcs": "grpc"}.get(
                 str(active.get("type") or "http"), "http")
@@ -1646,6 +1675,10 @@ class _Kong:
         passive = mapping(mapping(checks.get("passive")).get("unhealthy"))
         failures = max(util.as_int(passive.get("http_failures")) or 0, util.as_int(passive.get("tcp_failures")) or 0,
                        util.as_int(passive.get("timeouts")) or 0)
+        if any(passive.get(key) is not None and (util.as_int(passive[key]) is None or util.as_int(passive[key]) < 0)
+               for key in ("http_failures", "tcp_failures", "timeouts")):
+            self.report.warning("kong-health-checks", ref,
+                                "A passive health check threshold is not a non-negative integer and was ignored.")
         if failures > 0:
             entry = {"unhealthy_threshold": min(failures, 1000)}
             statuses = passive.get("http_statuses")
@@ -2214,6 +2247,8 @@ def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
         number = util.as_int(value)
         if number is None or number <= 0:
             return ("refuse", f"{unit} limit is not a positive integer")
+        if number > util.MAX_RATE_LIMIT_REQUESTS:
+            return ("refuse", f"{unit} limit exceeds Ferrum's maximum of {util.MAX_RATE_LIMIT_REQUESTS} requests")
         windows[field_name] = number
     for unit in ("day", "month", "year"):
         if config.get(unit) is not None:

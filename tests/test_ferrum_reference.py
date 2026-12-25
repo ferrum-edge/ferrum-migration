@@ -164,11 +164,13 @@ class FerrumSourceSchemaTest(unittest.TestCase):
 
     def test_numeric_limits_match_the_source(self):
         balancer = self.read_source("src/load_balancer.rs")
+        rate_limit = self.read_source("src/plugins/utils/rate_limit.rs")
         for source, name, value in (
                 (self.types, "MAX_TARGET_WEIGHT", util.MAX_TARGET_WEIGHT), (self.types, "MAX_RETRIES", util.MAX_RETRIES),
                 (self.types, "MAX_TIMEOUT_MS", util.MAX_TIMEOUT_MS),
                 (balancer, "WRR_MAX_SCHEDULE_LEN", util.MAX_WEIGHT_CYCLE),
-                (balancer, "MAX_BITSET_TARGETS", util.WEIGHT_CYCLE_TARGETS)):
+                (balancer, "MAX_BITSET_TARGETS", util.WEIGHT_CYCLE_TARGETS),
+                (rate_limit, "MAX_RATE_LIMIT_MAX_REQUESTS", util.MAX_RATE_LIMIT_REQUESTS)):
             with self.subTest(name=name):
                 found = re.search(rf"const {name}: \w+ = ([0-9_]+);", source)
                 self.assertIsNotNone(found)

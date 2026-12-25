@@ -1961,6 +1961,65 @@ class KongSourceDefaultsTest(unittest.TestCase):
         result, _, _ = self._convert(retries=2)
         self.assertEqual(one_proxy(self, result.config, "/")["retry"]["max_retries"], 2)
 
+    def test_invalid_numbers_refuse_the_route(self):
+        # Ferrum rejects the whole file for a negative retry count (u32); Kong's schema rejects each of these.
+        for fields in ({"retries": -1}, {"retries": "many"}, {"retries": 1.5}, {"retries": True}, {"retries": 32768},
+                       {"protocol": "grpc", "retries": -1}, {"connect_timeout": -1}, {"read_timeout": "soon"},
+                       {"write_timeout": 0.5}, {"port": -1}, {"port": "http"}, {"port": 65536}):
+            with self.subTest(fields=fields):
+                result, report, _ = self._convert(**fields)
+                proxy = one_proxy(self, result.config, "/")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertNotIn("retry", proxy)
+                self.assertIn("route-refused", codes(report, "error"))
+        result, _, _ = self._convert(host="orders.example.test", port=0)
+        self.assertEqual(one_proxy(self, result.config, "/")["labels"]["ferrum-migration/status"], "refused")
+        # Kong ignores the port of a service that names an upstream.
+        result, _, _ = self._convert(port=0)
+        self.assertEqual(one_proxy(self, result.config, "/")["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_retry_count_boundaries(self):
+        for retries, emitted, capped in ((1, 1, False), (100, 100, False), (101, 100, True), (32767, 100, True)):
+            with self.subTest(retries=retries):
+                result, report, _ = self._convert(retries=retries)
+                self.assertEqual(one_proxy(self, result.config, "/")["retry"]["max_retries"], emitted)
+                self.assertEqual("kong-retries-capped" in codes(report, "warning"), capped)
+
+    def test_zero_timeout_is_reported(self):
+        result, report, _ = self._convert(read_timeout=0)
+        self.assertNotIn("backend_read_timeout_ms", one_proxy(self, result.config, "/"))
+        self.assertIn("kong-timeout-zero", codes(report, "warning"))
+
+    def test_invalid_target_weight_is_reported(self):
+        for weight in (-1, "heavy", 1.5):
+            with self.subTest(weight=weight):
+                result, report, _ = migrate("kong", yaml.safe_dump({
+                    "_format_version": "3.0",
+                    "services": [{"name": "s", "host": "pool", "routes": [{"name": "r", "paths": ["/"]}]}],
+                    "upstreams": [{"name": "pool", "targets": [{"target": "a.internal:80", "weight": weight},
+                                                               {"target": "b.internal:80"},
+                                                               {"target": "c.internal:80", "weight": 0}]}]}))
+                self.assertEqual([t["host"] for t in result.config["upstreams"][0]["targets"]], ["b.internal"])
+                self.assertIn("kong-target-invalid", codes(report, "error"))
+
+    def test_unusable_health_check_numbers_are_reported(self):
+        for checks in ({"active": {"healthy": {"interval": 0.5}}}, {"active": {"unhealthy": {"interval": -5}}},
+                       {"passive": {"unhealthy": {"http_failures": -1}}}):
+            with self.subTest(checks=checks):
+                result, report, _ = migrate("kong", yaml.safe_dump({
+                    "_format_version": "3.0",
+                    "services": [{"name": "s", "host": "pool", "routes": [{"name": "r", "paths": ["/"]}]}],
+                    "upstreams": [{"name": "pool", "healthchecks": checks, "targets": [{"target": "a.internal:80"}]}]}))
+                self.assertNotIn("health_checks", result.config["upstreams"][0])
+                self.assertIn("kong-health-checks", codes(report, "warning"))
+
+    def test_rate_limit_above_the_ferrum_maximum_is_refused(self):
+        for limit, status in ((1_000_000, "migrated"), (1_000_001, "refused")):
+            with self.subTest(limit=limit):
+                result, _, _ = self._convert(plugins=[{"name": "rate-limiting", "config": {
+                    "hour": limit, "limit_by": "service"}}])
+                self.assertEqual(one_proxy(self, result.config, "/")["labels"]["ferrum-migration/status"], status)
+
     def test_post_connect_retries_are_reported(self):
         _, report, _ = self._convert()
         self.assertIn("kong-retries-post-connect", codes(report, "warning"))
