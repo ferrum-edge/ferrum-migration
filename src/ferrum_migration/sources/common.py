@@ -60,7 +60,8 @@ def retry_buffering_message(source: str, count: int) -> str:
     ferrum-edge ``src/proxy/mod.rs``: ``stream_request_body = !has_retry && ...``, so a request an effective retry
     applies to is collected before the first attempt. The collection is bounded by ``backend_read_timeout_ms`` as a
     total deadline (408 when it expires) and charged to ``FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES`` (503 when the
-    budget cannot cover it; docs/configuration.md).
+    budget cannot cover it; docs/configuration.md). The target's name is resolved before the body is read, except for
+    gRPC and HTTP/3 requests, so an upload is not retried after a failed lookup (docs/retry.md).
     """
     return (f"{count} route(s) get a Ferrum retry block. Ferrum holds the whole request body of a request a retry "
             "applies to in memory before the first attempt, instead of streaming it, so that it can resend it: the "
@@ -68,6 +69,9 @@ def retry_buffering_message(source: str, count: int) -> str:
             "bodies share the FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES budget (256 MiB by default, across all "
             "requests), so uploads are refused with 503 while it is exhausted and a single upload larger than the "
             "budget (and any body above 4 GiB - 1 byte, whatever the budget) is always refused. "
+            "Ferrum looks up the backend's name before it reads the body of an HTTP/1.1 or HTTP/2 request (gRPC "
+            "excepted), so an upload whose first server has a name that does not resolve gets 502 and is not sent to "
+            "another server. "
             f"{source} spools large bodies to disk and bounds only the idle time between two reads. For the requests "
             "a retry applies to, Ferrum checks the body limit on the collected body, so an oversized upload is "
             "refused with 413 before the backend sees any of it; a body-size streaming caveat in this report applies "
@@ -183,7 +187,7 @@ _SENSITIVE_WORDS = (
     "csrf",
     "xsrf",
 )
-#: Additional stems Ferrum Edge v1.2.0 rejects in ``$(header.<name>)`` templates
+#: Additional stems Ferrum Edge v1.4.0 rejects in ``$(header.<name>)`` templates
 #: (``request_transformer::template_source_name_is_sensitive`` / ``metadata_redaction::is_sensitive_header_name``).
 _EDGE_TEMPLATE_EXTRA_STEMS = (
     "passw",
@@ -445,7 +449,7 @@ def _has_edge_key_material(tokens: list[str]) -> bool:
 
 
 def is_edge_sensitive_template_header(name: str) -> bool:
-    """Whether Ferrum Edge v1.2.0 rejects ``$(header.<name>)`` for this header name.
+    """Whether Ferrum Edge v1.4.0 rejects ``$(header.<name>)`` for this header name.
 
     Mirrors ``request_transformer::template_source_name_is_sensitive`` (built-in credential headers plus
     ``metadata_redaction::is_sensitive_header_name``): blocks credential stems, credential-class tokens,
@@ -951,7 +955,7 @@ _CORS_MAX_COMPILED_COST = 512
 
 
 def _cors_regex_problem(pattern: str) -> str | None:
-    """Validate that a CORS origin regex stays within Ferrum Edge v1.2.0's Rust regex limits.
+    """Validate that a CORS origin regex stays within Ferrum Edge v1.4.0's Rust regex limits.
 
     Ferrum wraps each origin regex as ``^(?:<pattern>)$`` and compiles it with
     ``nest_limit(24)``, ``size_limit(64 KiB)``, and ``dfa_size_limit(64 KiB)``.
@@ -1680,7 +1684,7 @@ def is_loopback_ip_literal(host: str) -> bool:
 
 
 def correlation_id_header_ok(name: Any) -> bool:
-    """Whether ``name`` is accepted by Ferrum Edge v1.2.0 ``correlation_id.header_name``."""
+    """Whether ``name`` is accepted by Ferrum Edge v1.4.0 ``correlation_id.header_name``."""
     if not isinstance(name, str):
         return False
     trimmed = name.strip()
@@ -1706,7 +1710,7 @@ def compression_config(
     remove_accept_encoding: bool | None = None,
     weaken_strong_etag: bool | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.2.0 ``compression`` plugin config, rejecting unsupported values."""
+    """Build a Ferrum Edge v1.4.0 ``compression`` plugin config, rejecting unsupported values."""
     config: dict[str, Any] = {}
     if algorithms is not None:
         if not isinstance(algorithms, list) or not algorithms:
@@ -1790,7 +1794,7 @@ def fault_injection_config(
     delay: dict[str, Any] | None = None,
     match_headers: dict[str, str] | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.2.0 ``fault_injection`` config."""
+    """Build a Ferrum Edge v1.4.0 ``fault_injection`` config."""
     config: dict[str, Any] = {}
     if abort is not None:
         status = util.as_int(abort.get("status_code"))
@@ -1844,7 +1848,7 @@ def fault_injection_config(
 
 
 def _is_valid_mirror_host(norm_host: str) -> bool:
-    """Mirror Ferrum Edge v1.2.0 ``request_mirror::parse_mirror_host`` host rules.
+    """Mirror Ferrum Edge v1.4.0 ``request_mirror::parse_mirror_host`` host rules.
 
     Accepts canonical IPv4/IPv6 literals (without IPv6 ``%`` zone identifiers) and plain ASCII DNS
     domain names whose labels avoid IDNA/Punycode (``xn--``) UTS #46 edge cases and whose final
@@ -1882,7 +1886,7 @@ def request_mirror_config(
     mirror_request_body: bool | None = None,
     max_body_bytes: int | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.2.0 ``request_mirror`` config."""
+    """Build a Ferrum Edge v1.4.0 ``request_mirror`` config."""
     norm_host = util.normalize_backend_host(host)
     if norm_host is None or not _is_valid_mirror_host(norm_host):
         return None, "mirror_host is not a valid hostname or IP address"

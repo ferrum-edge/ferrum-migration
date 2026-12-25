@@ -171,7 +171,7 @@ class EmitterTest(unittest.TestCase):
         _result, report = run([route("t", "/t", read_timeout_ms=60_000)])
         self.assertIn("timeout-approximate", codes(report, "warning"))
         msg = next(c.message for c in report.caveats if c.code == "timeout-approximate")
-        self.assertIn("Ferrum Edge v1.2.0", msg)
+        self.assertIn("Ferrum Edge v1.4.0", msg)
         self.assertIn("applied separately to three phases", msg)
         self.assertIn("including the time the client takes to send a streamed request body", msg)
         self.assertIn("collecting a buffered client request body before dispatch", msg)

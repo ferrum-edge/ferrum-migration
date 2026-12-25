@@ -1034,7 +1034,7 @@ class KongExtendedPluginsAndConsumersTest(unittest.TestCase):
         self.assertEqual(own_plugins_of(tls_res.config, tls_p), [])
         self.assertIn("kong-correlation-id", codes(tls_rep, "warning"))
 
-        # Default-protocol correlation-id migrates without any Ferrum trigger (Ferrum Edge v1.2.0 rejects triggers
+        # Default-protocol correlation-id migrates without any Ferrum trigger (Ferrum Edge v1.4.0 rejects triggers
         # on correlation_id, and omitting triggers keeps WebSocket upgrades over HTTP/HTTPS routes tagged);
         # stream-only protocols ([tcp]) are skipped, and a restricted route-level correlation-id suppresses the
         # global plugin and omits with a warning.
@@ -2081,7 +2081,8 @@ class KongSourceDefaultsTest(unittest.TestCase):
         buffering = [c for c in report.caveats if c.code == "kong-retries-buffering"]
         self.assertEqual(len(buffering), 1)
         self.assertEqual(buffering[0].severity, "warning")
-        for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", "256 MiB"):
+        for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", "256 MiB",
+                     "does not resolve gets 502"):
             self.assertIn(text, buffering[0].message)
         self.assertIn("retries: 0", buffering[0].action)
         self.assertEqual(sum(c.code == "kong-retries-post-connect" for c in report.caveats), 1)

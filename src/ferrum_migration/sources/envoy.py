@@ -798,7 +798,7 @@ class _Envoy:
             hcm_plugins.append(PluginSpec("compression", hcm_compressors[0], ref))
             self.report.warning("envoy-compressor", ref,
                                 "Envoy compresses responses without a Content-Type header and strips strong ETag "
-                                "validators when compressing, whereas Ferrum Edge v1.2.0 requires a matching Content-Type "
+                                "validators when compressing, whereas Ferrum Edge v1.4.0 requires a matching Content-Type "
                                 "and skips strong-ETag responses by default.")
         if buffer_limit is not None and grpc_web_index is not None:
             # After grpc_web, Envoy's buffer measures the decoded gRPC body, not the base64 text on the wire, so
