@@ -23,11 +23,13 @@ from ..model import BackendRef, ConsumerSpec, Plan, PluginSpec, RouteSpec, Targe
 from ..redact import contains_secret_reference, safe_label
 from ..safe_load import load_structured
 from . import REAL_IP_ASSERTION_FLAG
-from .common import (STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules, check_route_budget, cookie_path_ok,
-                     correlation_id_header_ok, cors_config, forwarded_header_rules, hash_on_value,
+from .common import (RATE_LIMIT_CAPPED_ACTION, STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules,
+                     check_route_budget, cookie_path_ok, correlation_id_header_ok, cors_config, forwarded_header_rules,
+                     hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
-                     is_canonical_http_origin, mapping, query_rule, request_header_rule, response_header_rule, seq,
-                     retry_buffering_message, str_list, streaming_body_limit_message)
+                     is_canonical_http_origin, mapping, query_rule, rate_limit_capped_message, rate_limit_quantity,
+                     request_header_rule, response_header_rule, seq, retry_buffering_message, str_list,
+                     streaming_body_limit_message)
 
 PLATFORM = "kong"
 HTTP_PROTOCOLS = {"http", "https", "grpc", "grpcs", "ws", "wss"}
@@ -2253,7 +2255,7 @@ def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
         if number is None or number <= 0:
             return ("refuse", f"{unit} limit is not a positive integer")
         if number > util.MAX_RATE_LIMIT_REQUESTS:
-            capped.append(f"{number if number < 10 ** 18 else 'more than 10^18'} requests per {unit}")
+            capped.append(rate_limit_quantity(number, unit))
         windows[field_name] = min(number, util.MAX_RATE_LIMIT_REQUESTS)
     for unit in ("day", "month", "year"):
         if config.get(unit) is not None:
@@ -2275,12 +2277,9 @@ def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
                           "Run a single Ferrum node or configure rate_limiting sync_mode: redis.")
     if capped:
         scope = ("Kong's number applied to all nodes together, so several Ferrum nodes can admit more in total "
-                 "(kong-rate-limit-policy)." if policy in ("cluster", "redis") else
-                 "Both gateways count on each node, so a client can be limited earlier than in Kong.")
-        self.report.warning("kong-rate-limit-capped", ref,
-                            f"Kong allowed {' and '.join(capped)}; Ferrum accepts at most "
-                            f"{util.MAX_RATE_LIMIT_REQUESTS} per window, so that lower number is written. {scope}",
-                            "Use a shorter window with an equivalent rate if clients can reach the lower limit.")
+                 "(kong-rate-limit-policy)." if policy in ("cluster", "redis") else None)
+        self.report.warning("kong-rate-limit-capped", ref, rate_limit_capped_message("Kong", capped, scope),
+                            RATE_LIMIT_CAPPED_ACTION)
     plugin_config = {"limit_by": limit_by, "limits": [dict(scope="default", **windows)],
                      "expose_headers": config.get("hide_client_headers") is not True}
     return ("plugin", PluginSpec("rate_limiting", plugin_config, ref))

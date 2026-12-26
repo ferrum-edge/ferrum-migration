@@ -20,9 +20,10 @@ from ..limits import Limits
 from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from . import BARE_ADDRESSES_ASSERTION_FLAG
-from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, SourceContext, check_route_budget, choose_main_port,
+from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, RATE_LIMIT_CAPPED_ACTION, SourceContext,
+                     check_route_budget, choose_main_port,
                      compression_config, correlation_id_header_ok, header_name_ok, header_value_ok,
-                     is_edge_sensitive_template_header,
+                     is_edge_sensitive_template_header, rate_limit_capped_message, rate_limit_quantity,
                      replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, request_id_plugin, response_header_rule, retry_buffering_message)
 from .listener_tls import record_listener_tls
@@ -3240,11 +3241,17 @@ class _Nginx:
             limit_by = {"$binary_remote_addr": "ip", "$remote_addr": "ip", "$server_name": "service",
                         "$host": "service"}.get(zone["key"])
             rate = re.fullmatch(r"(\d+)r/([sm])", zone["rate"] or "")
-            if limit_by is None or rate is None or int(rate.group(1)) <= 0:
+            number = util.as_int(rate.group(1)) if rate is not None else None
+            if limit_by is None or rate is None or number is None or number <= 0:
                 route.refuse("limit_req zone key or rate has no Ferrum equivalent")
                 continue
-            window = "requests_per_second" if rate.group(2) == "s" else "requests_per_minute"
-            config = {"limit_by": limit_by, "limits": [{"scope": "default", window: int(rate.group(1))}]}
+            unit = "second" if rate.group(2) == "s" else "minute"
+            if number > util.MAX_RATE_LIMIT_REQUESTS:
+                self.report.warning("nginx-rate-limit-capped", ref,
+                                    rate_limit_capped_message("NGINX", [rate_limit_quantity(number, unit)]),
+                                    RATE_LIMIT_CAPPED_ACTION)
+            config = {"limit_by": limit_by, "limits": [
+                {"scope": "default", f"requests_per_{unit}": min(number, util.MAX_RATE_LIMIT_REQUESTS)}]}
             route.plugins.append(PluginSpec("rate_limiting", config, ref, shared_key=f"zone-{zone_name}"))
             if limit_by == "ip":
                 self._ip_control(route, scope)

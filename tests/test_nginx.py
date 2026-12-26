@@ -4124,6 +4124,44 @@ class NginxFrontendScopeTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+class NginxRateLimitMaximumTest(unittest.TestCase):
+    # Edge refuses the whole file for a limit above 1,000,000 per window (src/plugins/utils/rate_limit.rs).
+    @staticmethod
+    def _convert(rate: str):
+        return nginx(f"""
+            http {{
+              limit_req_zone $binary_remote_addr zone=z:10m rate={rate};
+              server {{
+                listen 80;
+                server_name a.example.test;
+                location = /api {{ limit_req zone=z burst=5000000; proxy_pass http://b.internal:8080; }}
+              }}
+            }}
+        """)
+
+    def test_rate_above_the_maximum_is_capped_and_reported(self):
+        for rate, window, number, quantity in (
+            ("1000000r/s", "requests_per_second", 1_000_000, None),
+            ("1000001r/s", "requests_per_second", 1_000_000, "1000001 requests per second"),
+            ("90000000r/m", "requests_per_minute", 1_000_000, "90000000 requests per minute"),
+        ):
+            with self.subTest(rate=rate):
+                result, report, _ = self._convert(rate)
+                proxy = one_proxy(self, result.config, "=/api")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(plugin(self, result.config, proxy, "rate_limiting")["config"]["limits"],
+                                 [{"scope": "default", window: number}])
+                capped = [c for c in report.caveats if c.code == "nginx-rate-limit-capped"]
+                self.assertEqual([c.severity for c in capped], ["warning"] if quantity else [])
+                if quantity:
+                    self.assertIn(quantity, capped[0].message)
+
+    def test_unreadable_rate_is_refused(self):
+        result, report, _ = self._convert("9" * 5000 + "r/s")
+        self.assertEqual(one_proxy(self, result.config, "=/api")["labels"]["ferrum-migration/status"], "refused")
+        self.assertNotIn("nginx-rate-limit-capped", codes(report))
+
+
 class NginxSourceDefaultsTest(unittest.TestCase):
     # #48: NGINX applies 60s proxy timeouts and passes a failed request to the next server of an upstream block
     # (proxy_next_upstream error timeout) even when nothing is written; Ferrum's defaults are 5s/30s/30s and no retry.

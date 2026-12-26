@@ -56,11 +56,13 @@ from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, Up
 from ..redact import safe_label
 from ..safe_load import load_structured
 from . import CONTROLS_ASSERTION_FLAG
-from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, SourceContext,
+from .common import (MAX_COOKIE_TTL_SECONDS, RATE_LIMIT_CAPPED_ACTION, STREAMED_GRPC_RETRY_NOTE,
+                     STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, SourceContext,
                      add_request_rules,
                      check_route_budget, compression_config, cookie_domain_ok, cookie_path_ok, cors_config,
                      forwarded_header_rules, hash_on_value, literal_value, mapping, merge_weighted_targets,
-                     parse_percentage, request_header_rule, request_mirror_config, response_header_rule, seq,
+                     parse_percentage, rate_limit_capped_message, rate_limit_quantity, request_header_rule,
+                     request_mirror_config, response_header_rule, retry_adds_buffering, retry_buffering_message, seq,
                      str_list, streaming_body_limit_message)
 from .listener_tls import record_listener_tls, version_range
 
@@ -640,7 +642,21 @@ class _Traefik:
         self._precedence()
         self._outside_controls()
         check_route_budget(len(self.plan.routes), self.ctx.limits)
+        # Counted once the emitter has applied its own refusals.
+        self.plan.final_route_reports.append(self._report_retry_buffering)
         return self.plan
+
+    def _report_retry_buffering(self) -> None:
+        count = sum(1 for spec in self.plan.routes if retry_adds_buffering(spec))
+        if count:
+            self.report.warning("traefik-retry-buffering", "traefik retry middlewares",
+                                retry_buffering_message("Traefik", count,
+                                                        "Traefik streams the body to the backend, or spools a large "
+                                                        "one to disk with a buffering middleware. "
+                                                        + STREAMED_GRPC_RETRY_NOTE),
+                                "Remove retry from upload and streaming routes in the generated config, or remove the "
+                                "retry middleware from those routers in the source, or raise "
+                                "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
 
     # ------------------------------------------------- canonical typed fields
 
@@ -1381,9 +1397,14 @@ class _Traefik:
             else:
                 acc.refusals.append("redirectScheme to a scheme other than https")
         elif mw_type == "retry":
+            # Traefik counts the first try (retry.go: attempts == 1 only forwards), Ferrum's max_retries does not.
             attempts = util.as_int(config.get("attempts"))
-            if attempts and attempts > 0:
-                acc.retry = {"max_retries": min(attempts, util.MAX_RETRIES), "retry_on_connect_failure": True,
+            if attempts and attempts > 1:
+                if attempts - 1 > util.MAX_RETRIES:
+                    self.report.warning("traefik-retries-capped", ref,
+                                        "The retry middleware allows more retries than Ferrum's maximum: a migrated "
+                                        f"route retries at most {util.MAX_RETRIES} times.")
+                acc.retry = {"max_retries": min(attempts - 1, util.MAX_RETRIES), "retry_on_connect_failure": True,
                              "retryable_status_codes": []}
         elif mw_type == "contentType":
             self.report.info("traefik-middleware-omitted", ref, f"{mw_type} is not migrated (no security impact).")
@@ -1640,14 +1661,21 @@ class _Traefik:
             acc.refusals.append("rateLimit period is not a whole number of seconds")
             return
         seconds = period_ms // 1000
-        presets = {1: "requests_per_second", 60: "requests_per_minute", 3600: "requests_per_hour"}
-        if seconds in presets:
-            limit = {"scope": "default", presets[seconds]: average}
+        units = {1: "second", 60: "minute", 3600: "hour"}
+        number = min(average, util.MAX_RATE_LIMIT_REQUESTS)
+        if seconds in units:
+            limit = {"scope": "default", f"requests_per_{units[seconds]}": number}
         elif seconds <= 86_400:
-            limit = {"scope": "default", "window_seconds": seconds, "max_requests": average}
+            limit = {"scope": "default", "window_seconds": seconds, "max_requests": number}
         else:
             acc.refusals.append("rateLimit period longer than a day")
             return
+        if average > number:
+            scope = ("Traefik's number applied to all instances together (redis), so several Ferrum nodes can admit "
+                     "more in total." if config.get("redis") is not None else None)
+            quantity = rate_limit_quantity(average, units.get(seconds, f"{seconds} seconds"))
+            self.report.warning("traefik-rate-limit-capped", ref,
+                                rate_limit_capped_message("Traefik", [quantity], scope), RATE_LIMIT_CAPPED_ACTION)
         acc.plugins.append(PluginSpec("rate_limiting", {"limit_by": "ip", "limits": [limit]}, ref))
         self.report.warning("traefik-rate-limit", ref, "rateLimit burst semantics differ; Ferrum enforces the same "
                             "average rate per client IP.")

@@ -41,6 +41,19 @@ class IstioFixtureTest(unittest.TestCase):
                 capped = [c for c in report.caveats if c.code == "istio-retry" and "capped at 100" in c.message]
                 self.assertEqual(bool(capped), warned)
 
+    def test_retry_buffering_is_reported_once(self):
+        found = [c for c in self.report.caveats if c.code == "istio-retry-buffering"]
+        self.assertEqual([c.severity for c in found], ["warning"])
+        for text in ("1 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", "Istio's Envoy proxy"):
+            self.assertIn(text, found[0].message)
+        for change in (("attempts: 3\n", "attempts: 0\n"),
+                       ("- uri: {prefix: /cart}\n",
+                        "- uri: {prefix: /cart}\n          withoutHeaders: {x: {exact: a}}\n")):
+            with self.subTest(change=change):
+                self.assertEqual(self.text.count(change[0]), 1)
+                _, report, _ = migrate("istio", self.text.replace(*change))
+                self.assertNotIn("istio-retry-buffering", codes(report))
+
     def test_destination_rule_tls_lb_rewrite_and_cors(self):
         proxy = one_proxy(self, self.config, "/catalog", "shop.example.com")
         self.assertEqual(proxy["allowed_methods"], ["GET"])
