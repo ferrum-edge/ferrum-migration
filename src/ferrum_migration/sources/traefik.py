@@ -1651,12 +1651,19 @@ class _Traefik:
         """
         # Anything but an absent or false value turns the network-error retry off: never retry more than Traefik.
         no_network_retry = config.get("disableRetryOnNetworkError") not in (None, False)
+        rejected = False
         if no_network_retry and not config.get("status"):
             acc.refusals.append("retry sets disableRetryOnNetworkError without status, which Traefik rejects at "
                                 "middleware construction")
-            return
-        attempts = util.as_int(config.get("attempts"))
-        if not attempts or attempts <= 1:
+            rejected = True
+        raw_attempts = config.get("attempts")
+        attempts = 0 if raw_attempts is None else util.as_int(raw_attempts)
+        if attempts is None:
+            acc.refusals.append("retry.attempts is not a plain integer")
+        elif attempts <= 0:
+            acc.refusals.append("retry has no positive attempts value, which Traefik rejects at middleware "
+                                "construction")
+        if rejected or attempts is None or attempts <= 1:
             return
         if config.get("status"):
             others = [key for key in ("maxRequestBodyBytes", "retryNonIdempotentMethod") if config.get(key)]

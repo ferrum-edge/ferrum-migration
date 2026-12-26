@@ -2526,9 +2526,30 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
                     self.assertIn(text, caveat.message)
 
     def test_retry_that_traefik_rejects_refuses_the_route(self):
-        result, _, _ = self._convert({"m": {"retry": {"attempts": 3, "disableRetryOnNetworkError": True}}})
-        proxy = one_proxy(self, result.config, "/a", "a.example.test")
-        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        # retry.go New() returns an error for these, so Traefik does not serve the router; a number the tool cannot
+        # read is refused as for buffering. Every cause is named.
+        no_status, no_attempts = "disableRetryOnNetworkError without status", "no positive attempts"
+        for retry, reasons in (
+            ({"attempts": 3, "disableRetryOnNetworkError": True}, [no_status]),
+            ({"attempts": 1, "disableRetryOnNetworkError": True}, [no_status]),
+            ({}, [no_attempts]),
+            ({"attempts": None}, [no_attempts]),
+            ({"attempts": 0}, [no_attempts]),
+            ({"attempts": -1}, [no_attempts]),
+            ({"attempts": "lots"}, ["retry.attempts is not a plain integer"]),
+            ({"attempts": 2.5}, ["retry.attempts is not a plain integer"]),
+            ({"attempts": 0, "disableRetryOnNetworkError": True}, [no_status, no_attempts]),
+        ):
+            for middlewares, chain in (({"m": {"retry": retry}}, ["m"]),
+                                       ({"m": {"retry": retry}, "c": {"chain": {"middlewares": ["m"]}}}, ["c"])):
+                with self.subTest(retry=retry, chain=chain):
+                    result, report, _ = self._convert(middlewares, {"/a": chain})
+                    proxy = one_proxy(self, result.config, "/a", "a.example.test")
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                    self.assertNotIn("retry", proxy)
+                    refused = " ".join(c.message for c in report.caveats if c.code == "route-refused")
+                    self.assertEqual([r for r in (no_status, no_attempts, "retry.attempts is not a plain integer")
+                                      if r in refused], reasons)
 
     def test_misspelled_retry_field_is_rejected(self):
         with self.assertRaises(InputError):
