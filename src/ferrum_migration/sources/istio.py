@@ -25,7 +25,7 @@ from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, 
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE, EnvoyHeaderRules,
-                     WEIGHTS_ROUNDED, SourceContext, apply_first_match_order,
+                     STREAMED_GRPC_RETRY_NOTE, WEIGHTS_ROUNDED, SourceContext, apply_first_match_order,
                      apply_termination_response_headers,
                      check_route_budget, choose_main_port, cors_config,
                      cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
@@ -33,8 +33,8 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
                      mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
-                     replaced_prefix_keeps_double_slash, request_id_plugin,
-                     retry_from_policy, selection_targets, seq, str_list)
+                     replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering,
+                     retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
 
 PLATFORM = "istio"
@@ -181,7 +181,22 @@ class _Istio:
         self._check_frontend_scopes()
         self._resolve_https_redirects()
         check_route_budget(len(self.plan.routes), self.ctx.limits)
+        # Counted once the emitter has applied its own refusals.
+        self.plan.final_route_reports.append(self._report_retry_buffering)
         return self.plan
+
+    def _report_retry_buffering(self) -> None:
+        count = sum(1 for spec in self.plan.routes if retry_adds_buffering(spec))
+        if count:
+            self.report.warning("istio-retry-buffering", "istio VirtualService retries",
+                                retry_buffering_message("Istio", count,
+                                                        "Istio's Envoy proxy streams the body to the backend, "
+                                                        "unless a buffer filter collects it first, and does not retry "
+                                                        "a request whose body is larger than its buffer limit. "
+                                                        + STREAMED_GRPC_RETRY_NOTE),
+                                "Remove retry from upload and streaming routes in the generated config, or "
+                                "set retries.attempts: 0 on those routes in the source, or raise "
+                                "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
 
     # ---------------------------------------------------------------- gateways
 

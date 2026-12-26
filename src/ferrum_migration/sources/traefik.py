@@ -56,11 +56,14 @@ from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, Up
 from ..redact import safe_label
 from ..safe_load import load_structured
 from . import CONTROLS_ASSERTION_FLAG
-from .common import (MAX_COOKIE_TTL_SECONDS, STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, SourceContext,
+from .common import (MAX_COOKIE_TTL_SECONDS, RATE_LIMIT_CAPPED_ACTION, RATE_LIMIT_PER_NODE,
+                     RATE_LIMIT_SYNC_ACTION, STREAMED_GRPC_RETRY_NOTE,
+                     STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, SourceContext,
                      add_request_rules,
                      check_route_budget, compression_config, cookie_domain_ok, cookie_path_ok, cors_config,
                      forwarded_header_rules, hash_on_value, literal_value, mapping, merge_weighted_targets,
-                     parse_percentage, request_header_rule, request_mirror_config, response_header_rule, seq,
+                     parse_percentage, rate_limit_capped_message, rate_limit_quantity, request_header_rule,
+                     request_mirror_config, response_header_rule, retry_adds_buffering, retry_buffering_message, seq,
                      str_list, streaming_body_limit_message)
 from .listener_tls import record_listener_tls, version_range
 
@@ -185,7 +188,8 @@ _TYPED_FIELDS: dict[str, dict[str, Any]] = {
                   "memResponseBodyBytes": None, "retryExpression": None, "disableRequestBuffer": None,
                   "disableResponseBuffer": None},
     "redirectScheme": {"scheme": None, "port": None, "permanent": None},
-    "retry": {"attempts": None, "initialInterval": None},
+    "retry": {"attempts": None, "initialInterval": None, "timeout": None, "maxRequestBodyBytes": None,
+              "status": None, "disableRetryOnNetworkError": None, "retryNonIdempotentMethod": None},
 }
 # Case-folded field name -> canonical field name, per typed struct. str.casefold() folds at least every pair Go's
 # strings.EqualFold treats as equal for these ASCII names (including the Kelvin sign and the long s), so every
@@ -557,6 +561,22 @@ def _traefik_backend_path(kind: str, path: str | None, strip: str | None, force_
     return value if value not in ("", "/") or added else None
 
 
+def _file_bool(value: Any) -> bool | None:
+    """A boolean as Traefik's file decoder reads it (paerser: ``strconv.ParseBool`` on the scalar's text)."""
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    text = str(value) if isinstance(value, (int, str)) else ""
+    if text in ("1", "t", "T", "TRUE", "true", "True"):
+        return True
+    return False if text in ("0", "f", "F", "FALSE", "false", "False") else None
+
+
+def _pass_host_header(lb: dict) -> bool | None:
+    """``loadBalancer.passHostHeader``, which Traefik sets to true when it is absent; ``None`` when unreadable."""
+    value = lb.get("passHostHeader")
+    return True if value is None else _file_bool(value)
+
+
 @dataclass
 class _Acc:
     plugins: list[PluginSpec] = field(default_factory=list)
@@ -640,7 +660,23 @@ class _Traefik:
         self._precedence()
         self._outside_controls()
         check_route_budget(len(self.plan.routes), self.ctx.limits)
+        # Counted once the emitter has applied its own refusals.
+        self.plan.final_route_reports.append(self._report_retry_buffering)
         return self.plan
+
+    def _report_retry_buffering(self) -> None:
+        count = sum(1 for spec in self.plan.routes if retry_adds_buffering(spec))
+        if count:
+            self.report.warning("traefik-retry-buffering", "traefik retry middlewares",
+                                retry_buffering_message("Traefik", count,
+                                                        "Traefik streams the body to the backend, unless a buffering "
+                                                        "middleware collects it first (a large one on disk) or the "
+                                                        "retry middleware does, up to its maxRequestBodyBytes, "
+                                                        "because it lists status. "
+                                                        + STREAMED_GRPC_RETRY_NOTE),
+                                "Remove retry from upload and streaming routes in the generated config, or remove the "
+                                "retry middleware from those routers in the source, or raise "
+                                "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
 
     # ------------------------------------------------- canonical typed fields
 
@@ -1257,7 +1293,10 @@ class _Traefik:
             else:
                 # Traefik trims each prefix (pkg/middlewares/stripprefix) and defaults forceSlash to false.
                 acc.strip_prefixes.append([prefix.strip() for prefix in prefixes])
-                acc.strip_force_slash = config.get("forceSlash") is True
+                force_slash = _file_bool(config.get("forceSlash"))
+                if force_slash is None:
+                    acc.refusals.append("stripPrefix.forceSlash is not a boolean")
+                acc.strip_force_slash = force_slash is True
                 acc.path_ops.append("strip")
         elif mw_type == "addPrefix":
             prefix = config.get("prefix")
@@ -1272,7 +1311,11 @@ class _Traefik:
             if config.get("headerField"):
                 acc.refusals.append("basicAuth headerField forwards the user to the backend, which is not reproduced")
                 return
-            acc.plugins.append(PluginSpec("basic_auth", {"hide_credentials": config.get("removeHeader") is True}, ref))
+            remove_header = _file_bool(config.get("removeHeader"))
+            if remove_header is None:
+                acc.refusals.append("basicAuth.removeHeader is not a boolean")
+                return
+            acc.plugins.append(PluginSpec("basic_auth", {"hide_credentials": remove_header}, ref))
             self.report.error("traefik-basic-auth", ref, "basicAuth is emitted fail-closed: htpasswd hashes are never "
                               "migrated or echoed, so nobody can authenticate until Ferrum credentials exist.",
                               "Create consumers with hmac_sha256 Basic credentials and export "
@@ -1381,10 +1424,7 @@ class _Traefik:
             else:
                 acc.refusals.append("redirectScheme to a scheme other than https")
         elif mw_type == "retry":
-            attempts = util.as_int(config.get("attempts"))
-            if attempts and attempts > 0:
-                acc.retry = {"max_retries": min(attempts, util.MAX_RETRIES), "retry_on_connect_failure": True,
-                             "retryable_status_codes": []}
+            self._retry(config, acc, ref)
         elif mw_type == "contentType":
             self.report.info("traefik-middleware-omitted", ref, f"{mw_type} is not migrated (no security impact).")
         elif mw_type == "passTLSClientCert":
@@ -1626,6 +1666,71 @@ class _Traefik:
         if response_rules:
             acc.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, ref))
 
+    def _retry(self, config: dict, acc: _Acc, ref: str) -> None:
+        """Network-error retries of the retry middleware; its status retries and time limits are only reported.
+
+        Traefik ``pkg/middlewares/retry/retry.go``: ``attempts`` counts the first try (1 only forwards), Ferrum's
+        ``max_retries`` does not. ``status``, ``timeout``, ``maxRequestBodyBytes``, ``disableRetryOnNetworkError`` and
+        ``retryNonIdempotentMethod`` exist since Traefik v3.7.
+        """
+        status = bool(config.get("status"))
+        no_network_retry = _file_bool(config.get("disableRetryOnNetworkError"))
+        rejected = False
+        for key in ("disableRetryOnNetworkError", "retryNonIdempotentMethod"):
+            if _file_bool(config.get(key)) is None:
+                acc.refusals.append(f"retry.{key} is not a boolean")
+                rejected = True
+        if no_network_retry and not status:
+            acc.refusals.append("retry sets disableRetryOnNetworkError without status, which Traefik rejects at "
+                                "middleware construction")
+            rejected = True
+        raw_attempts = config.get("attempts")
+        attempts = 0 if raw_attempts is None else util.as_int(raw_attempts)
+        if attempts is None:
+            acc.refusals.append("retry.attempts is not a plain integer")
+        elif attempts <= 0:
+            acc.refusals.append("retry has no positive attempts value, which Traefik rejects at middleware "
+                                "construction")
+        if rejected or attempts is None or attempts <= 1:
+            return
+        if status:
+            if config.get("maxRequestBodyBytes") is not None:
+                body_limit = util.as_int(config["maxRequestBodyBytes"])
+                if body_limit is None:
+                    acc.refusals.append("retry.maxRequestBodyBytes is not a plain integer")
+                    return
+                if body_limit >= 0:  # a negative value means no limit
+                    self.report.warning("traefik-retry-body-limit", ref,
+                                        "The retry middleware's maxRequestBodyBytes is not migrated. With status set, "
+                                        "Traefik v3.7 answers a larger request body with 413 and Traefik v3.8 forwards "
+                                        "it without retries on statuses. Ferrum accepts it up to its own body limit.",
+                                        "Add request_size_limiting with this max_bytes in Ferrum if the backends rely "
+                                        "on the limit.")
+            also = (" (retryNonIdempotentMethod, which only applies to them, included)"
+                    if _file_bool(config.get("retryNonIdempotentMethod")) else "")
+            effect = ("Because it also sets disableRetryOnNetworkError, this middleware adds no retry in Ferrum."
+                      if no_network_retry else
+                      "In Ferrum this middleware only adds retries for failed connections to the backend.")
+            keep = ("; do not set retry_on_connect_failure for this middleware" if no_network_retry else "")
+            self.report.warning("traefik-retry", ref,
+                                f"The retry middleware's retries on response statuses{also} are not migrated. {effect}",
+                                "Add retryable_status_codes and retryable_methods to the route's retry in Ferrum if "
+                                f"the backends may receive such requests twice{keep}.")
+        if no_network_retry:
+            return
+        if util.classify_go_duration(config.get("timeout")) != "zero":
+            self.report.warning("traefik-retry", ref, "The retry middleware's timeout is not migrated: Ferrum has no "
+                                "time limit for retrying a request, only max_retries.")
+        if util.classify_go_duration(config.get("initialInterval")) != "zero":
+            self.report.warning("traefik-retry", ref, "The retry middleware's initialInterval is not migrated: Ferrum "
+                                "waits a fixed 100 ms between attempts instead of Traefik's exponential backoff.")
+        if attempts - 1 > util.MAX_RETRIES:
+            self.report.warning("traefik-retries-capped", ref,
+                                "The retry middleware allows more retries than Ferrum's maximum: a migrated route "
+                                f"retries at most {util.MAX_RETRIES} times.")
+        acc.retry = {"max_retries": min(attempts - 1, util.MAX_RETRIES), "retry_on_connect_failure": True,
+                     "retryable_status_codes": []}
+
     def _rate_limit(self, config: dict, acc: _Acc, ref: str) -> None:
         criterion = mapping(config.get("sourceCriterion"))
         if criterion.get("ipStrategy") or criterion.get("requestHeaderName") or criterion.get("requestHost"):
@@ -1640,17 +1745,27 @@ class _Traefik:
             acc.refusals.append("rateLimit period is not a whole number of seconds")
             return
         seconds = period_ms // 1000
-        presets = {1: "requests_per_second", 60: "requests_per_minute", 3600: "requests_per_hour"}
-        if seconds in presets:
-            limit = {"scope": "default", presets[seconds]: average}
+        units = {1: "second", 60: "minute", 3600: "hour"}
+        number = min(average, util.MAX_RATE_LIMIT_REQUESTS)
+        if seconds in units:
+            limit = {"scope": "default", f"requests_per_{units[seconds]}": number}
         elif seconds <= 86_400:
-            limit = {"scope": "default", "window_seconds": seconds, "max_requests": average}
+            limit = {"scope": "default", "window_seconds": seconds, "max_requests": number}
         else:
             acc.refusals.append("rateLimit period longer than a day")
             return
+        shared = "traefik-rate-limit-policy" if config.get("redis") is not None else None
+        if shared:
+            self.report.error(shared, ref, f"Traefik counts a rateLimit with redis across nodes; {RATE_LIMIT_PER_NODE}",
+                              RATE_LIMIT_SYNC_ACTION)
+        if average > number:
+            quantity = rate_limit_quantity(average, units.get(seconds, f"{seconds} seconds"))
+            self.report.warning("traefik-rate-limit-capped", ref,
+                                rate_limit_capped_message("Traefik", [quantity], shared), RATE_LIMIT_CAPPED_ACTION)
         acc.plugins.append(PluginSpec("rate_limiting", {"limit_by": "ip", "limits": [limit]}, ref))
-        self.report.warning("traefik-rate-limit", ref, "rateLimit burst semantics differ; Ferrum enforces the same "
-                            "average rate per client IP.")
+        rate_kept = "the lowered rate (traefik-rate-limit-capped)" if average > number else "the same average rate"
+        self.report.warning("traefik-rate-limit", ref, f"rateLimit burst semantics differ; Ferrum enforces {rate_kept} "
+                            f"per client IP{' on each node' if shared else ''}.")
 
     # --------------------------------------------------------------- services
 
@@ -1741,7 +1856,7 @@ class _Traefik:
                                     "Ferrum static request_mirror cannot enforce; mirror dropped.")
                 continue
             lb = mapping(target_raw.get("loadBalancer"))
-            if not lb or lb.get("passHostHeader") is not False:
+            if not lb or _pass_host_header(lb) is not False:
                 # Traefik's loadBalancer defaults passHostHeader to true (preserving client Host), whereas Ferrum
                 # file-mode request_mirror strips Host to the mirror target's authority. Only mirror when
                 # passHostHeader is explicitly false so the virtual-host boundary matches.
@@ -1908,14 +2023,19 @@ class _Traefik:
 
     def _load_balancer(self, name: str, lb: dict, ref: str) -> dict:
         scheme, targets, problems = self._servers(lb, ref)
-        result: dict[str, Any] = {"problems": problems, "preserve_host": lb.get("passHostHeader", True) is not False}
+        pass_host = _pass_host_header(lb)
+        if pass_host is None:
+            problems.append("loadBalancer.passHostHeader is not a boolean")
+        result: dict[str, Any] = {"problems": problems, "preserve_host": pass_host is not False}
         tls, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
         result["problems"].extend(transport_problems)  # same list object as `problems`
         result.update(timeouts)
+        sticky = mapping(mapping(lb.get("sticky")).get("cookie"))
+        problems.extend(f"sticky cookie {key} is not a boolean" for key in ("secure", "httpOnly")
+                        if _file_bool(sticky.get(key)) is None)
         if problems or scheme is None:
             return result
         health = self._health(lb.get("healthCheck"), scheme, ref)
-        sticky = mapping(mapping(lb.get("sticky")).get("cookie"))
         if len(targets) == 1 and not health and not sticky and not (scheme == "https" and (tls.sni or tls.san_allow_list)):
             result["backend"] = BackendRef(scheme=scheme, host=targets[0].host, port=targets[0].port, tls=tls)
             return result
@@ -1955,8 +2075,8 @@ class _Traefik:
                 self.report.warning("traefik-sticky-cookie-path", ref,
                                     "The sticky cookie path is not representable in Ferrum (it must start with '/' "
                                     "and contain no ';' or control characters); Path=/ is used.")
-        cookie: dict[str, Any] = {"path": path, "http_only": sticky.get("httpOnly", False) is True,
-                                  "secure": sticky.get("secure", False) is True}
+        cookie: dict[str, Any] = {"path": path, "http_only": _file_bool(sticky.get("httpOnly")),
+                                  "secure": _file_bool(sticky.get("secure"))}
         raw_max_age = sticky.get("maxAge")
         max_age = util.as_int(raw_max_age) if raw_max_age is not None else 0
         if max_age is None:
@@ -2095,7 +2215,10 @@ class _Traefik:
             tls_value, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
             problems.extend(transport_problems)
             schemes.add(scheme)
-            preserve.add(lb.get("passHostHeader", True) is not False)
+            pass_host = _pass_host_header(lb)
+            if pass_host is None:
+                problems.append("loadBalancer.passHostHeader is not a boolean")
+            preserve.add(pass_host)
             tls_keys.add(tls_value.key())
             timeout_keys.add((timeouts.get("connect"), timeouts.get("read")))
             dropped_lb_options = dropped_lb_options or any(lb.get(key) is not None for key in ("healthCheck", "sticky"))

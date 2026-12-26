@@ -2662,6 +2662,38 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIn("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", msgs[0])
 
+    def test_retry_buffering_counts_a_buffer_filter_only_when_it_accepts_bodies_ferrum_refuses(self):
+        # A Ferrum retry block holds the body in memory before the first attempt; Envoy streams it unless its buffer
+        # filter collects it. A filter above Ferrum's default 256 MiB budget accepts uploads that Ferrum refuses.
+        def convert(buffer_bytes=None, retry=None, refused=False):
+            doc = minimal_bootstrap({"path_separated_prefix": "/up"})
+            hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+            routes = hcm["route_config"]["virtual_hosts"][0]["routes"]
+            routes[0]["route"]["retry_policy"] = retry or {"retry_on": "connect-failure"}
+            if refused:
+                routes[0]["route"]["regex_rewrite"] = {"pattern": {"regex": "a"}, "substitution": "b"}
+            routes.append({"match": {"path_separated_prefix": "/two"}, "route": dict(routes[0]["route"])})
+            hcm["http_filters"] = [{"name": "envoy.filters.http.router"}]
+            if buffer_bytes:
+                hcm["http_filters"].insert(0, {"name": "envoy.filters.http.buffer", "typed_config": {
+                    "@type": "type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer",
+                    "max_request_bytes": buffer_bytes}})
+            _, report, _ = migrate("envoy", yaml.safe_dump(doc))
+            return [c for c in report.caveats if c.code == "envoy-retry-buffering"]
+
+        for options in ({}, {"buffer_bytes": 256 * 1024 * 1024 + 1}):
+            with self.subTest(options=options):
+                found = convert(**options)
+                self.assertEqual([c.severity for c in found], ["warning"])
+                for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES",
+                             "unless a buffer filter collects it first", "DEADLINE_EXCEEDED instead of 408",
+                             "RESOURCE_EXHAUSTED instead of 503 or 413"):
+                    self.assertIn(text, found[0].message)
+        for options in ({"buffer_bytes": 4096}, {"refused": True},
+                        {"retry": {"retry_on": "connect-failure", "num_retries": 0}}):
+            with self.subTest(options=options):
+                self.assertEqual(convert(**options), [])
+
     def test_several_buffer_filters_keep_the_strictest_limit(self):
         result, _report, _ = self._convert({"max_request_bytes": 8192}, {"max_request_bytes": 1024})
         self.assertEqual(plugin(self, result.config, one_proxy(self, result.config, "/up"),

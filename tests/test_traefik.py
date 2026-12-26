@@ -2441,6 +2441,282 @@ class TraefikH2cBackendTest(unittest.TestCase):
         self.assertNotIn("traefik-h2c-backend", codes(report))
 
 
+class TraefikRetryAndRateLimitTest(unittest.TestCase):
+    @staticmethod
+    def _convert(middlewares: dict, chains: dict[str, list[str]] | None = None):
+        chains = chains if chains is not None else {"/a": list(middlewares)}
+        return asserted(yaml.safe_dump({"http": {
+            "routers": {f"r{index}": {"rule": f"Host(`a.example.test`) && PathPrefix(`{path}/`)", "service": "main",
+                                      "middlewares": chain} for index, (path, chain) in enumerate(chains.items())},
+            "middlewares": middlewares,
+            "services": {"main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}}},
+        }}))
+
+    def _limit(self, rate_limit: dict):
+        result, report, _ = self._convert({"m": {"rateLimit": rate_limit}})
+        proxy = one_proxy(self, result.config, "/a", "a.example.test")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        limit = dict(plugin(self, result.config, proxy, "rate_limiting")["config"]["limits"][0])
+        self.assertEqual(limit.pop("scope"), "default")
+        return limit, [c for c in report.caveats if c.code == "traefik-rate-limit-capped"]
+
+    def test_rate_above_ferrum_maximum_is_capped_and_reported(self):
+        # Edge refuses the whole file for a limit above 1,000,000 (src/plugins/utils/rate_limit.rs).
+        for fields, expected, quantity in (
+            ({"average": 1_000_001}, {"requests_per_second": 1_000_000}, "1000001 requests per second"),
+            ({"average": 2_000_000, "period": "1m"}, {"requests_per_minute": 1_000_000}, "2000000 requests per minute"),
+            ({"average": 2_000_000, "period": "1h"}, {"requests_per_hour": 1_000_000}, "2000000 requests per hour"),
+            ({"average": 2_000_000, "period": "10s"}, {"window_seconds": 10, "max_requests": 1_000_000},
+             "2000000 requests per 10 seconds"),
+            ({"average": 10 ** 18}, {"requests_per_second": 1_000_000}, "allowed 1000000000000000000 requests per"),
+            ({"average": 10 ** 18 + 1}, {"requests_per_second": 1_000_000}, "more than 10^18 requests per second"),
+        ):
+            with self.subTest(fields=fields):
+                limit, capped = self._limit(fields)
+                self.assertEqual(limit, expected)
+                self.assertEqual([c.severity for c in capped], ["warning"])
+                self.assertIn(quantity, capped[0].message)
+                self.assertIn("Both gateways count on each node", capped[0].message)
+
+    def test_redis_rate_limit_is_an_error_with_and_without_a_cap(self):
+        # Traefik counts across instances with redis, Ferrum on each node: the same loss as Kong's redis policy.
+        redis = {"endpoints": ["redis.internal:6379"]}
+        for average, options, shared in ((50, redis, True), (2_000_000, redis, True), (50, {}, True),
+                                         (50, None, False)):
+            with self.subTest(average=average, redis=options):
+                _, report, _ = self._convert({"m": {"rateLimit": {"average": average, "redis": options}}})
+                self.assertEqual("traefik-rate-limit-policy" in codes(report, "error"), shared)
+                self.assertEqual(report.has_errors, shared)
+                capped = [c.message for c in report.caveats if c.code == "traefik-rate-limit-capped"]
+                self.assertEqual(len(capped), int(average > 1_000_000))
+                for message in capped:
+                    self.assertNotIn("Both gateways", message)
+                    self.assertIn("can admit more in total (traefik-rate-limit-policy)", message)
+
+    def test_burst_caveat_does_not_claim_the_same_rate_after_a_cap(self):
+        for average, same in ((1_000_000, True), (1_000_001, False)):
+            with self.subTest(average=average):
+                _, report, _ = self._convert({"m": {"rateLimit": {"average": average}}})
+                message = next(c.message for c in report.caveats if c.code == "traefik-rate-limit")
+                self.assertEqual("same average rate" in message, same)
+                self.assertEqual("lowered rate" in message, not same)
+
+    def test_retry_fields_ferrum_cannot_keep_are_reported(self):
+        for fields, retried, texts in (
+            ({}, True, []),
+            ({"status": [], "timeout": 0, "initialInterval": "0s", "disableRetryOnNetworkError": False,
+              "maxRequestBodyBytes": 4096, "retryNonIdempotentMethod": True}, True, []),
+            ({"status": ["502-504"]}, True, ["only adds retries for failed connections"]),
+            ({"status": ["503"], "maxRequestBodyBytes": 4096, "retryNonIdempotentMethod": True}, True,
+             ["(retryNonIdempotentMethod, which"]),
+            ({"status": ["503"], "disableRetryOnNetworkError": True}, False, ["this middleware adds no retry"]),
+            # Traefik's file decoder reads a scalar's text with strconv.ParseBool.
+            ({"status": ["503"], "disableRetryOnNetworkError": "true"}, False, ["this middleware adds no retry"]),
+            ({"status": ["503"], "disableRetryOnNetworkError": 1}, False, ["this middleware adds no retry"]),
+            ({"status": ["503"], "disableRetryOnNetworkError": "false"}, True, ["only adds retries for failed"]),
+            ({"disableRetryOnNetworkError": "false"}, True, []),
+            ({"disableRetryOnNetworkError": 0}, True, []),
+            ({"timeout": "2s"}, True, ["timeout is not migrated"]),
+            ({"timeout": "100us"}, True, ["timeout is not migrated"]),
+            ({"initialInterval": "250ms"}, True, ["initialInterval is not migrated"]),
+            ({"initialInterval": "100us"}, True, ["initialInterval is not migrated"]),
+        ):
+            with self.subTest(fields=fields):
+                result, report, _ = self._convert({"m": {"retry": {"attempts": 3, **fields}}})
+                proxy = one_proxy(self, result.config, "/a", "a.example.test")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual("retry" in proxy, retried)
+                self.assertEqual("traefik-retry-buffering" in codes(report), retried)
+                found = [c for c in report.caveats if c.code == "traefik-retry"]
+                self.assertEqual([c.severity for c in found], ["warning"] * len(texts))
+                for caveat, text in zip(found, texts):
+                    self.assertIn(text, caveat.message)
+
+    def test_lost_retry_body_limit_is_reported(self):
+        # The limit applies only when the middleware collects the body: with status, more than one attempt and a value
+        # that is not negative.
+        for fields, reported in (({"status": ["503"], "maxRequestBodyBytes": 4096}, True),
+                                 ({"status": ["503"], "maxRequestBodyBytes": 0}, True),
+                                 ({"status": ["503"], "maxRequestBodyBytes": 4096,
+                                   "disableRetryOnNetworkError": True}, True),
+                                 ({"status": ["503"], "maxRequestBodyBytes": -1}, False),
+                                 ({"status": ["503"]}, False),
+                                 ({"maxRequestBodyBytes": 4096}, False),
+                                 ({"status": ["503"], "maxRequestBodyBytes": 4096, "attempts": 1}, False)):
+            with self.subTest(fields=fields):
+                _, report, _ = self._convert({"m": {"retry": {"attempts": 3, **fields}}})
+                self.assertEqual("traefik-retry-body-limit" in codes(report, "warning"), reported)
+
+    def test_status_retry_caveat_speaks_of_its_own_middleware(self):
+        middlewares = {"net": {"retry": {"attempts": 3}},
+                       "stat": {"retry": {"attempts": 2, "status": ["503"], "disableRetryOnNetworkError": True}}}
+        for chain in (["net", "stat"], ["stat", "net"]):
+            with self.subTest(chain=chain):
+                result, report, _ = self._convert(middlewares, {"/a": chain})
+                self.assertEqual(one_proxy(self, result.config, "/a", "a.example.test")["retry"]["max_retries"], 2)
+                messages = [c.message for c in report.caveats if c.code == "traefik-retry"]
+                self.assertEqual(len(messages), 1)
+                self.assertIn("this middleware adds no retry in Ferrum", messages[0])
+                self.assertNotIn("the route is not retried", messages[0])
+
+    def test_retry_that_traefik_rejects_refuses_the_route(self):
+        # retry.go New() returns an error for these, so Traefik does not serve the router; a number the tool cannot
+        # read is refused as for buffering. Every cause is named.
+        no_status, no_attempts = "disableRetryOnNetworkError without status", "no positive attempts"
+        no_bool, no_size = "retry.disableRetryOnNetworkError is not a boolean", \
+            "retry.maxRequestBodyBytes is not a plain integer"
+        for retry, reasons in (
+            ({"attempts": 3, "disableRetryOnNetworkError": True}, [no_status]),
+            ({"attempts": 1, "disableRetryOnNetworkError": True}, [no_status]),
+            ({}, [no_attempts]),
+            ({"attempts": None}, [no_attempts]),
+            ({"attempts": 0}, [no_attempts]),
+            ({"attempts": -1}, [no_attempts]),
+            ({"attempts": "lots"}, ["retry.attempts is not a plain integer"]),
+            ({"attempts": 2.5}, ["retry.attempts is not a plain integer"]),
+            ({"attempts": 0, "disableRetryOnNetworkError": True}, [no_status, no_attempts]),
+            ({"attempts": 3, "disableRetryOnNetworkError": "yes"}, [no_bool]),
+            ({"attempts": 3, "disableRetryOnNetworkError": "yes", "status": ["503"]}, [no_bool]),
+            ({"attempts": 3, "status": ["503"], "maxRequestBodyBytes": "lots"}, [no_size]),
+        ):
+            for middlewares, chain in (({"m": {"retry": retry}}, ["m"]),
+                                       ({"m": {"retry": retry}, "c": {"chain": {"middlewares": ["m"]}}}, ["c"])):
+                with self.subTest(retry=retry, chain=chain):
+                    result, report, _ = self._convert(middlewares, {"/a": chain})
+                    proxy = one_proxy(self, result.config, "/a", "a.example.test")
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                    self.assertNotIn("retry", proxy)
+                    refused = " ".join(c.message for c in report.caveats if c.code == "route-refused")
+                    self.assertEqual([r for r in (no_status, no_attempts, "retry.attempts is not a plain integer",
+                                                 no_bool, no_size)
+                                      if r in refused], reasons)
+
+    def test_misspelled_retry_field_is_rejected(self):
+        with self.assertRaises(InputError):
+            self._convert({"m": {"retry": {"attempts": 3, "disableretryonnetworkerror": True, "status": ["503"]}}})
+
+    def test_rate_at_ferrum_maximum_is_kept_silently(self):
+        for fields, expected in (({"average": 1_000_000, "burst": 5_000_000}, {"requests_per_second": 1_000_000}),
+                                 ({"average": 1_000_000, "period": "10s"},
+                                  {"window_seconds": 10, "max_requests": 1_000_000})):
+            with self.subTest(fields=fields):
+                self.assertEqual(self._limit(fields), (expected, []))
+
+    def test_attempts_count_the_first_try(self):
+        # Traefik retry.go: attempts is the number of tries in total; Ferrum's max_retries counts those after the first.
+        for attempts, retries, capped in ((1, None, False), (2, 1, False), (101, 100, False), (102, 100, True)):
+            with self.subTest(attempts=attempts):
+                result, report, _ = self._convert({"m": {"retry": {"attempts": attempts}}})
+                proxy = one_proxy(self, result.config, "/a", "a.example.test")
+                self.assertEqual(proxy.get("retry", {}).get("max_retries"), retries)
+                self.assertEqual("traefik-retries-capped" in codes(report, "warning"), capped)
+                self.assertEqual("traefik-retry-buffering" in codes(report), retries is not None)
+
+    def _buffering(self, middlewares: dict, chains: dict[str, list[str]]):
+        _, report, _ = self._convert(middlewares, chains)
+        return [c for c in report.caveats if c.code == "traefik-retry-buffering"]
+
+    def test_retry_buffering_is_reported_once(self):
+        found = self._buffering({"m": {"retry": {"attempts": 3}}}, {"/a": ["m"], "/b": ["m"], "/c": []})
+        self.assertEqual([c.severity for c in found], ["warning"])
+        for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", "Traefik streams",
+                     "gRPC", "because it lists status"):
+            self.assertIn(text, found[0].message)
+
+    def test_retry_buffering_counts_buffered_routes_when_traefik_accepts_bodies_ferrum_refuses(self):
+        # Traefik spools to disk, so with a ceiling above Ferrum's default 256 MiB memory budget, or with none, it
+        # accepts uploads that Ferrum refuses.
+        retry = {"m": {"retry": {"attempts": 3}}}
+        refused = {**retry, "auth": {"forwardAuth": {"address": "http://auth.internal"}}}
+        self.assertEqual(self._buffering(refused, {"/a": ["m", "auth"]}), [])
+        for size, disabled, reported in ((1048576, False, False), (256 * 1024 * 1024, False, False),
+                                         (256 * 1024 * 1024 + 1, False, True), (0, False, True),
+                                         (1048576, True, True)):
+            with self.subTest(size=size, disabled=disabled):
+                buffered = {**retry, "b": {"buffering": {"maxRequestBodyBytes": size,
+                                                         "disableRequestBuffer": disabled}}}
+                self.assertEqual(len(self._buffering(buffered, {"/a": ["b", "m"]})), int(reported))
+                mixed = self._buffering(buffered, {"/a": ["b", "m"], "/b": ["m"]})
+                self.assertIn(f"{1 + reported} route(s)", mixed[0].message)
+
+
+class TraefikQuotedBooleanTest(unittest.TestCase):
+    # Traefik's file decoder reads a boolean from the scalar's text (strconv.ParseBool), so "true" means true. Read as
+    # false, it left the credentials header in place or wrote a cookie without Secure.
+    @staticmethod
+    def _convert(middleware=None, cookie=None):
+        balancer = {"servers": [{"url": f"http://{host}.internal:8080"} for host in ("a", "b")]}
+        http = {"routers": {"r": {"rule": "PathPrefix(`/a`)", "service": "main"}},
+                "services": {"main": {"loadBalancer": balancer}}}
+        if middleware is not None:
+            http["middlewares"] = {"m": middleware, "add": {"addPrefix": {"prefix": "/v1"}}}
+            http["routers"]["r"]["middlewares"] = ["m", "add"]
+        if cookie is not None:
+            balancer["sticky"] = {"cookie": cookie}
+        return asserted(yaml.safe_dump({"http": http}))
+
+    def _cases(self, build, read):
+        for value, expected in (("true", True), ("false", False), (True, True), (False, False), (None, False)):
+            with self.subTest(value=value):
+                result, _, _ = self._convert(**build(value))
+                proxy = one_proxy(self, result.config, "/a")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(read(result, proxy), expected)
+
+    def _refused(self, build, reason):
+        result, report, _ = self._convert(**build("yes"))
+        proxy = one_proxy(self, result.config, "/a")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn(reason, " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+
+    def test_basic_auth_remove_header(self):
+        def build(value):
+            return {"middleware": {"basicAuth": {"users": ["test:$apr1$fake"], "removeHeader": value}}}
+        self._cases(build, lambda result, proxy: plugin(self, result.config, proxy, "basic_auth")["config"][
+            "hide_credentials"])
+        self._refused(build, "basicAuth.removeHeader is not a boolean")
+
+    def test_strip_prefix_force_slash(self):
+        def build(value):
+            return {"middleware": {"stripPrefix": {"prefixes": ["/a"], "forceSlash": value}}}
+        # /a strips to "/" with forceSlash, so Traefik sends /v1/ where Ferrum sends /v1; without it both send /v1.
+        for value, forced in (("true", True), (True, True), ("false", False), (False, False)):
+            with self.subTest(value=value):
+                _, report, _ = self._convert(**build(value))
+                self.assertEqual("traefik-path-composition" in codes(report), forced)
+        self._refused(build, "stripPrefix.forceSlash is not a boolean")
+
+    def test_sticky_cookie_flags(self):
+        for flag, key in (("secure", "secure"), ("httpOnly", "http_only")):
+            with self.subTest(flag=flag):
+                def build(value, flag=flag):
+                    return {"cookie": {"name": "affinity", flag: value}}
+                self._cases(build, lambda result, _proxy, key=key: result.config["upstreams"][0][
+                    "hash_on_cookie_config"][key])
+                self._refused(build, f"sticky cookie {flag} is not a boolean")
+
+    def test_pass_host_header(self):
+        def convert(value, weighted):
+            balancer = {"loadBalancer": {"servers": [{"url": "http://a.internal:8080"}], "passHostHeader": value}}
+            services = {"main": balancer}
+            if weighted:
+                services = {"main": {"weighted": {"services": [{"name": "child"}]}}, "child": balancer}
+            router = {"rule": "PathPrefix(`/a`)", "service": "main"}
+            return asserted(yaml.safe_dump({"http": {"routers": {"r": router}, "services": services}}))
+
+        for weighted in (False, True):
+            for value, expected in (("false", False), (False, False), ("true", True), (True, True), (None, True)):
+                with self.subTest(weighted=weighted, value=value):
+                    result, _, _ = convert(value, weighted)
+                    self.assertEqual(one_proxy(self, result.config, "/a")["preserve_host_header"], expected)
+            with self.subTest(weighted=weighted, value="no"):
+                result, report, _ = convert("no", weighted)
+                proxy = one_proxy(self, result.config, "/a")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn("loadBalancer.passHostHeader is not a boolean",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+
+
 class TraefikBufferingRequestStreamingTest(unittest.TestCase):
     # #33: buffering.maxRequestBodyBytes is a body-size ceiling Ferrum enforces as a streaming limit, so it migrates
     # to request_size_limiting at the same size with a warning; buffering controls Ferrum cannot represent refuse.

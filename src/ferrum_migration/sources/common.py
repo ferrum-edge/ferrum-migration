@@ -54,7 +54,7 @@ STREAMING_BODY_LIMIT_ACTION = "Review upload handlers that must not see partial 
 FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES = 256 * 1024 * 1024
 
 
-def retry_buffering_message(source: str, count: int) -> str:
+def retry_buffering_message(source: str, count: int, handling: str | None = None) -> str:
     """Caveat for routes that get a Ferrum ``retry`` block: Ferrum then buffers the request body in memory.
 
     ferrum-edge ``src/proxy/mod.rs``: ``stream_request_body = !has_retry && ...``, so a request an effective retry
@@ -62,7 +62,11 @@ def retry_buffering_message(source: str, count: int) -> str:
     total deadline (408 when it expires) and charged to ``FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES`` (503 when the
     budget cannot cover it; docs/configuration.md). The target's name is resolved before the body is read, except for
     gRPC and HTTP/3 requests, so an upload is not retried after a failed lookup (docs/retry.md).
+
+    ``handling`` says what the source does with the body instead; by default it spools large bodies to disk.
     """
+    if handling is None:
+        handling = f"{source} spools large bodies to disk and bounds only the idle time between two reads."
     return (f"{count} route(s) get a Ferrum retry block. Ferrum holds the whole request body of a request a retry "
             "applies to in memory before the first attempt, instead of streaming it, so that it can resend it: the "
             "whole upload must arrive within the route's backend_read_timeout_ms or Ferrum answers 408, and buffered "
@@ -72,10 +76,76 @@ def retry_buffering_message(source: str, count: int) -> str:
             "Ferrum looks up the backend's name before it reads the body of an HTTP/1.1 or HTTP/2 request (gRPC "
             "excepted), so an upload whose first server has a name that does not resolve gets 502 and is not sent to "
             "another server. "
-            f"{source} spools large bodies to disk and bounds only the idle time between two reads. For the requests "
+            f"{handling} For the requests "
             "a retry applies to, Ferrum checks the body limit on the collected body, so an oversized upload is "
             "refused with 413 before the backend sees any of it; a body-size streaming caveat in this report applies "
             "to the other requests.")
+
+
+#: For ``retry_buffering_message``: sources that stream the body and whose gRPC routes keep their retries. ferrum-edge
+#: ``src/proxy/mod.rs`` streams a gRPC request only without an effective connect-failure retry.
+STREAMED_GRPC_RETRY_NOTE = ("Where connection failures are retried, a gRPC call whose client streams messages reaches "
+                            "the backend only when the client has finished sending. gRPC clients get the status "
+                            "DEADLINE_EXCEEDED instead of 408, and RESOURCE_EXHAUSTED instead of 503 or 413.")
+#: ferrum-edge ``src/config/types.rs::default_retryable_methods``, for a ``retry`` block without its own list.
+FERRUM_DEFAULT_RETRYABLE_METHODS = ("GET", "HEAD", "OPTIONS", "PUT", "DELETE")
+
+
+def retry_applies(route: RouteSpec) -> bool:
+    """Whether Ferrum would retry, and so buffer, any request the route accepts.
+
+    ferrum-edge ``src/retry.rs::has_effective_http_retries``: connection failures are retried for every method,
+    statuses only for ``retryable_methods``.
+    """
+    retry = route.retry
+    if not retry or not retry["max_retries"]:
+        return False
+    if retry["retry_on_connect_failure"]:
+        return True
+    if not retry["retryable_status_codes"]:
+        return False
+    methods = retry.get("retryable_methods", FERRUM_DEFAULT_RETRYABLE_METHODS)
+    return route.methods is None or not set(methods).isdisjoint(route.methods)
+
+
+def retry_adds_buffering(route: RouteSpec) -> bool:
+    """Whether a route reaches the output, Ferrum buffers for its retries, and the source did not do the same.
+
+    Read after the emitter's own refusals. A source that buffers the request (Envoy's ``buffer`` filter, Traefik's
+    ``buffering`` middleware) gives the route a ``request_size_limiting`` plugin. Its ceiling must fit Ferrum's
+    default memory budget: Ferrum refuses a larger upload that such a source accepts, so that route still counts.
+    """
+    if route.skip or route.refusals or not retry_applies(route):
+        return False
+    return not any(plugin.name == "request_size_limiting"
+                   and plugin.config["max_bytes"] <= FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES
+                   for plugin in route.plugins)
+
+
+RATE_LIMIT_CAPPED_ACTION = "Use a shorter window with an equivalent rate if clients can reach the lower limit."
+#: For a source rate limit counted across nodes (Kong's cluster/redis policies, Traefik's redis).
+RATE_LIMIT_PER_NODE = ("Ferrum enforces the limit per node unless sync_mode: redis is configured (Redis settings and "
+                       "passwords are not migrated).")
+RATE_LIMIT_SYNC_ACTION = "Run a single Ferrum node or configure rate_limiting sync_mode: redis."
+
+
+def rate_limit_quantity(number: int, unit: str) -> str:
+    """A source rate limit for ``rate_limit_capped_message``, without printing an absurdly long number."""
+    return f"{number if number <= 10 ** 18 else 'more than 10^18'} requests per {unit}"
+
+
+def rate_limit_capped_message(source: str, capped: list[str], shared: str | None = None) -> str:
+    """Caveat for a rate limit lowered to Ferrum's maximum (ferrum-edge ``src/plugins/utils/rate_limit.rs``).
+
+    ``shared`` is the code of the caveat that says the source counts across its nodes, when it does.
+    """
+    if shared is None:
+        scope = f"Both gateways count on each node, so a client can be limited earlier than in {source}."
+    else:
+        scope = (f"{source}'s number applied to all nodes together, so several Ferrum nodes can admit more in total "
+                 f"({shared}).")
+    return (f"{source} allowed {' and '.join(capped)}; Ferrum accepts at most {util.MAX_RATE_LIMIT_REQUESTS} per "
+            f"window, so that lower number is written. {scope}")
 
 
 def streaming_body_limit_message(source: str, max_bytes: int) -> str:

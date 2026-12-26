@@ -24,15 +24,16 @@ from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, 
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
-                     STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, EnvoyHeaderRules, PanicRule, SourceContext,
-                     apply_first_match_order, apply_termination_response_headers,
+                     STREAMED_GRPC_RETRY_NOTE, STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, EnvoyHeaderRules,
+                     PanicRule, SourceContext, apply_first_match_order, apply_termination_response_headers,
                      check_route_budget, choose_main_port, compression_config,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
                      envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
                      header_name_ok, header_value_ok, is_gateway_owned_request_header, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
-                     request_header_rule, request_id_plugin, retry_from_policy, selection_targets, seq,
+                     request_header_rule, request_id_plugin, retry_adds_buffering, retry_buffering_message,
+                     retry_from_policy, selection_targets, seq,
                      split_csv, str_list,
                      streaming_body_limit_message)
 from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
@@ -377,7 +378,22 @@ class _Envoy:
         # listener's routes off Ferrum's HTTPS listener (and vice versa) for every host, which also covers TLS
         # listeners that were skipped (RDS, filter_chain_match) after their port and certificate were recorded.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
+        # Counted once the emitter has applied its own refusals.
+        self.plan.final_route_reports.append(self._report_retry_buffering)
         return self.plan
+
+    def _report_retry_buffering(self) -> None:
+        count = sum(1 for spec in self.plan.routes if retry_adds_buffering(spec))
+        if count:
+            self.report.warning("envoy-retry-buffering", "envoy retry_policy",
+                                retry_buffering_message("Envoy", count,
+                                                        "Envoy streams the body to the backend, "
+                                                        "unless a buffer filter collects it first, and does not retry "
+                                                        "a request whose body is larger than its buffer limit. "
+                                                        + STREAMED_GRPC_RETRY_NOTE),
+                                "Remove retry from upload and streaming routes in the generated config, or "
+                                "remove retry_policy from those routes and their virtual host in the source, or raise "
+                                "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
 
     def _fields_problem(self, fields: MessageFields, message: dict, ref: str) -> str | None:
         """Why ``message`` cannot be migrated because of a field the translator does not know, if it cannot.

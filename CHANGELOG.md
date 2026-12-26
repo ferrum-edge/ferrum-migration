@@ -10,6 +10,37 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+Convert again if your source is Traefik with `retry`, or uses one of the settings below, and read the report: some inputs
+that converted without a caveat now report a warning or an error, or refuse a route.
+
+### Changed
+
+- Traefik, Envoy and Istio: a warning says that Ferrum holds the request body of routes with retries in memory before the
+  first attempt (`traefik-retry-buffering`, `envoy-retry-buffering`, `istio-retry-buffering`), as for NGINX and Kong.
+- Traefik: `rateLimit` with `redis` is reported as an error (`traefik-rate-limit-policy`, exit 4), as Kong's `redis`
+  policy is: Traefik counts across instances, Ferrum on each node.
+- Traefik: retry settings that are not migrated are reported (`traefik-retry`): `status` with `retryNonIdempotentMethod`,
+  `timeout` and `initialInterval`. A `maxRequestBodyBytes` set beside `status` is reported as a body limit that Ferrum
+  does not get (`traefik-retry-body-limit`).
+
+### Fixed
+
+- NGINX and Traefik: a rate limit above 1,000,000 requests per window is written as 1,000,000 per Ferrum node, Ferrum's
+  maximum, and reported (`nginx-rate-limit-capped`, `traefik-rate-limit-capped`). It was written as is, and Ferrum refused
+  the file.
+- Traefik: `retry.attempts` counts the first try, so `max_retries` is now one lower, and `attempts: 1` writes no retry.
+  More than 100 retries are reported (`traefik-retries-capped`).
+- Traefik: a retry middleware with `disableRetryOnNetworkError` no longer becomes a retry on connection failures. Without
+  `status`, Traefik rejects such a middleware, and the route is refused.
+- Traefik: a retry middleware whose `attempts` is absent, zero, negative or not an integer refuses its routes. Traefik
+  rejects the middleware and does not serve those routers; the converter dropped the retry and published the routes
+  without a caveat.
+- Traefik: a quoted boolean (`"true"`, `"false"`) in `basicAuth.removeHeader`, `stripPrefix.forceSlash`,
+  `loadBalancer.passHostHeader` and the sticky cookie's `secure` and `httpOnly` is read as Traefik reads it. A quoted
+  `"true"` was read as false without a caveat, so the backend received the credentials header and the cookie lost
+  `Secure`; a quoted `passHostHeader: "false"` was read as true. A value that is not a boolean refuses the route.
+- NGINX: a `limit_req_zone` rate with thousands of digits refuses the route. It stopped the run with an internal error.
+
 ## [1.4.0] - 2026-12-26
 
 Targets **Ferrum Edge `v1.4.0`** (`51db83be5d135b3d0351914a5555d52622a98865`), replacing `v1.2.0`. All Ferrum products
