@@ -571,6 +571,12 @@ def _file_bool(value: Any) -> bool | None:
     return False if text in ("0", "f", "F", "FALSE", "false", "False") else None
 
 
+def _pass_host_header(lb: dict) -> bool | None:
+    """``loadBalancer.passHostHeader``, which Traefik sets to true when it is absent; ``None`` when unreadable."""
+    value = lb.get("passHostHeader")
+    return True if value is None else _file_bool(value)
+
+
 @dataclass
 class _Acc:
     plugins: list[PluginSpec] = field(default_factory=list)
@@ -1850,7 +1856,7 @@ class _Traefik:
                                     "Ferrum static request_mirror cannot enforce; mirror dropped.")
                 continue
             lb = mapping(target_raw.get("loadBalancer"))
-            if not lb or lb.get("passHostHeader") is not False:
+            if not lb or _pass_host_header(lb) is not False:
                 # Traefik's loadBalancer defaults passHostHeader to true (preserving client Host), whereas Ferrum
                 # file-mode request_mirror strips Host to the mirror target's authority. Only mirror when
                 # passHostHeader is explicitly false so the virtual-host boundary matches.
@@ -2017,7 +2023,10 @@ class _Traefik:
 
     def _load_balancer(self, name: str, lb: dict, ref: str) -> dict:
         scheme, targets, problems = self._servers(lb, ref)
-        result: dict[str, Any] = {"problems": problems, "preserve_host": lb.get("passHostHeader", True) is not False}
+        pass_host = _pass_host_header(lb)
+        if pass_host is None:
+            problems.append("loadBalancer.passHostHeader is not a boolean")
+        result: dict[str, Any] = {"problems": problems, "preserve_host": pass_host is not False}
         tls, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
         result["problems"].extend(transport_problems)  # same list object as `problems`
         result.update(timeouts)
@@ -2206,7 +2215,10 @@ class _Traefik:
             tls_value, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
             problems.extend(transport_problems)
             schemes.add(scheme)
-            preserve.add(lb.get("passHostHeader", True) is not False)
+            pass_host = _pass_host_header(lb)
+            if pass_host is None:
+                problems.append("loadBalancer.passHostHeader is not a boolean")
+            preserve.add(pass_host)
             tls_keys.add(tls_value.key())
             timeout_keys.add((timeouts.get("connect"), timeouts.get("read")))
             dropped_lb_options = dropped_lb_options or any(lb.get(key) is not None for key in ("healthCheck", "sticky"))

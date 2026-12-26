@@ -2695,6 +2695,27 @@ class TraefikQuotedBooleanTest(unittest.TestCase):
                     "hash_on_cookie_config"][key])
                 self._refused(build, f"sticky cookie {flag} is not a boolean")
 
+    def test_pass_host_header(self):
+        def convert(value, weighted):
+            balancer = {"loadBalancer": {"servers": [{"url": "http://a.internal:8080"}], "passHostHeader": value}}
+            services = {"main": balancer}
+            if weighted:
+                services = {"main": {"weighted": {"services": [{"name": "child"}]}}, "child": balancer}
+            router = {"rule": "PathPrefix(`/a`)", "service": "main"}
+            return asserted(yaml.safe_dump({"http": {"routers": {"r": router}, "services": services}}))
+
+        for weighted in (False, True):
+            for value, expected in (("false", False), (False, False), ("true", True), (True, True), (None, True)):
+                with self.subTest(weighted=weighted, value=value):
+                    result, _, _ = convert(value, weighted)
+                    self.assertEqual(one_proxy(self, result.config, "/a")["preserve_host_header"], expected)
+            with self.subTest(weighted=weighted, value="no"):
+                result, report, _ = convert("no", weighted)
+                proxy = one_proxy(self, result.config, "/a")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn("loadBalancer.passHostHeader is not a boolean",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+
 
 class TraefikBufferingRequestStreamingTest(unittest.TestCase):
     # #33: buffering.maxRequestBodyBytes is a body-size ceiling Ferrum enforces as a streaming limit, so it migrates
