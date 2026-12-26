@@ -561,6 +561,16 @@ def _traefik_backend_path(kind: str, path: str | None, strip: str | None, force_
     return value if value not in ("", "/") or added else None
 
 
+def _file_bool(value: Any) -> bool | None:
+    """A boolean as Traefik's file decoder reads it (paerser: ``strconv.ParseBool`` on the scalar's text)."""
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    text = str(value) if isinstance(value, (int, str)) else ""
+    if text in ("1", "t", "T", "TRUE", "true", "True"):
+        return True
+    return False if text in ("0", "f", "F", "FALSE", "false", "False") else None
+
+
 @dataclass
 class _Acc:
     plugins: list[PluginSpec] = field(default_factory=list)
@@ -653,9 +663,10 @@ class _Traefik:
         if count:
             self.report.warning("traefik-retry-buffering", "traefik retry middlewares",
                                 retry_buffering_message("Traefik", count,
-                                                        "Traefik streams the body to the backend, unless a middleware "
-                                                        "of the route collects it first (buffering spools a large one "
-                                                        "to disk). "
+                                                        "Traefik streams the body to the backend, unless a buffering "
+                                                        "middleware collects it first (a large one on disk) or the "
+                                                        "retry middleware does, up to its maxRequestBodyBytes, "
+                                                        "because it lists status. "
                                                         + STREAMED_GRPC_RETRY_NOTE),
                                 "Remove retry from upload and streaming routes in the generated config, or remove the "
                                 "retry middleware from those routers in the source, or raise "
@@ -1649,10 +1660,14 @@ class _Traefik:
         ``max_retries`` does not. ``status``, ``timeout``, ``maxRequestBodyBytes``, ``disableRetryOnNetworkError`` and
         ``retryNonIdempotentMethod`` exist since Traefik v3.7.
         """
-        # Anything but an absent or false value turns the network-error retry off: never retry more than Traefik.
-        no_network_retry = config.get("disableRetryOnNetworkError") not in (None, False)
+        status = bool(config.get("status"))
+        no_network_retry = _file_bool(config.get("disableRetryOnNetworkError"))
         rejected = False
-        if no_network_retry and not config.get("status"):
+        for key in ("disableRetryOnNetworkError", "retryNonIdempotentMethod"):
+            if _file_bool(config.get(key)) is None:
+                acc.refusals.append(f"retry.{key} is not a boolean")
+                rejected = True
+        if no_network_retry and not status:
             acc.refusals.append("retry sets disableRetryOnNetworkError without status, which Traefik rejects at "
                                 "middleware construction")
             rejected = True
@@ -1665,22 +1680,35 @@ class _Traefik:
                                 "construction")
         if rejected or attempts is None or attempts <= 1:
             return
-        if config.get("status"):
-            others = [key for key in ("maxRequestBodyBytes", "retryNonIdempotentMethod") if config.get(key)]
-            also = f" ({' and '.join(others)}, which only apply to them, included)" if others else ""
-            effect = ("Because disableRetryOnNetworkError is set too, the route is not retried in Ferrum."
-                      if no_network_retry else "Ferrum retries only when the connection to the backend fails.")
+        if status:
+            if config.get("maxRequestBodyBytes") is not None:
+                body_limit = util.as_int(config["maxRequestBodyBytes"])
+                if body_limit is None:
+                    acc.refusals.append("retry.maxRequestBodyBytes is not a plain integer")
+                    return
+                if body_limit >= 0:  # a negative value means no limit
+                    self.report.warning("traefik-retry-body-limit", ref,
+                                        "The retry middleware's maxRequestBodyBytes is not migrated. With status set, "
+                                        "Traefik v3.7 answers a larger request body with 413 and Traefik v3.8 forwards "
+                                        "it without retries on statuses. Ferrum accepts it up to its own body limit.",
+                                        "Add request_size_limiting with this max_bytes in Ferrum if the backends rely "
+                                        "on the limit.")
+            also = (" (retryNonIdempotentMethod, which only applies to them, included)"
+                    if _file_bool(config.get("retryNonIdempotentMethod")) else "")
+            effect = ("Because it also sets disableRetryOnNetworkError, this middleware adds no retry in Ferrum."
+                      if no_network_retry else
+                      "In Ferrum this middleware only adds retries for failed connections to the backend.")
+            keep = ("; do not set retry_on_connect_failure for this middleware" if no_network_retry else "")
             self.report.warning("traefik-retry", ref,
                                 f"The retry middleware's retries on response statuses{also} are not migrated. {effect}",
-                                "Add retry with retryable_status_codes and retryable_methods in Ferrum if the backends "
-                                "may receive such requests twice; keep retry_on_connect_failure: false where "
-                                "disableRetryOnNetworkError was set.")
+                                "Add retryable_status_codes and retryable_methods to the route's retry in Ferrum if "
+                                f"the backends may receive such requests twice{keep}.")
         if no_network_retry:
             return
-        if config.get("timeout") is not None and util.parse_go_duration_ms(config["timeout"]) != 0:
+        if util.classify_go_duration(config.get("timeout")) != "zero":
             self.report.warning("traefik-retry", ref, "The retry middleware's timeout is not migrated: Ferrum has no "
                                 "time limit for retrying a request, only max_retries.")
-        if config.get("initialInterval") is not None and util.parse_go_duration_ms(config["initialInterval"]) != 0:
+        if util.classify_go_duration(config.get("initialInterval")) != "zero":
             self.report.warning("traefik-retry", ref, "The retry middleware's initialInterval is not migrated: Ferrum "
                                 "waits a fixed 100 ms between attempts instead of Traefik's exponential backoff.")
         if attempts - 1 > util.MAX_RETRIES:

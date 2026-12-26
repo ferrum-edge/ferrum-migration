@@ -2506,13 +2506,20 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
             ({}, True, []),
             ({"status": [], "timeout": 0, "initialInterval": "0s", "disableRetryOnNetworkError": False,
               "maxRequestBodyBytes": 4096, "retryNonIdempotentMethod": True}, True, []),
-            ({"status": ["502-504"]}, True, ["only when the connection to the backend fails"]),
+            ({"status": ["502-504"]}, True, ["only adds retries for failed connections"]),
             ({"status": ["503"], "maxRequestBodyBytes": 4096, "retryNonIdempotentMethod": True}, True,
-             ["maxRequestBodyBytes and retryNonIdempotentMethod"]),
-            ({"status": ["503"], "disableRetryOnNetworkError": True}, False, ["the route is not retried in Ferrum"]),
-            ({"status": ["503"], "disableRetryOnNetworkError": "true"}, False, ["the route is not retried in Ferrum"]),
+             ["(retryNonIdempotentMethod, which"]),
+            ({"status": ["503"], "disableRetryOnNetworkError": True}, False, ["this middleware adds no retry"]),
+            # Traefik's file decoder reads a scalar's text with strconv.ParseBool.
+            ({"status": ["503"], "disableRetryOnNetworkError": "true"}, False, ["this middleware adds no retry"]),
+            ({"status": ["503"], "disableRetryOnNetworkError": 1}, False, ["this middleware adds no retry"]),
+            ({"status": ["503"], "disableRetryOnNetworkError": "false"}, True, ["only adds retries for failed"]),
+            ({"disableRetryOnNetworkError": "false"}, True, []),
+            ({"disableRetryOnNetworkError": 0}, True, []),
             ({"timeout": "2s"}, True, ["timeout is not migrated"]),
+            ({"timeout": "100us"}, True, ["timeout is not migrated"]),
             ({"initialInterval": "250ms"}, True, ["initialInterval is not migrated"]),
+            ({"initialInterval": "100us"}, True, ["initialInterval is not migrated"]),
         ):
             with self.subTest(fields=fields):
                 result, report, _ = self._convert({"m": {"retry": {"attempts": 3, **fields}}})
@@ -2525,10 +2532,39 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
                 for caveat, text in zip(found, texts):
                     self.assertIn(text, caveat.message)
 
+    def test_lost_retry_body_limit_is_reported(self):
+        # The limit applies only when the middleware collects the body: with status, more than one attempt and a value
+        # that is not negative.
+        for fields, reported in (({"status": ["503"], "maxRequestBodyBytes": 4096}, True),
+                                 ({"status": ["503"], "maxRequestBodyBytes": 0}, True),
+                                 ({"status": ["503"], "maxRequestBodyBytes": 4096,
+                                   "disableRetryOnNetworkError": True}, True),
+                                 ({"status": ["503"], "maxRequestBodyBytes": -1}, False),
+                                 ({"status": ["503"]}, False),
+                                 ({"maxRequestBodyBytes": 4096}, False),
+                                 ({"status": ["503"], "maxRequestBodyBytes": 4096, "attempts": 1}, False)):
+            with self.subTest(fields=fields):
+                _, report, _ = self._convert({"m": {"retry": {"attempts": 3, **fields}}})
+                self.assertEqual("traefik-retry-body-limit" in codes(report, "warning"), reported)
+
+    def test_status_retry_caveat_speaks_of_its_own_middleware(self):
+        middlewares = {"net": {"retry": {"attempts": 3}},
+                       "stat": {"retry": {"attempts": 2, "status": ["503"], "disableRetryOnNetworkError": True}}}
+        for chain in (["net", "stat"], ["stat", "net"]):
+            with self.subTest(chain=chain):
+                result, report, _ = self._convert(middlewares, {"/a": chain})
+                self.assertEqual(one_proxy(self, result.config, "/a", "a.example.test")["retry"]["max_retries"], 2)
+                messages = [c.message for c in report.caveats if c.code == "traefik-retry"]
+                self.assertEqual(len(messages), 1)
+                self.assertIn("this middleware adds no retry in Ferrum", messages[0])
+                self.assertNotIn("the route is not retried", messages[0])
+
     def test_retry_that_traefik_rejects_refuses_the_route(self):
         # retry.go New() returns an error for these, so Traefik does not serve the router; a number the tool cannot
         # read is refused as for buffering. Every cause is named.
         no_status, no_attempts = "disableRetryOnNetworkError without status", "no positive attempts"
+        no_bool, no_size = "retry.disableRetryOnNetworkError is not a boolean", \
+            "retry.maxRequestBodyBytes is not a plain integer"
         for retry, reasons in (
             ({"attempts": 3, "disableRetryOnNetworkError": True}, [no_status]),
             ({"attempts": 1, "disableRetryOnNetworkError": True}, [no_status]),
@@ -2539,6 +2575,9 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
             ({"attempts": "lots"}, ["retry.attempts is not a plain integer"]),
             ({"attempts": 2.5}, ["retry.attempts is not a plain integer"]),
             ({"attempts": 0, "disableRetryOnNetworkError": True}, [no_status, no_attempts]),
+            ({"attempts": 3, "disableRetryOnNetworkError": "yes"}, [no_bool]),
+            ({"attempts": 3, "disableRetryOnNetworkError": "yes", "status": ["503"]}, [no_bool]),
+            ({"attempts": 3, "status": ["503"], "maxRequestBodyBytes": "lots"}, [no_size]),
         ):
             for middlewares, chain in (({"m": {"retry": retry}}, ["m"]),
                                        ({"m": {"retry": retry}, "c": {"chain": {"middlewares": ["m"]}}}, ["c"])):
@@ -2548,7 +2587,8 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
                     self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
                     self.assertNotIn("retry", proxy)
                     refused = " ".join(c.message for c in report.caveats if c.code == "route-refused")
-                    self.assertEqual([r for r in (no_status, no_attempts, "retry.attempts is not a plain integer")
+                    self.assertEqual([r for r in (no_status, no_attempts, "retry.attempts is not a plain integer",
+                                                 no_bool, no_size)
                                       if r in refused], reasons)
 
     def test_misspelled_retry_field_is_rejected(self):
@@ -2580,7 +2620,7 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
         found = self._buffering({"m": {"retry": {"attempts": 3}}}, {"/a": ["m"], "/b": ["m"], "/c": []})
         self.assertEqual([c.severity for c in found], ["warning"])
         for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES", "Traefik streams",
-                     "gRPC"):
+                     "gRPC", "because it lists status"):
             self.assertIn(text, found[0].message)
 
     def test_retry_buffering_counts_buffered_routes_when_traefik_accepts_bodies_ferrum_refuses(self):
