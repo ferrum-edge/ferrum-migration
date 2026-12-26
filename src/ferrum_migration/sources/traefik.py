@@ -1287,7 +1287,10 @@ class _Traefik:
             else:
                 # Traefik trims each prefix (pkg/middlewares/stripprefix) and defaults forceSlash to false.
                 acc.strip_prefixes.append([prefix.strip() for prefix in prefixes])
-                acc.strip_force_slash = config.get("forceSlash") is True
+                force_slash = _file_bool(config.get("forceSlash"))
+                if force_slash is None:
+                    acc.refusals.append("stripPrefix.forceSlash is not a boolean")
+                acc.strip_force_slash = force_slash is True
                 acc.path_ops.append("strip")
         elif mw_type == "addPrefix":
             prefix = config.get("prefix")
@@ -1302,7 +1305,11 @@ class _Traefik:
             if config.get("headerField"):
                 acc.refusals.append("basicAuth headerField forwards the user to the backend, which is not reproduced")
                 return
-            acc.plugins.append(PluginSpec("basic_auth", {"hide_credentials": config.get("removeHeader") is True}, ref))
+            remove_header = _file_bool(config.get("removeHeader"))
+            if remove_header is None:
+                acc.refusals.append("basicAuth.removeHeader is not a boolean")
+                return
+            acc.plugins.append(PluginSpec("basic_auth", {"hide_credentials": remove_header}, ref))
             self.report.error("traefik-basic-auth", ref, "basicAuth is emitted fail-closed: htpasswd hashes are never "
                               "migrated or echoed, so nobody can authenticate until Ferrum credentials exist.",
                               "Create consumers with hmac_sha256 Basic credentials and export "
@@ -2014,10 +2021,12 @@ class _Traefik:
         tls, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
         result["problems"].extend(transport_problems)  # same list object as `problems`
         result.update(timeouts)
+        sticky = mapping(mapping(lb.get("sticky")).get("cookie"))
+        problems.extend(f"sticky cookie {key} is not a boolean" for key in ("secure", "httpOnly")
+                        if _file_bool(sticky.get(key)) is None)
         if problems or scheme is None:
             return result
         health = self._health(lb.get("healthCheck"), scheme, ref)
-        sticky = mapping(mapping(lb.get("sticky")).get("cookie"))
         if len(targets) == 1 and not health and not sticky and not (scheme == "https" and (tls.sni or tls.san_allow_list)):
             result["backend"] = BackendRef(scheme=scheme, host=targets[0].host, port=targets[0].port, tls=tls)
             return result
@@ -2057,8 +2066,8 @@ class _Traefik:
                 self.report.warning("traefik-sticky-cookie-path", ref,
                                     "The sticky cookie path is not representable in Ferrum (it must start with '/' "
                                     "and contain no ';' or control characters); Path=/ is used.")
-        cookie: dict[str, Any] = {"path": path, "http_only": sticky.get("httpOnly", False) is True,
-                                  "secure": sticky.get("secure", False) is True}
+        cookie: dict[str, Any] = {"path": path, "http_only": _file_bool(sticky.get("httpOnly")),
+                                  "secure": _file_bool(sticky.get("secure"))}
         raw_max_age = sticky.get("maxAge")
         max_age = util.as_int(raw_max_age) if raw_max_age is not None else 0
         if max_age is None:

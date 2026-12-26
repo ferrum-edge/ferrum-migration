@@ -2640,6 +2640,62 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
                 self.assertIn(f"{1 + reported} route(s)", mixed[0].message)
 
 
+class TraefikQuotedBooleanTest(unittest.TestCase):
+    # Traefik's file decoder reads a boolean from the scalar's text (strconv.ParseBool), so "true" means true. Read as
+    # false, it left the credentials header in place or wrote a cookie without Secure.
+    @staticmethod
+    def _convert(middleware=None, cookie=None):
+        balancer = {"servers": [{"url": f"http://{host}.internal:8080"} for host in ("a", "b")]}
+        http = {"routers": {"r": {"rule": "PathPrefix(`/a`)", "service": "main"}},
+                "services": {"main": {"loadBalancer": balancer}}}
+        if middleware is not None:
+            http["middlewares"] = {"m": middleware, "add": {"addPrefix": {"prefix": "/v1"}}}
+            http["routers"]["r"]["middlewares"] = ["m", "add"]
+        if cookie is not None:
+            balancer["sticky"] = {"cookie": cookie}
+        return asserted(yaml.safe_dump({"http": http}))
+
+    def _cases(self, build, read):
+        for value, expected in (("true", True), ("false", False), (True, True), (False, False), (None, False)):
+            with self.subTest(value=value):
+                result, _, _ = self._convert(**build(value))
+                proxy = one_proxy(self, result.config, "/a")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(read(result, proxy), expected)
+
+    def _refused(self, build, reason):
+        result, report, _ = self._convert(**build("yes"))
+        proxy = one_proxy(self, result.config, "/a")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertIn(reason, " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+
+    def test_basic_auth_remove_header(self):
+        def build(value):
+            return {"middleware": {"basicAuth": {"users": ["test:$apr1$fake"], "removeHeader": value}}}
+        self._cases(build, lambda result, proxy: plugin(self, result.config, proxy, "basic_auth")["config"][
+            "hide_credentials"])
+        self._refused(build, "basicAuth.removeHeader is not a boolean")
+
+    def test_strip_prefix_force_slash(self):
+        def build(value):
+            return {"middleware": {"stripPrefix": {"prefixes": ["/a"], "forceSlash": value}}}
+        # /a strips to "/" with forceSlash, so Traefik sends /v1/ where Ferrum sends /v1; without it both send /v1.
+        for value, forced in (("true", True), (True, True), ("false", False), (False, False)):
+            with self.subTest(value=value):
+                _, report, _ = self._convert(**build(value))
+                self.assertEqual("traefik-path-composition" in codes(report), forced)
+        self._refused(build, "stripPrefix.forceSlash is not a boolean")
+
+    def test_sticky_cookie_flags(self):
+        for flag, key in (("secure", "secure"), ("httpOnly", "http_only")):
+            with self.subTest(flag=flag):
+                def build(value, flag=flag):
+                    return {"cookie": {"name": "affinity", flag: value}}
+                self._cases(build, lambda result, _proxy, key=key: result.config["upstreams"][0][
+                    "hash_on_cookie_config"][key])
+                self._refused(build, f"sticky cookie {flag} is not a boolean")
+
+
 class TraefikBufferingRequestStreamingTest(unittest.TestCase):
     # #33: buffering.maxRequestBodyBytes is a body-size ceiling Ferrum enforces as a streaming limit, so it migrates
     # to request_size_limiting at the same size with a warning; buffering controls Ferrum cannot represent refuse.
