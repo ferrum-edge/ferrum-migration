@@ -54,6 +54,22 @@ class IstioFixtureTest(unittest.TestCase):
                 _, report, _ = migrate("istio", self.text.replace(*change))
                 self.assertNotIn("istio-retry-buffering", codes(report))
 
+    def test_retry_buffering_counts_only_methods_the_retry_applies_to(self):
+        # ferrum-edge src/retry.rs has_effective_http_retries: a status retry covers its retryable_methods only (GET,
+        # HEAD, OPTIONS, PUT and DELETE by default), a connect-failure retry every method.
+        for method, retry_on, counted in (("POST", "gateway-error", False), ("PUT", "gateway-error", True),
+                                          (None, "gateway-error", True), ("POST", "connect-failure", True)):
+            with self.subTest(method=method, retry_on=retry_on):
+                text = self.text.replace('retryOn: "5xx,connect-failure"', f"retryOn: {retry_on}")
+                if method:
+                    text = text.replace("- uri: {prefix: /cart}\n",
+                                        f"- uri: {{prefix: /cart}}\n          method: {{exact: {method}}}\n")
+                result, report, _ = migrate("istio", text)
+                proxy = one_proxy(self, result.config, "/cart", "shop.example.com")
+                self.assertIn("retry", proxy)
+                self.assertEqual(proxy.get("allowed_methods"), [method] if method else None)
+                self.assertEqual("istio-retry-buffering" in codes(report), counted)
+
     def test_destination_rule_tls_lb_rewrite_and_cors(self):
         proxy = one_proxy(self, self.config, "/catalog", "shop.example.com")
         self.assertEqual(proxy["allowed_methods"], ["GET"])

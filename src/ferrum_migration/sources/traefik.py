@@ -56,7 +56,8 @@ from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, Up
 from ..redact import safe_label
 from ..safe_load import load_structured
 from . import CONTROLS_ASSERTION_FLAG
-from .common import (MAX_COOKIE_TTL_SECONDS, RATE_LIMIT_CAPPED_ACTION, STREAMED_GRPC_RETRY_NOTE,
+from .common import (MAX_COOKIE_TTL_SECONDS, RATE_LIMIT_CAPPED_ACTION, RATE_LIMIT_PER_NODE,
+                     RATE_LIMIT_SYNC_ACTION, STREAMED_GRPC_RETRY_NOTE,
                      STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, SourceContext,
                      add_request_rules,
                      check_route_budget, compression_config, cookie_domain_ok, cookie_path_ok, cors_config,
@@ -187,7 +188,8 @@ _TYPED_FIELDS: dict[str, dict[str, Any]] = {
                   "memResponseBodyBytes": None, "retryExpression": None, "disableRequestBuffer": None,
                   "disableResponseBuffer": None},
     "redirectScheme": {"scheme": None, "port": None, "permanent": None},
-    "retry": {"attempts": None, "initialInterval": None},
+    "retry": {"attempts": None, "initialInterval": None, "timeout": None, "maxRequestBodyBytes": None,
+              "status": None, "disableRetryOnNetworkError": None, "retryNonIdempotentMethod": None},
 }
 # Case-folded field name -> canonical field name, per typed struct. str.casefold() folds at least every pair Go's
 # strings.EqualFold treats as equal for these ASCII names (including the Kelvin sign and the long s), so every
@@ -651,8 +653,9 @@ class _Traefik:
         if count:
             self.report.warning("traefik-retry-buffering", "traefik retry middlewares",
                                 retry_buffering_message("Traefik", count,
-                                                        "Traefik streams the body to the backend, or spools a large "
-                                                        "one to disk with a buffering middleware. "
+                                                        "Traefik streams the body to the backend, unless a middleware "
+                                                        "of the route collects it first (buffering spools a large one "
+                                                        "to disk). "
                                                         + STREAMED_GRPC_RETRY_NOTE),
                                 "Remove retry from upload and streaming routes in the generated config, or remove the "
                                 "retry middleware from those routers in the source, or raise "
@@ -1397,15 +1400,7 @@ class _Traefik:
             else:
                 acc.refusals.append("redirectScheme to a scheme other than https")
         elif mw_type == "retry":
-            # Traefik counts the first try (retry.go: attempts == 1 only forwards), Ferrum's max_retries does not.
-            attempts = util.as_int(config.get("attempts"))
-            if attempts and attempts > 1:
-                if attempts - 1 > util.MAX_RETRIES:
-                    self.report.warning("traefik-retries-capped", ref,
-                                        "The retry middleware allows more retries than Ferrum's maximum: a migrated "
-                                        f"route retries at most {util.MAX_RETRIES} times.")
-                acc.retry = {"max_retries": min(attempts - 1, util.MAX_RETRIES), "retry_on_connect_failure": True,
-                             "retryable_status_codes": []}
+            self._retry(config, acc, ref)
         elif mw_type == "contentType":
             self.report.info("traefik-middleware-omitted", ref, f"{mw_type} is not migrated (no security impact).")
         elif mw_type == "passTLSClientCert":
@@ -1647,6 +1642,47 @@ class _Traefik:
         if response_rules:
             acc.plugins.append(PluginSpec("response_transformer", {"rules": response_rules}, ref))
 
+    def _retry(self, config: dict, acc: _Acc, ref: str) -> None:
+        """Network-error retries of the retry middleware; its status retries and time limits are only reported.
+
+        Traefik ``pkg/middlewares/retry/retry.go``: ``attempts`` counts the first try (1 only forwards), Ferrum's
+        ``max_retries`` does not. ``status``, ``timeout``, ``maxRequestBodyBytes``, ``disableRetryOnNetworkError`` and
+        ``retryNonIdempotentMethod`` exist since Traefik v3.7.
+        """
+        # Anything but an absent or false value turns the network-error retry off: never retry more than Traefik.
+        no_network_retry = config.get("disableRetryOnNetworkError") not in (None, False)
+        if no_network_retry and not config.get("status"):
+            acc.refusals.append("retry sets disableRetryOnNetworkError without status, which Traefik rejects at "
+                                "middleware construction")
+            return
+        attempts = util.as_int(config.get("attempts"))
+        if not attempts or attempts <= 1:
+            return
+        if config.get("status"):
+            others = [key for key in ("maxRequestBodyBytes", "retryNonIdempotentMethod") if config.get(key)]
+            also = f" ({' and '.join(others)}, which only apply to them, included)" if others else ""
+            effect = ("Because disableRetryOnNetworkError is set too, the route is not retried in Ferrum."
+                      if no_network_retry else "Ferrum retries only when the connection to the backend fails.")
+            self.report.warning("traefik-retry", ref,
+                                f"The retry middleware's retries on response statuses{also} are not migrated. {effect}",
+                                "Add retry with retryable_status_codes and retryable_methods in Ferrum if the backends "
+                                "may receive such requests twice; keep retry_on_connect_failure: false where "
+                                "disableRetryOnNetworkError was set.")
+        if no_network_retry:
+            return
+        if config.get("timeout") is not None and util.parse_go_duration_ms(config["timeout"]) != 0:
+            self.report.warning("traefik-retry", ref, "The retry middleware's timeout is not migrated: Ferrum has no "
+                                "time limit for retrying a request, only max_retries.")
+        if config.get("initialInterval") is not None and util.parse_go_duration_ms(config["initialInterval"]) != 0:
+            self.report.warning("traefik-retry", ref, "The retry middleware's initialInterval is not migrated: Ferrum "
+                                "waits a fixed 100 ms between attempts instead of Traefik's exponential backoff.")
+        if attempts - 1 > util.MAX_RETRIES:
+            self.report.warning("traefik-retries-capped", ref,
+                                "The retry middleware allows more retries than Ferrum's maximum: a migrated route "
+                                f"retries at most {util.MAX_RETRIES} times.")
+        acc.retry = {"max_retries": min(attempts - 1, util.MAX_RETRIES), "retry_on_connect_failure": True,
+                     "retryable_status_codes": []}
+
     def _rate_limit(self, config: dict, acc: _Acc, ref: str) -> None:
         criterion = mapping(config.get("sourceCriterion"))
         if criterion.get("ipStrategy") or criterion.get("requestHeaderName") or criterion.get("requestHost"):
@@ -1670,15 +1706,18 @@ class _Traefik:
         else:
             acc.refusals.append("rateLimit period longer than a day")
             return
+        shared = "traefik-rate-limit-policy" if config.get("redis") is not None else None
+        if shared:
+            self.report.error(shared, ref, f"Traefik counts a rateLimit with redis across nodes; {RATE_LIMIT_PER_NODE}",
+                              RATE_LIMIT_SYNC_ACTION)
         if average > number:
-            scope = ("Traefik's number applied to all instances together (redis), so several Ferrum nodes can admit "
-                     "more in total." if config.get("redis") is not None else None)
             quantity = rate_limit_quantity(average, units.get(seconds, f"{seconds} seconds"))
             self.report.warning("traefik-rate-limit-capped", ref,
-                                rate_limit_capped_message("Traefik", [quantity], scope), RATE_LIMIT_CAPPED_ACTION)
+                                rate_limit_capped_message("Traefik", [quantity], shared), RATE_LIMIT_CAPPED_ACTION)
         acc.plugins.append(PluginSpec("rate_limiting", {"limit_by": "ip", "limits": [limit]}, ref))
-        self.report.warning("traefik-rate-limit", ref, "rateLimit burst semantics differ; Ferrum enforces the same "
-                            "average rate per client IP.")
+        rate_kept = "the lowered rate (traefik-rate-limit-capped)" if average > number else "the same average rate"
+        self.report.warning("traefik-rate-limit", ref, f"rateLimit burst semantics differ; Ferrum enforces {rate_kept} "
+                            f"per client IP{' on each node' if shared else ''}.")
 
     # --------------------------------------------------------------- services
 

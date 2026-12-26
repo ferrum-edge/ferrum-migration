@@ -3255,8 +3255,10 @@ class _Nginx:
             route.plugins.append(PluginSpec("rate_limiting", config, ref, shared_key=f"zone-{zone_name}"))
             if limit_by == "ip":
                 self._ip_control(route, scope)
-            self.report.warning("nginx-limit-req", ref, "limit_req burst/delay semantics differ: Ferrum enforces the "
-                                "same average rate with its own bucket behavior.")
+            rate_kept = ("the lowered rate (nginx-rate-limit-capped)" if number > util.MAX_RATE_LIMIT_REQUESTS else
+                         "the same average rate")
+            self.report.warning("nginx-limit-req", ref, "limit_req burst/delay semantics differ: Ferrum enforces "
+                                f"{rate_kept} with its own bucket behavior.")
         if scope.gzip == "on":
             content_types: list[str] | None = ["text/html"]
             omit_gzip = False

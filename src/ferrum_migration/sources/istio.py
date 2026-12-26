@@ -190,9 +190,10 @@ class _Istio:
         if count:
             self.report.warning("istio-retry-buffering", "istio VirtualService retries",
                                 retry_buffering_message("Istio", count,
-                                                        "Istio's Envoy proxy streams the body to the backend, keeps a "
-                                                        "copy only up to its buffer limit and does not retry a larger "
-                                                        "one. " + STREAMED_GRPC_RETRY_NOTE),
+                                                        "Istio's Envoy proxy streams the body to the backend, "
+                                                        "unless a buffer filter collects it first, and does not retry "
+                                                        "a request whose body is larger than its buffer limit. "
+                                                        + STREAMED_GRPC_RETRY_NOTE),
                                 "Remove retry from upload and streaming routes in the generated config, or "
                                 "set retries.attempts: 0 on those routes in the source, or raise "
                                 "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")

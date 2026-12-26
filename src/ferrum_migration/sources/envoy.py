@@ -387,9 +387,10 @@ class _Envoy:
         if count:
             self.report.warning("envoy-retry-buffering", "envoy retry_policy",
                                 retry_buffering_message("Envoy", count,
-                                                        "Envoy streams the body to the backend, keeps a "
-                                                        "copy only up to its buffer limit and does not retry a larger "
-                                                        "one. " + STREAMED_GRPC_RETRY_NOTE),
+                                                        "Envoy streams the body to the backend, "
+                                                        "unless a buffer filter collects it first, and does not retry "
+                                                        "a request whose body is larger than its buffer limit. "
+                                                        + STREAMED_GRPC_RETRY_NOTE),
                                 "Remove retry from upload and streaming routes in the generated config, or "
                                 "remove retry_policy from those routes and their virtual host in the source, or raise "
                                 "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")

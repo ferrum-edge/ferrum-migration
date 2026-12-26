@@ -2662,9 +2662,9 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIn("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", msgs[0])
 
-    def test_retry_buffering_is_reported_once_unless_envoy_buffers(self):
+    def test_retry_buffering_counts_a_buffer_filter_only_when_it_accepts_bodies_ferrum_refuses(self):
         # A Ferrum retry block holds the body in memory before the first attempt; Envoy streams it unless its buffer
-        # filter collects it. A body above Ferrum's default budget is refused only by Ferrum, so that one is reported.
+        # filter collects it. A filter above Ferrum's default 256 MiB budget accepts uploads that Ferrum refuses.
         def convert(buffer_bytes=None, retry=None, refused=False):
             doc = minimal_bootstrap({"path_separated_prefix": "/up"})
             hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
@@ -2686,7 +2686,8 @@ class EnvoyBufferStreamingTest(unittest.TestCase):
                 found = convert(**options)
                 self.assertEqual([c.severity for c in found], ["warning"])
                 for text in ("2 route(s)", "in memory", "408", "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES",
-                             "Envoy streams"):
+                             "unless a buffer filter collects it first", "DEADLINE_EXCEEDED instead of 408",
+                             "RESOURCE_EXHAUSTED instead of 503 or 413"):
                     self.assertIn(text, found[0].message)
         for options in ({"buffer_bytes": 4096}, {"refused": True},
                         {"retry": {"retry_on": "connect-failure", "num_retries": 0}}):

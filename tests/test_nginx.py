@@ -4155,6 +4155,9 @@ class NginxRateLimitMaximumTest(unittest.TestCase):
                 self.assertEqual([c.severity for c in capped], ["warning"] if quantity else [])
                 if quantity:
                     self.assertIn(quantity, capped[0].message)
+                burst = next(c.message for c in report.caveats if c.code == "nginx-limit-req")
+                self.assertEqual("same average rate" in burst, quantity is None)
+                self.assertEqual("lowered rate" in burst, quantity is not None)
 
     def test_unreadable_rate_is_refused(self):
         result, report, _ = self._convert("9" * 5000 + "r/s")

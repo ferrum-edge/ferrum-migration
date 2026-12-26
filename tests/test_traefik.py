@@ -2468,7 +2468,8 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
             ({"average": 2_000_000, "period": "1h"}, {"requests_per_hour": 1_000_000}, "2000000 requests per hour"),
             ({"average": 2_000_000, "period": "10s"}, {"window_seconds": 10, "max_requests": 1_000_000},
              "2000000 requests per 10 seconds"),
-            ({"average": 10 ** 18}, {"requests_per_second": 1_000_000}, "more than 10^18 requests per second"),
+            ({"average": 10 ** 18}, {"requests_per_second": 1_000_000}, "allowed 1000000000000000000 requests per"),
+            ({"average": 10 ** 18 + 1}, {"requests_per_second": 1_000_000}, "more than 10^18 requests per second"),
         ):
             with self.subTest(fields=fields):
                 limit, capped = self._limit(fields)
@@ -2477,11 +2478,61 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
                 self.assertIn(quantity, capped[0].message)
                 self.assertIn("Both gateways count on each node", capped[0].message)
 
-    def test_redis_rate_limit_says_that_nodes_count_apart(self):
-        _, capped = self._limit({"average": 2_000_000, "redis": {"endpoints": ["redis.internal:6379"]}})
-        self.assertEqual(len(capped), 1)
-        self.assertNotIn("Both gateways", capped[0].message)
-        self.assertIn("several Ferrum nodes can admit more in total", capped[0].message)
+    def test_redis_rate_limit_is_an_error_with_and_without_a_cap(self):
+        # Traefik counts across instances with redis, Ferrum on each node: the same loss as Kong's redis policy.
+        redis = {"endpoints": ["redis.internal:6379"]}
+        for average, options, shared in ((50, redis, True), (2_000_000, redis, True), (50, {}, True),
+                                         (50, None, False)):
+            with self.subTest(average=average, redis=options):
+                _, report, _ = self._convert({"m": {"rateLimit": {"average": average, "redis": options}}})
+                self.assertEqual("traefik-rate-limit-policy" in codes(report, "error"), shared)
+                self.assertEqual(report.has_errors, shared)
+                capped = [c.message for c in report.caveats if c.code == "traefik-rate-limit-capped"]
+                self.assertEqual(len(capped), int(average > 1_000_000))
+                for message in capped:
+                    self.assertNotIn("Both gateways", message)
+                    self.assertIn("can admit more in total (traefik-rate-limit-policy)", message)
+
+    def test_burst_caveat_does_not_claim_the_same_rate_after_a_cap(self):
+        for average, same in ((1_000_000, True), (1_000_001, False)):
+            with self.subTest(average=average):
+                _, report, _ = self._convert({"m": {"rateLimit": {"average": average}}})
+                message = next(c.message for c in report.caveats if c.code == "traefik-rate-limit")
+                self.assertEqual("same average rate" in message, same)
+                self.assertEqual("lowered rate" in message, not same)
+
+    def test_retry_fields_ferrum_cannot_keep_are_reported(self):
+        for fields, retried, texts in (
+            ({}, True, []),
+            ({"status": [], "timeout": 0, "initialInterval": "0s", "disableRetryOnNetworkError": False,
+              "maxRequestBodyBytes": 4096, "retryNonIdempotentMethod": True}, True, []),
+            ({"status": ["502-504"]}, True, ["only when the connection to the backend fails"]),
+            ({"status": ["503"], "maxRequestBodyBytes": 4096, "retryNonIdempotentMethod": True}, True,
+             ["maxRequestBodyBytes and retryNonIdempotentMethod"]),
+            ({"status": ["503"], "disableRetryOnNetworkError": True}, False, ["the route is not retried in Ferrum"]),
+            ({"status": ["503"], "disableRetryOnNetworkError": "true"}, False, ["the route is not retried in Ferrum"]),
+            ({"timeout": "2s"}, True, ["timeout is not migrated"]),
+            ({"initialInterval": "250ms"}, True, ["initialInterval is not migrated"]),
+        ):
+            with self.subTest(fields=fields):
+                result, report, _ = self._convert({"m": {"retry": {"attempts": 3, **fields}}})
+                proxy = one_proxy(self, result.config, "/a", "a.example.test")
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual("retry" in proxy, retried)
+                self.assertEqual("traefik-retry-buffering" in codes(report), retried)
+                found = [c for c in report.caveats if c.code == "traefik-retry"]
+                self.assertEqual([c.severity for c in found], ["warning"] * len(texts))
+                for caveat, text in zip(found, texts):
+                    self.assertIn(text, caveat.message)
+
+    def test_retry_that_traefik_rejects_refuses_the_route(self):
+        result, _, _ = self._convert({"m": {"retry": {"attempts": 3, "disableRetryOnNetworkError": True}}})
+        proxy = one_proxy(self, result.config, "/a", "a.example.test")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+
+    def test_misspelled_retry_field_is_rejected(self):
+        with self.assertRaises(InputError):
+            self._convert({"m": {"retry": {"attempts": 3, "disableretryonnetworkerror": True, "status": ["503"]}}})
 
     def test_rate_at_ferrum_maximum_is_kept_silently(self):
         for fields, expected in (({"average": 1_000_000, "burst": 5_000_000}, {"requests_per_second": 1_000_000}),
@@ -2511,7 +2562,9 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
                      "gRPC"):
             self.assertIn(text, found[0].message)
 
-    def test_retry_buffering_skips_refused_and_source_buffered_routes(self):
+    def test_retry_buffering_counts_buffered_routes_when_traefik_accepts_bodies_ferrum_refuses(self):
+        # Traefik spools to disk, so with a ceiling above Ferrum's default 256 MiB memory budget, or with none, it
+        # accepts uploads that Ferrum refuses.
         retry = {"m": {"retry": {"attempts": 3}}}
         refused = {**retry, "auth": {"forwardAuth": {"address": "http://auth.internal"}}}
         self.assertEqual(self._buffering(refused, {"/a": ["m", "auth"]}), [])
@@ -2522,6 +2575,8 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
                 buffered = {**retry, "b": {"buffering": {"maxRequestBodyBytes": size,
                                                          "disableRequestBuffer": disabled}}}
                 self.assertEqual(len(self._buffering(buffered, {"/a": ["b", "m"]})), int(reported))
+                mixed = self._buffering(buffered, {"/a": ["b", "m"], "/b": ["m"]})
+                self.assertIn(f"{1 + reported} route(s)", mixed[0].message)
 
 
 class TraefikBufferingRequestStreamingTest(unittest.TestCase):

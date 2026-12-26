@@ -23,7 +23,8 @@ from ..model import BackendRef, ConsumerSpec, Plan, PluginSpec, RouteSpec, Targe
 from ..redact import contains_secret_reference, safe_label
 from ..safe_load import load_structured
 from . import REAL_IP_ASSERTION_FLAG
-from .common import (RATE_LIMIT_CAPPED_ACTION, STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules,
+from .common import (RATE_LIMIT_CAPPED_ACTION, RATE_LIMIT_PER_NODE, RATE_LIMIT_SYNC_ACTION,
+                     STREAMING_BODY_LIMIT_ACTION, SourceContext, add_request_rules,
                      check_route_budget, cookie_path_ok, correlation_id_header_ok, cors_config, forwarded_header_rules,
                      hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
@@ -2272,13 +2273,10 @@ def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
     policy = str(config.get("policy") or "local")
     if policy in ("cluster", "redis"):
         self.report.error("kong-rate-limit-policy", ref,
-                          f"Kong '{policy}' policy counts across nodes; Ferrum enforces the limit per node unless "
-                          "sync_mode: redis is configured (Redis settings and passwords are not migrated).",
-                          "Run a single Ferrum node or configure rate_limiting sync_mode: redis.")
+                          f"Kong '{policy}' policy counts across nodes; {RATE_LIMIT_PER_NODE}", RATE_LIMIT_SYNC_ACTION)
     if capped:
-        scope = ("Kong's number applied to all nodes together, so several Ferrum nodes can admit more in total "
-                 "(kong-rate-limit-policy)." if policy in ("cluster", "redis") else None)
-        self.report.warning("kong-rate-limit-capped", ref, rate_limit_capped_message("Kong", capped, scope),
+        shared = "kong-rate-limit-policy" if policy in ("cluster", "redis") else None
+        self.report.warning("kong-rate-limit-capped", ref, rate_limit_capped_message("Kong", capped, shared),
                             RATE_LIMIT_CAPPED_ACTION)
     plugin_config = {"limit_by": limit_by, "limits": [dict(scope="default", **windows)],
                      "expose_headers": config.get("hide_client_headers") is not True}

@@ -486,7 +486,8 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
   you must pick one, or use a SAN certificate.
 * Rate limits keep the average rate on each Ferrum node, but not burst/delay semantics. Kong, NGINX and
   Traefik limits above 1,000,000 requests per window are lowered to that number. Kong
-  `cluster`/`redis` policies become per-node limits, so several nodes can admit more in total, unless you configure Ferrum's Redis sync.
+  `cluster`/`redis` policies and Traefik limits with `redis` become per-node
+  limits, so several nodes can admit more in total, unless you configure Ferrum's Redis sync.
 * Live databases are never migrated. Export Kong with decK first. For Ferrum database/cp
   mode, validate in file mode, then import through Ferrum's Admin API yourself. Convert the
   resources to JSON and drop the file-mode-only `resource_counts` key first. Then choose:
