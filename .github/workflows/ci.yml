@@ -63,7 +63,8 @@ jobs:
           set -u
           python -m ferrum_migration platforms
           for pair in kong:kong/kong.yaml nginx:nginx/nginx.conf traefik:traefik/dynamic.yaml \
-                      traefik:traefik/dynamic.toml envoy:envoy/envoy.yaml istio:istio/istio.yaml; do
+                      traefik:traefik/dynamic.toml envoy:envoy/envoy.yaml istio:istio/istio.yaml \
+                      tyk:tyk/tyk.json; do
             platform="${pair%%:*}"; file="${pair#*:}"
             set +e
             python -m ferrum_migration check "tests/fixtures/$file" --from "$platform" > /dev/null
@@ -171,7 +172,7 @@ jobs:
           python acceptance/run.py --ferrum-bin "$FERRUM_EDGE_BIN" --strict --require-behavioral
           --converter-env "PYTHONPATH=$GITHUB_WORKSPACE/src" --work-root "$RUNNER_TEMP/acceptance-smoke"
           --case kong-dbless-smoke --case kong-deck-smoke --case nginx-proxy-pass-uri
-          --case traefik-smoke --case envoy-smoke --case istio-smoke
+          --case traefik-smoke --case envoy-smoke --case istio-smoke --case tyk-smoke
 
       - name: Full runtime acceptance (loopback; a case that could not run fails it)
         run: >-

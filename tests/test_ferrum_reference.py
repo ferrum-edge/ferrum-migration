@@ -49,6 +49,7 @@ from ferrum_migration.envprofile import KNOWN_SETTINGS, render
 CASES = [("kong", ("kong", "kong.yaml"), "yaml"), ("nginx", ("nginx", "nginx.conf"), "nginx"),
          ("traefik", ("traefik", "dynamic.yaml"), "yaml"), ("traefik", ("traefik", "dynamic.toml"), "toml"),
          ("envoy", ("envoy", "envoy.yaml"), "yaml"), ("istio", ("istio", "istio.yaml"), "yaml"),
+         ("tyk", ("tyk", "tyk.json"), "json"),
          # Consistent hashing on cookies and headers, including values Ferrum would refuse as written (negative
          # or oversized cookie ages, non-token names, invalid paths): every source that emits hash_on_cookie_config.
          ("kong", ("sticky", "kong.yaml"), "yaml"), ("traefik", ("sticky", "traefik.yaml"), "yaml"),
@@ -219,12 +220,54 @@ class FerrumSourceSchemaTest(unittest.TestCase):
                     cache[name] = set(re.findall(r'"([a-z][a-z0-9_]*)"', self.read_source(f"src/plugins/{name}.rs")))
                 keys = set(item["config"])
                 for rule in item["config"].get("rules", []):
-                    keys |= set(rule) | {rule["operation"], rule["target"]}
+                    if name == "mesh_route_dispatch":  # test_dispatch_rules_and_triggers_are_accepted_struct_fields
+                        continue
+                    keys |= set(rule) | ({rule["operation"], rule["target"]} if "operation" in rule else set())
                 for limit in item["config"].get("limits", []):
                     keys |= set(limit)
                 keys |= set(item["config"].get("trigger", {}))
                 with self.subTest(fixture="/".join(parts), plugin=name):
                     self.assertLessEqual(keys, cache[name] | {"header"})
+
+    def test_dispatch_rules_and_triggers_are_accepted_struct_fields(self):
+        dispatch = self.read_source("src/plugins/mesh_route_dispatch.rs")
+        trigger = self.read_source("src/config/plugin_trigger.rs")
+        rule_fields, match_fields = struct_fields(dispatch, "RouteRule"), struct_fields(dispatch, "MatchCriteria")
+        nested = {"destination": struct_fields(dispatch, "RouteDestination"),
+                  "rewrite": struct_fields(dispatch, "RouteRewriteConfig")}
+        node_fields = struct_fields(trigger, "PluginTriggerNode")
+        test_fields = struct_fields(trigger, "PluginTriggerMatch")
+        string_fields = struct_fields(trigger, "PluginTriggerStringMatch")
+        field_fields = struct_fields(trigger, "PluginTriggerFieldMatch")
+        self.assertIn("match_", rule_fields & node_fields)
+        seen = set()
+
+        def check_node(node):
+            self.assertLessEqual({key.replace("match", "match_") for key in node}, node_fields)
+            for child in node.get("all", []) + node.get("any", []) + ([node["not"]] if "not" in node else []):
+                check_node(child)
+            tests = node.get("match", {})
+            self.assertLessEqual(set(tests), test_fields)
+            for key, value in tests.items():
+                seen.add(key)
+                if isinstance(value, dict):
+                    self.assertLessEqual(set(value), field_fields if "name" in value else string_fields)
+
+        for _platform, parts, result, _plan in outputs():
+            for item in result.config["plugin_configs"]:
+                with self.subTest(fixture="/".join(parts), plugin=item["plugin_name"]):
+                    if "trigger" in item:
+                        self.assertEqual(set(item["trigger"]), {"when"})
+                        check_node(item["trigger"]["when"])
+                    if item["plugin_name"] != "mesh_route_dispatch":
+                        continue
+                    for rule in item["config"]["rules"]:
+                        self.assertLessEqual({key.replace("match", "match_") for key in rule}, rule_fields)
+                        self.assertLessEqual(set(rule["match"]), match_fields)
+                        for key, accepted in nested.items():
+                            self.assertLessEqual(set(rule.get(key, {})), accepted)
+                        seen |= set(rule)
+        self.assertLessEqual({"method", "path", "rewrite", "response_transform", "timeout_ms"}, seen)
 
     def test_settings_are_in_public_inventory(self):
         inventory = set(re.findall(r'"(FERRUM_[A-Z0-9_]+)"', self.read_source("src/config/public_env_inventory.rs")))

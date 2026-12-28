@@ -1,0 +1,191 @@
+{
+  "id": "tyk-oas-operations",
+  "adapter": "tyk",
+  "title": "Tyk OAS definition: allowed and blocked operations, a rewrite and a mock response",
+  "source": "tyk.json",
+  "allow_rejection": false,
+  "claims": [
+    "allowed operations are forwarded to the target path",
+    "other methods and paths of the document are not forwarded",
+    "a path parameter must fit its schema",
+    "an operation with a mock response is answered without the backend",
+    "a rewritten operation reaches the new path",
+    "a dot in a declared path stands for a dot only",
+    "ignoreCase concerns the path, not the values a parameter's schema allows",
+    "a mock on a path with a parameter does not answer another declared path"
+  ],
+  "not_claimed": [
+    "status codes of refused requests",
+    "mock responses taken from the document's examples, which are refused"
+  ],
+  "source_semantics": "Tyk OAS middleware is attached by operationId. With one allowed operation everything else is refused; since 5.17 an allowed operation covers only the declared path, method and parameter types. Read from the Tyk Gateway 5.8 and 5.17 sources; no differential run against a Tyk gateway.",
+  "probes": [
+    {
+      "id": "allowed",
+      "host": "app.example.test",
+      "path": "/catalog/items?page=2",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/v2/items?page=2"
+        }
+      }
+    },
+    {
+      "id": "allowed-parameter",
+      "host": "app.example.test",
+      "path": "/catalog/items/7",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/v2/items/7"
+        }
+      }
+    },
+    {
+      "id": "parameter-type",
+      "host": "app.example.test",
+      "path": "/catalog/items/seven",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "blocked",
+      "host": "app.example.test",
+      "path": "/catalog/items/7",
+      "method": "DELETE",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "method-not-declared",
+      "host": "app.example.test",
+      "path": "/catalog/items",
+      "method": "POST",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "deeper-path",
+      "host": "app.example.test",
+      "path": "/catalog/items/7/more",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "rewritten",
+      "host": "app.example.test",
+      "path": "/catalog/legacy",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/v2/items"
+        }
+      }
+    },
+    {
+      "id": "mocked",
+      "host": "app.example.test",
+      "path": "/catalog/sample",
+      "expect": {
+        "deny": true,
+        "status": [
+          200
+        ]
+      }
+    },
+    {
+      "id": "bare-path",
+      "host": "app.example.test",
+      "path": "/catalog",
+      "expect": {
+        "deny": true,
+        "status": [
+          404
+        ]
+      }
+    },
+    {
+      "id": "dotted-path",
+      "host": "app.example.test",
+      "path": "/catalog/v1.0/info",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/v2/v1.0/info"
+        }
+      }
+    },
+    {
+      "id": "dot-is-no-wildcard",
+      "host": "app.example.test",
+      "path": "/catalog/v1x0/info",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "folded-path",
+      "host": "app.example.test",
+      "path": "/catalog/REGION/north",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/v2/REGION/north"
+        }
+      }
+    },
+    {
+      "id": "parameter-value-case",
+      "host": "app.example.test",
+      "path": "/catalog/region/NORTH",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "mocked-parameter",
+      "host": "app.example.test",
+      "path": "/catalog/sample/9",
+      "expect": {
+        "deny": true,
+        "status": [
+          200
+        ]
+      }
+    },
+    {
+      "id": "mock-shield",
+      "host": "app.example.test",
+      "path": "/catalog/sample/live",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/v2/sample/live"
+        }
+      }
+    }
+  ]
+}

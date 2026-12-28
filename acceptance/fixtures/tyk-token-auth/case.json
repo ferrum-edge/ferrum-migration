@@ -1,0 +1,92 @@
+{
+  "id": "tyk-token-auth",
+  "adapter": "tyk",
+  "title": "Tyk API key boundary: keys are not in the input, ignored paths stay open",
+  "source": "tyk.json",
+  "allow_rejection": false,
+  "report": {
+    "min_errors": 2
+  },
+  "claims": [
+    "without a key, or with a key nobody registered, no request reaches the backend",
+    "an ignored path needs no key",
+    "only the listed method of an ignored path is open",
+    "an API with an unsupported authentication method is refused"
+  ],
+  "not_claimed": [
+    "successful requests with a key: Tyk keeps keys in Redis, so none can be migrated"
+  ],
+  "source_semantics": "use_standard_auth takes an API key from the configured header or query parameter; an ignored path skips authentication for its method. Read from the Tyk Gateway 5.8 and 5.17 sources; no differential run against a Tyk gateway.",
+  "probes": [
+    {
+      "id": "no-key",
+      "host": "app.example.test",
+      "path": "/private/x",
+      "expect": {
+        "deny": true,
+        "status": [
+          401
+        ]
+      }
+    },
+    {
+      "id": "unknown-key",
+      "host": "app.example.test",
+      "path": "/private/x",
+      "headers": {
+        "X-Api-Key": "test-only-unknown"
+      },
+      "expect": {
+        "deny": true,
+        "status": [
+          401
+        ]
+      }
+    },
+    {
+      "id": "unknown-key-in-query",
+      "host": "app.example.test",
+      "path": "/private/x?api_key=test-only-unknown",
+      "expect": {
+        "deny": true,
+        "status": [
+          401
+        ]
+      }
+    },
+    {
+      "id": "ignored-path",
+      "host": "app.example.test",
+      "path": "/private/status",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/status"
+        }
+      }
+    },
+    {
+      "id": "ignored-other-method",
+      "host": "app.example.test",
+      "path": "/private/status",
+      "method": "POST",
+      "expect": {
+        "deny": true,
+        "status": [
+          401
+        ]
+      }
+    },
+    {
+      "id": "unsupported-method",
+      "host": "app.example.test",
+      "path": "/signed/x",
+      "expect": {
+        "deny": true,
+        "status": [
+          503
+        ]
+      }
+    }
+  ]
+}

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .util import source_placeholders
 
-ADAPTERS = ("kong-dbless", "kong-deck", "nginx", "traefik", "envoy", "istio", "selftest")
+ADAPTERS = ("kong-dbless", "kong-deck", "nginx", "traefik", "envoy", "istio", "tyk", "selftest")
 BACKEND_TAGS = ("a", "b")
 SOURCE_PLACEHOLDERS = {"ECHO_A_PORT", "ECHO_B_PORT", "LISTEN_PORT", "WORKDIR", "CANARY_KEY", "CANARY_HASH"}
 HEADER_PLACEHOLDERS = {"CANARY_KEY", "WRONG_KEY", "BASIC_HASH_AS_PASSWORD"}

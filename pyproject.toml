@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 name = "ferrum-migration"
 # Single source: `__version__` in src/ferrum_migration/__init__.py (see [tool.setuptools.dynamic]).
 dynamic = ["version"]
-description = "Offline, best-effort, fail-closed translation of Kong, NGINX, Traefik, Envoy and Istio configuration into Ferrum Edge declarative config"
+description = "Offline, best-effort, fail-closed translation of Kong, NGINX, Traefik, Envoy, Istio and Tyk configuration into Ferrum Edge declarative config"
 readme = {file = "README.md", content-type = "text/markdown"}
 # PEP 639: an SPDX license expression. PolyForm-Noncommercial-1.0.0 is on the SPDX license
 # list; there is no trove classifier for it, and setuptools refuses license classifiers next
@@ -17,7 +17,7 @@ license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE", "LICENSE-COMMERCIAL.md"]
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6.0.1,<7"]
-keywords = ["ferrum", "ferrum-edge", "api-gateway", "migration", "kong", "nginx", "traefik", "envoy", "istio"]
+keywords = ["ferrum", "ferrum-edge", "api-gateway", "migration", "kong", "nginx", "traefik", "envoy", "istio", "tyk"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",

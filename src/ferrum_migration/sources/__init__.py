@@ -16,6 +16,7 @@ DESCRIPTIONS = {
     "nginx": "NGINX OSS http reverse-proxy configuration (nginx.conf syntax, one file, includes not followed)",
     "traefik": "Traefik OSS dynamic configuration, file provider http section (YAML/TOML/JSON)",
     "envoy": "Envoy v3 static bootstrap with static_resources HTTP listeners (YAML/JSON)",
+    "tyk": "Tyk Gateway API definitions, classic and Tyk OAS, with tyk.conf and policies in one bundle (JSON/YAML)",
     "istio": "Istio networking CRDs: Gateway, VirtualService, DestinationRule, ServiceEntry (multi-doc YAML)",
 }
 
@@ -31,6 +32,9 @@ REAL_IP_ASSERTION_FLAG = "--assert-kong-trusted-ips-empty"
 #: the client address as one bare IP address: alone in a named ``real_ip_header``, or appended to ``X-Forwarded-For``
 #: as its own comma-separated entry. The converter cannot check it and never treats it as a validation.
 BARE_ADDRESSES_ASSERTION_FLAG = "--assert-nginx-trusted-proxies-write-bare-addresses"
+#: Tyk only. The operator's statement that clients connect to Tyk directly and send neither X-Real-IP nor
+#: X-Forwarded-For, so Tyk checked its IP lists against the connection's address (see ``tyk._ip_lists``).
+TYK_CLIENT_IP_ASSERTION_FLAG = "--assert-tyk-clients-connect-directly"
 
 
 def load_translator(platform: str) -> ModuleType:

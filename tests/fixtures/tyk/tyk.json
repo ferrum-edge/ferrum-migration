@@ -1,0 +1,416 @@
+{
+  "tyk_conf": {
+    "listen_port": 8080,
+    "secret": "test-only-tyk-admin-secret",
+    "node_secret": "test-only-tyk-node-secret",
+    "storage": {
+      "type": "redis",
+      "host": "redis.internal",
+      "port": 6379,
+      "password": "test-only-redis-password"
+    },
+    "enable_custom_domains": true,
+    "proxy_default_timeout": 20,
+    "http_server_options": {
+      "enable_strict_routes": true,
+      "enable_path_prefix_matching": true,
+      "enable_path_suffix_matching": true,
+      "enable_websockets": true
+    }
+  },
+  "apis": [
+    {
+      "name": "Orders",
+      "api_id": "orders",
+      "org_id": "example-org",
+      "active": true,
+      "use_keyless": false,
+      "use_standard_auth": true,
+      "auth_configs": {
+        "authToken": {
+          "auth_header_name": "X-Api-Key"
+        }
+      },
+      "strip_auth_data": true,
+      "domain": "shop.example.com",
+      "global_rate_limit": {
+        "rate": 100,
+        "per": 60
+      },
+      "CORS": {
+        "enable": true,
+        "allowed_origins": [
+          "https://app.example.com"
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ],
+        "allowed_headers": [
+          "Content-Type",
+          "X-Api-Key"
+        ],
+        "allow_credentials": true,
+        "max_age": 600
+      },
+      "proxy": {
+        "listen_path": "/orders",
+        "target_url": "https://orders.internal:8443/api",
+        "strip_listen_path": true
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {
+              "ignored": [
+                {
+                  "path": "/status",
+                  "method": "GET"
+                }
+              ],
+              "black_list": [
+                {
+                  "path": "/admin/*",
+                  "method": ""
+                }
+              ],
+              "transform_headers": [
+                {
+                  "path": "/items/{id}",
+                  "method": "GET",
+                  "add_headers": {
+                    "X-Item": "1"
+                  },
+                  "delete_headers": []
+                }
+              ],
+              "transform_response_headers": [
+                {
+                  "path": "/items/{id}",
+                  "method": "GET",
+                  "add_headers": {
+                    "Cache-Control": "no-store"
+                  },
+                  "delete_headers": []
+                }
+              ],
+              "hard_timeouts": [
+                {
+                  "path": "/reports",
+                  "method": "POST",
+                  "timeout": 60
+                }
+              ],
+              "url_rewrites": [
+                {
+                  "path": "/v1/*",
+                  "method": "GET",
+                  "match_pattern": "/v1/(.*)",
+                  "rewrite_to": "/v2/$1"
+                }
+              ],
+              "rate_limit": [
+                {
+                  "path": "/search",
+                  "method": "GET",
+                  "rate": 5,
+                  "per": 1
+                }
+              ],
+              "transform": [
+                {
+                  "path": "/legacy",
+                  "method": "POST",
+                  "template_data": {
+                    "input_type": "xml"
+                  }
+                }
+              ]
+            },
+            "global_headers": {
+              "X-Gateway": "tyk"
+            },
+            "global_headers_remove": [
+              "X-Debug"
+            ],
+            "global_response_headers_remove": [
+              "X-Backend"
+            ],
+            "global_size_limit": 65536
+          }
+        }
+      }
+    },
+    {
+      "name": "Accounts",
+      "api_id": "accounts",
+      "org_id": "example-org",
+      "active": true,
+      "use_basic_auth": true,
+      "domain": "shop.example.com",
+      "proxy": {
+        "listen_path": "/accounts",
+        "target_url": "",
+        "strip_listen_path": false,
+        "enable_load_balancing": true,
+        "target_list": [
+          "http://accounts-1.internal:9000",
+          "http://accounts-1.internal:9000",
+          "http://accounts-2.internal:9000"
+        ]
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "Partners",
+      "api_id": "partners",
+      "org_id": "example-org",
+      "active": true,
+      "enable_jwt": true,
+      "jwt_signing_method": "rsa",
+      "jwt_source": "https://id.example.com/.well-known/jwks.json",
+      "jwt_identity_base_field": "sub",
+      "jwt_policy_field_name": "pol",
+      "domain": "partners.example.com",
+      "proxy": {
+        "listen_path": "/",
+        "target_url": "http://partners.internal:9100"
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "Reports",
+      "api_id": "reports",
+      "org_id": "example-org",
+      "active": true,
+      "use_keyless": true,
+      "domain": "shop.example.com",
+      "definition": {
+        "location": "url",
+        "strip_versioning_data": true
+      },
+      "global_rate_limit": {
+        "rate": 50,
+        "per": 10
+      },
+      "proxy": {
+        "listen_path": "/reports",
+        "target_url": "http://reports.internal:9200",
+        "strip_listen_path": true
+      },
+      "version_data": {
+        "not_versioned": false,
+        "versions": {
+          "v1": {
+            "name": "v1",
+            "use_extended_paths": true
+          },
+          "v2": {
+            "name": "v2",
+            "use_extended_paths": true,
+            "override_target": "http://reports-v2.internal:9200"
+          }
+        }
+      }
+    },
+    {
+      "name": "Graph",
+      "api_id": "graph",
+      "org_id": "example-org",
+      "active": true,
+      "use_keyless": true,
+      "domain": "shop.example.com",
+      "graphql": {
+        "enabled": true
+      },
+      "proxy": {
+        "listen_path": "/graph",
+        "target_url": "http://graph.internal"
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "Billing jobs",
+      "api_id": "billing",
+      "org_id": "example-org",
+      "active": true,
+      "internal": true,
+      "use_keyless": true,
+      "proxy": {
+        "listen_path": "/billing-jobs",
+        "target_url": "http://billing.internal"
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {}
+          }
+        }
+      }
+    },
+    {
+      "openapi": "3.0.3",
+      "info": {
+        "title": "Catalog",
+        "version": "1"
+      },
+      "servers": [
+        {
+          "url": "https://shop.example.com/catalog/"
+        }
+      ],
+      "paths": {
+        "/items": {
+          "get": {
+            "operationId": "listItems",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/items/{id}": {
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "integer"
+              }
+            }
+          ],
+          "get": {
+            "operationId": "getItem",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/sample": {
+          "get": {
+            "operationId": "sample",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        }
+      },
+      "x-tyk-api-gateway": {
+        "info": {
+          "id": "catalog",
+          "orgId": "example-org",
+          "name": "Catalog",
+          "state": {
+            "active": true
+          }
+        },
+        "upstream": {
+          "url": "https://catalog.internal/v2",
+          "enforceTimeout": {
+            "enabled": true,
+            "duration": "10s"
+          }
+        },
+        "server": {
+          "listenPath": {
+            "value": "/catalog/",
+            "strip": true
+          },
+          "customDomain": {
+            "enabled": true,
+            "name": "shop.example.com"
+          }
+        },
+        "middleware": {
+          "operations": {
+            "listItems": {
+              "allow": {
+                "enabled": true
+              }
+            },
+            "getItem": {
+              "allow": {
+                "enabled": true
+              }
+            },
+            "sample": {
+              "allow": {
+                "enabled": true
+              },
+              "mockResponse": {
+                "enabled": true,
+                "code": 200,
+                "body": "{\"sample\":true}",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "application/json"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "policies": {
+    "gold": {
+      "id": "gold",
+      "org_id": "example-org",
+      "active": true,
+      "rate": 10,
+      "per": 1,
+      "quota_max": 1000,
+      "quota_renewal_rate": 3600,
+      "access_rights": {
+        "partners": {
+          "api_id": "partners",
+          "api_name": "Partners",
+          "versions": [
+            "Default"
+          ]
+        }
+      }
+    }
+  }
+}

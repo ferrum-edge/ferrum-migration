@@ -1,0 +1,79 @@
+{
+  "id": "tyk-url-versions",
+  "adapter": "tyk",
+  "title": "Tyk versions named in the path",
+  "source": "tyk.json",
+  "allow_rejection": false,
+  "claims": [
+    "each version's requests reach its own target",
+    "the version is removed from the path when Tyk removes it, and kept otherwise",
+    "an unknown version and the bare listen path are not forwarded"
+  ],
+  "not_claimed": [
+    "the default version for the bare listen path"
+  ],
+  "source_semantics": "With location url the first path segment after the listen path names the version; an unknown one is refused. Read from the Tyk Gateway 5.8 and 5.17 sources; no differential run against a Tyk gateway.",
+  "probes": [
+    {
+      "id": "first-version",
+      "host": "app.example.test",
+      "path": "/reports/v1/x",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/x"
+        }
+      }
+    },
+    {
+      "id": "second-version",
+      "host": "app.example.test",
+      "path": "/reports/v2/x",
+      "headers": {
+        "X-Old": "1"
+      },
+      "expect": {
+        "forward": {
+          "backend": "b",
+          "path": "/next/x",
+          "absent_headers": [
+            "x-old"
+          ]
+        }
+      }
+    },
+    {
+      "id": "version-kept",
+      "host": "app.example.test",
+      "path": "/kept/v1/x",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/base/v1/x"
+        }
+      }
+    },
+    {
+      "id": "unknown-version",
+      "host": "app.example.test",
+      "path": "/reports/v3/x",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "no-version",
+      "host": "app.example.test",
+      "path": "/reports",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    }
+  ]
+}

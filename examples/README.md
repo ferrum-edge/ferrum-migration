@@ -11,11 +11,12 @@ supported mappings and at least one fail-closed refusal:
 | Traefik (TOML) | [`tests/fixtures/traefik/dynamic.toml`](../tests/fixtures/traefik/dynamic.toml) | 4 | with the statement: v2 multi-host rule, ipAllowList, `prefix-string-siblings` review item. Without it: refused (`traefik-controls-unverified`) |
 | Envoy | [`tests/fixtures/envoy/envoy.yaml`](../tests/fixtures/envoy/envoy.yaml) | 4 | first-match shadowing, weighted clusters + prefix_rewrite, direct_response, header-matched route refused, vhost 404 closure |
 | Istio | [`tests/fixtures/istio/istio.yaml`](../tests/fixtures/istio/istio.yaml) | 4 | Gateway TLS, weighted destinations, DestinationRule TLS/LB, ServiceEntry endpoints, CORS, subset route refused, mesh VS and Secret ignored |
+| Tyk | [`tests/fixtures/tyk/tyk.json`](../tests/fixtures/tyk/tyk.json) | 4 | `tyk.conf`, seven APIs and a policy in one file: classic and OAS definitions, API key, Basic and JWT authentication, allow list, mock response, per-endpoint headers, timeout, rewrite and rate limit, URL versions, a body transform → 503 for that endpoint, GraphQL API refused |
 
 Try them:
 
 ```bash
-for p in kong:kong/kong.yaml nginx:nginx/nginx.conf traefik:traefik/dynamic.yaml envoy:envoy/envoy.yaml istio:istio/istio.yaml; do
+for p in kong:kong/kong.yaml nginx:nginx/nginx.conf traefik:traefik/dynamic.yaml envoy:envoy/envoy.yaml istio:istio/istio.yaml tyk:tyk/tyk.json; do
   platform=${p%%:*}; file=${p#*:}
   ferrum-migrate convert "tests/fixtures/$file" --from "$platform" --out "/tmp/ferrum-example-$platform" --force
 done

@@ -27,12 +27,12 @@ Within `1.x`, existing flags keep their names, argument types, defaults and
 meanings; minor releases may add new flags:
 
 * Global: `--version`
-* `convert` and `check`: `--from` (`kong`, `nginx`, `traefik`, `envoy`, `istio`),
+* `convert` and `check`: `--from` (`kong`, `nginx`, `traefik`, `envoy`, `istio`, `tyk`),
   `--input-format` (`auto`, `yaml`, `json`, `toml`, `nginx`), `--run-mode`
   (`file`, `database`, `cp`, `dp`), `--tls-only`,
   `--kubernetes-service-discovery`,
   `--assert-traefik-input-includes-effective-controls`, `--assert-kong-trusted-ips-empty`,
-  `--assert-nginx-trusted-proxies-write-bare-addresses`, `--strict`,
+  `--assert-nginx-trusted-proxies-write-bare-addresses`, `--assert-tyk-clients-connect-directly`, `--strict`,
   `--max-input-bytes`
 * `convert` only: `--out`, `--force`, `--include-secrets`,
   `--resources-format` (`yaml`, `json`)

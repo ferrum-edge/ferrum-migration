@@ -107,6 +107,8 @@ MAX_CREDENTIALS_SIZE = 65_536
 MAX_CREDENTIALS_PER_TYPE = 2
 CREDENTIAL_REDACTION_PLACEHOLDER = "[REDACTED]"
 MAX_PLUGIN_CONFIG_BYTES = 1_048_576
+#: At least what the emitter adds to a dispatch rule: a host name or upstream id of up to 254 bytes, a port, the keys.
+MAX_DESTINATION_BYTES = 384
 _HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _RESERVED_TERM_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer",
@@ -442,6 +444,9 @@ def _validate_route(route: RouteSpec, plan: Plan, options: EmitOptions, report: 
     for plugin in route.plugins:
         if len(json.dumps(plugin.config, sort_keys=True).encode("utf-8")) > MAX_PLUGIN_CONFIG_BYTES:
             route.refuse(f"plugin {plugin.name} config exceeds Ferrum's 1 MiB limit")
+    if len(json.dumps(route.dispatch_rules).encode("utf-8")) + len(route.dispatch_rules) * MAX_DESTINATION_BYTES \
+            > MAX_PLUGIN_CONFIG_BYTES:
+        route.refuse("plugin mesh_route_dispatch config exceeds Ferrum's 1 MiB limit")
 
 
 def _term_header_value_ok(value: object, *, allow_outer_ws: bool = False) -> bool:
@@ -2961,7 +2966,8 @@ def _fingerprint(cand: _Cand) -> str:
         "backend": None if backend is None else [backend.scheme, backend.host, backend.port, backend.upstream_key,
                                                  backend.tls.key()],
         "backend_path": route.backend_path, "strip": route.strip, "preserve_host": route.preserve_host,
-        "plugins": [[p.name, p.config, p.shared_key] for p in route.plugins],
+        "plugins": [[p.name, p.config, p.shared_key, p.trigger] for p in route.plugins],
+        "dispatch": route.dispatch_rules,
         "termination": cand.termination, "methods": route.methods, "retry": route.retry,
         "websocket": route.websocket,
         "timeouts": [route.connect_timeout_ms, route.read_timeout_ms, route.write_timeout_ms],
@@ -3641,10 +3647,26 @@ class _Builder:
             self.guard_count += 1
         for plugin in route.plugins:
             associations.append(self._attach_plugin(proxy_id, plugin))
+        if route.dispatch_rules:
+            associations.append(self._attach_plugin(proxy_id, self._dispatch_plugin(route, proxy)))
         if not route.websocket:
             associations.append(self._websocket_block())
         proxy["plugins"] = [{"plugin_config_id": pid} for pid in associations]
         return proxy
+
+    @staticmethod
+    def _dispatch_plugin(route: RouteSpec, proxy: dict[str, Any]) -> PluginSpec:
+        """The ``mesh_route_dispatch`` instance of a route's per-request overrides.
+
+        Ferrum requires a destination on every rule (Edge ``src/plugins/mesh_route_dispatch.rs``). Naming the
+        proxy's own upstream or backend changes nothing else: a direct destination without ``backend_tls`` keeps
+        the proxy's scheme and TLS settings (Edge ``src/plugins/mod.rs``).
+        """
+        destination = ({"upstream_id": proxy["upstream_id"]} if "upstream_id" in proxy
+                       else {"backend_host": proxy["backend_host"], "backend_port": proxy["backend_port"]})
+        rules = [{"match": rule["match"], "destination": dict(destination),
+                  **{key: value for key, value in rule.items() if key != "match"}} for rule in route.dispatch_rules]
+        return PluginSpec("mesh_route_dispatch", {"rules": rules}, route.ref)
 
     def _websocket_block(self) -> str:
         """The shared proxy_group instance that answers WebSocket upgrades with 403.
@@ -3666,15 +3688,16 @@ class _Builder:
     def _attach_plugin(self, proxy_id: str, plugin: PluginSpec) -> str:
         self._note_plugin(plugin.name)
         if plugin.shared_key:
-            key = json.dumps([plugin.shared_key, plugin.name, plugin.config], sort_keys=True)
+            key = json.dumps([plugin.shared_key, plugin.name, plugin.config, plugin.trigger], sort_keys=True)
             if key not in self.group_ids:
                 pid = self.plugin_ids.take(self.plan.platform, "group", plugin.shared_key, plugin.name)
                 self.group_ids[key] = pid
                 self.plugin_configs.append(self._plugin_entry(pid, plugin.name, plugin.config, "proxy_group",
-                                                              None, plugin.ref))
+                                                              None, plugin.ref, plugin.trigger))
             return self.group_ids[key]
         pid = self.plugin_ids.take(proxy_id, plugin.name)
-        self.plugin_configs.append(self._plugin_entry(pid, plugin.name, plugin.config, "proxy", proxy_id, plugin.ref))
+        self.plugin_configs.append(self._plugin_entry(pid, plugin.name, plugin.config, "proxy", proxy_id, plugin.ref,
+                                                      plugin.trigger))
         return pid
 
     def _build_consumers(self) -> list[dict[str, Any]]:
@@ -3878,6 +3901,9 @@ def _report_routes(routes: list[RouteSpec], report: Report, mode: str) -> None:
 
 # What each source's projected read timeout meant there (only values the translators actually copy).
 _SOURCE_READ_TIMEOUT = {
+    "tyk": "the gateway's proxy_default_timeout (30s when unset) only bounds the wait for response headers, and an "
+           "enforced timeout bounds the complete upstream response; Ferrum's value is not a total deadline, so a "
+           "response that keeps streaming can outlive it",
     "nginx": "proxy_read_timeout/grpc_read_timeout only bound the idle time between two successive reads from the "
              "upstream",
     "kong": "a service read_timeout only bounds the idle time between two successive reads from the upstream",

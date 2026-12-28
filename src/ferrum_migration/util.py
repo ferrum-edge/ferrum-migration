@@ -608,13 +608,17 @@ def _atom_char(atom: str) -> str | None:
     return None if atom[1] in _UNICODE_CLASS_ESCAPES else atom[1]
 
 
-def regex_compile_cost(pattern: str) -> int:
+def regex_compile_cost(pattern: str, *, named_classes: dict[str, int] = _NAMED_CLASS_COST, work_included: bool = True) \
+        -> int:
     """Ferrum's cost estimate for a pattern that :func:`regex_problem` accepts, rounded up, in bytes.
 
     Follows ``hir_cost`` and ``ClassWork`` in Edge ``src/config/config_pattern.rs``: 32 bytes per literal byte, a price
     per class, a full copy of the repeated expression per counted repetition, 8 KiB of work per named class, and a
     quarter byte per code point that case folding visits. Where the exact value depends on Unicode tables, the
     largest one is used. The anchors Ferrum adds are included.
+
+    ``named_classes`` replaces the prices of the named classes; an upper-case letter there is the complement, where that
+    has its own price. Without ``work_included`` only the size of the result counts, not the work to get there.
     """
     folds = "i" in "".join(_INLINE_FLAGS.findall(pattern))
     work = 0  # charged once per class in the text, however often it is repeated
@@ -626,7 +630,7 @@ def regex_compile_cost(pattern: str) -> int:
         frames[-1][0] += cost
         frames[-1][1] = cost
 
-    def named(atom: str, in_class: bool) -> int:
+    def named(atom: str, in_class: bool, negated: bool = False) -> int:
         nonlocal work, folded
         kind = atom[1].lower()
         work += 8192
@@ -634,7 +638,7 @@ def regex_compile_cost(pattern: str) -> int:
             folded += 0x110000
         elif in_class and kind == "w":
             folded += 150_000
-        return _NAMED_CLASS_COST[kind]
+        return named_classes.get(atom[1].swapcase() if negated else atom[1], named_classes[kind])
 
     i, n = 0, len(pattern)
     while i < n:
@@ -661,7 +665,7 @@ def regex_compile_cost(pattern: str) -> int:
                 i = low.end()
                 start = _atom_char(low.group())
                 if start is None:
-                    cost += named(low.group(), True)
+                    cost += named(low.group(), True, negated)
                     continue
                 end = start
                 high = _PATTERN_ATOM.match(pattern, i + 1) if pattern.startswith("-", i) else None
@@ -714,7 +718,8 @@ def regex_compile_cost(pattern: str) -> int:
                 charge(160 if char.isascii() else 328)
             else:
                 charge(8 + 32 * len(char.encode("utf-8", "surrogatepass")))
-    return sum(frame[0] for frame in frames) + work + (folded // 4 if folds else 0)
+    size = sum(frame[0] for frame in frames)
+    return size + work + (folded // 4 if folds else 0) if work_included else size
 
 
 def pattern_budget_problem(costs_by_resource: list[list[int]]) -> str | None:

@@ -31,7 +31,7 @@ python3 acceptance/run.py --list
 python3 acceptance/run.py --ferrum-bin /path/to/ferrum-edge --strict --require-behavioral \
   --converter-env PYTHONPATH=/path/to/ferrum-migration/src \
   --case kong-dbless-smoke --case kong-deck-smoke --case nginx-proxy-pass-uri \
-  --case traefik-smoke --case envoy-smoke --case istio-smoke
+  --case traefik-smoke --case envoy-smoke --case istio-smoke --case tyk-smoke
 
 # full runtime acceptance (all cases)
 python3 acceptance/run.py --ferrum-bin /path/to/ferrum-edge \
@@ -113,6 +113,7 @@ Results also carry `source_truth` (`inferred-from-documentation` or
 | Traefik | `traefik-smoke`: Host + PathPrefix, stripPrefix, pass-through, host scoping | see `--list` |
 | Envoy | `envoy-smoke`: prefix_rewrite, exact path, direct_response 403, vhost scoping | see `--list` |
 | Istio | `istio-smoke`: ingress projection of a Gateway-bound VirtualService with ServiceEntry endpoints, uri rewrite, exact match | see `--list` |
+| Tyk | `tyk-smoke`: listen path stripping, custom domain, target path, tyk.conf's strict routes | `tyk-endpoint-rules`, `tyk-oas-operations`, `tyk-url-versions`; `tyk-token-auth` (no credential migrates, so only paths without authentication forward); `tyk-ip-list-refused` |
 
 No case claims Istio mesh behavior, database-mode import (`/batch` additive or
 `/restore` replace), or live-database migration.

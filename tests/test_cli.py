@@ -23,14 +23,16 @@ FIXTURES = {
     "traefik": ("traefik", "dynamic.yaml"),
     "envoy": ("envoy", "envoy.yaml"),
     "istio": ("istio", "istio.yaml"),
+    "tyk": ("tyk", "tyk.json"),
 }
-EXPECTED_EXIT = {"kong": 4, "nginx": 0, "traefik": 4, "envoy": 4, "istio": 4}
+EXPECTED_EXIT = {"kong": 4, "nginx": 0, "traefik": 4, "envoy": 4, "istio": 4, "tyk": 4}
 # The synthetic Traefik fixture stands for a deployment whose every effective routing, TLS and access control is in
 # the input, so its end-to-end run passes the operator statement explicitly (the default refusal is tested below).
 TRAEFIK_ASSERTION = "--assert-traefik-input-includes-effective-controls"
 EXTRA_ARGS = {"traefik": (TRAEFIK_ASSERTION,)}
 FIXTURE_SECRETS = ("test-only-key-alice-0001", "test-only-password-hash-bob", "short-key",
-                   "dGVzdC1vbmx5LW5vdC1hLXJlYWwta2V5LWZpeHR1cmU=")
+                   "dGVzdC1vbmx5LW5vdC1hLXJlYWwta2V5LWZpeHR1cmU=", "test-only-tyk-admin-secret",
+                   "test-only-tyk-node-secret", "test-only-redis-password")
 
 
 def run_cli(*args):
@@ -251,6 +253,30 @@ class CliTest(unittest.TestCase):
                     self.assertEqual(code, 2)
                     self.assertIn("only to --from traefik", stderr)
                     self.assertFalse(os.path.exists(out))
+
+    def test_tyk_client_ip_assertion_is_refused_for_other_sources(self):
+        flag = "--assert-tyk-clients-connect-directly"
+        for command in ("convert", "check"):
+            out = self.out_dir(command)
+            args = (command, fixture_path("nginx", "nginx.conf"), "--from", "nginx",
+                    *(("--out", out) if command == "convert" else ()))
+            code, _stdout, stderr = run_cli(*args, flag)
+            self.assertEqual(code, 2)
+            self.assertIn("only to --from tyk", stderr)
+            self.assertFalse(os.path.exists(out))
+        code, _stdout, _stderr = run_cli("check", fixture_path("tyk", "tyk.json"), "--from", "tyk", "--assert-tyk")
+        self.assertEqual(code, 2)
+        code, _stdout, stderr = run_cli("check", fixture_path("tyk", "tyk.json"), "--from", "tyk", flag)
+        self.assertEqual(code, 4, stderr)
+
+    def test_expressions_in_conditions_count_towards_the_pattern_budget(self):
+        from ferrum_migration.cli import _pattern_costs
+        plugins = [{"plugin_name": "key_auth", "config": {}, "trigger": {"when": {"not": {"any": [
+            {"match": {"path": {"regex": "/a/.*"}}}, {"match": {"path": {"exact": ["/b"]}}}]}}}},
+                   {"plugin_name": "mesh_route_dispatch", "config": {"rules": [
+                       {"match": {"uri": {"regex": "/c/.*"}}}, {"match": {"uri": {"exact": "/d"}}}]}}]
+        costs = _pattern_costs({"proxies": [], "plugin_configs": plugins})
+        self.assertEqual([len(cost) for cost in costs], [1, 1])
 
     def test_kong_trusted_ips_assertion_is_refused_for_other_sources(self):
         for platform, parts in (("nginx", ("nginx", "nginx.conf")), ("traefik", ("traefik", "dynamic.toml"))):

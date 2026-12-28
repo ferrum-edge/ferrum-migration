@@ -16,7 +16,7 @@
   file in `docs/mappings.md`. Behavior that cannot be verified from source is not relied on: refuse it or report it.
 * Fixtures must be original and synthetic. Never commit real configs, credentials, certificates,
   keys or logs; credential-like values in fixtures must be obviously fake (`test-only-...`).
-* Never copy code or documentation text from Kong, NGINX, Traefik, Envoy, Istio or Ferrum.
+* Never copy code or documentation text from Kong, NGINX, Traefik, Envoy, Istio, Tyk or Ferrum.
   Write mappings from the documented behavior.
 * Diagnostics and report messages must not contain input values; use `safe_label` for names
   and count secrets instead of printing them.
