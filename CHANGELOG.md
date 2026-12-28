@@ -13,6 +13,20 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 Convert again if your source is Traefik with `retry`, or uses one of the settings below, and read the report: some inputs
 that converted without a caveat now report a warning or an error, or refuse a route.
 
+### Added
+
+- Tyk Gateway as a source (`--from tyk`). It reads classic API definitions and Tyk OAS documents, together with `tyk.conf`
+  and the policies in one JSON or YAML file.
+  - Migrated: listen paths, custom domains, targets and load balancing, versions in the URL, timeouts, CORS, header rules,
+    rate and size limits, API key, Basic and JWT authentication, the rate limits and quotas of JWT policies, and endpoint
+    settings: allow, block and ignore lists, mock responses, headers, timeouts, rewrites and rate limits.
+  - Refused: an endpoint setting without a Ferrum equivalent refuses its endpoint (503, `tyk-endpoint-refused`). Settings
+    of the whole API, such as custom plugins, GraphQL or client certificates, refuse the API.
+  - Not in the input: Tyk keeps API keys and users in Redis. The authentication is migrated without credentials
+    (`tyk-credentials-not-migrated`).
+- `--assert-tyk-clients-connect-directly`: your statement that clients connect to Tyk directly. Without it, APIs with IP allow
+  or block lists are refused (`tyk-client-ip-unverified`), because Tyk takes the client address from request headers.
+
 ### Changed
 
 - Traefik, Envoy and Istio: a warning says that Ferrum holds the request body of routes with retries in memory before the

@@ -11,7 +11,7 @@
   <a href="https://github.com/ferrum-edge/ferrum-migration/actions/workflows/ci.yml"><img src="https://github.com/ferrum-edge/ferrum-migration/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/ferrum-edge/ferrum-migration/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue?logo=python&logoColor=white" alt="Python 3.11, 3.12, 3.13" />
-  <img src="https://img.shields.io/badge/migrates%20from-Kong%20%7C%20NGINX%20%7C%20Traefik%20%7C%20Envoy%20%7C%20Istio-orange" alt="Migrates from Kong, NGINX, Traefik, Envoy, Istio" />
+  <img src="https://img.shields.io/badge/migrates%20from-Kong%20%7C%20NGINX%20%7C%20Traefik%20%7C%20Envoy%20%7C%20Istio%20%7C%20Tyk-orange" alt="Migrates from Kong, NGINX, Traefik, Envoy, Istio, Tyk" />
   <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/Ferrum%20Edge-v1.4.0-brightgreen" alt="Mappings verified against Ferrum Edge v1.4.0" /></a>
 </p>
 
@@ -28,6 +28,7 @@ cannot reproduce is refused or reported.
 | Traefik OSS | Dynamic configuration for the file provider (`http` section), YAML, TOML or JSON. The static configuration (entryPoints) and other providers are not read, so forwarding routes are refused unless you pass `--assert-traefik-input-includes-effective-controls` (see Options). |
 | Envoy | v3 static bootstrap (`static_resources`) with HTTP connection managers and inline `route_config`. |
 | Istio | Networking CRDs (`Gateway`, `VirtualService`, `DestinationRule`, `ServiceEntry`) as multi-document YAML or a `kind: List`. This is an **ingress projection**: only Gateway-bound routes become Ferrum edge proxies. Mesh routing, sidecars and workload mTLS are reported, not migrated. |
+| Tyk Gateway | API definitions, classic or Tyk OAS, together with `tyk.conf` and the policies in one JSON or YAML file (see [Use](#use)). `tyk.conf` decides how paths match; without it, APIs with endpoint settings are refused. API keys and users are in Redis and never part of the input. APIs with IP lists are refused unless you pass `--assert-tyk-clients-connect-directly` (see Options). |
 
 It writes, into a private output directory:
 
@@ -149,7 +150,15 @@ ferrum-migrate convert envoy.yaml --from envoy --out ./ferrum-envoy
 
 # Istio
 ferrum-migrate convert istio.yaml --from istio --out ./ferrum-istio
+
+# Tyk; first put tyk.conf, the policies and the API definitions into one file
+jq -s '{tyk_conf: .[0], policies: .[1], apis: .[2:]}' tyk.conf policies/policies.json apps/*.json > tyk.json
+ferrum-migrate convert tyk.json --from tyk --out ./ferrum-tyk
 ```
+
+The Tyk example assumes a gateway that reads files. With a Dashboard, export the definitions from the gateway (`GET /tyk/apis`
+and `GET /tyk/apis/oas`) and the policies (`GET /tyk/policies`), and build the same three keys. `tyk.json` contains the secrets
+of `tyk.conf`: keep it private and delete it after the conversion. The tool copies none of them.
 
 A conversion that fails leaves the files of an earlier run in place, so validate only what the conversion you just ran
 wrote. With a `ferrum-edge` binary:
@@ -230,6 +239,7 @@ Options:
 | `--assert-traefik-input-includes-effective-controls` | Traefik only (refused with exit 2 for other sources). Your scoped statement, made after you verified the Traefik deployment, that the input includes every effective routing, TLS and access control that applies within the converted scope (static, dynamic or from another provider), or that no additional control applies. Checklist, for every converted router: **static entryPoints** (file, CLI flags or environment) used by it (named in `entryPoints`, or the default entryPoints of routers that name none) add no TLS (`http.tls`), middlewares (`http.middlewares`), redirections (`http.redirections`), forwarded-header or PROXY protocol trust (`forwardedHeaders`, `proxyProtocol`) or bind restriction (`address`), and routers naming no entryPoints share the entryPoint the other routers of their protocol use; **omitted TLS options**: no TLS options from another provider or file apply, in particular no `default` TLS options outside the input (Traefik applies them to TLS routers that name none and to connections whose SNI no router claims); **SNI option conflicts**: no router outside the input maps the same host names to other TLS options; **competing routers**: no router of another provider or file matches the same hosts and paths on those entryPoints; and no middleware, service or `serversTransport` outside the input applies. The tool cannot check any of this; it is your representation, not a validation. Without it, every Traefik route that would forward traffic is refused (`traefik-controls-unverified`). With it, the report carries a `traefik-controls-asserted` warning, and everything the input states still applies or refuses, whatever you state: router `tls` (HTTPS-only), the one global handshake policy (HTTPS routes are translated only under the `default` TLS options, reached by naming no options, an empty reference or exactly `default`; any other TLS options definition or reference, including a provider-qualified `default@file`, refuses every HTTPS route, `traefik-tls-options-scope`), `default` `clientAuth` and `sniStrict` (enabled `sniStrict` refuses every HTTPS route, `traefik-sni-strict`), unresolved references (other providers, undefined names), middlewares, and explicit `entryPoints` lists (routers that leave out the entryPoint the other routers of their protocol share are refused, `traefik-entrypoint-scope`). An input that itself contains a static `entryPoints` section stays refused (`traefik-entrypoints-in-input`), and an input with a typed field spelled other than canonically is rejected outright (exit 3; see Safety model). |
 | `--assert-kong-trusted-ips-empty` | Kong only (refused with exit 2 for other sources). Your statement, made after you checked every Kong node that served the configuration, that Kong resolved no client address from trusted proxies: `trusted_ips` is empty (Kong's default; `kong.conf` or `KONG_TRUSTED_IPS`) and no `set_real_ip_from` is injected through `nginx_http_*` / `nginx_proxy_*` directives or a custom NGINX template. Kong evaluates `ip-restriction`, `rate-limiting` with `limit_by: ip` and upstream `hash_on: ip` against the client address that NGINX's realip module resolves from those settings (`trusted_ips`, `real_ip_header`, `real_ip_recursive`), which the declarative input does not contain. Ferrum evaluates the connection's address unless `FERRUM_TRUSTED_PROXIES` is set, which matches Kong only when `trusted_ips` is empty. Without the statement, those two plugins are refused wherever they apply (`kong-client-ip-unverified`, exit 4; a global one refuses every route) and `hash_on: ip` is reported (`kong-client-ip-hash`). With it, they are migrated as before and the report carries a `kong-trusted-ips-asserted` warning. The tool cannot check this; it is your representation. With a non-empty `trusted_ips`, do not pass it: configure `FERRUM_TRUSTED_PROXIES` (and `FERRUM_REAL_IP_HEADER`) to match and recreate the refused plugins by hand. Like the Traefik statement, it must be spelled out in full; an abbreviation is refused (exit 2). |
 | `--assert-nginx-trusted-proxies-write-bare-addresses` | NGINX only (refused with exit 2 for other sources). Your statement, made after you checked every proxy listed in `set_real_ip_from`, that each one writes the client address as one bare IP address on every request: in a named `real_ip_header` (such as `X-Real-IP`) the header holds that address alone (no list, no brackets around an IPv6 address, no leading zeros); in `X-Forwarded-For` the proxy appends it as its own comma-separated entry (no port, no brackets, no leading zeros). NGINX also reads those other forms and evaluates the client address in them, whereas Ferrum then evaluates the proxy's address. Without the statement, routes whose `allow`/`deny` rules admit the trusted proxies or whose controls key on the client address (a deny list, a per-IP `limit_req`) report an error (`nginx-real-ip-fallback` or `nginx-real-ip-forwarded-for`, exit 4) and are still migrated. With it they report one `nginx-real-ip-asserted` warning instead. The tool cannot check it; it lifts no other error. Like the other statements, it must be spelled out in full; an abbreviation is refused (exit 2). |
+| `--assert-tyk-clients-connect-directly` | Tyk only (refused with exit 2 for other sources). Your statement, made after you checked the network in front of every Tyk gateway, that clients connect to Tyk directly, without a load balancer, CDN or proxy in between, and send no `X-Real-IP` or `X-Forwarded-For` header. Tyk checks `allowed_ips` and `blacklisted_ips` against the address in these headers, whoever sent them; Ferrum checks the connection's address. Behind a load balancer whose address is on the allow list, the copied list would let every client in. Without the statement, every API with an IP list is refused (`tyk-client-ip-unverified`). With it, the lists are migrated and the report carries a `tyk-client-ip-asserted` warning. The tool cannot check it. Behind a load balancer, do not pass it: set `FERRUM_TRUSTED_PROXIES` and recreate the lists by hand. Like the other statements, it must be spelled out in full; an abbreviation is refused (exit 2). |
 | `--kubernetes-service-discovery` | Istio only (refused with exit 2 for other sources). Resolve destinations that are in-cluster Kubernetes Services (`<name>.<namespace>.svc.cluster.local`, no ServiceEntry) through Ferrum's Kubernetes service discovery: Ferrum lists the Service's EndpointSlices and balances across ready pods, as Istio's gateway does, instead of sending to the Service DNS name (its cluster IP). Include the Kubernetes `Service` objects in the input: they map the destination's Service port to the EndpointSlice port name. Discovery is used only where Ferrum reproduces Istio's endpoint set exactly; a destination whose Service is missing, an ExternalName, node-local (`internalTrafficPolicy: Local`), publishes not-ready addresses, has invalid names, or whose port is ambiguous keeps its DNS name (`istio-k8s-sd-port`); a non-TCP Service port refuses the route; a weighted split over several destinations keeps DNS names (`istio-k8s-sd-weighted`). HTTPS destinations keep verifying the Service name (`backend_tls_sni`). Ferrum must then run in the cluster with permission to list `discovery.k8s.io` EndpointSlices, and trust the API server through its outbound trust store: add the cluster CA (`/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`) to the container's system roots, or set `FERRUM_TLS_CA_BUNDLE_PATH` to a bundle containing it and every other root Ferrum's outbound TLS needs (it replaces the system roots; Ferrum does not read the service account's `ca.crt` itself). The report spells this out (`kubernetes-service-discovery`). |
 | `--include-secrets` | Explicit opt-in to write migratable plaintext credentials (Kong key-auth keys) into the resources file. Kong JWT secrets are never written (see Safety model). Output files are always mode `0600`; on POSIX, the output directory must be owned by you with no group/world access or extended ACLs, and when plaintext credentials are emitted a `.gitignore` containing `*` is also written. |
 | `--strict` | Treat warnings as "review required" (exit 4). |
@@ -290,7 +300,8 @@ rather than opening routes or downgrading security:
   path and an informational `trailing-slash-prefix` note only when no other source route could. Routes are never
   widened to cover `/apix`. When `/apix` would not reach an equivalent route in Ferrum, the report
   carries a `prefix-string-siblings` error (exit 4) instead of a silent 404. This applies to NGINX
-  prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix` and Istio `uri.prefix`
+  prefix locations, Kong `paths`, Traefik `PathPrefix`, Envoy `prefix`, Tyk listen paths without
+  `enable_strict_routes`, and Istio `uri.prefix`
   (except in VirtualServices Istio generates from Ingress or Gateway API resources, marked
   `internal.istio.io/route-semantics`, whose prefixes match by path segment like Ferrum's).
   It does not apply to Envoy `path_separated_prefix` (already segment-based), exact or regex
@@ -461,6 +472,12 @@ rather than opening routes or downgrading security:
   to another resource, or a selector that pins one of the Gateway selector's label keys to another
   value, counts as proof. Extra label keys do not, and namespace-wide policies (no selector) always
   refuse.
+  A Tyk API whose authentication method is not migrated is refused. Where API keys or Basic
+  authentication are migrated, the route also asks for an ACL group of its own, because a Tyk key opens
+  only the APIs it was issued for.
+* **A Tyk endpoint setting is never dropped.** A setting without a Ferrum equivalent (such as a body
+  transform) refuses the requests it applied to with 503 (`tyk-endpoint-refused`); the rest of the API is
+  migrated. When the tool cannot tell which requests these are, the whole API is refused.
 * **No secrets in diagnostics.** Parser errors keep positions but withhold quoted spans.
   Reports name resources and counts, never values. PEM blocks, vault references and Kubernetes
   Secrets are never read into output.
@@ -484,11 +501,12 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
   discovery is used only with `--kubernetes-service-discovery` (Istio).
 * Ferrum file mode serves one default frontend certificate. With several source certificates
   you must pick one, or use a SAN certificate.
-* Rate limits keep the average rate on each Ferrum node, but not burst/delay semantics. Kong, NGINX and
-  Traefik limits above 1,000,000 requests per window are lowered to that number. Kong
-  `cluster`/`redis` policies and Traefik limits with `redis` become per-node
+* Rate limits keep the average rate on each Ferrum node, but not burst/delay semantics. Kong, NGINX,
+  Traefik and Tyk limits above 1,000,000 requests per window are lowered to that number. Kong
+  `cluster`/`redis` policies, Traefik limits with `redis` and all Tyk limits and quotas become per-node
   limits, so several nodes can admit more in total, unless you configure Ferrum's Redis sync.
-* Live databases are never migrated. Export Kong with decK first. For Ferrum database/cp
+* Live databases are never migrated. Export Kong with decK first. Tyk keys, users and organisation limits
+  stay in Redis: create consumers for them in Ferrum. For Ferrum database/cp
   mode, validate in file mode, then import through Ferrum's Admin API yourself. Convert the
   resources to JSON and drop the file-mode-only `resource_counts` key first. Then choose:
   `POST /batch` is an **additive**, all-or-nothing import next to existing configuration
@@ -567,5 +585,5 @@ For commercial use, see [LICENSE-COMMERCIAL.md](https://github.com/ferrum-edge/f
 Ferrum Edge is a separate product governed by its own license; the terms here cover
 Ferrum Migration only.
 
-Kong, NGINX, Traefik, Envoy and Istio are trademarks of their respective owners. This
+Kong, NGINX, Traefik, Envoy, Istio and Tyk are trademarks of their respective owners. This
 project is not affiliated with them and contains no code from them.

@@ -252,6 +252,153 @@ not exercise it.
 | `AuthorizationPolicy` / `RequestAuthentication` / `EnvoyFilter` / `WasmPlugin` that may select the gateway | every route of that gateway refused | applies in any namespace unless provably unrelated: a same-namespace `targetRef` to a core `Service` or `networking.istio.io` `ServiceEntry`, a same-namespace `gateway.networking.k8s.io` `kind: Gateway` `targetRef` where the legacy Gateway selector explicitly pins both `gateway.networking.k8s.io/gateway-name` and `istio.io/gateway-name` to different values, or a selector pinning one of the Gateway selector's label keys to a different value. Malformed/cross-namespace refs, invalid kind/group pairs, other or extra label keys, `kind: GatewayClass` refs, and namespace-wide policies (no selector) always refuse (outside the Gateway/default root namespace with `istio-policy-scope-unknown`). `RequestAuthentication` is not auto-translated because static CRDs omit `meshConfig.rootNamespace` and gateway pod namespaces, so issuer policy scope cannot be proven authoritative; configure `jwks_auth` manually or use Ferrum's native Kubernetes Istio integration |
 | `Secret` objects | never read | |
 
+## Tyk Gateway
+
+Read from the source of Tyk Gateway 5.8 and 5.17 (`gateway/`, `apidef/`, `internal/httputil/`, `internal/policy/`). The
+two versions behave alike in everything mapped here unless a row says otherwise. An export writes every field, set or
+not, so only fields with a value count. A field the tool does not know refuses the API (`tyk-unknown-field`), because it
+may limit access.
+
+The input is one JSON or YAML file: a classic API definition, a Tyk OAS document (`x-tyk-api-gateway`), a list of them, a
+Dashboard export (`{"apis": [{"api_definition": ...}]}`), or a bundle with the gateway's settings and policies:
+
+```json
+{"tyk_conf": {}, "apis": [], "policies": {}}
+```
+
+`tyk_conf` is the content of `tyk.conf`. It decides how listen paths and endpoint paths are matched, whether custom
+domains and WebSockets work, and which port and protocol the gateway serves. Without it (error
+`tyk-gateway-config-missing`) the tool assumes what is stricter: routes are served over HTTPS only, WebSocket upgrades are
+refused, custom domains count, listen paths match as text, and APIs with endpoint settings are refused. `TYK_GW_*`
+environment variables override the file and are not in the input, which is always reported (`tyk-gateway-environment`).
+Field names of `tyk.conf` are read without regard to case, as Go does. Parts of the input that are no API are reported
+(`tyk-input-ignored`).
+
+A Tyk OAS API has a classic copy beside it that leaves settings out. The copy is refused when the OAS document is missing
+(`tyk-oas-document-missing`). With the document, the tool reads the document. A gateway that reads files takes most settings
+from the copy, though, so the API is refused when the copy names another host name, listen path, target or IP list, is inactive or internal, or
+asks for authentication that the document does not.
+
+Tyk fills in references to a secret store (`env://`, `secrets://`, `consul://`, `vault://`, `file://`, `kv://`, `$kv{...}`)
+when it loads an API. A reference in a field that would be copied refuses the API, or the endpoint it belongs to.
+
+| Tyk | Ferrum | Notes |
+|---|---|---|
+| `listen_port`, `listen_address`, `http_server_options.use_ssl`, `certificates` | ports, `FERRUM_PROXY_BIND_ADDRESS`, frontend certificate paths | `ssl_certificates` and an API's own `certificates` are ids in Tyk's certificate store and are not migrated (`tyk-certificates`). `listen_address` with a host name other than `localhost` refuses every API, and so does `slave_options.bind_to_slugs` with `use_rpc`, which replaces the listen paths |
+| `min_version`, `max_version`, `ssl_ciphers` | `FERRUM_TLS_MIN_VERSION`, `FERRUM_TLS_CIPHER_SUITES` | see "TLS limits of the source listeners" below |
+| `security.control_api_use_mutual_tls` with the control API on the gateway's own port | routes refused | Tyk then asks for a client certificate on every TLS connection to the control API's host name, or on all connections when it has none. APIs under other host names are migrated: Tyk serves them, and an API without a host name, to clients that use another name without a certificate |
+| `listen_path`, `enable_strict_routes` | prefix `listen_path` | With strict routes a path without a trailing slash matches by segment, as in Ferrum; without them it is a text prefix (`/api` also matched `/apix`; `prefix-string-siblings`). With strict routes Tyk answers `/apix` with 404 even when a shorter listen path covers it; Ferrum passes it to that API (`tyk-strict-routes`). A path ending in `/` gets an exact 404 for the bare path. A path with `{...}` or `*` is refused |
+| `domain`, `enable_custom_domains`, `hostname` | `hosts` | Without `enable_custom_domains` Tyk serves the API on every host, and so does the route (`tyk-domain-unused`). Two APIs with the same host and listen path are refused. So are an API with a domain and one without on the same listen path: in Ferrum a route without hosts overlaps every host of that path (`hosts_overlap`, `src/config/types.rs`) |
+| `target_url`, `strip_listen_path`, `disable_strip_slash` | backend, `strip_listen_path`, `backend_path` | see "Forwarded path composition" below; `tyk-target-slash` notes the one difference. Tyk removes a listen path that a request repeats (`/a/a/x`) from its start and compares the endpoint settings with the rest; the condition does the same once |
+| `enable_load_balancing` with `target_list`, or OAS `loadBalancing.targets` with weights | round-robin upstream | A repeated target gets a higher weight. Targets without a scheme use the API's `protocol`. Targets that differ in scheme or path, and a balancer without targets, are refused |
+| `preserve_host_header` | `preserve_host_header` | |
+| `proxy_default_timeout` (30 seconds when unset), `global_enforce_timeout` | `backend_read_timeout_ms` | `timeout-approximate`: an enforced timeout bounds the whole response in Tyk. The connect timeout is Tyk's fixed 30 seconds |
+| `ssl_insecure_skip_verify`, `proxy_ssl_insecure_skip_verify` | verification stays on | never turned off |
+| URL versions (`location: url`) | one route per version, and a 403 route for the rest of the listen path | All versions share the API's rate limit. Endpoint settings in such an API, an expiry date, header, query and pattern versions, `fallback_to_default` and OAS versions are refused. So is a listen path that contains a version's name (Tyk removes the first match), and a `slug` that a version starts with (Tyk removes it first). For a version without anything after it (`/api/v1`) Tyk leaves the version in the forwarded path and Ferrum removes it (`tyk-version-path`). `strip_path` and `strip_versioning_data` move the path that endpoint settings are compared with even in an API without versions, so both together are refused. The bare listen path answers 403 although Tyk may serve a default version there (`tyk-default-version`) |
+| `CORS` | `cors`, and a `request_termination` that answers every other `OPTIONS` request with 200, as Tyk does | `options_passthrough` is refused. With every origin allowed and credentials, Ferrum leaves the credentials header out (`tyk-cors-credentials`) |
+| `allowed_ips`, `blacklisted_ips` | `ip_restriction` | only with `--assert-tyk-clients-connect-directly`; see "Tyk client address" below. An entry Go cannot read as an address (a netmask, a zone, a space) refuses the API |
+| API keys (`use_standard_auth`), Basic auth | `key_auth` or `basic_auth`, and `access_control` with the group `tyk-api-<api id>` | see "Tyk keys, tokens and policies" below. Client certificates (also on an API that needs no other authentication), OAuth 2.0, OpenID Connect, HMAC signatures, custom plugins and several methods or schemes at once are refused |
+| JWT with a key set URL | `jwks_auth` | same section |
+| `global_rate_limit` | `rate_limiting`, `limit_by: service` | Per node (`tyk-rate-limit-per-node`). At most 1,000,000 requests per window (`tyk-rate-limit-capped`). A disabled limit still counts when any endpoint limit of the API is on, as in Tyk |
+| `global_size_limit`, `max_request_body_size` | `request_size_limiting` | the lower of the two (`tyk-request-size`). A disabled `global_size_limit` still counts when the API has `size_limits`, even disabled ones, as in Tyk |
+| `global_headers`, `global_response_headers`, `header_injector` | `request_transformer`, `response_transformer` | Removals run first, as in Tyk. Values with `$tyk_context.`, `$tyk_meta.`, `$secret_...` or a secret store reference are refused |
+| endpoint settings (`extended_paths`, OAS operations) | plugin instances with a `trigger`, and `mesh_route_dispatch` rules | see "Tyk endpoint settings" below |
+| `active: false`, `internal: true`, no listen path | no route | reported (`tyk-api-inactive`, `tyk-api-internal`, `tyk-listen-path-missing`). The Dashboard keeps inactive APIs from its gateways; a gateway that reads files serves them all the same |
+| GraphQL, MCP and JSON-RPC, streams, custom plugins and bundles, service and DNS discovery, an upstream proxy, request signing, upstream authentication, upstream certificates, pinned keys, a port or protocol of the API's own, an API expiry date | route refused | Upstream certificates and pinned keys in `tyk.conf` refuse only APIs with an `https` target |
+| caching, circuit breakers, uptime tests, event handlers, batch requests, error overrides, upstream TLS versions and ciphers | not migrated | reported (`tyk-features-omitted`) |
+| `enforce_org_quotas` | not migrated | error `tyk-organisation-limits`: the limits of organisations are in Redis |
+| gateway `tags` | not migrated | `tyk-gateway-tags`: every Ferrum node serves the route |
+| `/<api id>/`, `/hello`, `/tyk/` | not migrated | `tyk-gateway-endpoints`: a request to them reaches an API whose listen path covers them, under that API's rules |
+
+### Tyk endpoint settings
+
+Tyk keeps one route per API and looks up its endpoint settings by method and path. The tool keeps one Ferrum proxy per API
+and gives each setting a plugin instance whose `trigger` (`src/config/plugin_trigger.rs`) selects the same requests.
+Timeouts, rewrites and response headers become rules of one `mesh_route_dispatch` instance, which applies its first
+matching rule (`src/plugins/mesh_route_dispatch.rs`).
+
+How Tyk compares a path, and what the condition reproduces:
+
+* `{name}` and `/*/` stand for one segment, `/*` at the end for any rest. Everything else is a regular expression, also
+  text such as `/a.b`. An empty path matches every request.
+* The expression is searched for anywhere in the path. `enable_path_prefix_matching` and `enable_path_suffix_matching` in
+  `tyk.conf` anchor it at the start and at the end.
+* The compared path is the one after the listen path. For the block and internal lists, and the allow, ignore and mock
+  lists of a classic definition, Tyk also tries the full path. For the other settings it does not.
+* The allow and ignore-authentication entries of an OAS definition open only the declared path, and only for path
+  parameters that fit their schema (unless `tyk.conf` sets `allow_unsafe_listen_path_matching`). Tyk 5.8 is wider here; the
+  tool uses the narrower reading for both. A declared path with characters that mean something in an expression, other
+  than a dot, refuses the API. A parameter whose schema cannot be compared opens nothing.
+* `ignore_endpoint_case` in `tyk.conf` ignores case everywhere. The option of the version and of the entry concerns the
+  lists only, and not the older `paths` lists. The values a parameter's schema allows always keep their case.
+
+Before authentication Tyk takes the first of these that matches: internal, mock, ignored, black list, white list. With a
+white list, every other request is refused.
+
+| Tyk | Ferrum |
+|---|---|
+| `black_list`, `internal`, requests outside the `white_list` | `request_termination`, 403 |
+| `ignored` | a `not` condition on the authentication, access and per-user limit plugins. With `strip_auth_data`, a `request_transformer` removes the credentials on these paths |
+| `mock_response`, `method_actions` with `reply` | `request_termination` with status, headers and body |
+| OAS `mockResponse` | `response_mock`, after authentication and rate limits as in Tyk; a reply taken from the document's examples is refused. A mock on `/items/{id}` does not answer `/items/list` when the document declares that path too |
+| `transform_headers`, `transform_response_headers` | `request_transformer`; `response_transform` in the dispatch rule |
+| `hard_timeouts` | `timeout_ms` and `attempt_timeout_ms` of the dispatch rule |
+| `url_rewrites` | `rewrite` of the dispatch rule, for a fixed target path, or a fixed prefix followed by the rest of the URL (`^/v1/(.*)$` to `/v2/$1`). Other patterns, triggers, and a rewrite that changes which timeout or response headers apply are refused. A fixed target drops the query string in Tyk; Ferrum passes it on (`tyk-rewrite-query`) |
+| `rate_limit` | `rate_limiting` for these requests; the API's limit counts the others |
+| `size_limits` | nothing when the API's own limit is as strict, otherwise refused |
+| body transforms, method transforms, validation, virtual endpoints, custom plugins, scope checks | refused |
+
+A refused endpoint setting refuses only its endpoint: these requests get 503 (error `tyk-endpoint-refused`) and the rest of
+the API is migrated. The whole API is refused when a path cannot be compared exactly (an alternation outside a group, an
+anchor inside the expression, a construct Ferrum's expression engine lacks), or when a condition would exceed Ferrum's
+limits (128 nodes, depth 8, 64 values, 512 bytes per expression, 64 KiB per compiled expression). The compiled size is an
+estimate on the safe side: 30 path parameters, or one `\w`, fit into one expression.
+
+### Tyk keys, tokens and policies
+
+**Keys and users.** Tyk keeps them in Redis, usually hashed, with their access rights, rate limits and quotas. The input
+has none of this, so the authentication plugin is migrated without credentials and nobody can sign in until you add
+consumers (error `tyk-credentials-not-migrated`). In Tyk a key opens only the APIs in its access rights. The migrated route
+asks for the ACL group `tyk-api-<api id>` instead, so a consumer opens nothing until you put it in the group. Ferrum's
+`key_auth` compares the complete header value (`src/plugins/key_auth.rs`): register `Bearer <key>` where clients send it
+that way. Ferrum reads no key or token from a cookie: such a setting is left out beside a header or parameter (error
+`tyk-credential-cookie`) and refused alone.
+
+**Tokens.** JWT is migrated when the keys come from an `https` key set URL (`jwt_source`, or `jwt_jwks_uris` of an OAS
+definition; Tyk ignores that list in a classic one) and are signed with RSA or ECDSA. Shared secrets, inline public keys,
+policies found through a client's API key, scope mappings and custom claim checks are refused. So are allowed subjects
+without `skipKid`: Tyk then compares them with the key id of the token, not with its subject. When one claim names both the
+user and the policy, its value must pass both checks.
+
+Ferrum is stricter in places: a token with an `aud` claim needs a configured audience (`src/plugins/jwks_auth.rs`; error
+`tyk-jwt-audience` when the API names none), OpenID Connect ID tokens are refused, and the clock skew is at most 300 seconds.
+It is wider in three details. It has no list of signature algorithms, so it accepts every algorithm of the keys in the key
+set. It does not check the date a token was issued. And a required claim that is a list counts when one item fits. The report
+names all of this (`tyk-jwt-checks`).
+
+**Policies.** Tyk refuses a token that gets no policy. The tool therefore needs the policies in the input:
+
+* With a policy claim (`jwt_policy_field_name`, `basePolicyClaims`), the claim becomes a required claim whose values are the
+  policies that open the API. Default policies for tokens without the claim are not migrated (error
+  `tyk-jwt-default-policy`).
+* With default policies only, each of them must open the API.
+* A policy counts only when it is active, belongs to the API's organisation, grants access rights, and opens the whole API.
+  One with `allowed_urls`, endpoint limits or a field the tool does not know does not count, and its tokens are refused.
+* The policy's rate limit and quota become `rate_limiting` with `limit_by: consumer`, which counts by the token's identity.
+  A policy has one budget for all of its APIs, so they share one `proxy_group` instance. Where that is not possible, the
+  error `tyk-policy-limit-scope` says so. Policies with different limits on one API, and a quota that never renews, are
+  refused.
+
+### Tyk client address
+
+Tyk checks IP lists against `X-Real-IP`, then `X-Forwarded-For`, then the connection (`request/real_ip.go`), and takes the
+headers from any sender. Ferrum's `ip_restriction` checks the connection's address unless `FERRUM_TRUSTED_PROXIES` is set.
+Behind a load balancer whose own address is on the allow list, a copied list would let every client in. An API with an IP
+list is therefore refused (error `tyk-client-ip-unverified`), unless the operator states with
+`--assert-tyk-clients-connect-directly` that clients connect to Tyk directly and send neither header. The lists are then
+migrated and the report carries the warning `tyk-client-ip-asserted`. The tool cannot check the statement. Behind a load
+balancer, set `FERRUM_TRUSTED_PROXIES` and recreate the lists by hand.
+
 ## Run-mode settings
 
 `ferrum.conf` only uses names from Ferrum's public settings inventory: `FERRUM_MODE`,
@@ -299,9 +446,9 @@ write one format next to an existing file of the other format. The report's next
 
 ## TLS limits of the source listeners
 
-NGINX, Envoy, Istio and Traefik choose TLS versions, cipher suites and key exchange groups per server or listener. Ferrum
-has one policy for the gateway, and its defaults accept TLS 1.2. The profile must not accept what a source listener on the
-main HTTPS port rejected:
+NGINX, Envoy, Istio and Traefik choose TLS versions, cipher suites and key exchange groups per server or listener; Tyk
+has one setting for the gateway (versions and cipher suites). Ferrum has one policy for the gateway, and its defaults
+accept TLS 1.2. The profile must not accept what a source listener on the main HTTPS port rejected:
 
 * **Only TLS 1.3 accepted:** `FERRUM_TLS_MIN_VERSION=1.3`.
 * **Fewer TLS 1.2 suites than Ferrum's six:** `FERRUM_TLS_CIPHER_SUITES` with the TLS 1.3 suites, which these source lists
@@ -352,6 +499,7 @@ source sets the `backend_path` that reproduces its own composition:
 | NGINX `proxy_pass` with a URI, Envoy `prefix_rewrite`, Istio `rewrite.uri` | the URI replaces the matched prefix, joined without adding or removing a slash (`/v1/` + `/x` = `/v1//x`) | the URI, minus one trailing `/` when the prefix ends in `/`. An empty Envoy `prefix_rewrite` or Istio `uri` is no rewrite (Envoy treats it as unset; Istio builds no rewrite), and an explicit empty Envoy `prefix: ""` prepends the rewrite to the whole path (no stripping; a rewrite ending in `/` gains one more `/`, so `/v1/` + `/x` stays `/v1//x`). Two joins cannot be reproduced and are reported (`nginx-slash-mismatch`, `envoy-rewrite-slash`, `istio-rewrite-slash`): a prefix ending in `/` (or the root prefix) rewritten to a value without one is joined with no slash by the source (`/v1x`) but with one by Ferrum (`/v1/x`); a prefix not ending in `/` rewritten to a value ending in `/` keeps both slashes in the source (`/v1//x`) but one in Ferrum (`/v1/x`), while the bare prefix still forwards the URI in both. An exact match forwards exactly the URI. |
 | Traefik `stripPrefix` / `addPrefix` | `stripPrefix` removes the prefix and adds a leading `/` to a nonempty rest (an empty rest stays empty unless `forceSlash: true`, which makes it `/`); `addPrefix` prepends its value; an empty final path is sent as `/` (Traefik v3.8 `pkg/middlewares`) | the rest of the route path after the stripped prefix (minus one trailing `/` after a route path ending in `/`), prefixed with the `addPrefix` value as written; on an exact route, the stripped route path itself. Without `stripPrefix`, an `addPrefix` value ending in `/` gains one more `/` (`/v1/` + `/x` stays `/v1//x`). Both forwardings are compared for the route path and a child path, and any difference is reported (`traefik-path-composition`), for example `forceSlash` with `addPrefix` on a bare route path, or `stripPrefix` with an `addPrefix` value ending in `/` (`/v1//x` in Traefik, `/v1/x` in Ferrum). |
 | Kong `path_handling` v0 (default) | service path + stripped path, dropping a doubled `/`, keeping a trailing `/` only when the request had one (`get_upstream_uri_v0`) | the service path minus its trailing `/`. With `strip_path: false`, a request for `/` gets the bare service path in Kong but a trailing `/` in Ferrum (`kong-path-composition`). |
+| Tyk `target_url` | the listen path is removed when `strip_listen_path` is on, and the rest is joined to the target's path with one `/` (`gateway/reverse_proxy.go`) | the target's path without a trailing `/`. For a version in the URL that stays in the forwarded path, followed by the listen path and the version name. For a request to the listen path with a trailing slash Tyk drops that slash and Ferrum keeps it. With `disable_strip_slash` and a target that ends in `/`, Tyk keeps the target's slash for the bare listen path and Ferrum does not (`tyk-target-slash`). |
 
 ## Resolved from Ferrum Edge source
 
@@ -360,6 +508,13 @@ Checked at Ferrum Edge `v1.4.0` (`51db83be5d135b3d0351914a5555d52622a98865`):
 * `request_termination`'s `trigger.path_prefix` is a plain string prefix of the canonical request path
   (`Trigger::PathPrefix(prefix) => ctx.path.starts_with(prefix.as_str())` in `src/plugins/request_termination.rs`),
   which is what the prefix-sibling guards rely on.
+* Any plugin instance of a proxy can carry a `trigger` (`src/config/plugin_trigger.rs`): conditions on method, path and more,
+  combined with `all`, `any` and `not`. Its regular expressions match the whole canonical request path. Tyk's endpoint
+  settings rely on it. `mesh_route_dispatch` (`src/plugins/mesh_route_dispatch.rs`) applies the first rule that matches and
+  needs a destination in every rule, so the tool repeats the proxy's own backend there. `response_transformer` applies the
+  response headers of a rule with `apply_route_overrides`.
+* Proxies that name the same `proxy_group` plugin instance share its state (`src/plugin_cache.rs`), so a `rate_limiting`
+  instance shared by several APIs counts their requests together. Tyk's policy limits rely on it.
 * Every HTTP route tunnels WebSocket upgrades. A plugin configuration's own `trigger`
   (`src/config/plugin_trigger.rs`) with `when.match.protocol: [websocket]` selects them for HTTP/1.1, HTTP/2 and
   HTTP/3, and several `request_termination` instances of one proxy run side by side (`src/plugin_cache.rs`), which
