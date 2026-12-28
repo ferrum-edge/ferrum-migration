@@ -28,7 +28,8 @@ from ferrum_migration.sources.common import request_header_rule
 
 ALL_FIXTURES = [("kong", ("kong", "kong.yaml"), "yaml"), ("nginx", ("nginx", "nginx.conf"), "nginx"),
                 ("traefik", ("traefik", "dynamic.yaml"), "yaml"), ("traefik", ("traefik", "dynamic.toml"), "toml"),
-                ("envoy", ("envoy", "envoy.yaml"), "yaml"), ("istio", ("istio", "istio.yaml"), "yaml")]
+                ("envoy", ("envoy", "envoy.yaml"), "yaml"), ("istio", ("istio", "istio.yaml"), "yaml"),
+                ("tyk", ("tyk", "tyk.json"), "json")]
 
 
 def run_cli(*args):

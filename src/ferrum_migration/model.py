@@ -91,12 +91,17 @@ class BackendRef:
 
 @dataclass
 class PluginSpec:
-    """A Ferrum plugin instance. ``shared_key`` makes it a shared proxy_group instance."""
+    """A Ferrum plugin instance. ``shared_key`` makes it a shared proxy_group instance.
+
+    ``trigger`` is Ferrum's per-instance execution condition (``{"when": node}``, Edge
+    ``src/config/plugin_trigger.rs``): the instance does nothing for a request that does not match it.
+    """
 
     name: str
     config: dict
     ref: str = ""
     shared_key: str | None = None
+    trigger: dict | None = None
 
 
 @dataclass
@@ -168,6 +173,9 @@ class RouteSpec:
     write_timeout_ms: int | None = None
     retry: dict | None = None
     plugins: list[PluginSpec] = field(default_factory=list)
+    #: ``mesh_route_dispatch`` rules without a ``destination``: per-request overrides (timeout, rewrite, response
+    #: headers) of a route that keeps its own backend. The emitter adds that backend, which Ferrum requires.
+    dispatch_rules: list[dict] = field(default_factory=list)
     termination: dict | None = None
     refusals: list[str] = field(default_factory=list)
     extra_conditions: bool = False

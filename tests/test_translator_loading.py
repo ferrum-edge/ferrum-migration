@@ -16,9 +16,9 @@ from ferrum_migration import sources
 from ferrum_migration.cli import main
 
 FIXTURES = {"kong": "kong.yaml", "nginx": "nginx.conf", "traefik": "dynamic.yaml", "envoy": "envoy.yaml",
-            "istio": "istio.yaml"}
+            "istio": "istio.yaml", "tyk": "tyk.json"}
 #: Modules of the package that are shared helpers, not translators.
-HELPERS = {"common", "envoy_fields", "listener_tls"}
+HELPERS = {"common", "envoy_fields", "listener_tls", "tyk_endpoints", "tyk_fields", "tyk_middleware", "tyk_oas"}
 # Runs the CLI with some modules made unimportable, then prints the package's loaded modules.
 PROBE = """
 import sys
@@ -81,7 +81,7 @@ class TranslatorLoadingTest(unittest.TestCase):
                     for platform in sources.DESCRIPTIONS:
                         self.assertIn(platform, out)
         for flag in (sources.CONTROLS_ASSERTION_FLAG, sources.REAL_IP_ASSERTION_FLAG,
-                     sources.BARE_ADDRESSES_ASSERTION_FLAG):
+                     sources.BARE_ADDRESSES_ASSERTION_FLAG, sources.TYK_CLIENT_IP_ASSERTION_FLAG):
             self.assertIn(flag, probe((), "check", "--help")[1])
 
     def test_a_defect_in_another_translator_does_not_surface(self):

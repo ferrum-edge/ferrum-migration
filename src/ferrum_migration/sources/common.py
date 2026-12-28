@@ -39,8 +39,12 @@ class SourceContext:
     #: NGINX only (``--assert-nginx-trusted-proxies-write-bare-addresses``): the operator states, after checking the
     #: proxies, that every ``set_real_ip_from`` proxy writes the client address as one bare IP address (alone in a
     #: named ``real_ip_header``, or as its own comma-separated ``X-Forwarded-For`` entry). Never a validation; every
-    #: other adapter ignores it. Last, so positional construction keeps its meaning.
+    #: other adapter ignores it. Appended, so positional construction keeps its meaning.
     nginx_bare_addresses_asserted: bool = False
+    #: Tyk only (``--assert-tyk-clients-connect-directly``): the operator states that clients connect to Tyk directly
+    #: and send no ``X-Real-IP`` or ``X-Forwarded-For``, so Tyk checked its IP lists against the connection's address.
+    #: Never a validation; every other adapter ignores it. Last, so positional construction keeps its meaning.
+    tyk_clients_connect_directly: bool = False
 
 
 #: Ferrum Edge's default ``FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`` (ferrum-edge docs/configuration.md). Ferrum applies the
@@ -652,7 +656,7 @@ def add_request_rules(plugins: list[PluginSpec], rules: list[dict], ref: str, *,
         if plugin.name == "request_transformer":
             own = plugin.config["rules"]
             plugins[index] = PluginSpec(plugin.name, {"rules": [*rules, *own] if first else [*own, *rules]},
-                                        plugin.ref, plugin.shared_key)
+                                        plugin.ref, plugin.shared_key, plugin.trigger)
             return
     plugins.append(PluginSpec("request_transformer", {"rules": rules}, ref, shared_key="forwarded-headers"))
 

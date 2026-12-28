@@ -27,7 +27,7 @@ from .errors import InputError, OutputError
 from .limits import ABSOLUTE_MAX_INPUT_BYTES, Limits
 from .sources import SOURCES as SOURCES  # not used here; kept importable from this module
 from .sources import (BARE_ADDRESSES_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG, DESCRIPTIONS, REAL_IP_ASSERTION_FLAG,
-                      load_translator)
+                      TYK_CLIENT_IP_ASSERTION_FLAG, load_translator)
 
 # Modules only a conversion needs are imported where it starts, so --version, --help and platforms stay light.
 if TYPE_CHECKING:
@@ -100,6 +100,12 @@ def build_parser() -> argparse.ArgumentParser:
                                   "not verify it. Without it, routes whose allow/deny rules admit the trusted proxies "
                                   "or whose controls key on the client address report an error (exit 4); with it they "
                                   "report one warning")
+        command.add_argument(TYK_CLIENT_IP_ASSERTION_FLAG, dest="tyk_clients_connect_directly", action="store_true",
+                             help="Tyk only. Your statement, made after checking the network in front of the gateway, "
+                                  "that clients connect to Tyk directly (no load balancer, CDN or proxy in between) and "
+                                  "do not send X-Real-IP or X-Forwarded-For. Tyk takes the client address from these "
+                                  "headers, whoever sent them, and Ferrum from the connection. The tool does not verify "
+                                  "it. Without it, APIs with an IP allow or block list are refused (fail closed)")
         # Removed option, kept only to refuse it explicitly: insecure backend TLS is never emitted.
         command.add_argument("--allow-insecure-backend-tls", action="store_true", help=argparse.SUPPRESS)
         command.add_argument("--strict", action="store_true", help="exit 4 on warnings too")
@@ -159,6 +165,21 @@ def _count_yaml_events(root: object) -> int:
     return events
 
 
+def _condition_patterns(node: object) -> list[str]:
+    """Every ``regex`` value in a plugin trigger or a dispatch rule's match."""
+    found: list[str] = []
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            if isinstance(item.get("regex"), str):
+                found.append(item["regex"])
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return found
+
+
 def _pattern_costs(config: dict) -> list[list[int]]:
     """The estimated compile cost of every regular expression in the resources, per route and per plugin config."""
     from . import util
@@ -166,6 +187,12 @@ def _pattern_costs(config: dict) -> list[list[int]]:
     paths = [proxy.get("listen_path") or "" for proxy in config["proxies"]]
     costs = [[util.regex_compile_cost(path[1:])] for path in paths if path.startswith("~")]
     for plugin in config["plugin_configs"]:
+        conditions = [plugin.get("trigger")]
+        if plugin["plugin_name"] == "mesh_route_dispatch":
+            conditions += [rule["match"] for rule in plugin["config"]["rules"]]
+        patterns = [pattern for condition in conditions for pattern in _condition_patterns(condition)]
+        if patterns:
+            costs.append([util.regex_compile_cost(pattern) for pattern in patterns])
         if plugin["plugin_name"] == "cors":
             costs.append([util.regex_compile_cost(origin["regex"]) for origin in plugin["config"]["allowed_origins"]
                           if isinstance(origin, dict) and "regex" in origin])
@@ -218,6 +245,8 @@ BARE_ADDRESSES_ASSERTION_SCOPE = (f"ferrum-migrate: {BARE_ADDRESSES_ASSERTION_FL
 CONTROLS_ASSERTION_SCOPE = (f"ferrum-migrate: {CONTROLS_ASSERTION_FLAG} applies only to --from traefik "
                             "(controls outside Traefik dynamic configuration); it changes nothing for other sources. "
                             "Nothing was written.")
+TYK_CLIENT_IP_ASSERTION_SCOPE = (f"ferrum-migrate: {TYK_CLIENT_IP_ASSERTION_FLAG} applies only to --from tyk (Tyk's IP "
+                                 "allow and block lists); it changes nothing for other sources. Nothing was written.")
 
 
 def _report_settings_precedence(report: Report, run_mode: str, frontend_protocols: str) -> None:
@@ -271,6 +300,9 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
     if args.nginx_bare_addresses_asserted and args.platform != "nginx":
         print(BARE_ADDRESSES_ASSERTION_SCOPE, file=sys.stderr)
         return EXIT_USAGE
+    if args.tyk_clients_connect_directly and args.platform != "tyk":
+        print(TYK_CLIENT_IP_ASSERTION_SCOPE, file=sys.stderr)
+        return EXIT_USAGE
     if args.kubernetes_service_discovery and args.platform != "istio":
         print(K8S_SD_SCOPE, file=sys.stderr)
         return EXIT_USAGE
@@ -294,7 +326,8 @@ def _run(args: argparse.Namespace, state: dict[str, bool] | None = None) -> int:
                             traefik_controls_asserted=args.traefik_controls_asserted,
                             kong_trusted_ips_empty=args.kong_trusted_ips_empty,
                             nginx_bare_addresses_asserted=args.nginx_bare_addresses_asserted,
-                            kubernetes_service_discovery=args.kubernetes_service_discovery)
+                            kubernetes_service_discovery=args.kubernetes_service_discovery,
+                            tyk_clients_connect_directly=args.tyk_clients_connect_directly)
     plan = load_translator(args.platform).translate(text, fmt, context)
     options = EmitOptions(include_secrets=include_secrets, tls_only=args.tls_only)
     result = emit(plan, options, report)
@@ -362,7 +395,8 @@ def _print_text(report: Report, summary: dict, details: bool = True) -> None:
 #: Operator statements the tool cannot verify: accepted only when spelled out in full, never as an argparse
 #: abbreviation (``--assert-kong-trusted-ips`` or ``--assert-nginx-trusted-proxies`` would otherwise make the
 #: statement).
-STATEMENT_FLAGS = (REAL_IP_ASSERTION_FLAG, BARE_ADDRESSES_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG)
+STATEMENT_FLAGS = (REAL_IP_ASSERTION_FLAG, BARE_ADDRESSES_ASSERTION_FLAG, CONTROLS_ASSERTION_FLAG,
+                   TYK_CLIENT_IP_ASSERTION_FLAG)
 
 
 def _abbreviated_statement(tokens: Sequence[str]) -> str | None:
