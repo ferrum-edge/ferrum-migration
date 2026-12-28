@@ -43,6 +43,8 @@ _TEMPLATE = re.compile(r"[{}*]|^[a-z]+://", re.IGNORECASE)
 _SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
 _BACKEND_IDENTITY = "it uses client certificates or pinned keys towards its backend"
 _BUNDLE_KEYS = {"tyk_conf", "apis", "policies"}
+#: Ferrum's longest ACL group (Edge ``src/config/types.rs``).
+MAX_GROUP_BYTES = 255
 #: How Go's ``net.ParseCIDR`` and ``net.ParseIP`` write addresses; Python also reads netmasks, zones and spaces.
 _IP_ENTRY = re.compile(r"[0-9A-Fa-f:.]+(?:/[0-9]{1,3})?")
 #: The numbers of Go's ``crypto/tls`` that tyk.conf names TLS versions by; 0 is the default (1.2 to 1.3).
@@ -837,7 +839,10 @@ class _Tyk:
 
     @staticmethod
     def _group(api: _Api) -> str:
-        return f"tyk-api-{api.id or api.name}"[:255]
+        group = f"tyk-api-{api.id or api.name}"
+        if len(group.encode("utf-8")) > MAX_GROUP_BYTES:  # A cut name alone could be the group of another API.
+            group = f"{group.encode('utf-8')[:200].decode('utf-8', 'ignore')}-{util.short_hash(group)}"
+        return group
 
     def _access(self, api: _Api, spec: RouteSpec) -> PluginSpec:
         """Tyk lets a key into the APIs of its access rights; here that is membership in the API's group."""

@@ -107,6 +107,8 @@ MAX_CREDENTIALS_SIZE = 65_536
 MAX_CREDENTIALS_PER_TYPE = 2
 CREDENTIAL_REDACTION_PLACEHOLDER = "[REDACTED]"
 MAX_PLUGIN_CONFIG_BYTES = 1_048_576
+#: At least what the emitter adds to a dispatch rule: a host name or upstream id of up to 254 bytes, a port, the keys.
+MAX_DESTINATION_BYTES = 384
 _HEADER_TOKEN_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _RESERVED_TERM_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer",
@@ -442,6 +444,9 @@ def _validate_route(route: RouteSpec, plan: Plan, options: EmitOptions, report: 
     for plugin in route.plugins:
         if len(json.dumps(plugin.config, sort_keys=True).encode("utf-8")) > MAX_PLUGIN_CONFIG_BYTES:
             route.refuse(f"plugin {plugin.name} config exceeds Ferrum's 1 MiB limit")
+    if len(json.dumps(route.dispatch_rules).encode("utf-8")) + len(route.dispatch_rules) * MAX_DESTINATION_BYTES \
+            > MAX_PLUGIN_CONFIG_BYTES:
+        route.refuse("plugin mesh_route_dispatch config exceeds Ferrum's 1 MiB limit")
 
 
 def _term_header_value_ok(value: object, *, allow_outer_ws: bool = False) -> bool:

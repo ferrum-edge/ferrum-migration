@@ -32,8 +32,8 @@ REAL_IP_ASSERTION_FLAG = "--assert-kong-trusted-ips-empty"
 #: the client address as one bare IP address: alone in a named ``real_ip_header``, or appended to ``X-Forwarded-For``
 #: as its own comma-separated entry. The converter cannot check it and never treats it as a validation.
 BARE_ADDRESSES_ASSERTION_FLAG = "--assert-nginx-trusted-proxies-write-bare-addresses"
-#: Tyk only. The operator's statement that clients connect to Tyk directly, so the address it took from X-Real-IP or
-#: X-Forwarded-For was the connection's (see ``tyk._ip_lists``).
+#: Tyk only. The operator's statement that clients connect to Tyk directly and send neither X-Real-IP nor
+#: X-Forwarded-For, so Tyk checked its IP lists against the connection's address (see ``tyk._ip_lists``).
 TYK_CLIENT_IP_ASSERTION_FLAG = "--assert-tyk-clients-connect-directly"
 
 

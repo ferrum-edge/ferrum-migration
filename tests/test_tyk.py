@@ -557,6 +557,14 @@ class AuthenticationTest(TykCase):
             with self.subTest(settings=settings):
                 self.refusal(api(use_keyless=False, **settings))
 
+    def test_long_api_ids_keep_their_own_group(self):
+        first, second = (self.private(name) | {"api_id": "\u00e9" * 200 + name} for name in ("one", "two"))
+        config = self.convert(first, second)
+        groups = [plugin(self, config, one_proxy(self, config, path), "access_control")["config"]["allowed_groups"][0]
+                  for path in ("/one", "/two")]
+        self.assertNotEqual(*groups)
+        self.assertTrue(all(len(group.encode("utf-8")) <= 255 for group in groups))
+
     def test_client_certificates_count_without_other_authentication(self):
         self.assertIn("client certificates", self.refusal(api(use_mutual_tls_auth=True, client_certificates=["id"])))
         self.assertIn("client certificates", self.refusal(oas(server={"clientCertificates": {"enabled": True}})))
@@ -891,6 +899,12 @@ class EndpointTest(TykCase):
         self.assertEqual([sorted(rule) for rule in rules], [
             ["attempt_timeout_ms", "destination", "match", "response_transform", "timeout_ms"],
             ["attempt_timeout_ms", "destination", "match", "timeout_ms"]])
+
+    def test_more_endpoint_rules_than_ferrum_loads_refuse_the_api(self):
+        headers = [entry(f"/h{index}", add_headers={"X-B": "b" * 4000}) for index in range(300)]
+        self.assertIn("1 MiB", self.refusal(api(paths={"transform_response_headers": headers})))
+        self.rules({"transform_response_headers": headers[:200]})
+        self.assertFalse(self.plan.routes[0].refusals)
 
     def test_settings_that_overlap_in_part_are_refused(self):
         paths = {"hard_timeouts": [entry("/{x}/b", timeout=9)],
