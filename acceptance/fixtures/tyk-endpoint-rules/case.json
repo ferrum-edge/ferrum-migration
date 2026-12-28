@@ -8,7 +8,7 @@
     "black-listed paths and methods and internal endpoints are not forwarded",
     "a mock response that comes before the black list answers the request itself",
     "with a white list only its paths and methods are forwarded",
-    "an endpoint's header rules apply together with the API's own, and only there",
+    "an endpoint's header rules apply together with the API's own",
     "a rewrite with a trailing capture keeps the rest of the path, and a fixed rewrite replaces the path",
     "an endpoint with a body transform answers 503 and the API's other endpoints keep working",
     "an ignored path is open while the rest of the API still asks for a key",

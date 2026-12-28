@@ -151,8 +151,8 @@ ferrum-migrate convert envoy.yaml --from envoy --out ./ferrum-envoy
 # Istio
 ferrum-migrate convert istio.yaml --from istio --out ./ferrum-istio
 
-# Tyk; first put tyk.conf, the policies and the API definitions into one file
-jq -s '{tyk_conf: .[0], policies: .[1], apis: .[2:]}' tyk.conf policies/policies.json apps/*.json > tyk.json
+# Tyk; first put tyk.conf, the policies and the API definitions into one file that only you can read
+(umask 077; jq -s '{tyk_conf: .[0], policies: .[1], apis: .[2:]}' tyk.conf policies/policies.json apps/*.json > tyk.json)
 ferrum-migrate convert tyk.json --from tyk --out ./ferrum-tyk
 ```
 

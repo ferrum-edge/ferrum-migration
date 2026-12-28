@@ -109,6 +109,16 @@
           }
         },
         "/sample/{id}": {
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string"
+              }
+            }
+          ],
           "get": {
             "operationId": "sampleItem",
             "responses": {
