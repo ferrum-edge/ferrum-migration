@@ -47,7 +47,7 @@ from harness.util import (  # noqa: E402
 )
 
 SMOKE_CASES = ("kong-dbless-smoke", "kong-deck-smoke", "nginx-proxy-pass-uri", "traefik-smoke", "envoy-smoke",
-               "istio-smoke")
+               "istio-smoke", "tyk-smoke")
 
 
 class TemplateTests(unittest.TestCase):
@@ -99,7 +99,7 @@ class FixtureTests(unittest.TestCase):
             self.assertFalse(case.allow_rejection, case_id)
             self.assertTrue(any(p.positive for p in case.probes), case_id)
             self.assertTrue(any(p.deny for p in case.probes), case_id)
-        self.assertEqual(adapters, {"kong-dbless", "kong-deck", "nginx", "traefik", "envoy", "istio"})
+        self.assertEqual(adapters, {"kong-dbless", "kong-deck", "nginx", "traefik", "envoy", "istio", "tyk"})
 
     def test_traefik_cases_pass_the_input_controls_statement_explicitly(self):
         # The converter refuses forwarding Traefik routes unless the operator states that the input includes every

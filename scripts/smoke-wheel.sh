@@ -39,7 +39,7 @@ case "$out" in
 esac
 "$venv/bin/ferrum-migrate" platforms
 for pair in kong:kong/kong.yaml nginx:nginx/nginx.conf traefik:traefik/dynamic.yaml \
-            traefik:traefik/dynamic.toml envoy:envoy/envoy.yaml istio:istio/istio.yaml; do
+            traefik:traefik/dynamic.toml envoy:envoy/envoy.yaml istio:istio/istio.yaml tyk:tyk/tyk.json; do
   platform="${pair%%:*}"; file="${pair#*:}"
   set +e
   "$venv/bin/ferrum-migrate" check "$repo_root/tests/fixtures/$file" --from "$platform" > /dev/null

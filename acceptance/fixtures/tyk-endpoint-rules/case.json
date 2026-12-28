@@ -1,0 +1,247 @@
+{
+  "id": "tyk-endpoint-rules",
+  "adapter": "tyk",
+  "title": "Tyk endpoint settings: black, white and ignored lists, replies, header rules, rewrites",
+  "source": "tyk.json",
+  "allow_rejection": false,
+  "claims": [
+    "black-listed paths and methods and internal endpoints are not forwarded",
+    "a mock response that comes before the black list answers the request itself",
+    "with a white list only its paths and methods are forwarded",
+    "an endpoint's header rules apply together with the API's own, and only there",
+    "a rewrite with a trailing capture keeps the rest of the path, and a fixed rewrite replaces the path",
+    "an endpoint with a body transform answers 503 and the API's other endpoints keep working",
+    "an ignored path is open while the rest of the API still asks for a key",
+    "with strip_auth_data the key is removed on ignored paths too, from the header and from the query"
+  ],
+  "not_claimed": [
+    "the status codes and bodies of refused requests",
+    "the query string of a fixed rewrite, which Ferrum passes on"
+  ],
+  "source_semantics": "Tyk decides on a request in the order internal, mock, ignored, black list, white list; the first match counts. With enable_path_prefix_matching and enable_path_suffix_matching a pattern covers the whole path after the listen path. Read from the Tyk Gateway 5.8 and 5.17 sources; no differential run against a Tyk gateway.",
+  "probes": [
+    {
+      "id": "plain",
+      "host": "app.example.test",
+      "path": "/shop/items",
+      "headers": {
+        "X-Internal": "1"
+      },
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/base/items",
+          "absent_headers": [
+            "x-internal"
+          ]
+        }
+      }
+    },
+    {
+      "id": "item-headers",
+      "host": "app.example.test",
+      "path": "/shop/items/7",
+      "headers": {
+        "X-Internal": "1",
+        "X-Trace": "t"
+      },
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/base/items/7",
+          "absent_headers": [
+            "x-internal",
+            "x-trace"
+          ]
+        }
+      }
+    },
+    {
+      "id": "black-list-path",
+      "host": "app.example.test",
+      "path": "/shop/admin/users",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "black-list-method",
+      "host": "app.example.test",
+      "path": "/shop/items/7",
+      "method": "DELETE",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "internal",
+      "host": "app.example.test",
+      "path": "/shop/hidden",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "mock-first",
+      "host": "app.example.test",
+      "path": "/shop/admin/health",
+      "expect": {
+        "deny": true,
+        "status": [
+          204
+        ]
+      }
+    },
+    {
+      "id": "rewrite-capture",
+      "host": "app.example.test",
+      "path": "/shop/old/a/b?x=1",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/base/new/a/b?x=1"
+        }
+      }
+    },
+    {
+      "id": "rewrite-fixed",
+      "host": "app.example.test",
+      "path": "/shop/fixed",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/base/there"
+        }
+      }
+    },
+    {
+      "id": "not-migrated",
+      "host": "app.example.test",
+      "path": "/shop/xml",
+      "method": "POST",
+      "expect": {
+        "deny": true,
+        "status": [
+          503
+        ]
+      }
+    },
+    {
+      "id": "same-path-other-method",
+      "host": "app.example.test",
+      "path": "/shop/xml",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/base/xml"
+        }
+      }
+    },
+    {
+      "id": "white-list",
+      "host": "app.example.test",
+      "path": "/strict/open",
+      "expect": {
+        "forward": {
+          "backend": "b",
+          "path": "/open"
+        }
+      }
+    },
+    {
+      "id": "white-list-method",
+      "host": "app.example.test",
+      "path": "/strict/open",
+      "method": "POST",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "white-list-any-method",
+      "host": "app.example.test",
+      "path": "/strict/items/7",
+      "method": "PUT",
+      "expect": {
+        "forward": {
+          "backend": "b",
+          "path": "/items/7"
+        }
+      }
+    },
+    {
+      "id": "white-list-other",
+      "host": "app.example.test",
+      "path": "/strict/elsewhere",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "white-list-deeper",
+      "host": "app.example.test",
+      "path": "/strict/items/7/more",
+      "expect": {
+        "deny": true,
+        "status": [
+          403
+        ]
+      }
+    },
+    {
+      "id": "ignored",
+      "host": "app.example.test",
+      "path": "/keyed/status?key=test-only-key&page=2",
+      "headers": {
+        "X-Api-Key": "test-only-key"
+      },
+      "expect": {
+        "forward": {
+          "backend": "b",
+          "path": "/status?page=2",
+          "absent_headers": [
+            "x-api-key"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ignored-method",
+      "host": "app.example.test",
+      "path": "/keyed/status",
+      "method": "POST",
+      "expect": {
+        "deny": true,
+        "status": [
+          401
+        ]
+      }
+    },
+    {
+      "id": "not-ignored",
+      "host": "app.example.test",
+      "path": "/keyed/items",
+      "expect": {
+        "deny": true,
+        "status": [
+          401
+        ]
+      }
+    }
+  ]
+}

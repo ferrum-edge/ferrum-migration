@@ -14,7 +14,7 @@ Representative smoke for all five sources (what CI gates on):
     python3 acceptance/run.py --ferrum-bin /path/to/ferrum-edge --strict --require-behavioral \
         --converter-env PYTHONPATH=/path/to/ferrum-migration/src \
         --case kong-dbless-smoke --case kong-deck-smoke --case nginx-proxy-pass-uri \
-        --case traefik-smoke --case envoy-smoke --case istio-smoke
+        --case traefik-smoke --case envoy-smoke --case istio-smoke --case tyk-smoke
 
 Converter-only gates (no Ferrum binary):
     python3 acceptance/run.py --no-ferrum

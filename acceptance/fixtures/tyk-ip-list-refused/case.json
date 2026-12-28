@@ -1,0 +1,42 @@
+{
+  "id": "tyk-ip-list-refused",
+  "adapter": "tyk",
+  "title": "Tyk IP allow list without the operator's statement about the client address",
+  "source": "tyk.json",
+  "allow_rejection": false,
+  "report": {
+    "min_errors": 1
+  },
+  "claims": [
+    "the API with the IP list is refused, although the test client's address is on it",
+    "the other API keeps working"
+  ],
+  "not_claimed": [
+    "the list itself: it is migrated only with --assert-tyk-clients-connect-directly"
+  ],
+  "source_semantics": "Tyk compares its IP lists with X-Real-IP or X-Forwarded-For from any sender before it uses the connection's address. Read from the Tyk Gateway 5.8 and 5.17 sources; no differential run against a Tyk gateway.",
+  "probes": [
+    {
+      "id": "ip-list",
+      "host": "app.example.test",
+      "path": "/office/x",
+      "expect": {
+        "deny": true,
+        "status": [
+          503
+        ]
+      }
+    },
+    {
+      "id": "other-api",
+      "host": "app.example.test",
+      "path": "/open/x",
+      "expect": {
+        "forward": {
+          "backend": "b",
+          "path": "/x"
+        }
+      }
+    }
+  ]
+}

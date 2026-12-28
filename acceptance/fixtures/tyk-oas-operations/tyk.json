@@ -1,0 +1,229 @@
+{
+  "tyk_conf": {
+    "listen_port": 8080,
+    "enable_custom_domains": true,
+    "http_server_options": {
+      "enable_strict_routes": true,
+      "enable_path_prefix_matching": true,
+      "enable_path_suffix_matching": true
+    }
+  },
+  "apis": [
+    {
+      "openapi": "3.0.3",
+      "info": {
+        "title": "Catalog",
+        "version": "1.0"
+      },
+      "paths": {
+        "/items": {
+          "get": {
+            "operationId": "listItems",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/items/{id}": {
+          "parameters": [
+            {
+              "name": "id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "integer"
+              }
+            }
+          ],
+          "get": {
+            "operationId": "getItem",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          },
+          "delete": {
+            "operationId": "deleteItem",
+            "responses": {
+              "204": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/legacy": {
+          "get": {
+            "operationId": "legacy",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/sample": {
+          "get": {
+            "operationId": "sample",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/v1.0/info": {
+          "get": {
+            "operationId": "info",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/region/{name}": {
+          "parameters": [
+            {
+              "name": "name",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "enum": [
+                  "north",
+                  "south"
+                ]
+              }
+            }
+          ],
+          "get": {
+            "operationId": "region",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/sample/{id}": {
+          "get": {
+            "operationId": "sampleItem",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        },
+        "/sample/live": {
+          "get": {
+            "operationId": "sampleLive",
+            "responses": {
+              "200": {
+                "description": "ok"
+              }
+            }
+          }
+        }
+      },
+      "x-tyk-api-gateway": {
+        "info": {
+          "id": "catalog",
+          "name": "catalog",
+          "state": {
+            "active": true
+          }
+        },
+        "upstream": {
+          "url": "http://127.0.0.1:${ECHO_A_PORT}/v2"
+        },
+        "server": {
+          "listenPath": {
+            "value": "/catalog/",
+            "strip": true
+          }
+        },
+        "middleware": {
+          "operations": {
+            "listItems": {
+              "allow": {
+                "enabled": true
+              }
+            },
+            "getItem": {
+              "allow": {
+                "enabled": true
+              }
+            },
+            "deleteItem": {
+              "block": {
+                "enabled": true
+              }
+            },
+            "legacy": {
+              "allow": {
+                "enabled": true
+              },
+              "urlRewrite": {
+                "enabled": true,
+                "pattern": "/legacy",
+                "rewriteTo": "/items"
+              }
+            },
+            "sample": {
+              "allow": {
+                "enabled": true
+              },
+              "mockResponse": {
+                "enabled": true,
+                "code": 200,
+                "body": "{\"sample\":true}",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "application/json"
+                  }
+                ]
+              }
+            },
+            "info": {
+              "allow": {
+                "enabled": true
+              }
+            },
+            "region": {
+              "allow": {
+                "enabled": true,
+                "ignoreCase": true
+              }
+            },
+            "sampleItem": {
+              "allow": {
+                "enabled": true
+              },
+              "mockResponse": {
+                "enabled": true,
+                "code": 200,
+                "body": "{\"sample\":true}",
+                "headers": [
+                  {
+                    "name": "Content-Type",
+                    "value": "application/json"
+                  }
+                ]
+              }
+            },
+            "sampleLive": {
+              "allow": {
+                "enabled": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

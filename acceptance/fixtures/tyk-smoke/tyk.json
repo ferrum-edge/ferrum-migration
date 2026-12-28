@@ -1,0 +1,103 @@
+{
+  "tyk_conf": {
+    "listen_port": 8080,
+    "enable_custom_domains": true,
+    "http_server_options": {
+      "enable_strict_routes": true,
+      "enable_path_prefix_matching": true,
+      "enable_path_suffix_matching": true
+    }
+  },
+  "apis": [
+    {
+      "name": "orders",
+      "api_id": "orders",
+      "org_id": "example",
+      "active": true,
+      "use_keyless": true,
+      "proxy": {
+        "listen_path": "/orders",
+        "target_url": "http://127.0.0.1:${ECHO_A_PORT}/base/",
+        "strip_listen_path": true
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {}
+          }
+        }
+      },
+      "domain": "app.example.test"
+    },
+    {
+      "name": "raw",
+      "api_id": "raw",
+      "org_id": "example",
+      "active": true,
+      "use_keyless": true,
+      "proxy": {
+        "listen_path": "/raw",
+        "target_url": "http://127.0.0.1:${ECHO_B_PORT}",
+        "strip_listen_path": false
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "partner",
+      "api_id": "partner",
+      "org_id": "example",
+      "active": true,
+      "use_keyless": true,
+      "proxy": {
+        "listen_path": "/orders",
+        "target_url": "http://127.0.0.1:${ECHO_B_PORT}/partner",
+        "strip_listen_path": true
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {}
+          }
+        }
+      },
+      "domain": "partner.example.test"
+    },
+    {
+      "name": "retired",
+      "api_id": "retired",
+      "org_id": "example",
+      "active": false,
+      "use_keyless": true,
+      "proxy": {
+        "listen_path": "/retired",
+        "target_url": "http://127.0.0.1:${ECHO_A_PORT}",
+        "strip_listen_path": true
+      },
+      "version_data": {
+        "not_versioned": true,
+        "versions": {
+          "Default": {
+            "name": "Default",
+            "use_extended_paths": true,
+            "extended_paths": {}
+          }
+        }
+      }
+    }
+  ]
+}

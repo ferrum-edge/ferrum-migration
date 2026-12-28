@@ -104,7 +104,7 @@ jobs:
           --strict --require-behavioral
           --converter-env "PYTHONPATH=$GITHUB_WORKSPACE/src" --work-root "$RUNNER_TEMP/acceptance-smoke"
           --case kong-dbless-smoke --case kong-deck-smoke --case nginx-proxy-pass-uri
-          --case traefik-smoke --case envoy-smoke --case istio-smoke
+          --case traefik-smoke --case envoy-smoke --case istio-smoke --case tyk-smoke
 
       - name: Full runtime acceptance (loopback; a case that could not run fails it)
         run: >-

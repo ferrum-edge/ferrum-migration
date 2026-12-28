@@ -1,0 +1,88 @@
+{
+  "id": "tyk-smoke",
+  "adapter": "tyk",
+  "title": "Tyk smoke: stripped and kept listen paths, a target path, a custom domain, an inactive API",
+  "source": "tyk.json",
+  "allow_rejection": false,
+  "claims": [
+    "an API that strips its listen path forwards /orders/x?q=1 to its target path as /base/x?q=1",
+    "an API that keeps its listen path forwards /raw/x unchanged",
+    "two APIs with the same listen path and different custom domains each take the requests of their host",
+    "with enable_strict_routes a sibling such as /ordersx is not served",
+    "an inactive API and an unknown path are not forwarded"
+  ],
+  "not_claimed": [
+    "the trailing slash of the bare listen path",
+    "the alias /<api id>/ under which Tyk also serves every API",
+    "an API without a domain beside one with a domain on the same listen path, which Ferrum cannot represent and the tool refuses"
+  ],
+  "source_semantics": "Tyk serves an API under its listen path; strip_listen_path removes it and the rest is appended to target_url. APIs with a domain are tried first when enable_custom_domains is on. Read from the Tyk Gateway 5.8 and 5.17 sources; no differential run against a Tyk gateway.",
+  "probes": [
+    {
+      "id": "strip-target-path",
+      "host": "app.example.test",
+      "path": "/orders/x?q=1",
+      "expect": {
+        "forward": {
+          "backend": "a",
+          "path": "/base/x?q=1"
+        }
+      }
+    },
+    {
+      "id": "keep-listen-path",
+      "host": "app.example.test",
+      "path": "/raw/x",
+      "expect": {
+        "forward": {
+          "backend": "b",
+          "path": "/raw/x"
+        }
+      }
+    },
+    {
+      "id": "custom-domain",
+      "host": "partner.example.test",
+      "path": "/orders/x",
+      "expect": {
+        "forward": {
+          "backend": "b",
+          "path": "/partner/x"
+        }
+      }
+    },
+    {
+      "id": "sibling",
+      "host": "app.example.test",
+      "path": "/ordersx",
+      "expect": {
+        "deny": true,
+        "status": [
+          404
+        ]
+      }
+    },
+    {
+      "id": "inactive",
+      "host": "app.example.test",
+      "path": "/retired/x",
+      "expect": {
+        "deny": true,
+        "status": [
+          404
+        ]
+      }
+    },
+    {
+      "id": "unknown",
+      "host": "app.example.test",
+      "path": "/elsewhere",
+      "expect": {
+        "deny": true,
+        "status": [
+          404
+        ]
+      }
+    }
+  ]
+}

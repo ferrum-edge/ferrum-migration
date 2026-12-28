@@ -1,0 +1,71 @@
+{
+  "tyk_conf": {
+    "listen_port": 8080,
+    "enable_custom_domains": true,
+    "http_server_options": {
+      "enable_strict_routes": true,
+      "enable_path_prefix_matching": true,
+      "enable_path_suffix_matching": true
+    }
+  },
+  "apis": [
+    {
+      "name": "reports",
+      "api_id": "reports",
+      "org_id": "example",
+      "active": true,
+      "use_keyless": true,
+      "proxy": {
+        "listen_path": "/reports",
+        "target_url": "http://127.0.0.1:${ECHO_A_PORT}",
+        "strip_listen_path": true
+      },
+      "version_data": {
+        "not_versioned": false,
+        "default_version": "",
+        "versions": {
+          "v1": {
+            "name": "v1",
+            "use_extended_paths": true
+          },
+          "v2": {
+            "name": "v2",
+            "use_extended_paths": true,
+            "override_target": "http://127.0.0.1:${ECHO_B_PORT}/next",
+            "global_headers_remove": [
+              "X-Old"
+            ]
+          }
+        }
+      },
+      "definition": {
+        "location": "url",
+        "strip_versioning_data": true
+      }
+    },
+    {
+      "name": "kept",
+      "api_id": "kept",
+      "org_id": "example",
+      "active": true,
+      "use_keyless": true,
+      "proxy": {
+        "listen_path": "/kept",
+        "target_url": "http://127.0.0.1:${ECHO_A_PORT}/base",
+        "strip_listen_path": true
+      },
+      "version_data": {
+        "not_versioned": false,
+        "versions": {
+          "v1": {
+            "name": "v1",
+            "use_extended_paths": true
+          }
+        }
+      },
+      "definition": {
+        "location": "url"
+      }
+    }
+  ]
+}
