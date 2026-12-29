@@ -28,7 +28,7 @@ cannot reproduce is refused or reported.
 | Traefik OSS | Dynamic configuration for the file provider (`http` section), YAML, TOML or JSON. The static configuration (entryPoints) and other providers are not read, so forwarding routes are refused unless you pass `--assert-traefik-input-includes-effective-controls` (see Options). |
 | Envoy | v3 static bootstrap (`static_resources`) with HTTP connection managers and inline `route_config`. |
 | Istio | Networking CRDs (`Gateway`, `VirtualService`, `DestinationRule`, `ServiceEntry`) as multi-document YAML or a `kind: List`. This is an **ingress projection**: only Gateway-bound routes become Ferrum edge proxies. Mesh routing, sidecars and workload mTLS are reported, not migrated. |
-| Tyk Gateway | Since version 1.5.0. API definitions, classic or Tyk OAS, together with `tyk.conf` and the policies in one JSON or YAML file (see [Use](#use)). `tyk.conf` decides how paths match; without it, APIs with endpoint settings are refused. API keys and users are in Redis and never part of the input. APIs with IP lists are refused unless you pass `--assert-tyk-clients-connect-directly` (see Options). |
+| Tyk Gateway | Since `ferrum-migration` 1.5.0. API definitions, classic or Tyk OAS, together with `tyk.conf` and the policies in one JSON or YAML file (see [Use](#use)). `tyk.conf` decides how paths match; without it, APIs with endpoint settings are refused. API keys and users are in Redis and never part of the input. APIs with IP lists are refused unless you pass `--assert-tyk-clients-connect-directly` (see Options). |
 
 It writes, into a private output directory:
 

@@ -24,8 +24,9 @@ a new warning alone makes the exit code 4.
 
 Only Traefik inputs are affected:
 
-- Routes with a `retry` middleware whose `attempts` is absent, zero, negative or not an integer, that sets
-  `disableRetryOnNetworkError` without `status`, or whose `maxRequestBodyBytes` beside `status` is not an integer.
+- Routes with a `retry` middleware whose `attempts` is absent, zero, negative or not an integer, or that sets
+  `disableRetryOnNetworkError` to true without `status`. Also routes whose `retry` has more than one attempt and a
+  `status`, with a `maxRequestBodyBytes` that is not an integer.
 - Routes where one of these settings is not a boolean: `retry.disableRetryOnNetworkError`,
   `retry.retryNonIdempotentMethod`, `basicAuth.removeHeader`, `stripPrefix.forceSlash`, `loadBalancer.passHostHeader`, or
   `secure` and `httpOnly` of the sticky cookie. A quoted `"true"` or `"false"` is a boolean.
