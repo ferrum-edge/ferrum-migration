@@ -1,7 +1,7 @@
 # Mappings
 
 All Ferrum facts below were checked against Ferrum Edge `v1.5.0` at
-`@@EDGE_COMMIT@@`: `src/config/types.rs` (`Proxy`, `Upstream`,
+`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`: `src/config/types.rs` (`Proxy`, `Upstream`,
 `Consumer`, `PluginConfig`, `GatewayConfig`, all `deny_unknown_fields`), the plugin
 constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 `src/router_cache.rs`, `docs/routing.md`, `docs/request_path_canonicalization.md`,
@@ -503,7 +503,7 @@ source sets the `backend_path` that reproduces its own composition:
 
 ## Resolved from Ferrum Edge source
 
-Checked at Ferrum Edge `v1.5.0` (`@@EDGE_COMMIT@@`):
+Checked at Ferrum Edge `v1.5.0` (`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`):
 
 * `request_termination`'s `trigger.path_prefix` is a plain string prefix of the canonical request path
   (`Trigger::PathPrefix(prefix) => ctx.path.starts_with(prefix.as_str())` in `src/plugins/request_termination.rs`),

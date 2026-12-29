@@ -10,9 +10,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
-## [1.5.0] - @@RELEASE_DATE@@
+## [1.5.0] - 2026-12-29
 
-Targets **Ferrum Edge `v1.5.0`** (`@@EDGE_COMMIT@@`), replacing `v1.4.0`. Tyk Gateway is a new
+Targets **Ferrum Edge `v1.5.0`** (`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`), replacing `v1.4.0`. Tyk Gateway is a new
 source.
 
 You do not have to convert again for the new Edge version: Ferrum Edge 1.5.0 refuses nothing in a converted file that

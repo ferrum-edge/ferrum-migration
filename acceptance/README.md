@@ -1,7 +1,7 @@
 # Runtime acceptance harness
 
 Standalone, Python-stdlib-only acceptance tests for `ferrum-migration` output
-against **Ferrum Edge v1.5.0** (reference commit `@@EDGE_COMMIT_SHORT@@`). For each
+against **Ferrum Edge v1.5.0** (reference commit `bb0ac8d7`). For each
 synthetic fixture the harness:
 
 1. starts two loopback echo backends (`127.0.0.1`, OS-assigned ports, held
