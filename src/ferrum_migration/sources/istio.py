@@ -27,7 +27,7 @@ from ..safe_load import load_structured
 from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE, EnvoyHeaderRules,
                      STREAMED_GRPC_RETRY_NOTE, WEIGHTS_ROUNDED, SourceContext, apply_first_match_order,
                      apply_termination_response_headers,
-                     check_route_budget, choose_main_port, cors_config,
+                     check_route_budget, choose_main_port, cookie_attributes, cors_config,
                      cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
@@ -37,8 +37,9 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      report_lost_cookie_attributes,
                      retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
-from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_LOAD_BALANCER, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY,
-                            ObjectFields, report_omitted_fields)
+from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_HASH_COOKIE, ISTIO_HASH_COOKIE_ATTRIBUTE,
+                            ISTIO_LOAD_BALANCER, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY, ObjectFields,
+                            report_omitted_fields)
 
 PLATFORM = "istio"
 ROOT_NAMESPACE = "istio-system"
@@ -1020,11 +1021,13 @@ class _Istio:
         # Istio waits for the response without a limit unless the route sets a timeout. Ferrum's default is 30s, so
         # its maximum is written out.
         spec.read_timeout_ms = util.MAX_TIMEOUT_MS
+        deadline = 0  # Istio's own limit for the request in ms; 0: none
         if entry.get("timeout"):
             timeout = util.parse_go_duration_ms(entry["timeout"])
             if timeout is None:
                 self.report.warning("istio-dropped", ref, "timeout is not a valid duration and is not migrated.")
             else:
+                deadline = timeout
                 spec.read_timeout_ms = util.MAX_TIMEOUT_MS + 1 if timeout == 0 else timeout
         retries = entry.get("retries")
         if isinstance(retries, dict):
@@ -1033,7 +1036,7 @@ class _Istio:
             for note in notes:
                 self.report.warning("istio-retry", ref, note)
             if util.as_int(retries.get("attempts", 0)) != 0:
-                self._retry_unmapped(retries, spec)
+                self._retry_unmapped(retries, deadline, ref)
         else:
             self.report.info("istio-default-retries", ref, "Istio's implicit default retry policy is not reproduced.")
         if entry.get("fault"):
@@ -1053,13 +1056,12 @@ class _Istio:
             spec.refuse("route headers section is not a mapping")
         self._headers(spec, mapping(raw_headers))
 
-    def _retry_unmapped(self, retries: dict, spec: RouteSpec) -> None:
+    def _retry_unmapped(self, retries: dict, deadline: int, ref: str) -> None:
         """Report each ``retries`` setting the Ferrum retry config cannot carry."""
-        ref = spec.ref
         per_try = retries.get("perTryTimeout")
         limit = util.parse_go_duration_ms(per_try) if per_try is not None else 0
         # Zero means no limit, and Envoy ignores one that is not shorter than the route's timeout.
-        if limit is None or 0 < limit < spec.read_timeout_ms:
+        if limit is None or (limit > 0 and (deadline == 0 or limit < deadline)):
             self.report.error("istio-retry", ref, "retries.perTryTimeout is not migrated: Ferrum has no deadline for a "
                               "single attempt, so a slow attempt that Istio would end can keep running.",
                               "Lower the route's backend_read_timeout_ms if slow attempts must end sooner.")
@@ -1912,7 +1914,12 @@ class _Istio:
         self._report_fields(ISTIO_TRAFFIC_POLICY, policy, ref)
         balancer = mapping(policy.get("loadBalancer"))
         self._report_fields(ISTIO_LOAD_BALANCER, balancer, ref)
-        self._report_fields(ISTIO_CONSISTENT_HASH, mapping(balancer.get("consistentHash")), ref)
+        consistent = mapping(balancer.get("consistentHash"))
+        self._report_fields(ISTIO_CONSISTENT_HASH, consistent, ref)
+        hash_cookie = mapping(consistent.get("httpCookie"))
+        self._report_fields(ISTIO_HASH_COOKIE, hash_cookie, ref)
+        for attribute in cookie_attributes(hash_cookie):
+            self._report_fields(ISTIO_HASH_COOKIE_ATTRIBUTE, attribute, ref)
         passive = None
         if isinstance(policy.get("outlierDetection"), dict):
             passive = istio_outlier_passive(policy["outlierDetection"], discovered or endpoints_are_hosts(targets),

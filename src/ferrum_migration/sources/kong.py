@@ -375,6 +375,7 @@ class _Kong:
         # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
         self.plan.final_route_reports.append(self._report_retries)
         self.plan.final_route_reports.append(self._report_https_redirects)
+        self.plan.final_route_reports.append(self._report_health_thresholds)
         if self.forwarded_headers_replaced:
             self.report.warning(
                 "kong-forwarded-headers", "kong forwarding headers",
@@ -1725,12 +1726,6 @@ class _Kong:
         if result:
             self.report.warning("kong-health-checks", ref, "Health checks were mapped approximately (thresholds, "
                                 "intervals and status lists); ejection timing differs from Kong.")
-            if checks.get("threshold"):
-                self.report.error("kong-health-threshold", ref,
-                                  "healthchecks.threshold is not migrated: Kong answers 503 for the whole upstream when "
-                                  "too few of its targets are healthy. Ferrum keeps sending all requests to the "
-                                  "healthy ones.",
-                                  "Check that the remaining targets can carry the load.")
         return result or None
 
     def _build_route(self, route: dict, service_key: str | None, ref: str, index: int) -> None:
@@ -1967,6 +1962,21 @@ class _Kong:
                                  "HTTP-to-HTTPS redirect (https_redirect_status_code): not emitted; Ferrum's TLS-only "
                                  "profile disables the plaintext listener instead.",
                                  "Redirect plaintext requests in front of Ferrum if clients still send them.")
+
+    def _report_health_thresholds(self) -> None:
+        # Kong compares the threshold on every request (runloop/balancer/balancers.lua), also when no check is
+        # configured or migrated: its Admin API can mark targets as unhealthy, too.
+        for route in self.plan.routes:
+            if route.skip or route.refusals or route.termination is not None or route.backend is None:
+                continue
+            upstream = self.plan.upstreams.get(route.backend.upstream_key or "")
+            raw = self.upstreams.get(upstream.name) if upstream is not None else None
+            if raw is not None and mapping(raw.get("healthchecks")).get("threshold"):
+                self.report.error("kong-health-threshold", upstream.ref,
+                                  "healthchecks.threshold is not migrated: Kong answers 503 for the whole upstream "
+                                  "when too few of its targets are healthy. Ferrum has no such limit and keeps "
+                                  "sending requests to the targets that are left.",
+                                  "Check that the remaining targets can carry the load.")
 
     def _report_retries(self) -> None:
         """Once per conversion, report what the migrated service retries do not reproduce."""

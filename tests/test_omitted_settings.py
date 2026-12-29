@@ -255,6 +255,17 @@ class KongOmittedSettingsTest(unittest.TestCase):
         self.assertIn("answers 503 for the whole upstream", messages(report, "kong-health-threshold"))
         self.assertIn("kong-health-threshold", codes(report, "error"))
 
+    def test_health_threshold_does_not_depend_on_the_migrated_check(self):
+        long_path = {"active": {"http_path": "/" + "a" * 9000, "healthy": {"interval": 5}}}
+        for checks, route, reported in (({"threshold": 20}, {}, True), ({"threshold": 20, **long_path}, {}, True),
+                                        ({"threshold": 0, **long_path}, {}, False),
+                                        # The route is refused, so its upstream gets no requests.
+                                        ({"threshold": 20}, {"snis": ["a.example.com"]}, False)):
+            with self.subTest(checks=list(checks), route=route):
+                _proxy, config, report = self._convert(route=route, upstream={"healthchecks": checks})
+                self.assertFalse([item for item in config["upstreams"] if "health_checks" in item])
+                self.assertEqual("kong-health-threshold" in codes(report, "error"), reported)
+
     def test_limits_that_ferrum_does_not_have_are_errors(self):
         for protection, reported in (({"strategy": "memory"}, True), ({"strategy": "off", "redis": {"port": 6379}}, False),
                                      (None, False)):
@@ -531,7 +542,10 @@ class IstioOmittedSettingsTest(unittest.TestCase):
 
     def test_shorter_limit_for_one_attempt_is_an_error(self):
         for limit, timeout, reported in (("2s", None, True), ("2s", "10s", True), ("soon", None, True),
-                                         ("0s", None, False), ("10s", "10s", False), ("20s", "10s", False)):
+                                         ("0s", None, False), ("10s", "10s", False), ("20s", "10s", False),
+                                         # Istio has no limit without a timeout and with 0s. Ferrum's is 24 hours.
+                                         ("86400s", None, True), ("86400s", "0s", True), ("90000s", "0s", True),
+                                         ("86400s", "86400s", False), ("86400s", "90000s", True)):
             with self.subTest(limit=limit, timeout=timeout):
                 _proxy, _config, report = self._convert(
                     retries={"attempts": 3, "retryOn": "connect-failure", "perTryTimeout": limit},
@@ -565,6 +579,18 @@ class IstioOmittedSettingsTest(unittest.TestCase):
         self.assertNotIn("secret-value", text)
         _proxy, _config, report = self._convert({"loadBalancer": {"localityLbSetting": {"enabled": False}}})
         self.assertNotIn("istio-fields-omitted", codes(report))
+
+    def test_every_other_field_is_named(self):
+        names = [f"future{number}" for number in range(9)]
+        cookie = {"name": "s", "ttl": "0s", "path": "/", "futureField": "secret-value",
+                  "attributes": [{"name": "Secure", "futureFlag": "secret-value"}]}
+        _proxy, _config, report = self._convert({**dict.fromkeys(names, "secret-value"),
+                                                 "loadBalancer": {"consistentHash": {"httpCookie": cookie}}})
+        text = messages(report, "istio-fields-omitted")
+        for expected in (f"trafficPolicy field(s) {', '.join(names)} are", "httpCookie field(s) futureField are",
+                         "httpCookie.attributes field(s) futureFlag are"):
+            self.assertIn(expected, text)
+        self.assertNotIn("secret-value", text)
 
     def test_default_algorithm_is_least_requests(self):
         for policy in (None, {}, {"loadBalancer": {"warmup": {"duration": "10s"}}},

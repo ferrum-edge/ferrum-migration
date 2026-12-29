@@ -133,6 +133,10 @@ ISTIO_CONSISTENT_HASH = ObjectFields(
     "trafficPolicy.loadBalancer.consistentHash",
     _names("httpHeaderName httpCookie useSourceIp httpQueryParameterName"),
 )
+ISTIO_HASH_COOKIE = ObjectFields("trafficPolicy.loadBalancer.consistentHash.httpCookie",
+                                 _names("name path ttl attributes"))
+ISTIO_HASH_COOKIE_ATTRIBUTE = ObjectFields("trafficPolicy.loadBalancer.consistentHash.httpCookie.attributes",
+                                           _names("name value"))
 # Ferrum also moves to another target for each attempt.
 ISTIO_RETRIES = ObjectFields(
     "retries", _names("attempts retryOn perTryTimeout backoff"),
