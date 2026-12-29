@@ -10,13 +10,42 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
-Convert again if your source is Traefik with `retry`, or uses one of the settings below, and read the report: some inputs
-that converted without a caveat now report a warning or an error, or refuse a route.
+## [1.5.0] - 2026-12-29
+
+Targets **Ferrum Edge `v1.5.0`** (`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`), replacing `v1.4.0`. Tyk Gateway is a new
+source.
+
+You do not have to convert again for the new Edge version: Ferrum Edge 1.5.0 refuses nothing in a converted file that
+1.4.0 accepted. Convert again if your source is Traefik with `retry`, or uses one of the settings below, and read the
+report: some inputs that converted without a caveat now report a warning or an error, or refuse a route. With `--strict`,
+a new warning alone makes the exit code 4.
+
+### Refused now, converted by 1.4.0
+
+Only Traefik inputs are affected:
+
+- Routes with a `retry` middleware whose `attempts` is absent, zero, negative or not an integer, or that sets
+  `disableRetryOnNetworkError` to true without `status`. Also routes whose `retry` has more than one attempt and a
+  `status`, with a `maxRequestBodyBytes` that is not an integer.
+- Routes where one of these settings is not a boolean: `retry.disableRetryOnNetworkError`,
+  `retry.retryNonIdempotentMethod`, `basicAuth.removeHeader`, `stripPrefix.forceSlash`, `loadBalancer.passHostHeader`, or
+  `secure` and `httpOnly` of the sticky cookie. A quoted `"true"` or `"false"` is a boolean.
+- The whole file (exit 3) when it spells one of the `retry` fields `status`, `timeout`, `maxRequestBodyBytes`,
+  `disableRetryOnNetworkError` or `retryNonIdempotentMethod` in another letter case than Traefik's documentation.
+
+### Changed for Ferrum Edge v1.5.0
+
+- The mappings were checked again against the Edge source. The settings, fields, plugin options and limits that the
+  converter writes or relies on are the same as for `v1.4.0`. The container command names the `v1.5.0` image.
+- If you import into `database` or `cp` mode: the first Edge 1.5.0 gateway that starts on an existing database adds an
+  index to it, and Edge 1.4.0 then refuses to start on that database. Back up the database before you upgrade Edge. See
+  Edge's [upgrade guide](https://github.com/ferrum-edge/ferrum-edge/blob/v1.5.0/docs/upgrade_guide.md).
 
 ### Added
 
 - Tyk Gateway as a source (`--from tyk`). It reads classic API definitions and Tyk OAS documents, together with `tyk.conf`
-  and the policies in one JSON or YAML file.
+  and the policies in one JSON or YAML file. The mappings are written from the source of Tyk Gateway 5.8 and 5.17. They
+  were not compared with a running Tyk gateway, so test the converted routes before you rely on them.
   - Migrated: listen paths, custom domains, targets and load balancing, versions in the URL, timeouts, CORS, header rules,
     rate and size limits, API key and Basic authentication, JWT with a key set URL (RSA or ECDSA), the rate limits and
     quotas of JWT policies, and endpoint settings: allow, block and ignore lists, mock responses, headers, timeouts,
