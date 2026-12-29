@@ -92,6 +92,29 @@ def upstream_validation(doc):
     return upstream_common_tls(doc)["validation_context"]
 
 
+def upstream_tls_params(doc):
+    return upstream_common_tls(doc).setdefault("tls_params", {})
+
+
+def upstream_ca(doc):
+    return upstream_validation(doc)["trusted_ca"]
+
+
+def upstream_certificate(doc):
+    return upstream_common_tls(doc).setdefault("tls_certificates", [
+        {"certificate_chain": {"filename": "/etc/c.pem"}, "private_key": {"filename": "/etc/c.key"}}])[0]
+
+
+def http_protocol_options(doc):
+    return cluster(doc).setdefault("typed_extension_protocol_options", {}).setdefault(
+        "envoy.extensions.upstreams.http.v3.HttpProtocolOptions", {
+            "@type": TYPE + "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"})
+
+
+def auto_sni_options(doc):
+    return cluster(doc).setdefault("upstream_http_protocol_options", {})
+
+
 def listener_address(doc):
     return listener(doc)["address"]["socket_address"]
 
@@ -118,6 +141,7 @@ def endpoint_address(doc):
 
 LEVELS = (listener, chain, network_filter, hcm, common_http, http1, http_filter, router, route_config, vhost, route,
           match, action, weighted, cluster_weight, cluster, upstream_tls, upstream_common_tls, upstream_validation,
+          upstream_tls_params, upstream_ca, upstream_certificate, http_protocol_options, auto_sni_options,
           listener_address, load_assignment, locality, lb_endpoint, endpoint, endpoint_address)
 
 
@@ -142,9 +166,10 @@ class EnvoyFieldsTest(unittest.TestCase):
 
     def test_unknown_field_refuses_at_every_level(self):
         for level in LEVELS:
-            for spelling in ("future_field", "futureField"):
-                with self.subTest(level=level.__name__, spelling=spelling):
-                    result, report, _plan = self.convert((level, {spelling: {"x": 1}}))
+            for fields in ({"future_field": {"x": 1}}, {"futureField": {"x": 1}}, {"future_field": {}},
+                           {"future_field": False}):
+                with self.subTest(level=level.__name__, fields=fields):
+                    result, report, _plan = self.convert((level, fields))
                     self.assert_not_forwarded(result, report, "future_field")
 
     def test_unset_unknown_field_changes_nothing(self):
@@ -275,7 +300,6 @@ class EnvoyFieldsTest(unittest.TestCase):
             (((upstream_tls, {"enforce_rsa_key_usage": {"value": True}}),), "enforce_rsa_key_usage"),
             (((upstream_tls, {"enforceRsaKeyUsage": True}),), "enforce_rsa_key_usage"),
             (((upstream_tls, {"auto_sni_san_validation": True, "sni": ""}),), "auto_sni_san_validation"),
-            (((upstream_tls, {"auto_sni_san_validation": True, "auto_host_sni": True}),), "auto_sni_san_validation"),
             (((upstream_common_tls, {"custom_handshaker": {"name": "handshaker"}}),), "custom_handshaker"),
             (((upstream_common_tls, {"custom_tls_certificate_selector": {"name": "selector"}}),),
              "custom_tls_certificate_selector"),
@@ -283,6 +307,22 @@ class EnvoyFieldsTest(unittest.TestCase):
              "tls_certificate_provider_instance"),
             (((upstream_validation, {"max_verify_depth": 0}),), "max_verify_depth"),
             (((upstream_validation, {"max_verify_depth": 1}),), "max_verify_depth"),
+            (((upstream_validation, {"system_root_certs": {}}),), "system_root_certs"),
+            (((upstream_validation, {"custom_validator_config": {}}),), "custom_validator_config"),
+            (((upstream_validation, {"allow_expired_certificate": True}),), "allow_expired_certificate"),
+            (((upstream_validation, {"trust_chain_verification": "ACCEPT_UNTRUSTED"}),), "trust_chain_verification"),
+            (((upstream_validation, {"trusted_ca": {}}),), "trusted CA"),
+            (((upstream_validation, {"trusted_ca": "/etc/ca.pem"}),), "trusted_ca"),
+            (((upstream_common_tls, {"validation_context": "x"}),), "validation_context"),
+            (((upstream_common_tls, {"combined_validation_context": {}}),), "combined TLS validation"),
+            (((upstream_common_tls, {"tls_params": False}),), "tls_params"),
+            (((upstream_common_tls, {"tls_certificates": {}}),), "tls_certificates"),
+            (((upstream_certificate, {"password": {"filename": "/etc/p"}}),), "password"),
+            (((upstream_tls, {"common_tls_context": "x"}),), "common_tls_context"),
+            (((upstream_tls, {"common_tls_context": False}),), "common_tls_context"),
+            (((upstream_tls, {"sni": {"x": 1}}),), "sni"),
+            (((upstream_tls, {}), (cluster, {"upstream_http_protocol_options": "x"})),
+             "upstream_http_protocol_options"),
         ):
             with self.subTest(changes=changes):
                 result, report, _plan = self.convert(*changes)
@@ -296,7 +336,10 @@ class EnvoyFieldsTest(unittest.TestCase):
             (upstream_tls, {"enforce_rsa_key_usage": {"value": False}}),
             # Ferrum checks the certificate against the server name it sends.
             (upstream_tls, {"auto_sni_san_validation": True}),
-            (upstream_common_tls, {"alpn_protocols": ["h2", "http/1.1"], "max_send_fragment": 4096}),
+            (upstream_common_tls, {"alpn_protocols": ["h2", "http/1.1"]}),
+            (upstream_validation, {"allow_expired_certificate": False, "only_verify_leaf_cert_crl": False,
+                                   "require_signed_certificate_timestamp": {"value": False},
+                                   "trust_chain_verification": "VERIFY_TRUST_CHAIN"}),
         ):
             with self.subTest(fields=fields):
                 result, report, _plan = self.convert((level, fields))
@@ -307,6 +350,79 @@ class EnvoyFieldsTest(unittest.TestCase):
                 self.assertEqual(proxy["backend_scheme"], "https")
                 self.assertIs(upstream["backend_tls_verify_server_cert"], True)
                 self.assertEqual(upstream["backend_tls_sni"], "c.internal")
+
+    def test_automatic_server_names_migrate_only_when_ferrum_checks_the_same_name(self):
+        def endpoints(*hosts):
+            return (load_assignment, {"endpoints": [{"lb_endpoints": [
+                {"endpoint": {"address": {"socket_address": {"address": host, "port_value": 443}}}}
+                for host in hosts]}]})
+
+        validate = (upstream_tls, {"auto_sni_san_validation": True})
+        by_host = (upstream_tls, {"auto_sni_san_validation": True, "auto_host_sni": True})
+        no_sni = (upstream_tls, {"sni": ""})
+        for label, changes, same in (
+            ("fixed sni", (validate,), True),
+            ("fixed sni for other addresses", (validate, endpoints("10.0.0.1", "b.internal")), True),
+            ("address as sni", (by_host,), True),
+            ("no sni", (by_host, no_sni), True),
+            ("no sni, two names", (by_host, no_sni, endpoints("a.internal", "b.internal")), True),
+            ("the same hostname", (by_host, (endpoint, {"hostname": "C.internal"})), True),
+            ("auto_sni off", (validate, (auto_sni_options, {"auto_sni": False, "auto_san_validation": False})), True),
+            ("no name at all", (validate, no_sni), False),
+            ("sni of another host", (by_host, endpoints("b.internal")), False),
+            ("another hostname", (by_host, (endpoint, {"hostname": "other.internal"})), False),
+            ("another hostname, no sni", (by_host, no_sni, (endpoint, {"hostname": "other.internal"})), False),
+            ("IP address, no sni", (by_host, no_sni, endpoints("10.0.0.1")), False),
+            ("address of a static cluster", (by_host, no_sni, (cluster, {"type": "STATIC"})), False),
+            ("name of the request", (validate, (auto_sni_options, {"auto_sni": True})), False),
+            ("name of the request, typed options", (validate, (http_protocol_options, {
+                "upstream_http_protocol_options": {"auto_sni": True}})), False),
+        ):
+            with self.subTest(label):
+                result, report, _plan = self.convert(*changes)
+                if same:
+                    self.assert_migrated(result, report)
+                else:
+                    self.assert_not_forwarded(result, report, "auto_sni_san_validation")
+
+    def test_certificate_checks_against_the_request_host_refuse(self):
+        options = {"auto_sni": True, "auto_san_validation": True}
+        for changes in (((auto_sni_options, options),),
+                        ((http_protocol_options, {"upstream_http_protocol_options": options}),)):
+            result, report, _plan = self.convert((upstream_tls, {}), *changes)
+            self.assert_not_forwarded(result, report, "auto_san_validation")
+            # A cluster without TLS has no certificate to check.
+            result, report, _plan = self.convert(*changes)
+            self.assert_migrated(result, report)
+        result, report, _plan = self.convert((upstream_tls, {}), (auto_sni_options, {"auto_sni": True}))
+        self.assert_migrated(result, report)
+        self.assertIn("envoy-fields-omitted", codes(report, "warning"))
+
+    def test_unverified_backend_is_reported_with_automatic_validation(self):
+        result, report, _plan = self.convert((upstream_tls, {"auto_sni_san_validation": True,
+                                                             "common_tls_context": {}}))
+        self.assert_migrated(result, report)
+        self.assertIn("backend-tls-verify-enabled", codes(report, "warning"))
+
+    def test_upstream_session_and_protocol_limits_are_reported(self):
+        for level, fields, severity in (
+            (upstream_tls, {"max_session_keys": 0}, "error"),
+            (upstream_tls, {"max_session_keys": {"value": 0}}, "error"),
+            (upstream_common_tls, {"alpn_protocols": ["http/1.1"]}, "error"),
+            (upstream_common_tls, {"alpn_protocols": ["h2"]}, "warning"),
+            (upstream_common_tls, {"alpn_protocols": ["h2", "http/1.1", "other"]}, "warning"),
+        ):
+            with self.subTest(fields=fields):
+                result, report, _plan = self.convert((level, fields))
+                self.assertEqual([path for path, _hosts in live_routes(result.config)], ["/api"])
+                self.assertIn("envoy-upstream-tls", codes(report, severity))
+                self.assertEqual(report.has_errors, severity == "error")
+        for fields in ({"max_send_fragment": 4096}, {"key_log": {"path": "/tmp/keys"}},
+                       {"certificate_compression": [{"name": "brotli"}]}):
+            with self.subTest(fields=fields):
+                result, report, _plan = self.convert((upstream_common_tls, fields))
+                self.assert_migrated(result, report)
+                self.assertIn("envoy-fields-omitted", codes(report, "warning"))
 
     def test_cluster_protocol_options_and_whole_cluster_policies_migrate_with_a_warning(self):
         options = {"@type": TYPE + "envoy.extensions.upstreams.http.v3.HttpProtocolOptions",

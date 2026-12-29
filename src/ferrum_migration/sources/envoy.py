@@ -36,13 +36,14 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
                      retry_from_policy, selection_targets, seq,
                      split_csv, str_list,
                      streaming_body_limit_message)
-from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
-                           ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HEALTH_CHECK, HEALTH_CHECK_CONFIG,
-                           HEALTH_CHECK_HTTP, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
+from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DATA_SOURCE, DIRECT_RESPONSE,
+                           DIRECT_RESPONSE_BODY, ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HEALTH_CHECK,
+                           HEALTH_CHECK_CONFIG, HEALTH_CHECK_HTTP, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
                            LISTENER_FILTER, LOAD_ASSIGNMENT, LOCALITY_ENDPOINTS, REDIRECT, ROUTE, ROUTE_ACTION,
-                           ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, UPGRADE, UPSTREAM_COMMON_TLS,
-                           UPSTREAM_HTTP_OPTIONS, UPSTREAM_TLS, VIRTUAL_HOST, WEIGHTED_CLUSTERS, MessageFields,
-                           field_names)
+                           ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, TLS_PARAMS, UPGRADE,
+                           UPSTREAM_AUTO_SNI, UPSTREAM_CERTIFICATE, UPSTREAM_COMMON_TLS, UPSTREAM_HTTP_OPTIONS,
+                           UPSTREAM_TLS, UPSTREAM_VALIDATION, UPSTREAM_VALIDATION_DEFAULTS, VIRTUAL_HOST,
+                           WEIGHTED_CLUSTERS, MessageFields, field_names, present)
 from .listener_tls import record_listener_tls, restricts_ferrum, version_range
 
 PLATFORM = "envoy"
@@ -142,6 +143,19 @@ def _proto_bool(value: Any) -> bool | None:
     return None
 
 
+def _may_be_true(value: Any) -> bool:
+    """Whether a boolean field is set to anything but ``false``; a value that cannot be read counts as true."""
+    return value is not None and _proto_bool(value) is not False
+
+
+def _message(parent: dict, key: str, problems: list[str]) -> dict:
+    """The nested message ``key``, empty when it is unset. A value that is not a message is added to ``problems``."""
+    value = parent.get(key)
+    if present(value) and not isinstance(value, dict):
+        problems.append(f"{key} cannot be read")
+    return mapping(value)
+
+
 #: Known fields of the TLS messages (``api/envoy/extensions/transport_sockets/tls/v3``). The ones the translator does
 #: not read select certificates or tune sessions; they do not decide which handshakes succeed.
 DOWNSTREAM_TLS_FIELDS = frozenset("""
@@ -155,8 +169,6 @@ COMMON_TLS_FIELDS = frozenset("""
     validation_context_sds_secret_config combined_validation_context alpn_protocols key_log max_send_fragment
     certificate_compression
 """.split())
-TLS_PARAMS_FIELDS = frozenset(("tls_minimum_protocol_version", "tls_maximum_protocol_version", "cipher_suites",
-                               "ecdh_curves"))
 _TLS_PROTOCOLS = ("TLS_AUTO", "TLSv1_0", "TLSv1_1", "TLSv1_2", "TLSv1_3")
 
 
@@ -334,6 +346,31 @@ def _websocket_upgrade(configs: Any) -> dict | None:
 def _upgrade_enabled(entry: dict) -> bool:
     """``enabled`` is a BoolValue that defaults to true; an unreadable value counts as disabled."""
     return entry.get("enabled") is None or _proto_bool(entry["enabled"]) is True
+
+
+def _http_option_holders(raw: dict) -> list[dict]:
+    """The messages of a cluster that set ``upstream_http_protocol_options``: itself or its typed protocol options."""
+    return [holder for holder in (raw, *map(mapping, mapping(raw.get("typed_extension_protocol_options")).values()))
+            if present(holder.get("upstream_http_protocol_options"))]
+
+
+def _same_server_names(raw: dict, sni: str | None, auto_host_sni: bool) -> bool:
+    """Whether Envoy and Ferrum send every endpoint of a cluster the same DNS name as TLS server name.
+
+    Envoy sends ``sni``. With ``auto_host_sni`` the endpoint's ``hostname`` comes first, which is its address when a DNS
+    cluster does not set it. Ferrum sends ``sni``, or the address when there is none.
+    """
+    dns_cluster = str(raw.get("type", "STATIC")).upper() in ("STRICT_DNS", "LOGICAL_DNS")
+    endpoints = [mapping(mapping(item).get("endpoint"))
+                 for locality in seq(mapping(raw.get("load_assignment")).get("endpoints"))
+                 for item in seq(mapping(locality).get("lb_endpoints"))]
+    for endpoint in endpoints:
+        address = mapping(mapping(endpoint.get("address")).get("socket_address")).get("address")
+        hostname = (endpoint.get("hostname") or (address if dns_cluster else None)) if auto_host_sni else None
+        sent = hostname or sni
+        if util.backend_tls_san_kind(sent) != "DNS" or sent.lower() != str(sni or address).lower():
+            return False
+    return bool(endpoints)
 
 
 def _only_upstream_codec(filters: Any) -> bool:
@@ -606,18 +643,20 @@ class _Envoy:
 
         A field that is set and not known here can decide which handshakes the listener accepts, so it refuses too.
         """
-        common = mapping(config.get("common_tls_context"))
-        params = mapping(common.get("tls_params"))
+        unreadable: list[str] = []
+        common = _message(config, "common_tls_context", unreadable)
+        params = _message(common, "tls_params", unreadable)
+        _message(common, "validation_context", unreadable)
         problem = None
         if config.get("require_sni") is not None and _proto_bool(config["require_sni"]) is not False:
             problem = "require_sni rejects handshakes without a server name, which Ferrum accepts"
-        elif (config.get("common_tls_context") and not common) or (common.get("tls_params") and not params):
-            problem = "common_tls_context or its tls_params cannot be read"
+        elif unreadable:
+            problem = "; ".join(unreadable)
         else:
             unknown = [str(key) for message, known in ((config, DOWNSTREAM_TLS_FIELDS), (common, COMMON_TLS_FIELDS),
-                                                       (params, TLS_PARAMS_FIELDS))
+                                                       (params, TLS_PARAMS.read))
                        for key, value in message.items()
-                       if key not in known and not str(key).startswith("@") and value not in (None, "", [])]
+                       if key not in known and not str(key).startswith("@") and present(value)]
             if unknown:
                 problem = f"{', '.join(safe_label(name, 60) for name in unknown[:4])} is not supported"
         if problem:
@@ -655,8 +694,8 @@ class _Envoy:
                               "convert again.")
             return [], "require_client_certificate has an invalid non-boolean value"
         required = parsed_required is True
-        has_sds_or_combined = bool(common.get("validation_context_sds_secret_config")
-                                   or common.get("combined_validation_context"))
+        has_sds_or_combined = (present(common.get("validation_context_sds_secret_config"))
+                               or present(common.get("combined_validation_context")))
         has_validation = bool(validation) or has_sds_or_combined
         if not required and not has_validation:
             return [], None
@@ -2049,6 +2088,9 @@ class _Envoy:
             problems.append(self._fields_problem(UPSTREAM_HTTP_OPTIONS, options, ref))
             if not _only_upstream_codec(options.get("http_filters")):
                 problems.append("upstream HttpProtocolOptions http_filters change every request sent to the cluster")
+        for holder in _http_option_holders(raw):
+            problems.append(self._fields_problem(
+                UPSTREAM_AUTO_SNI, _message(holder, "upstream_http_protocol_options", problems), ref))
         return list(dict.fromkeys(problem for problem in problems if problem))
 
     def _circuit_breakers(self, raw: Any, ref: str) -> None:
@@ -2276,9 +2318,9 @@ class _Envoy:
     def _upstream_tls(self, raw: dict, ref: str) -> tuple[TlsSpec, str, list[str]]:
         if raw.get("transport_socket_matches"):
             return TlsSpec(), "http", ["cluster transport_socket_matches is not migrated"]
-        socket = mapping(raw.get("transport_socket"))
-        if not socket:
+        if not present(raw.get("transport_socket")):
             return TlsSpec(), "http", []
+        socket = mapping(raw["transport_socket"])
         typed_cfg = mapping(socket.get("typed_config"))
         if "@type" in typed_cfg:
             type_url = typed_cfg.get("@type")
@@ -2304,37 +2346,36 @@ class _Envoy:
                 ):
                     return TlsSpec(), "http", []
                 return TlsSpec(), "http", [f"upstream transport_socket {safe_label(kind, 48)} is not supported"]
-        config = mapping(socket.get("typed_config"))
-        common = mapping(config.get("common_tls_context"))
-        problems = [problem for problem in (self._fields_problem(UPSTREAM_TLS, config, ref),
-                                            self._fields_problem(UPSTREAM_COMMON_TLS, common, ref)) if problem]
-        if config.get("enforce_rsa_key_usage") is not None \
-                and _proto_bool(config["enforce_rsa_key_usage"]) is not False:
+        problems: list[str] = []
+        config = _message(socket, "typed_config", problems)
+        common = _message(config, "common_tls_context", problems)
+        params = _message(common, "tls_params", problems)
+        validation = _message(common, "validation_context", problems)
+        ca = _message(validation, "trusted_ca", problems)
+        limits = {key: value for key, value in validation.items()
+                  if value not in UPSTREAM_VALIDATION_DEFAULTS.get(key, ())}
+        for fields, message in ((UPSTREAM_TLS, config), (UPSTREAM_COMMON_TLS, common), (TLS_PARAMS, params),
+                                (UPSTREAM_VALIDATION, limits), (DATA_SOURCE, ca)):
+            problem = self._fields_problem(fields, message, ref)
+            if problem:
+                problems.append(problem)
+        if _may_be_true(config.get("enforce_rsa_key_usage")):
             problems.append("enforce_rsa_key_usage rejects backend certificates by their keyUsage extension, which "
                             "Ferrum does not check")
-        params = mapping(common.get("tls_params"))
-        if (common.get("tls_params") and not params) \
-                or any(params[key] for key in params if key not in TLS_PARAMS_FIELDS) \
-                or restricts_ferrum(_tls_versions(params), params.get("cipher_suites"), params.get("ecdh_curves")):
-            problems.append("upstream TLS versions, cipher suites, curves or signature algorithms (tls_params) are "
-                            "limited more than Ferrum's, which cannot be set per cluster")
+        if restricts_ferrum(_tls_versions(params), params.get("cipher_suites"), params.get("ecdh_curves")):
+            problems.append("upstream TLS versions, cipher suites or curves (tls_params) are limited more than "
+                            "Ferrum's, which cannot be set per cluster")
+        self._report_upstream_sessions(config, common, ref)
         tls = TlsSpec(verify=False)
-        validation = mapping(common.get("validation_context"))
-        if common.get("validation_context_sds_secret_config") or common.get("tls_certificate_sds_secret_configs") \
-                or common.get("combined_validation_context"):
+        if any(present(common.get(key)) for key in ("validation_context_sds_secret_config",
+                                                    "tls_certificate_sds_secret_configs",
+                                                    "combined_validation_context")):
             problems.append("SDS or combined TLS validation material is not migrated")
         if validation:
-            extra_validation = [k for k in validation
-                                if k not in ("trusted_ca", "match_subject_alt_names", "match_typed_subject_alt_names")
-                                and (validation.get(k) or (k == "max_verify_depth" and validation[k] is not None))]
-            if extra_validation:
-                problems.append("upstream TLS validation constraints beyond trusted_ca and exact SANs "
-                                f"({', '.join(sorted(extra_validation)[:4])}) are not supported")
-            ca = mapping(validation.get("trusted_ca"))
             if isinstance(ca.get("filename"), str) and ca["filename"].strip():
                 tls.verify = True
                 tls.ca_path = str(ca["filename"])
-            elif ca:
+            elif isinstance(validation.get("trusted_ca"), dict):
                 problems.append("inline or invalid trusted CA material is not migrated")
             sans: list[str] = []
             raw_typed = validation.get("match_typed_subject_alt_names")
@@ -2391,26 +2432,59 @@ class _Envoy:
             tls.san_allow_list = sans
             if sans:
                 tls.verify = True
-        for cert in seq(common.get("tls_certificates"))[:1]:
-            chain = mapping(mapping(cert).get("certificate_chain"))
-            key = mapping(mapping(cert).get("private_key"))
+        certificates = common.get("tls_certificates")
+        if present(certificates) and not isinstance(certificates, list):
+            problems.append("tls_certificates cannot be read")
+        for cert in map(mapping, seq(certificates)[:1]):
+            chain = _message(cert, "certificate_chain", problems)
+            key = _message(cert, "private_key", problems)
+            problems += filter(None, [self._fields_problem(UPSTREAM_CERTIFICATE, cert, ref),
+                                      self._fields_problem(DATA_SOURCE, chain, ref),
+                                      self._fields_problem(DATA_SOURCE, key, ref)])
             if isinstance(chain.get("filename"), str) and chain["filename"].strip() \
                     and isinstance(key.get("filename"), str) and key["filename"].strip():
                 tls.client_cert_path, tls.client_key_path = str(chain["filename"]), str(key["filename"])
             else:
                 problems.append("inline client certificate material is never migrated")
-        if isinstance(config.get("sni"), str):
-            tls.sni = config["sni"]
-        if config.get("auto_sni_san_validation") is not None \
-                and _proto_bool(config["auto_sni_san_validation"]) is not False:
+        if present(config.get("sni")):
+            if isinstance(config["sni"], str):
+                tls.sni = config["sni"]
+            else:
+                problems.append("sni cannot be read")
+        auto = [mapping(holder["upstream_http_protocol_options"]) for holder in _http_option_holders(raw)]
+        if any(_may_be_true(options.get("auto_san_validation")) for options in auto):
+            problems.append("auto_san_validation checks backend certificates against the host of each request, which "
+                            "Ferrum does not do")
+        if _may_be_true(config.get("auto_sni_san_validation")) and (
+                any(_may_be_true(options.get("auto_sni")) for options in auto)
+                or not _same_server_names(raw, tls.sni, _may_be_true(config.get("auto_host_sni")))):
             # Ferrum checks the certificate against the server name it sends (src/tls/backend.rs), so it makes the same
             # check when that name is the one Envoy sends.
-            if tls.sni and _proto_bool(config.get("auto_host_sni") or False) is False:
-                tls.verify = True
-            else:
-                problems.append("auto_sni_san_validation checks backend certificates against a server name that is "
-                                "not fixed by sni, and Ferrum would check another name")
+            problems.append("auto_sni_san_validation checks backend certificates against the server name that Envoy "
+                            "sends, which is not known or not the one that Ferrum would send")
         return tls, "https", problems
+
+    def _report_upstream_sessions(self, config: dict, common: dict, ref: str) -> None:
+        """Report the session and protocol limits of an UpstreamTlsContext that Ferrum has no setting for."""
+        if config.get("max_session_keys") is not None and not _proto_uint32(config["max_session_keys"]):
+            self.report.error("envoy-upstream-tls", ref,
+                              "max_session_keys turns TLS session resumption off, so Envoy checks the backend's "
+                              "certificate on every new connection. Ferrum resumes sessions without that check and has "
+                              "no setting for it.",
+                              "Turn session resumption off in the backend, or accept resumed sessions.")
+        protocols = common.get("alpn_protocols")
+        if not present(protocols):
+            return
+        listed = {str(name) for name in seq(protocols)}
+        if "h2" not in listed:
+            self.report.error("envoy-upstream-tls", ref,
+                              "alpn_protocols does not list h2. Ferrum offers h2 and http/1.1, so it uses HTTP/2 with a "
+                              "backend that supports it.",
+                              "Turn HTTP/2 off in the backend, or accept HTTP/2 to it.")
+        elif listed != {"h2", "http/1.1"}:
+            self.report.warning("envoy-upstream-tls", ref,
+                                "alpn_protocols is not migrated. Ferrum offers h2 and http/1.1, so the backend chooses "
+                                "between these two.")
 
     def _health(self, raw: dict, ref: str) -> dict | None:
         """The first active check that is an HTTP check Ferrum can run. The others are reported."""
