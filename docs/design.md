@@ -19,7 +19,10 @@ input file --(safe_load / nginx parser)--> source translator --> Plan (IR) --> e
    `ConsumerSpec`s, global plugins and settings hints. Translators never emit anything they
    cannot justify. They call `route.refuse(reason)` instead.
 3. **Emission** (`ferrum.py`). Applies the fail-closed rules below and produces Ferrum
-   resources with deterministic ids and ordering.
+   resources with deterministic ids and ordering. What depends on the routes that reach the
+   output waits until the rules have run: settings that several routes share
+   (`Plan.final_route_reports`), and the `caveats` of a route, a plugin or an upstream, which
+   are reported only if such a route uses it.
 4. **Output** (`writer.py`). The output directory is created `0700`. Each file goes through
    `mkstemp` (`0600`), `fsync` and an atomic rename. Collisions are checked before anything is
    written, and symlinks are refused.

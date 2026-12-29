@@ -33,6 +33,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ### Errors now (exit 4), converted before with a warning or without an entry
 
+Except for the listener certificate, these errors are reported only when they concern a route or an answer in the
+output.
+
 - **Kong:** `healthchecks.threshold` of an upstream that serves a route (`kong-health-threshold`), with or without a
   health check.
 - **NGINX:** `client_header_timeout`, `client_body_timeout`, `send_timeout`, `large_client_header_buffers` and
@@ -53,7 +56,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 - **NGINX:** A `limit_rate` other than `0` that applies to a migrated `proxy_pass` or `grpc_pass` location is reported
   as an error (`nginx-limit-rate`, exit 4), because Ferrum does not limit the speed of a response. It was a warning.
   `limit_rate_after` alone gets no warning any more, only its name in the info entry `nginx-directives-skipped`.
-- **NGINX:** `max_conns` other than `0` on an upstream server that gets a target is reported as an error
+- **NGINX:** `max_conns` other than `0` on an upstream server that becomes a target is reported as an error
   (`nginx-upstream-max-conns`, exit 4), because Ferrum does not limit the connections to an upstream target. Other
   server parameters that are not migrated, except `resolve`, are named in a warning
   (`nginx-upstream-server-parameter`). None of this applies to `backup`, `down` and `drain` servers, which get no
@@ -90,6 +93,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   with their keys by position.
 - **Hash cookies:** `Secure`, `SameSite` and `Domain` of an Envoy or Istio hash cookie are carried over. An Envoy
   cookie that another `hash_policy` entry reads without a `ttl` belongs to the application and is no longer issued.
+  Envoy routes that share a cookie get the settings of the first of them that is migrated; a refused or unreachable
+  route no longer decides them.
 - **Envoy hash policies:** With several `hash_policy` entries, the first one that Ferrum can use counts, and a warning
   says so. Before, only the first entry was tried.
 - **Traefik services:** `strategy` (`p2c`, `hrw`, `leasttime`), `passiveHealthCheck` and `disableHTTP2` are migrated.
