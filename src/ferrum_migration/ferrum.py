@@ -3510,7 +3510,8 @@ class _Builder:
             "KUBERNETES_SERVICE_HOST/KUBERNETES_SERVICE_PORT and the projected service-account token, which needs "
             "permission to list discovery.k8s.io EndpointSlices in those namespaces. Ferrum verifies the API server "
             "against the mounted service-account CA (/var/run/secrets/kubernetes.io/serviceaccount/ca.crt), together "
-            "with FERRUM_TLS_CA_BUNDLE_PATH when that is set; it needs no other TLS setting for discovery. "
+            "with FERRUM_TLS_CA_BUNDLE_PATH when that is set; it needs no other TLS setting for discovery "
+            "(FERRUM_TLS_NO_VERIFY turns this verification off too). "
             "FERRUM_BACKEND_ALLOW_IPS must allow the API server and pod addresses (the default, both, does).",
             "Grant the RBAC and keep the service-account token and CA mounted, then validate.")
 

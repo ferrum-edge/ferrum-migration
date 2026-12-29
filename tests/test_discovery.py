@@ -256,6 +256,11 @@ class DestinationServiceTest(ServiceTargetTest):
                 self.assert_refused("different Kubernetes Service objects", *documents, *others, modes=(False,))
         self.assert_refused("headless Kubernetes Service", headless, headless, modes=(False,))
         self.assertEqual(self.targets(self.SERVICE, self.SERVICE)[0], [(self.HOST, 8080)])
+        # 0 and false are equal in Python, but only 0 means the Service port.
+        same_port, unreadable = (headless.replace("targetPort: 8000", f"targetPort: {value}")
+                                 for value in ("0", "false"))
+        for documents in ((same_port, unreadable), (unreadable, same_port)):
+            self.assert_refused("different Kubernetes Service objects", *documents, modes=(False,))
 
     def test_port_that_is_not_tcp_refuses_the_route(self):
         for protocol in ("UDP", "SCTP"):
@@ -264,8 +269,8 @@ class DestinationServiceTest(ServiceTargetTest):
         both = service("orders", "[{name: a, port: 8080, protocol: UDP}, {name: b, port: 8080}]")
         self.assertEqual(self.targets(both)[0], [(self.HOST, 8080)])
 
-    def test_host_with_a_trailing_dot_refuses_the_route(self):
-        for host in (self.HOST + ".", "orders.", "a.example.test."):
+    def test_host_with_a_trailing_dot_or_a_space_refuses_the_route(self):
+        for host in (self.HOST + ".", "orders.", "a.example.test.", f"'{self.HOST}. '", f"' {self.HOST}'", "' orders'"):
             for documents in ((), (self.SERVICE,)):
                 self.assert_refused("ends with a dot", *documents, routes=route("/a", host))
 
@@ -280,6 +285,7 @@ class DestinationServiceTest(ServiceTargetTest):
 
     def test_unreadable_service_entry_hosts_are_an_error(self):
         for hosts, reported in ((f"[{self.HOST}, null]", True), ("{a: b}", True), ("[]", True), ("null", True),
+                                (self.HOST, True), ("''", True),
                                 (f"[{self.HOST}]", False)):
             with self.subTest(hosts=hosts):
                 entry = self.HIDDEN_ENTRY.replace(f"[{self.HOST}], exportTo: ['~']", f"{hosts}, resolution: NONE")
@@ -457,6 +463,9 @@ class HeadlessServiceTest(ServiceTargetTest):
         self.assert_refused(self.REASON, self.headless(""), routes=route("/a", self.HOST, "9000"), modes=(False,))
 
     def test_malformed_evidence_is_none(self):
+        twice = service("orders", "[{name: a, port: 8080, targetPort: 8000}, {name: b, port: 8080}]",
+                        "  clusterIP: None\n")
+        self.assert_refused(self.REASON, twice)
         for port in ("false", "[]", "''", "'8080'", "8080.0", "{}"):
             self.assert_refused(self.REASON, self.headless(f", targetPort: {port}"), modes=(False,))
         for selector in ("true", "{}", "[app]", "orders", "null"):

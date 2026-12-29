@@ -24,7 +24,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 - Istio routes to a headless Kubernetes Service in the input that Ferrum would reach by its DNS name, unless the
   Service has a `selector` and its pods listen on the Service port. With `--kubernetes-service-discovery`, Ferrum reads
   the port of the pods.
-- Istio routes whose destination host ends with a dot, or whose destination `port` has no valid number.
+- Istio routes whose destination host ends with a dot or has a space, or whose destination `port` has no valid number.
 - Envoy routes and clusters with an unknown field in `hash_policy`, `common_lb_config`, `circuit_breakers`, or the
   `policy` or `locality` of a `load_assignment`, and clusters with a `healthy_panic_threshold` that is not a
   percentage (`route-refused`). The same applies to the messages inside them, except inside a message that the report

@@ -131,6 +131,11 @@ def _service_visibility(service: dict | None) -> str:
     return {"": "public", "*": "public", "~": "none"}.get("" if value is None else str(value).strip(), "restricted")
 
 
+def _is_unusable_host(fqdn: str) -> bool:
+    """Whether a destination host only names a service after the clean-up that Ferrum's hosts get and Istio's do not."""
+    return fqdn.endswith(".") or any(ch.isspace() for ch in fqdn)
+
+
 def _is_headless(spec: dict) -> bool:
     """Whether a Kubernetes Service has no cluster IP, so that its DNS name leads to the pods."""
     return "None" in (spec.get("clusterIP"), *seq(spec.get("clusterIPs")))
@@ -191,7 +196,8 @@ class _Istio:
                                      "order)")
                 self.services[(namespace, name)] = obj  # selects the EndpointSlice port
                 return
-            if duplicate and self.services[(namespace, name)] != obj:
+            # Compared as text, because Python takes 0, False and 0.0 for equal.
+            if duplicate and repr(self.services[(namespace, name)]) != repr(obj):
                 obj = {}  # which of several different objects counts is unknown
             self.services[(namespace, name)] = obj
             self.report.info("istio-object-ignored", ref, "Kubernetes Service read only to check the destinations that "
@@ -209,8 +215,10 @@ class _Istio:
         elif kind == "DestinationRule":
             self.destination_rules.append(obj)
         elif kind == "ServiceEntry":
-            self.service_entries.append(obj)
-            if not str_list(mapping(obj.get("spec")).get("hosts")):
+            hosts = mapping(obj.get("spec")).get("hosts")
+            if isinstance(hosts, list) and str_list(hosts):
+                self.service_entries.append(obj)
+            else:
                 self.report.error("istio-serviceentry-hosts", ref, "ServiceEntry spec.hosts is missing, empty or not a "
                                   "list of strings (Istio rejects that), so the ServiceEntry was ignored.",
                                   "Correct spec.hosts in a copy of the input and convert again.")
@@ -1342,7 +1350,7 @@ class _Istio:
                 spec.refuse("subset routing needs pod labels; use Ferrum's native Istio support in Kubernetes")
                 return
             fqdn = _fqdn(host.lower(), namespace)
-            if fqdn.count(".") == 1 and not fqdn.endswith(".") and not _is_ip(fqdn) \
+            if fqdn.count(".") == 1 and not _is_unusable_host(fqdn) and not _is_ip(fqdn) \
                     and not self._has_service_entry(fqdn):
                 self.report.warning("istio-destination-host", spec.ref,
                                     f"Destination host {safe_label(fqdn)} contains a dot, so Istio does not expand it "
@@ -1430,9 +1438,9 @@ class _Istio:
 
     def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True,
                  serves_traffic: bool = True) -> dict:
-        if fqdn.endswith("."):
-            return {"problem": "the destination host ends with a dot, and Istio finds no service of that name; remove "
-                               "the dot"}
+        if _is_unusable_host(fqdn):
+            return {"problem": "the destination host ends with a dot or has a space, and Istio finds no service of that "
+                               "name; correct the host"}
         service = self._service(fqdn)
         has_service = service is not None and _service_visibility(service) != "none"
         entry, problem = self._service_entry_for(fqdn, report=serves_traffic, wildcards=not has_service)
@@ -1597,11 +1605,12 @@ class _Istio:
         if not _is_headless(spec):
             return None
         declared = _tcp_ports(spec, port)
-        for target in (item.get("targetPort") for item in declared):
-            # Without a selector the endpoints are maintained by hand, with ports of their own.
-            if mapping(spec.get("selector")) and (target is None or type(target) is int and target in (0, port)):
+        # Without a selector the endpoints are maintained by hand, with ports of their own.
+        if len(declared) == 1 and mapping(spec.get("selector")):
+            target = declared[0].get("targetPort")
+            if target is None or type(target) is int and target in (0, port):
                 return None
-        discoverable = allow_discovery and declared and spec.get("publishNotReadyAddresses") is not True \
+        discoverable = allow_discovery and len(declared) == 1 and spec.get("publishNotReadyAddresses") is not True \
             and spec.get("internalTrafficPolicy") != "Local"
         return ("the destination is a headless Kubernetes Service, and the input does not show that its pods listen on "
                 "the destination port; " + ("convert with --kubernetes-service-discovery, which reads their port"
