@@ -136,6 +136,16 @@ def _is_unusable_host(fqdn: str) -> bool:
     return fqdn.endswith(".") or any(ch.isspace() for ch in fqdn)
 
 
+def _exact_form(value: Any) -> str:
+    """A parsed value as text, to compare two copies: the order of mapping keys does not count, but 0, False and 0.0,
+    which Python takes for equal, differ."""
+    if isinstance(value, dict):
+        return "{" + ",".join(sorted(f"{_exact_form(key)}:{_exact_form(item)}" for key, item in value.items())) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(_exact_form, value)) + "]"
+    return repr(value)
+
+
 def _is_headless(spec: dict) -> bool:
     """Whether a Kubernetes Service has no cluster IP, so that its DNS name leads to the pods."""
     return "None" in (spec.get("clusterIP"), *seq(spec.get("clusterIPs")))
@@ -196,8 +206,7 @@ class _Istio:
                                      "order)")
                 self.services[(namespace, name)] = obj  # selects the EndpointSlice port
                 return
-            # Compared as text, because Python takes 0, False and 0.0 for equal.
-            if duplicate and repr(self.services[(namespace, name)]) != repr(obj):
+            if duplicate and _exact_form(self.services[(namespace, name)]) != _exact_form(obj):
                 obj = {}  # which of several different objects counts is unknown
             self.services[(namespace, name)] = obj
             self.report.info("istio-object-ignored", ref, "Kubernetes Service read only to check the destinations that "

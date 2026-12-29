@@ -256,6 +256,12 @@ class DestinationServiceTest(ServiceTargetTest):
                 self.assert_refused("different Kubernetes Service objects", *documents, *others, modes=(False,))
         self.assert_refused("headless Kubernetes Service", headless, headless, modes=(False,))
         self.assertEqual(self.targets(self.SERVICE, self.SERVICE)[0], [(self.HOST, 8080)])
+        # The order of mapping keys does not make two copies different.
+        reordered = ("spec:\n  ports: [{targetPort: 8000, port: 8080, name: http}, {port: 9090, name: metrics}]\n"
+                     "  selector: {app: orders}\nmetadata: {namespace: shop, name: orders}\nkind: Service\n"
+                     "apiVersion: v1\n")
+        for documents in ((self.SERVICE, reordered), (reordered, self.SERVICE)):
+            self.assertEqual(self.targets(*documents)[0], [(self.HOST, 8080)])
         # 0 and false are equal in Python, but only 0 means the Service port.
         same_port, unreadable = (headless.replace("targetPort: 8000", f"targetPort: {value}")
                                  for value in ("0", "false"))
