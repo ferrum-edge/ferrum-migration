@@ -187,7 +187,7 @@ SAFE_IGNORED = {
     "ssl_certificate_cache", "ssl_certificate_compression", "ssl_key_log", "ssl_ocsp_cache", "ssl_ocsp_responder",
     "ssl_session_ticket_key", "ssl_stapling_file", "ssl_stapling_responder", "ssl_object_cache_inheritable",
     "ssl_engine", "gzip_static",
-    # Only acts with limit_rate, which is reported.
+    # Only acts with a rate: from limit_rate, which is reported, or from a backend's X-Accel-Limit-Rate header.
     "limit_rate_after",
     # main-context directives that may appear in a bare snippet file
     "events", "worker_processes", "pid", "user", "worker_rlimit_nofile", "daemon", "master_process",
@@ -817,9 +817,9 @@ class _Nginx:
                 self._client_ip_settings(key)
                 if settings.trusted_proxies or settings.real_ip_header:
                     self.report.warning("nginx-real-ip", HTTP_REF,
-                                        "Client-IP resolution behind trusted proxies is only suggested in ferrum.conf "
-                                        "(no migrated route has a client-IP based plugin); Ferrum uses the socket "
-                                        "peer until FERRUM_TRUSTED_PROXIES is set.")
+                                        "Client-IP resolution behind trusted proxies is only suggested in ferrum.conf, "
+                                        "and not in a cp profile (no migrated route has a client-IP based plugin); "
+                                        "Ferrum uses the socket peer until FERRUM_TRUSTED_PROXIES is set.")
             return
         keys = {self._same_resolution(key) for _, key in controlled}
         action = ("Configure FERRUM_TRUSTED_PROXIES (and FERRUM_REAL_IP_HEADER) for this traffic, then recreate the "
@@ -834,7 +834,8 @@ class _Nginx:
                 keep_proxy_protocol = True
             reason = ("the client address comes from the PROXY protocol header, and the converter does not enable "
                       "Ferrum's frontend PROXY protocol")
-            listed = "; ferrum.conf lists the source's values as comments" if keep_proxy_protocol else ""
+            listed = ("; ferrum.conf lists the source's values as comments, except in a cp profile"
+                      if keep_proxy_protocol else "")
             action = ("Enable Ferrum's frontend PROXY protocol for the listeners that receive it "
                       "(FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP / _HTTPS, with the load balancers in "
                       f"FERRUM_FRONTEND_PROXY_PROTOCOL_TRUSTED_CIDRS{listed}), check that the route's controls then "
@@ -1341,7 +1342,8 @@ class _Nginx:
                if not listen.get("invalid")):
             settings.proxy_protocol = True
             self.report.warning("nginx-proxy-protocol", "nginx listen", "PROXY protocol listeners are only suggested in "
-                                "ferrum.conf; configure Ferrum's frontend PROXY protocol and trusted CIDRs.")
+                                "ferrum.conf, and not in a cp profile; configure Ferrum's frontend PROXY protocol and "
+                                "trusted CIDRs.")
 
     def _precompute_accepted_socket_hosts(self, infos: list[dict]) -> None:
         """Simulate NGINX token-order ``ngx_hash_add_key`` acceptance on elected TCP sockets only."""

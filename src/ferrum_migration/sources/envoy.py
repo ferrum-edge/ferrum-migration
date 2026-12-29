@@ -531,7 +531,8 @@ class _Envoy:
                                 "suggested.")
         else:
             version = "v2" if "V1" in disallowed else "v1" if "V2" in disallowed else "auto"
-            self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol is only suggested in ferrum.conf.")
+            self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol is only suggested in ferrum.conf, and "
+                                "not in a cp profile.")
         if config.get("rules") or config.get("pass_through_tlvs"):
             self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol TLV rules are not migrated.")
         if settings.proxy_protocol and settings.proxy_protocol_version != version:

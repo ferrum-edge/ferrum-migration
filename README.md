@@ -188,8 +188,8 @@ even when validation passes. The sections below call the output directory `ferru
 ### Run the output
 
 Environment variables take precedence over `ferrum.conf`. On a host, run Ferrum in a shell where no
-`FERRUM_*` variable is set except secret `*_FILE` settings (for example
-`FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`, which Ferrum reads only from the environment):
+`FERRUM_*` variable is set except secrets (for example `FERRUM_BASIC_AUTH_HMAC_SECRET` or
+`FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`; Ferrum reads `*_FILE` variables only from the environment):
 
 ```bash
 cd ferrum-out && ferrum-edge run --mode file --settings ferrum.conf --spec resources.yaml
@@ -210,7 +210,7 @@ docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \
 ```
 
 Also mount the certificate files at the paths the profile names (readable by that user), pass secret
-`*_FILE` variables with `-e` and mount their files, and publish the ports the profile sets. With
+variables with `-e` and mount the files that `*_FILE` variables name, and publish the ports the profile sets. With
 Compose, list the file under `env_file` and set `user:` the same way.
 
 Nothing else may set the variables `ferrum.env` sets. Remove or reconcile Compose `environment:`

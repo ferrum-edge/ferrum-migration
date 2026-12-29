@@ -508,6 +508,15 @@ class RealIpScopeTest(unittest.TestCase):
         _report, conf, _result = self.convert(http_extra=self.XFF, mode="dp")
         self.assertIn("FERRUM_TRUSTED_PROXIES=10.99.0.0/24", conf.splitlines())
 
+    def test_suggestions_are_not_written_for_a_control_plane(self):
+        plain = "server { listen 80; server_name b.example.test; location / { proxy_pass http://b.internal; } }"
+        for mode, written in (("file", True), ("dp", True), ("cp", False)):
+            with self.subTest(mode=mode):
+                report, conf, _result = self.convert(http_extra=self.XFF, servers=plain, mode=mode)
+                self.assertEqual("FERRUM_TRUSTED_PROXIES" in conf, written)
+                messages = [item.message for item in report.caveats if item.code == "nginx-real-ip"]
+                self.assertEqual(["not in a cp profile" in message for message in messages], [True])
+
     def test_scopes_that_disagree_refuse_the_routes_behind_proxies(self):
         report, conf, result = self.convert(servers=f"""
             server {{ listen 80; server_name api.example.test; {self.XFF} {self.ADMIN} }}
