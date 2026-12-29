@@ -333,27 +333,18 @@ class NginxOmittedSettingsTest(unittest.TestCase):
         return one_proxy(self, result.config, "/"), result.config, report
 
     def test_status_of_limited_requests_is_reported(self):
-        for http, expected in (("", "with 429, not with NGINX's 503."),
-                               ("limit_req_status 444;", "with 429, not with the limit_req_status."),
-                               ("limit_req_status 429;", None)):
-            with self.subTest(http=http):
-                proxy, config, report = self._convert("limit_req zone=z;", http)
-                plugin(self, config, proxy, "rate_limiting")
-                text = messages(report, "nginx-limit-req")
-                if expected is None:
-                    self.assertNotIn("429", text)
-                else:
-                    self.assertIn(expected, text)
-
-    def test_status_of_limited_grpc_requests_is_reported(self):
-        for http, source in (("", "NGINX's 503."), ("limit_req_status 429;", "the limit_req_status.")):
-            with self.subTest(http=http):
-                _result, report, _ = migrate("nginx", f"""http {{ {http}
-                  limit_req_zone $binary_remote_addr zone=z:1m rate=5r/s;
-                  server {{ listen 80; server_name a.example.com;
-                    location / {{ grpc_pass grpc://10.0.0.1:50051; limit_req zone=z; }} }} }}""", "nginx")
-                self.assertIn("a gRPC request above the limit with HTTP 200 and the gRPC status RESOURCE_EXHAUSTED, "
-                              f"not with {source}", messages(report, "nginx-limit-req"))
+        for http, status in (("", "503, the default"), ("limit_req_status 444;", "444"),
+                             ("limit_req_status 429;", "429"), ("limit_req_status 4290;", "invalid")):
+            for backend in ("proxy_pass http://10.0.0.1:80;", "grpc_pass grpc://10.0.0.1:50051;"):
+                with self.subTest(http=http, backend=backend):
+                    result, report, _ = migrate("nginx", f"""http {{ {http}
+                      limit_req_zone $binary_remote_addr zone=z:1m rate=5r/s;
+                      server {{ listen 80; server_name a.example.com;
+                        location / {{ {backend} limit_req zone=z; }} }} }}""", "nginx")
+                    plugin(self, result.config, one_proxy(self, result.config, "/"), "rate_limiting")
+                    self.assertIn("a request above the limit with HTTP 429, and a gRPC request with HTTP 200 and the "
+                                  f"gRPC status RESOURCE_EXHAUSTED. The source's limit_req_status is {status}.",
+                                  messages(report, "nginx-limit-req"))
 
     def test_random_parameters_are_reported(self):
         _proxy, config, report = self._convert(upstream="random two least_conn;")
@@ -435,6 +426,9 @@ class NginxOmittedSettingsTest(unittest.TestCase):
         for http, location, expected in (
             ("", "", default), ("", "proxy_redirect default;", default),
             ("", "proxy_set_header Host $proxy_host;", default), ("", rule, explicit),
+            ("", "proxy_set_header Host ${proxy_host};", default),
+            ("", "proxy_set_header Host ${proxy_host}; proxy_redirect off;", None),
+            ("", "proxy_set_header Host '${host}';", None),
             ("", rule + public_host, explicit), (rule, "", explicit), (rule, "proxy_redirect default;", default),
             ("", "proxy_redirect off;", None), ("proxy_redirect off;", "", None), (rule, "proxy_redirect off;", None),
             ("", public_host, None), ("", public_host + "proxy_redirect default;", None),
@@ -454,6 +448,7 @@ class NginxOmittedSettingsTest(unittest.TestCase):
                         self.assertIn(expected, text)
                     self.assertNotIn("b.internal", text)
                     self.assertNotIn("nginx-directive-omitted", codes(report))
+                    self.assertEqual("nginx-host-override" in codes(report), "shop.internal" in location)
 
     def test_grpc_routes_have_no_redirect_report(self):
         result, report, _ = migrate("nginx", """http { server { listen 80; server_name a.example.com;
@@ -474,6 +469,36 @@ class NginxOmittedSettingsTest(unittest.TestCase):
                 profile = rendered_profile(plan, result)[0]
                 self.assertNotIn("/etc/a.crt", profile)
                 self.assertIn("The source used " + ("several" if unread else "2") + " certificates", profile)
+
+    def test_certificates_are_inherited_and_paired_by_position(self):
+        def pair(name, key=None):
+            return f"ssl_certificate /etc/{name}.crt; ssl_certificate_key {key or f'/etc/{name}.key'};"
+        inherited, chosen = pair("$ssl_server_name"), ("/etc/a.crt", "/etc/a.key")
+        for http, first, second, expected in (
+            (inherited, pair("a"), "", None),          # the second server uses a certificate that is not a file
+            (inherited, pair("a"), pair("a"), chosen),  # no server uses the inherited one
+            (pair("a"), "", "", chosen), (pair("b"), pair("a"), "", None),
+            ("ssl_certificate_key /etc/a.key;", "ssl_certificate /etc/a.crt;", pair("a"), chosen),
+            ("", pair("a"), "ssl_certificate /etc/b.crt;", None),
+            ("", pair("a"), "ssl_certificate /etc/a.crt; ssl_certificate /etc/b.crt; ssl_certificate_key /etc/a.key;",
+             None),
+            ("", pair("a"), pair("b", "engine:e:b"), None),
+        ):
+            with self.subTest(http=http, first=first, second=second):
+                result, _report, plan = migrate("nginx", f"""http {{ {http}
+                  server {{ listen 443 ssl; server_name a.example.com; {first}
+                    location / {{ proxy_pass http://10.0.0.1:80; }} }}
+                  server {{ listen 443 ssl; server_name b.example.com; {second}
+                    location / {{ proxy_pass http://10.0.0.1:80; }} }} }}""", "nginx", tls_only=True)
+                active = rendered_profile(plan, result)[1]
+                self.assertEqual((active.get("FERRUM_FRONTEND_TLS_CERT_PATH"),
+                                  active.get("FERRUM_FRONTEND_TLS_KEY_PATH")), expected or (None, None))
+        # Two certificates of one server are two pairs.
+        _result, _report, plan = migrate("nginx", f"""http {{ server {{ listen 443 ssl; server_name a.example.com;
+          {pair("a")} {pair("b")} location / {{ proxy_pass http://10.0.0.1:80; }} }}
+          server {{ listen 80; server_name p.example.com; location / {{ proxy_pass http://10.0.0.1:80; }} }} }}""",
+                                         "nginx")
+        self.assertEqual(plan.settings.frontend_cert_pairs, [chosen, ("/etc/b.crt", "/etc/b.key")])
 
 
 class IstioOmittedSettingsTest(unittest.TestCase):

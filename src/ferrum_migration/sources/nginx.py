@@ -1894,14 +1894,7 @@ class _Nginx:
         if ssl_conf_refuse:
             scope.problems.append("ssl_conf_command custom OpenSSL TLS parameters cannot be reproduced per server")
         if not dropped_tls_for_ssl_conf:
-            for directive in server.block or []:
-                if directive.name == "ssl_certificate" and directive.args:
-                    cert = directive.args[0]
-                    key = next((d.args[0] for d in server.block or [] if d.name == "ssl_certificate_key" and d.args), None)
-                    if key and "$" not in cert and "$" not in key:
-                        settings.frontend_cert_pairs.append((cert, key))
-                    else:
-                        settings.frontend_certs_unread = True
+            self._frontend_certificates(server, bool(tls_ports))
         client_cas, client_ca_problem = self._client_trust(server, ref, on_tls)
         reject_hs = self._tls_setting(server, "ssl_reject_handshake") if on_tls else None
         if reject_hs is not None and reject_hs != "off":
@@ -2718,6 +2711,19 @@ class _Nginx:
             route.refuse(base["client_ca_problem"])
         return route
 
+    def _frontend_certificates(self, server: Directive, on_tls: bool) -> None:
+        """Record the server's certificates. NGINX inherits the certificates and the keys from ``http`` separately and
+        pairs them by position."""
+        blocks = [server.block or [], *([self.http_directives] if on_tls else [])]
+        certs, keys = (next(filter(None, ([d.args[0] for d in block if d.name == name and d.args] for block in blocks)),
+                            []) for name in ("ssl_certificate", "ssl_certificate_key"))
+        for index, cert in enumerate(certs):
+            pair = (cert, *keys[index:index + 1])
+            if len(pair) < 2 or any("$" in path or path.startswith(("data:", "engine:", "store:")) for path in pair):
+                self.plan.settings.frontend_certs_unread = True
+            else:
+                self.plan.settings.frontend_cert_pairs.append(pair)
+
     def _tls_setting(self, server: Directive, name: str) -> str | None:
         """First value of an ``ssl_*`` directive in the server block, else inherited from ``http``."""
         for block in (server.block or [], self.http_directives):
@@ -3054,7 +3060,7 @@ class _Nginx:
                 self.default_connect_routes.append((route, f"{prefix}_connect_timeout"))
             self._next_upstream(route, scope, grpc)
         self._headers(route, scope, grpc, ref)
-        self._auth_and_limits(route, scope, ref, grpc)
+        self._auth_and_limits(route, scope, ref)
 
     def _next_upstream(self, route: RouteSpec, scope: _Scope, grpc: bool) -> None:
         """Reproduce proxy_next_upstream/grpc_next_upstream for a route that uses an upstream block.
@@ -3323,6 +3329,7 @@ class _Nginx:
                 route.refuse("malformed proxy_set_header")
                 continue
             name, value = entry
+            value = re.sub(r"\A\$\{(\w+)\}\Z", r"$\1", value)  # ${name} is another way to write $name
             lower = name.lower()
             if lower == "host":
                 host_value = value
@@ -3505,7 +3512,7 @@ class _Nginx:
                             "Host $host) and convert again. If this route changes the path, the redirects also need "
                             "the public path.")
 
-    def _auth_and_limits(self, route: RouteSpec, scope: _Scope, ref: str, grpc: bool) -> None:
+    def _auth_and_limits(self, route: RouteSpec, scope: _Scope, ref: str) -> None:
         if scope.auth_basic and scope.auth_basic != "off":
             route.plugins.append(PluginSpec("basic_auth", {"hide_credentials": False}, ref))
             self.report.error("nginx-basic-auth", ref, "auth_basic is emitted fail-closed: htpasswd files are never "
@@ -3537,14 +3544,14 @@ class _Nginx:
                 self._ip_control(route, scope)
             rate_kept = ("the lowered rate (nginx-rate-limit-capped)" if number > util.MAX_RATE_LIMIT_REQUESTS else
                          "the same average rate")
-            rejected = ""
-            if grpc or scope.limit_req_status != "429":
-                rejected = ((" It answers a gRPC request above the limit with HTTP 200 and the gRPC status "
-                             "RESOURCE_EXHAUSTED, not with " if grpc else
-                             " It answers a request above the limit with 429, not with ")
-                            + ("NGINX's 503." if scope.limit_req_status is None else "the limit_req_status."))
+            status = "503, the default" if scope.limit_req_status is None else util.as_int(scope.limit_req_status)
+            if isinstance(status, int) and not 400 <= status <= 599:
+                status = None
+            # Ferrum tells gRPC requests by their content type, on every route (Edge src/proxy/backend_dispatch.rs).
             self.report.warning("nginx-limit-req", ref, "limit_req burst/delay semantics differ: Ferrum enforces "
-                                f"{rate_kept} with its own bucket behavior.{rejected}")
+                                f"{rate_kept} with its own bucket behavior. It answers a request above the limit with "
+                                "HTTP 429, and a gRPC request with HTTP 200 and the gRPC status RESOURCE_EXHAUSTED. "
+                                f"The source's limit_req_status is {status or 'invalid'}.")
         if scope.gzip == "on":
             content_types: list[str] | None = ["text/html"]
             omit_gzip = False
