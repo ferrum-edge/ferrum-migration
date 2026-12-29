@@ -111,9 +111,11 @@ and report, exit; the controller owns post-push CI and review monitoring.
    rerun only infrastructure outages demonstrated by the job log.
 7. Never merge, delete the worktree, or delete the branch.
 
-Known historical Ferrum Migration flakes include the gRPC-to-gRPC RST 502 test, native H3 gRPC
-streaming scripted-backend races, H3 WebSocket parallel QUIC startup panics, and stream-listener
-reload races. Prefer log evidence over folklore when deciding whether to rerun.
+One workflow gates this repository: `.github/workflows/ci.yml` (`CI`), on every pull request
+and on pushes to `main`. It runs the byte-compile, unit, harness, and CLI smoke steps on
+Python 3.11-3.13 (plus macOS on 3.12), and a Linux job that validates converter output with the
+pinned ferrum-edge release and runs the loopback runtime acceptance. This repository keeps no
+standing known-flake list; confirm the failure signature from the job log before rerunning.
 
 ## Final report
 
