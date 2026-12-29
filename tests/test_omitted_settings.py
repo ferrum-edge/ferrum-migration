@@ -4,7 +4,7 @@ import unittest
 
 import yaml
 
-from helpers import codes, migrate, one_proxy, plugin
+from helpers import codes, live_routes, migrate, one_proxy, plugin
 
 from ferrum_migration.sources.kong import _PLUGIN_HANDLERS
 from ferrum_migration.sources.object_fields import KONG_PLUGIN_CONFIGS
@@ -230,6 +230,38 @@ class NginxOmittedSettingsTest(unittest.TestCase):
         self.assertTrue(found[0].message.endswith(
             ": access_log, client_header_timeout, keepalive_timeout, send_timeout."), found[0].message)
         self.assertNotIn("nginx-directives-skipped", codes(self._convert()[2]))
+
+    def test_lost_redirect_rewriting_is_reported(self):
+        default, explicit = "proxy_pass address", "proxy_redirect rules are not migrated"
+        rule = "proxy_redirect http://b.internal:8080/ https://a.example.com/app/;"
+        public_host = "proxy_set_header Host $host;"
+        for http, location, expected in (
+            ("", "", default), ("", "proxy_redirect default;", default),
+            ("", "proxy_set_header Host $proxy_host;", default), ("", rule, explicit),
+            ("", rule + public_host, explicit), (rule, "", explicit), (rule, "proxy_redirect default;", default),
+            ("", "proxy_redirect off;", None), ("proxy_redirect off;", "", None), (rule, "proxy_redirect off;", None),
+            ("", public_host, None), ("", public_host + "proxy_redirect default;", None),
+        ):
+            for target in ("http://b.internal:8080/", "http://pool/"):
+                with self.subTest(http=http, location=location, target=target):
+                    result, report, _ = migrate("nginx", f"""http {{ {http}
+                      upstream pool {{ server 10.0.0.1:80; server 10.0.0.2:80; }}
+                      server {{ listen 80; server_name a.example.com;
+                        location /app/ {{ proxy_pass {target}; {location} }} }} }}""", "nginx")
+                    self.assertEqual(len(live_routes(result.config)), 1)
+                    text = messages(report, "nginx-proxy-redirect")
+                    if expected is None:
+                        self.assertEqual(text, "")
+                    else:
+                        self.assertIn(expected, text)
+                    self.assertNotIn("b.internal", text)
+                    self.assertNotIn("nginx-directive-omitted", codes(report))
+
+    def test_grpc_routes_have_no_redirect_report(self):
+        result, report, _ = migrate("nginx", """http { server { listen 80; server_name a.example.com;
+          location / { grpc_pass grpc://10.0.0.1:50051; } } }""", "nginx")
+        self.assertEqual(one_proxy(self, result.config, "/")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertNotIn("nginx-proxy-redirect", codes(report))
 
 
 class IstioOmittedSettingsTest(unittest.TestCase):

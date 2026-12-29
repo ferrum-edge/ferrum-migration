@@ -152,7 +152,7 @@ def parse(text: str, limits: Limits) -> list[Directive]:
 # ------------------------------------------------------------------ scopes
 
 INHERITED_ARRAYS = {"proxy_set_header", "grpc_set_header", "allow", "deny", "add_header", "proxy_hide_header",
-                    "limit_req"}
+                    "proxy_redirect", "limit_req"}
 SAFE_IGNORED = {
     "access_log", "error_log", "log_format", "sendfile", "tcp_nopush", "tcp_nodelay", "keepalive_timeout",
     "keepalive_requests", "types_hash_max_size", "types_hash_bucket_size", "server_names_hash_bucket_size",
@@ -3151,6 +3151,8 @@ class _Nginx:
                 request_rules.append(rule)
         if not grpc and not route.preserve_host and host_value in (None, "$proxy_host"):
             self._report_upstream_host(route, ref)
+        if not grpc:
+            self._report_redirects(route, scope, host_value in (None, "$proxy_host"), ref)
         response_rules: list[dict] = []
         for entry in scope.arrays.get("add_header", []):
             if len(entry) < 2 or "$" in entry[1]:
@@ -3243,6 +3245,29 @@ class _Nginx:
                             "Use target hostnames the backends accept, set proxy_set_header Host $host if the "
                             "client's Host is acceptable (preserve_host_header), or make the backends accept the "
                             "target address.")
+
+    def _report_redirects(self, route: RouteSpec, scope: _Scope, default_host: bool, ref: str) -> None:
+        """Report the rewriting of the backend's redirects, which Ferrum does not do (``src/proxy/headers.rs``).
+
+        ``default_host``: NGINX sends the backend ``$proxy_host``. Only a redirect built from that name starts with the
+        ``proxy_pass`` address, which is what ``proxy_redirect default`` replaces.
+        """
+        rules = [entry[0] if entry else "" for entry in scope.arrays.get("proxy_redirect", [])]
+        if route.backend is None or "off" in rules:
+            return
+        if any(rule != "default" for rule in rules):
+            message = ("The proxy_redirect rules are not migrated: Ferrum passes the backend's Location and Refresh "
+                       "headers on unchanged.")
+        elif default_host and not route.preserve_host:
+            message = ("NGINX replaces the proxy_pass address in the backend's Location and Refresh headers with this "
+                       "location's path (proxy_redirect default). Ferrum passes both on unchanged, so a redirect that "
+                       "the backend builds from the Host header it receives sends clients to the backend's address.")
+        else:
+            return
+        self.report.warning("nginx-proxy-redirect", ref, message,
+                            "Let the backend send relative redirects, or give it the client's Host (proxy_set_header "
+                            "Host $host) and convert again. If this route changes the path, the redirects also need "
+                            "the public path.")
 
     def _auth_and_limits(self, route: RouteSpec, scope: _Scope, ref: str) -> None:
         if scope.auth_basic and scope.auth_basic != "off":
