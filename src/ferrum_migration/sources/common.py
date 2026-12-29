@@ -1048,29 +1048,32 @@ def fixed_response_headers(headers: Iterable[tuple[str, str]], *, local: bool = 
     Also returns ``(name, value, problem)`` for every header that cannot be added. The problem does not contain the
     name, so that a caller can list the headers that share it.
     """
-    kept: dict[str, str] = {}
+    kept: dict[str, list[str]] = {}  # the values of each header, joined at the end
+    sizes: dict[str, int] = {}  # their length once joined
     lost: list[tuple[str, str, str]] = []
     for name, value in headers:
         problem = _response_header_problem(name, value)
         key = name.lower()
-        joined = key in _LIST_RESPONSE_HEADERS and kept.get(key, value) != value
-        if joined:
-            value = f"{kept[key]}, {value}"
+        added = key not in kept or sizes[key] != len(value) or ", ".join(kept[key]) != value
+        joined = added and key in kept and key in _LIST_RESPONSE_HEADERS
+        size = sizes[key] + 2 + len(value) if joined else len(value)
         if problem is None and local:
             if key in _TERMINATION_RESERVED_HEADERS or key.startswith(("x-ferrum-", "grpc-")):
                 problem = "Ferrum does not accept the header on an answer it sends itself"
-            elif not header_value_ok(value, strict_ws=True) or len(value) > _TERMINATION_MAX_HEADER_VALUE_BYTES:
+            elif not header_value_ok("," + value if joined else value, strict_ws=True) \
+                    or size > _TERMINATION_MAX_HEADER_VALUE_BYTES:
                 problem = "Ferrum does not accept the value on an answer it sends itself"
         if problem is None:
-            if key in present or not joined and kept.get(key, value) != value:
+            if key in present or added and key in kept and not joined:
                 problem = "it is set more than once, and Ferrum sends one value for each header"
             elif local and key not in kept and len(kept) + len(present) >= _TERMINATION_MAX_HEADERS:
                 problem = f"Ferrum adds at most {_TERMINATION_MAX_HEADERS} headers to an answer it sends itself"
-        if problem is None:
-            kept[key] = value
-        else:
+        if problem is not None:
             lost.append((name, value, problem))
-    return kept, lost
+        elif added:
+            kept.setdefault(key, []).append(value)
+            sizes[key] = size
+    return {key: ", ".join(values) for key, values in kept.items()}, lost
 
 
 # ----------------------------------------------------------------- CORS

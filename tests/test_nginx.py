@@ -4928,6 +4928,9 @@ class NginxBackendAndBandwidthLimitTest(unittest.TestCase):
                 self.assertNotIn("nginx-limit-rate", codes(report))
                 self.assertNotIn("nginx-directive-omitted", codes(report))
                 self.assertFalse(report.has_errors)
+                skipped = " ".join(c.message for c in report.caveats
+                                   if (c.severity, c.code) == ("info", "nginx-directives-skipped"))
+                self.assertEqual("limit_rate_after" in skipped, "limit_rate_after" in extra[0])
 
 
 class NginxTokenEscapeTest(unittest.TestCase):
@@ -5055,7 +5058,13 @@ class NginxLocalAnswerHeaderTest(unittest.TestCase):
         result, report, _ = self._convert("location /x/ { add_header Cache-Control no-store always; "
                                           "add_header Cache-Control x=%s always; deny all; }" % ("a" * 4090))
         self.assertEqual(self._config(result)["headers"], {"cache-control": "no-store"})
-        self.assertIn("nginx-add-header", codes(report))
+        self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-add-header"], ["warning"])
+        result, report, _ = self._convert("location /x/ { add_header Cache-Control x=%s always; "
+                                          "add_header Cache-Control no-store always; deny all; }" % ("a" * 4090))
+        self.assertIn("nginx-add-header", codes(report, "error"))
+        # A line that repeats the whole value adds nothing.
+        self.assertEqual(self._headers("location /x/ { add_header Cache-Control a; add_header Cache-Control b; "
+                                       "add_header Cache-Control 'a, b'; return 200 ok; }"), {"cache-control": "a, b"})
 
     def test_repeated_origin_permission_is_not_sent(self):
         # A browser refuses a response that has the header twice, whatever the values are.
