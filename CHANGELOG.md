@@ -10,6 +10,129 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+### Refused now, converted before
+
+- Istio routes whose DestinationRule sets `proxyProtocol`, and routes to a ServiceEntry with a `workloadSelector` or
+  with `resolution: STATIC` and no endpoints.
+- Envoy routes and clusters with an unknown field in `hash_policy`, `common_lb_config`, `circuit_breakers`, or the
+  `policy` or `locality` of a `load_assignment`, also in their nested messages, and clusters with a
+  `healthy_panic_threshold` that is not a percentage (`route-refused`).
+- Traefik routes whose `serversTransport.disableHTTP2` is not a boolean, or differs between weighted services that get
+  HTTPS requests.
+- Kong HTTPS services with `tls_verify: true` and a `tls_verify_depth` below 6: Ferrum accepts chains with up to 6
+  intermediate CAs and cannot lower that.
+- Traefik files that spell a field of `passiveHealthCheck` in another case than Traefik documents, such as
+  `failurewindow`. As for other typed fields, the whole input is rejected (exit 3).
+- NGINX routes to an upstream with a `service=` server (`nginx-upstream-service`).
+- Envoy routes to a cluster whose `UpstreamTlsContext`, or a certificate, validation context, SAN entry or
+  `tls_params` in it, sets a field the tool does not know, also when the value is `{}` or `false`. The same applies to
+  more than one entry in `tls_certificates`, a maximum TLS version below 1.3, `enforce_rsa_key_usage: true`,
+  `max_verify_depth: 0`, `auto_san_validation: true`, and `auto_sni_san_validation: true` unless Envoy checks the same
+  server name as Ferrum.
+
+### Errors now (exit 4), converted before with a warning or without an entry
+
+- **Kong:** `healthchecks.threshold` of an upstream that serves a route (`kong-health-threshold`), with or without a
+  health check.
+- **NGINX:** `client_header_timeout`, `client_body_timeout`, `send_timeout`, `large_client_header_buffers` and
+  `http2_max_concurrent_streams`, when the value is stricter than what Ferrum enforces (`nginx-client-limits`, which
+  names the Ferrum setting).
+- **Traefik:** health checks of a weighted service (`traefik-weighted-lb-options`), and `passiveHealthCheck`, because
+  Ferrum uses all servers when all of them are marked as failed (`traefik-health`). Both only for services that serve
+  a route. `disableHTTP2` for HTTPS servers, because Ferrum still sends native gRPC requests over HTTP/2
+  (`traefik-disable-http2`).
+- **Envoy:** health checks that are not migrated or check less in Ferrum, and clusters with active checks that answer
+  503 when no endpoint or too few endpoints are healthy (`envoy-health`). Hash cookie attributes other than `Secure`,
+  `SameSite`, `Domain` and `HttpOnly` (`envoy-hash`, for Istio `istio-hash`). Routes that share a hash cookie when one
+  of them asks for a stricter `Secure`, `SameSite`, `Domain` or `path` than the shared cookie gets
+  (`envoy-hash-cookie-conflict`).
+- **Envoy certificates:** a second, inline certificate of a listener.
+- **Istio:** `retries.perTryTimeout` of a route without a timeout or with a longer one, and
+  `trafficPolicy.retryBudget` of a route that retries (`istio-retry`).
+- **NGINX:** A `limit_rate` other than `0` that applies to a migrated `proxy_pass` or `grpc_pass` location is reported
+  as an error (`nginx-limit-rate`, exit 4), because Ferrum does not limit the speed of a response. It was a warning.
+  `limit_rate_after` alone is no longer reported.
+- **NGINX:** `max_conns` other than `0` on an upstream server that gets a target is reported as an error
+  (`nginx-upstream-max-conns`, exit 4), because Ferrum does not limit the connections to an upstream target. Other
+  server parameters that are not migrated, except `resolve`, are named in a warning
+  (`nginx-upstream-server-parameter`). None of this applies to `backup`, `down` and `drain` servers, which get no
+  target.
+- **NGINX:** An `add_header` that restricts what clients may do with a response, such as `Content-Security-Policy`,
+  `Strict-Transport-Security` or `Cache-Control: no-store`, is reported as an error (`nginx-add-header`, exit 4) when
+  it cannot be migrated. Other headers stay a warning. The report has one entry per reason for the block that sets the
+  headers, and names them.
+- **NGINX:** On a proxied route, Ferrum replaces the backend's value of a header that `add_header` sets, while NGINX
+  sends both. This is reported as an error (`nginx-add-header-replaced`, exit 4) for headers such as
+  `Strict-Transport-Security`, `Content-Security-Policy`, `Cache-Control` and `Access-Control-Allow-Origin`. It is not
+  reported when `proxy_hide_header` (`grpc_hide_header` for `grpc_pass`) names the header, or when the value is
+  already the strictest, such as `X-Frame-Options: DENY`.
+- **NGINX:** `Access-Control-Allow-*` headers without `always` on a proxied route are reported as an error
+  (`nginx-add-header-always`, exit 4), because Ferrum also sends them with error answers. It was a warning.
+- **Envoy:** `max_session_keys: 0` and an `alpn_protocols` list without `h2` are reported as an error
+  (`envoy-upstream-tls`, exit 4): Ferrum resumes TLS sessions, and it offers `h2` and `http/1.1`, from which the
+  backend selects. Other lists that differ from these two, `allow_renegotiation`, `auto_host_sni`, `key_log`,
+  `max_send_fragment` and `certificate_compression` are named in a warning.
+
+### Changed
+
+- **Default timeouts:** Traefik and Istio defaults are written into the output, because Ferrum's are shorter: 30 s
+  (Traefik) and 10 s (Istio) to connect, and 24 hours, Ferrum's maximum, where the source has no response limit.
+- **Istio load balancing:** An upstream without a named algorithm uses `least_connections` when it has several
+  endpoints of equal weight, which approximates Istio's default. Before, it was `round_robin`. Weighted destinations
+  with different connect timeouts get the shortest one; before, they got Ferrum's default.
+- **Envoy health checks:** `tcp_health_check` and `grpc_health_check` become Ferrum's TCP and gRPC probes, and
+  `expected_statuses` becomes `healthy_status_codes`. Without it only 200 counts as healthy; before, 302 did too. The
+  report entry `envoy-health` names the fields that Ferrum's probe has no setting for.
+- **Certificates:** If the source has a certificate that the tool cannot read (an inline or ACME certificate, or an
+  NGINX path with a variable), `ferrum.conf` no longer selects the only file pair (NGINX, Envoy, Istio, Traefik, Tyk).
+- **Hash cookies:** `Secure`, `SameSite` and `Domain` of an Envoy or Istio hash cookie are carried over. An Envoy
+  cookie that another `hash_policy` entry reads without a `ttl` belongs to the application and is no longer issued.
+- **Envoy hash policies:** With several `hash_policy` entries, the first one that Ferrum can use counts, and a warning
+  says so. Before, only the first entry was tried.
+- **Traefik services:** `strategy` (`p2c`, `hrw`, `leasttime`), `passiveHealthCheck` and `disableHTTP2` are migrated.
+  A mirror to a service with `passiveHealthCheck` is dropped. Timeouts of weighted services with weight 0 no longer
+  refuse the route.
+- **Next steps:** The report's next steps say to put the certificate, key and CA files in place and to set the Basic
+  authentication secret before the commands that need them. Creating Basic authentication credentials is a step of its
+  own after them. All steps accept `FERRUM_BASIC_AUTH_HMAC_SECRET` as well as `FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`.
+
+### Added
+
+- **Named omissions:** The report names the set fields of Kong, Traefik and Istio objects that are not migrated
+  (`kong-fields-omitted`, `traefik-fields-omitted`, `istio-fields-omitted`) and the NGINX directives that are skipped
+  (`nginx-directives-skipped`). Every such field is named, not only the first six.
+- **More report entries:** request paths that Ferrum rejects (`request-paths-rejected`), NGINX's rewriting of backend
+  redirects (`nginx-proxy-redirect`, instead of "cosmetic"), the status of requests above `limit_req`, also for gRPC,
+  the parameters of `random` (`nginx-upstream-random`), Envoy health check thresholds that Ferrum counts differently
+  or lowers to 10,000 (`envoy-health`), `brute_force_protection` of Kong's `basic-auth`
+  (`kong-basic-auth-brute-force`), Kong's HTTPS redirect (`kong-https-redirect`), several Envoy listener certificates
+  (`envoy-certificates`), Istio `retries.backoff`, and stickiness that a weighted split loses.
+
+### Fixed
+
+- **NGINX:** Answers that Ferrum sends itself carry the `add_header` values that apply to them: `return` and `deny
+  all` locations, the redirect of a bare path, and the 404 for a path that no location matches. As in NGINX, a header
+  without `always` is sent only with certain statuses. Requests that no route takes get a 404 with the headers that
+  the default servers of all open listeners send; headers that only one of them sends are reported
+  (`nginx-add-header`).
+- **NGINX:** `proxy_hide_header` no longer removes a header of the same name that `add_header` sets, and no longer
+  applies to `grpc_pass`, where `grpc_hide_header` is now migrated.
+- **NGINX:** An `add_header` with an empty value sends no header, and removes the backend's `ETag` or `Last-Modified`.
+  The values of several `Cache-Control` or `Content-Security-Policy` lines are joined. `Access-Control-Allow-Origin`
+  or `Access-Control-Allow-Credentials` set more than once is not sent, because browsers refuse several values
+  (warning).
+- **NGINX:** The escapes `\t`, `\r`, `\n`, `\"`, `\'` and `\\` are decoded, with and without quotes, as NGINX does.
+- **NGINX:** An upstream server marked `drain` gets no Ferrum target (`nginx-upstream-drain`, warning).
+- **Envoy:** The active HTTP health check of a cluster with TLS uses TLS (`use_tls: true`).
+- **Envoy:** A weighted split keeps the active health check that all its clusters share. A cluster without weight no
+  longer affects the route, unless `runtime_key_prefix` is set.
+- **Client addresses:** The warning about client addresses names `FERRUM_REAL_IP_HEADER` only when the profile sets
+  it. Reports and documentation say that a `cp` profile leaves out the optional suggestions.
+- **Documentation:** The mapping tables list the features that are dropped with only a warning (Kong `acme`, Traefik
+  `circuitBreaker` and `errors`, 20 NGINX directives and two Envoy filters) or an info entry (Traefik `contentType`).
+  The list of settings a profile writes is complete, the examples guide says which input demonstrates what, two
+  mapping rows show all their cells, and the README describes the preparation before the validate command.
+
 ## [1.5.0] - 2026-12-29
 
 Targets **Ferrum Edge `v1.5.0`** (`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`), replacing `v1.4.0`. Tyk Gateway is a new
