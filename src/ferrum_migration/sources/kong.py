@@ -31,6 +31,8 @@ from .common import (RATE_LIMIT_CAPPED_ACTION, RATE_LIMIT_PER_NODE, RATE_LIMIT_S
                      is_canonical_http_origin, mapping, query_rule, rate_limit_capped_message, rate_limit_quantity,
                      request_header_rule, response_header_rule, seq, retry_buffering_message, str_list,
                      streaming_body_limit_message)
+from .object_fields import (KONG_ACTIVE_CHECK, KONG_HEALTHCHECKS, KONG_PLUGIN, KONG_PLUGIN_CONFIGS, KONG_ROUTE,
+                            KONG_SERVICE, KONG_UPSTREAM, ObjectFields, report_omitted_fields)
 
 PLATFORM = "kong"
 HTTP_PROTOCOLS = {"http", "https", "grpc", "grpcs", "ws", "wss"}
@@ -40,6 +42,8 @@ KONG_DEFAULT_TIMEOUT_MS = 60_000
 KONG_DEFAULT_RETRIES = 5
 KONG_MAX_RETRIES = 32_767
 TLS_PROTOCOLS = {"https", "grpcs", "wss"}
+#: ``https_redirect_status_code`` values that make Kong redirect a plaintext request. The default, 426, only refuses it.
+_HTTPS_REDIRECT_STATUSES = (301, 302, 307, 308)
 SERVICE_SCHEMES = {"http": "http", "grpc": "http", "ws": "http", "https": "https", "grpcs": "https", "wss": "https"}
 OBSERVABILITY_PLUGINS = {
     "prometheus", "datadog", "statsd", "statsd-advanced", "file-log", "http-log", "tcp-log", "udp-log",
@@ -299,6 +303,8 @@ class _Kong:
         #: A client-IP based control (ip-restriction, rate-limiting by IP, hash_on ip) was translated on the
         #: operator's statement that trusted_ips is empty.
         self.client_ip_asserted_used = False
+        #: Routes that redirect plaintext requests to HTTPS.
+        self.https_redirects: list[tuple[str, RouteSpec]] = []
 
     # ------------------------------------------------------------ indexing
 
@@ -365,6 +371,7 @@ class _Kong:
         self._note_certificates()
         # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
         self.plan.final_route_reports.append(self._report_retries)
+        self.plan.final_route_reports.append(self._report_https_redirects)
         if self.forwarded_headers_replaced:
             self.report.warning(
                 "kong-forwarded-headers", "kong forwarding headers",
@@ -384,6 +391,9 @@ class _Kong:
                 "Re-check whenever Kong's trusted_ips, real_ip_header or injected NGINX directives change; with a "
                 "non-empty trusted_ips the migrated controls would evaluate the load balancer's address.")
         return self.plan
+
+    def _report_fields(self, fields: ObjectFields, item: dict, ref: str) -> None:
+        report_omitted_fields(self.report, PLATFORM, ref, fields.label, fields.omitted(item))
 
     def _client_ip_control(self, ref: str, what: str) -> tuple | None:
         """Gate a control keyed on the client address (ip-restriction, rate-limiting by IP).
@@ -1302,7 +1312,11 @@ class _Kong:
                 self.report.warning("kong-plugin-omitted", ref, f"Omitted: {COSMETIC_PLUGINS[name]}.")
                 return ("omit",)
             return ("refuse", f"plugin {safe_label(name, 40)} has no safe Ferrum equivalent")
-        return handler(self, config, ref)
+        outcome = handler(self, config, ref)
+        if outcome[0] != "refuse":
+            self._report_fields(KONG_PLUGIN, raw, ref)
+            self._report_fields(KONG_PLUGIN_CONFIGS[name], config, ref)
+        return outcome
 
     def _effective_plugins(self, route_index: int, service_key: str | None,
                            route_protocols: frozenset[str]) -> tuple[list[PluginSpec], dict | None, list[str]]:
@@ -1427,6 +1441,7 @@ class _Kong:
 
     def _service_backend(self, service_key: str, ref: str) -> dict:
         service = self.service_map[service_key]
+        self._report_fields(KONG_SERVICE, service, ref)
         result: dict[str, Any] = {"problems": []}
         url = service.get("url")
         defaults = {"http": 80, "https": 443, "grpc": 80, "grpcs": 443, "ws": 80, "wss": 443}
@@ -1530,6 +1545,7 @@ class _Kong:
             return key
         raw = self.upstreams[name]
         ref = f"kong upstream '{safe_label(name)}'"
+        self._report_fields(KONG_UPSTREAM, raw, ref)
         spec = UpstreamSpec(key=key, name=name, ref=ref, tls=tls)
         algorithm = str(raw.get("algorithm") or "round-robin")
         failover_targets = 0
@@ -1625,6 +1641,7 @@ class _Kong:
 
     def _health_checks(self, raw: dict, ref: str) -> dict | None:
         checks = mapping(raw.get("healthchecks"))
+        self._report_fields(KONG_HEALTHCHECKS, checks, ref)
         result: dict[str, Any] = {}
         active = mapping(checks.get("active"))
         healthy = mapping(active.get("healthy"))
@@ -1679,6 +1696,7 @@ class _Kong:
                                 for code in statuses):
                     entry["healthy_status_codes"] = statuses
                 result["active"] = entry
+                self._report_fields(KONG_ACTIVE_CHECK, active, ref)
         passive = mapping(mapping(checks.get("passive")).get("unhealthy"))
         failures = max(util.as_int(passive.get("http_failures")) or 0, util.as_int(passive.get("tcp_failures")) or 0,
                        util.as_int(passive.get("timeouts")) or 0)
@@ -1720,7 +1738,10 @@ class _Kong:
             self.report.error("kong-stream-route", ref, "TCP/TLS/UDP routes are not migrated (HTTP only).",
                               "Configure a Ferrum stream proxy (tcp/tcps/udp/dtls) manually.")
             return
+        self._report_fields(KONG_ROUTE, route, ref)
         requires_tls = bool(protocols) and all(protocol in TLS_PROTOCOLS for protocol in protocols)
+        redirects_to_https = (requires_tls and "https" in protocols
+                              and util.as_int(route.get("https_redirect_status_code")) in _HTTPS_REDIRECT_STATUSES)
         # Kong matches one route set on its plaintext and its TLS proxy listeners, filtered by the route's protocols.
         frontends = frozenset(("https" if protocol in TLS_PROTOCOLS else "http") for protocol in protocols)
         hosts = str_list(route.get("hosts"))
@@ -1903,6 +1924,8 @@ class _Kong:
                                         "rotation.")
                 spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in plugins]
                 self._replace_forwarded_headers(spec, strip)
+            if redirects_to_https:
+                self.https_redirects.append((ref, spec))
             self.plan.routes.append(spec)
 
     def _replace_forwarded_headers(self, spec: RouteSpec, strip: bool) -> None:
@@ -1919,6 +1942,15 @@ class _Kong:
         add_request_rules(spec.plugins, forwarded_header_rules(("x-forwarded-port", "x-forwarded-path"), prefix),
                           spec.ref, first=False)
         self.forwarded_headers_replaced = True
+
+    def _report_https_redirects(self) -> None:
+        # A live route that requires TLS means that the profile turned the plaintext listener off.
+        for ref, spec in self.https_redirects:
+            if not spec.skip and not spec.refusals:
+                self.report.info("kong-https-redirect", ref,
+                                 "HTTP-to-HTTPS redirect (https_redirect_status_code): not emitted; Ferrum's TLS-only "
+                                 "profile disables the plaintext listener instead.",
+                                 "Redirect plaintext requests in front of Ferrum if clients still send them.")
 
     def _report_retries(self) -> None:
         """Once per conversion, report what the migrated service retries do not reproduce."""

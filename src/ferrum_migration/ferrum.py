@@ -3632,6 +3632,8 @@ class _Builder:
             proxy["backend_read_timeout_ms"] = route.read_timeout_ms
         if route.write_timeout_ms:
             proxy["backend_write_timeout_ms"] = route.write_timeout_ms
+        if backend.scheme == "https" and not route.backend_http2:
+            proxy["pool_enable_http2"] = False
         if backend.scheme == "https" and not backend.upstream_key:
             proxy["backend_tls_verify_server_cert"] = True
             if backend.tls.ca_path:

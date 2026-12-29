@@ -1,0 +1,236 @@
+"""Settings that change what clients or backends see are migrated or named in the report, never dropped silently."""
+
+import unittest
+
+import yaml
+
+from helpers import codes, migrate, one_proxy, plugin
+
+from ferrum_migration.sources.kong import _PLUGIN_HANDLERS
+from ferrum_migration.sources.object_fields import KONG_PLUGIN_CONFIGS
+from ferrum_migration.sources.traefik import _OMITTED_FIELDS, _TYPED_FIELDS
+
+
+def messages(report, code, ref=""):
+    return " ".join(c.message for c in report.caveats if c.code == code and ref in c.ref)
+
+
+class TraefikOmittedSettingsTest(unittest.TestCase):
+    def _convert(self, balancer=None, middleware=None, transport=None, router=None, servers=2,
+                 url="http://10.0.0.{}:80"):
+        balancer = {"servers": [{"url": url.format(number + 1)} for number in range(servers)], **(balancer or {})}
+        http = {"routers": {"r": {"rule": "Host(`a.example.com`)", "service": "s", **(router or {})}},
+                "services": {"s": {"loadBalancer": balancer}}}
+        if middleware is not None:
+            http["routers"]["r"]["middlewares"] = ["m"]
+            http["middlewares"] = {"m": middleware}
+        if transport is not None:
+            balancer["serversTransport"] = "t"
+            http["serversTransports"] = {"t": transport}
+        result, report, _ = migrate("traefik", yaml.safe_dump({"http": http}), traefik_controls_asserted=True)
+        proxy = one_proxy(self, result.config, ..., "a.example.com")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        return result.config, proxy, report
+
+    def test_strategy_selects_the_nearest_algorithm(self):
+        for strategy, algorithm, hash_on in (("p2c", "least_connections", None), ("leasttime", "least_latency", None),
+                                             ("hrw", "consistent_hashing", "ip")):
+            with self.subTest(strategy=strategy):
+                config, _proxy, report = self._convert({"strategy": strategy})
+                upstream = config["upstreams"][0]
+                self.assertEqual((upstream["algorithm"], upstream.get("hash_on")), (algorithm, hash_on))
+                self.assertIn("traefik-lb-strategy", codes(report, "warning"))
+        config, _proxy, report = self._convert({"strategy": "wrr"})
+        self.assertEqual(config["upstreams"][0]["algorithm"], "round_robin")
+        self.assertNotIn("traefik-lb-strategy", codes(report))
+
+    def test_strategy_that_cannot_be_kept_is_reported(self):
+        config, _proxy, report = self._convert({"strategy": "made-up"})
+        self.assertEqual(config["upstreams"][0]["algorithm"], "round_robin")
+        self.assertIn("uses round robin", messages(report, "traefik-lb-strategy"))
+        self.assertNotIn("made-up", messages(report, "traefik-lb-strategy"))
+        config, _proxy, report = self._convert({"strategy": "p2c", "sticky": {"cookie": {"name": "s"}}})
+        self.assertEqual(config["upstreams"][0]["hash_on"], "cookie:s")
+        self.assertIn("is not migrated", messages(report, "traefik-lb-strategy"))
+
+    def test_passive_health_check_is_migrated(self):
+        config, _proxy, report = self._convert({"passiveHealthCheck": {"failureWindow": "3s", "maxFailedAttempts": 2}})
+        self.assertEqual(config["upstreams"][0]["health_checks"], {"passive": {
+            "unhealthy_status_codes": list(range(500, 600)), "unhealthy_threshold": 2, "unhealthy_window_seconds": 3,
+            "healthy_after_seconds": 3}})
+        self.assertIn("mapped approximately", messages(report, "traefik-health"))
+        config, _proxy, _report = self._convert({"passiveHealthCheck": {}, "healthCheck": {"path": "/up"}})
+        checks = config["upstreams"][0]["health_checks"]
+        self.assertEqual(checks["passive"]["unhealthy_threshold"], 1)
+        self.assertEqual(checks["passive"]["healthy_after_seconds"], 10)
+        self.assertEqual(checks["active"]["http_path"], "/up")
+
+    def test_passive_health_check_that_has_no_effect_is_omitted(self):
+        for balancer, servers in (({"passiveHealthCheck": {"failureWindow": "soon"}}, 2),
+                                  ({"passiveHealthCheck": {"maxFailedAttempts": "x"}}, 2),
+                                  ({"passiveHealthCheck": {"maxFailedAttempts": 2}}, 1)):
+            with self.subTest(balancer=balancer, servers=servers):
+                config, _proxy, report = self._convert(balancer, servers=servers)
+                self.assertFalse([item for item in config["upstreams"] if "health_checks" in item])
+                self.assertIn("traefik-health", codes(report, "warning"))
+
+    def test_http2_to_the_backend_can_be_turned_off(self):
+        for servers in (1, 2):
+            with self.subTest(servers=servers):
+                _config, proxy, _report = self._convert(transport={"disableHTTP2": True}, servers=servers,
+                                                        url="https://b{}.example.net")
+                self.assertIs(proxy["pool_enable_http2"], False)
+        for transport, url in (({"disableHTTP2": True}, "http://10.0.0.{}:80"),
+                               ({"disableHTTP2": False}, "https://b{}.example.net")):
+            with self.subTest(transport=transport, url=url):
+                self.assertNotIn("pool_enable_http2", self._convert(transport=transport, url=url)[1])
+
+    def test_other_settings_are_named(self):
+        cases = (
+            ("rejectStatusCode", {"middleware": {"ipAllowList": {"sourceRange": ["10.0.0.0/8"],
+                                                                 "rejectStatusCode": 404}}}),
+            ("unhealthyInterval", {"balancer": {"healthCheck": {"path": "/", "unhealthyInterval": "1s"}}}),
+            ("responseForwarding", {"balancer": {"responseForwarding": {"flushInterval": "1s"}}}),
+            ("maxIdleConnsPerHost", {"transport": {"maxIdleConnsPerHost": 7}}),
+            ("idleConnTimeout, pingTimeout", {"transport": {"forwardingTimeouts": {"idleConnTimeout": "5s",
+                                                                                   "pingTimeout": "1s"}}}),
+            ("isDevelopment", {"middleware": {"headers": {"isDevelopment": True, "frameDeny": True}}}),
+            ("futureField", {"balancer": {"futureField": {"secret-value": True}}}),
+            ("futureField", {"balancer": {"sticky": {"cookie": {"name": "s", "futureField": "secret-value"}}}}),
+            ("futureField", {"router": {"futureField": "secret-value"}}),
+        )
+        for name, options in cases:
+            with self.subTest(name=name):
+                _config, _proxy, report = self._convert(**options)
+                self.assertIn(f"field(s) {name} are not migrated", messages(report, "traefik-fields-omitted"))
+                self.assertNotIn("secret-value", messages(report, "traefik-fields-omitted"))
+
+    def test_defaults_are_not_reported(self):
+        _config, _proxy, report = self._convert(
+            {"strategy": "wrr", "responseForwarding": {"flushInterval": "100ms"}, "passiveHealthCheck": None},
+            {"ipAllowList": {"sourceRange": ["10.0.0.0/8"], "rejectStatusCode": 403}},
+            {"maxIdleConnsPerHost": 0, "forwardingTimeouts": {"idleConnTimeout": "90s", "readIdleTimeout": "0s"}})
+        self.assertNotIn("traefik-fields-omitted", codes(report))
+
+    def test_omitted_fields_are_known_fields(self):
+        for struct, names in _OMITTED_FIELDS.items():
+            self.assertLessEqual(names.keys(), _TYPED_FIELDS[struct].keys(), struct)
+
+
+class KongOmittedSettingsTest(unittest.TestCase):
+    def _convert(self, route=None, service=None, plugins=(), upstream=None):
+        doc = {"_format_version": "3.0", "services": [{
+            "name": "s", "host": "pool" if upstream is not None else "b.example.net", "port": 80, "protocol": "http",
+            **(service or {}), "routes": [{"name": "r", "hosts": ["a.example.com"], **(route or {}),
+                                           "plugins": list(plugins)}]}]}
+        if upstream is not None:
+            doc["upstreams"] = [{"name": "pool", "targets": [{"target": "10.0.0.1:80"}], **upstream}]
+        result, report, _ = migrate("kong", yaml.safe_dump(doc))
+        return one_proxy(self, result.config, ..., "a.example.com"), result.config, report
+
+    def test_plugin_settings_are_named(self):
+        for name, config, omitted in (
+                ("key-auth", {"key_names": ["apikey"], "run_on_preflight": False, "realm": "secret-value"},
+                 "realm, run_on_preflight"),
+                ("rate-limiting", {"minute": 5, "policy": "local", "error_code": 503, "error_message": "secret-value"},
+                 "error_code, error_message"),
+                ("ip-restriction", {"allow": ["10.0.0.0/8"], "status": 404}, None),
+                ("acl", {"allow": ["g"], "always_use_authenticated_groups": True}, "always_use_authenticated_groups"),
+                ("cors", {"origins": ["https://a.example.com"], "future_field": "secret-value"}, "future_field")):
+            with self.subTest(plugin=name):
+                _proxy, _config, report = self._convert(plugins=[{"name": name, "config": config}])
+                text = messages(report, "kong-fields-omitted", name)
+                if omitted is None:  # refused without the statement about trusted_ips: nothing is migrated
+                    self.assertEqual(text, "")
+                else:
+                    self.assertIn(f"{name} config field(s) {omitted} are not migrated", text)
+                self.assertNotIn("secret-value", text)
+
+    def test_service_route_and_upstream_settings_are_named(self):
+        _proxy, _config, report = self._convert(
+            route={"future_match": "secret-value"}, service={"tls_sans": {"dnsnames": ["b.example.net"]}},
+            upstream={"use_srv_name": True, "healthchecks": {"threshold": 20, "active": {
+                "healthy": {"interval": 5}, "headers": {"x-probe": ["1"]}, "https_verify_certificate": True}}})
+        text = messages(report, "kong-fields-omitted")
+        for expected in ("route field(s) future_match", "service field(s) tls_sans", "upstream field(s) use_srv_name",
+                         "upstream healthchecks field(s) threshold",
+                         "upstream healthchecks.active field(s) headers are"):
+            self.assertIn(expected, text)
+        self.assertNotIn("secret-value", text)
+
+    def test_defaults_and_metadata_are_not_reported(self):
+        _proxy, _config, report = self._convert(
+            route={"tags": ["t"], "created_at": 1, "https_redirect_status_code": 426, "response_buffering": True},
+            service={"tags": ["t"], "enabled": True, "tls_verify_depth": None},
+            plugins=[{"name": "key-auth", "enabled": True, "protocols": ["http", "https"], "config": {
+                "key_names": ["apikey"], "run_on_preflight": True, "realm": None}},
+                     {"name": "rate-limiting", "config": {"minute": 5, "error_code": 429, "fault_tolerant": True,
+                                                          "error_message": "API rate limit exceeded"}}],
+            upstream={"slots": 10000, "hash_on": "none", "healthchecks": {"threshold": 0, "active": {
+                "type": "http", "concurrency": 10, "https_verify_certificate": False}}})
+        self.assertNotIn("kong-fields-omitted", codes(report))
+
+    def test_every_migrated_plugin_has_a_field_table(self):
+        always_refused = {"bot-detection", "grpc-web"}
+        self.assertEqual(set(KONG_PLUGIN_CONFIGS), set(_PLUGIN_HANDLERS) - always_refused)
+
+    def test_lost_https_redirect_is_reported(self):
+        for route, severities in (({"protocols": ["https"], "https_redirect_status_code": 301}, ["info"]),
+                                  ({"protocols": ["https"], "https_redirect_status_code": 308,
+                                    "paths": ["/a", "/b"]}, ["info"]),
+                                  ({"protocols": ["https"]}, []),
+                                  ({"protocols": ["https"], "https_redirect_status_code": 426}, []),
+                                  ({"protocols": ["http", "https"], "https_redirect_status_code": 301}, []),
+                                  # The route is refused, so its redirect is not what is missing.
+                                  ({"protocols": ["https"], "https_redirect_status_code": 301,
+                                    "snis": ["a.example.com"]}, [])):
+            with self.subTest(route=route):
+                doc = {"_format_version": "3.0", "services": [{"name": "s", "url": "http://b.example.net", "routes": [
+                    {"name": "r", "hosts": ["a.example.com"], **route}]}]}
+                _result, report, _ = migrate("kong", yaml.safe_dump(doc))
+                self.assertEqual([c.severity for c in report.caveats if c.code == "kong-https-redirect"], severities)
+
+
+class NginxOmittedSettingsTest(unittest.TestCase):
+    def _convert(self, location="", http="", upstream=""):
+        text = f"""http {{ {http}
+          limit_req_zone $binary_remote_addr zone=z:1m rate=5r/s;
+          upstream pool {{ {upstream} server 10.0.0.1:80; server 10.0.0.2:80; }}
+          server {{ listen 80; server_name a.example.com;
+            location / {{ proxy_pass http://pool; proxy_set_header Host $host; {location} }} }} }}"""
+        result, report, _ = migrate("nginx", text, "nginx")
+        return one_proxy(self, result.config, "/"), result.config, report
+
+    def test_status_of_limited_requests_is_reported(self):
+        for http, expected in (("", "with 429, not with NGINX's 503."),
+                               ("limit_req_status 444;", "with 429, not with the limit_req_status."),
+                               ("limit_req_status 429;", None)):
+            with self.subTest(http=http):
+                proxy, config, report = self._convert("limit_req zone=z;", http)
+                plugin(self, config, proxy, "rate_limiting")
+                text = messages(report, "nginx-limit-req")
+                if expected is None:
+                    self.assertNotIn("429", text)
+                else:
+                    self.assertIn(expected, text)
+
+    def test_random_parameters_are_reported(self):
+        _proxy, config, report = self._convert(upstream="random two least_conn;")
+        self.assertEqual(config["upstreams"][0]["algorithm"], "random")
+        self.assertIn("nginx-upstream-random", codes(report, "warning"))
+        _proxy, _config, report = self._convert(upstream="random;")
+        self.assertNotIn("nginx-upstream-random", codes(report))
+
+    def test_skipped_directives_are_named_once(self):
+        proxy, _config, report = self._convert(
+            "send_timeout 5s; access_log off;", "client_header_timeout 5s; keepalive_timeout 7s; send_timeout 9s;")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        found = [c for c in report.caveats if c.code == "nginx-directives-skipped"]
+        self.assertEqual([c.severity for c in found], ["info"])
+        self.assertTrue(found[0].message.endswith(
+            ": access_log, client_header_timeout, keepalive_timeout, send_timeout."), found[0].message)
+        self.assertNotIn("nginx-directives-skipped", codes(self._convert()[2]))
+
+
+if __name__ == "__main__":
+    unittest.main()

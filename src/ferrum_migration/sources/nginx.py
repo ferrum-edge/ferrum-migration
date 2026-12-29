@@ -173,7 +173,7 @@ SAFE_IGNORED = {
     "map_hash_max_size", "map_hash_bucket_size", "status_zone", "http2_push_preload", "ssl_early_data",
     "grpc_buffer_size", "proxy_headers_hash_max_size", "proxy_headers_hash_bucket_size",
     "client_body_temp_path", "fastcgi_temp_path", "uwsgi_temp_path", "scgi_temp_path", "sendfile_max_chunk",
-    "log_subrequest", "open_log_file_cache", "limit_req_status", "limit_req_log_level", "ssl_password_file",
+    "log_subrequest", "open_log_file_cache", "limit_req_log_level", "ssl_password_file",
     "http2_max_concurrent_streams", "client_body_in_file_only",
     # TLS server-side performance, caching, stapling and debugging settings with no effect on who is admitted
     # (ssl_ocsp_* only act with ssl_ocsp on, which is refused).
@@ -242,6 +242,7 @@ class _Scope:
     next_upstream_tries: dict[str, int] = field(default_factory=dict)
     next_upstream_timeout: dict[str, int] = field(default_factory=dict)
     request_buffering_off: bool = False
+    limit_req_status: str | None = None
     auth_basic: str | None = None
     auth_basic_file: str | None = None
     default_type: str = "text/plain"
@@ -282,6 +283,8 @@ class _Nginx:
         self.post_connect_retry_routes: list[RouteSpec] = []
         #: Routes that got a Ferrum retry block (reported once: Ferrum buffers their request bodies).
         self.retry_routes: list[RouteSpec] = []
+        #: Directives of SAFE_IGNORED in the input, named in one report entry.
+        self.skipped_directives: set[str] = set()
         #: Routes to an upstream block that carry NGINX's default 60s connect timeout, with the directive that sets it.
         self.default_connect_routes: list[tuple[RouteSpec, str]] = []
         #: Upstream key -> report ref, for multi-server upstreams relying on NGINX's implicit max_fails/fail_timeout.
@@ -331,6 +334,7 @@ class _Nginx:
                        next_upstream_tries=dict(parent.next_upstream_tries),
                        next_upstream_timeout=dict(parent.next_upstream_timeout),
                        request_buffering_off=parent.request_buffering_off,
+                       limit_req_status=parent.limit_req_status,
                        auth_basic=parent.auth_basic, auth_basic_file=parent.auth_basic_file,
                        default_type=parent.default_type, types_map=parent.types_map,
                        types_unread=parent.types_unread,
@@ -438,6 +442,8 @@ class _Nginx:
             elif name == "proxy_request_buffering":
                 if len(args) == 1 and args[0].lower() in ("on", "off"):
                     child.request_buffering_off = args[0].lower() == "off"
+            elif name == "limit_req_status" and args:
+                child.limit_req_status = args[0]
             elif name in ("proxy_next_upstream_tries", "grpc_next_upstream_tries"):
                 tries = util.as_int(args[0]) if len(args) == 1 else None
                 if tries is None or tries < 0:
@@ -476,7 +482,7 @@ class _Nginx:
                                         "(//) with HTTP 400 regardless of NGINX's merge_slashes setting; review routes "
                                         "that rely on raw consecutive slashes.")
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
-                continue
+                self.skipped_directives.update({name} & SAFE_IGNORED)
             elif name in COSMETIC_IGNORED:
                 self.report.warning("nginx-directive-omitted", ref,
                                     f"{safe_label(name, 40)} is not migrated (cosmetic or caching behavior).")
@@ -578,6 +584,13 @@ class _Nginx:
         # plaintext-only server's routes off Ferrum's HTTPS listener (and vice versa) for every host name.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         self._finish_body_sizes()
+        if self.skipped_directives:
+            self.report.info("nginx-directives-skipped", HTTP_REF,
+                             "Directives for connections, client timeouts, buffers, logging, TLS performance and the "
+                             "like are skipped, and Ferrum's own settings apply: "
+                             f"{', '.join(sorted(self.skipped_directives))}.",
+                             "If clients depend on one of them, for example a client timeout, set the matching Ferrum "
+                             "setting.")
         # Counted once the emitter has applied its own refusals (extra listeners, route conflicts).
         self.plan.final_route_reports.append(self._report_final_routes)
         return self.plan
@@ -3031,6 +3044,12 @@ class _Nginx:
                     self.report.warning("nginx-upstream-hash", ref, "hash key has no equivalent; using round robin.")
             elif directive.name == "random":
                 spec.algorithm = "random"
+                if directive.args:
+                    self.report.warning("nginx-upstream-random", ref,
+                                        "The parameters of random are not migrated: NGINX picks two servers at random "
+                                        "and sends the request to the better of them, whereas Ferrum picks one.",
+                                        "Set algorithm: least_connections in the Ferrum upstream if the load must be "
+                                        "compared.")
             elif directive.name in ("keepalive", "keepalive_timeout", "keepalive_requests", "keepalive_time", "zone"):
                 continue
             else:
@@ -3257,8 +3276,12 @@ class _Nginx:
                 self._ip_control(route, scope)
             rate_kept = ("the lowered rate (nginx-rate-limit-capped)" if number > util.MAX_RATE_LIMIT_REQUESTS else
                          "the same average rate")
+            rejected = ""
+            if scope.limit_req_status != "429":
+                rejected = (" It answers a request above the limit with 429, not with "
+                            + ("NGINX's 503." if scope.limit_req_status is None else "the limit_req_status."))
             self.report.warning("nginx-limit-req", ref, "limit_req burst/delay semantics differ: Ferrum enforces "
-                                f"{rate_kept} with its own bucket behavior.")
+                                f"{rate_kept} with its own bucket behavior.{rejected}")
         if scope.gzip == "on":
             content_types: list[str] | None = ["text/html"]
             omit_gzip = False

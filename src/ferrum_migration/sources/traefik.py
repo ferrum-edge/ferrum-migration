@@ -66,11 +66,19 @@ from .common import (MAX_COOKIE_TTL_SECONDS, RATE_LIMIT_CAPPED_ACTION, RATE_LIMI
                      request_mirror_config, response_header_rule, retry_adds_buffering, retry_buffering_message, seq,
                      str_list, streaming_body_limit_message)
 from .listener_tls import record_listener_tls, version_range
+from .object_fields import ObjectFields, report_omitted_fields
 
 PLATFORM = "traefik"
 REPRESENTABLE_MATCHERS = {"Host", "HostHeader", "Path", "PathPrefix", "Method"}
 #: Traefik's default ``forwardingTimeouts.dialTimeout``. Its default ``responseHeaderTimeout`` is 0: no limit.
 DEFAULT_DIAL_TIMEOUT_MS = 30_000
+#: Ferrum's nearest algorithm for a ``loadBalancer.strategy`` other than weighted round robin, and how the two differ
+#: (pkg/server/service/loadbalancer).
+_STRATEGIES = {
+    "p2c": ("least_connections", "Ferrum compares all servers, Traefik two random ones"),
+    "hrw": ("consistent_hashing", "a client address keeps its server, but it can be another one than in Traefik"),
+    "leasttime": ("least_latency", "Ferrum goes by the latency alone, Traefik also by open connections and weights"),
+}
 #: Headers Traefik removes from requests of untrusted clients before any middleware runs, and Ferrum passes on
 #: (pkg/middlewares/forwardedheaders; X-Forwarded-Prefix is handled with them, Ferrum owns or strips the others).
 CLIENT_FORWARDED_HEADERS = ("x-forwarded-port", "x-forwarded-server", "x-forwarded-uri", "x-forwarded-method",
@@ -193,6 +201,21 @@ _TYPED_FIELDS: dict[str, dict[str, Any]] = {
     "retry": {"attempts": None, "initialInterval": None, "timeout": None, "maxRequestBodyBytes": None,
               "status": None, "disableRetryOnNetworkError": None, "retryNonIdempotentMethod": None},
 }
+#: Fields of ``_TYPED_FIELDS`` that this translator does not carry over, with Traefik's default. The report names those
+#: that are set to something else, and fields the table does not know. Not listed because nothing depends on them after
+#: the migration: ``ruleSyntax`` (the matchers that convert mean the same in both syntaxes), ``observability``, the
+#: ``domains`` of an ACME certificate, and settings of features that are refused or reported as a whole.
+_OMITTED_FIELDS: dict[str, dict[str, Any]] = {
+    "loadBalancer": {"responseForwarding": {"flushInterval": "100ms"}},
+    "healthCheck": {"unhealthyInterval": None},
+    "serversTransport": {"maxIdleConnsPerHost": 0},
+    "forwardingTimeouts": {"idleConnTimeout": "90s", "readIdleTimeout": "0s", "pingTimeout": "15s"},
+    "ipAllowList": {"rejectStatusCode": 403},
+    "headers": {"publicKey": "", "isDevelopment": False, "featurePolicy": ""},
+    "basicAuth": {"realm": "traefik"},
+}
+_OBJECT_FIELDS = {struct: ObjectFields(struct, frozenset(fields) - _OMITTED_FIELDS.get(struct, {}).keys(),
+                                       _OMITTED_FIELDS.get(struct, {})) for struct, fields in _TYPED_FIELDS.items()}
 # Case-folded field name -> canonical field name, per typed struct. str.casefold() folds at least every pair Go's
 # strings.EqualFold treats as equal for these ASCII names (including the Kelvin sign and the long s), so every
 # spelling Traefik would accept is caught; anything it folds beyond that is refused too (stricter).
@@ -579,13 +602,14 @@ def _pass_host_header(lb: dict) -> bool | None:
     return True if value is None else _file_bool(value)
 
 
-def _route_timeouts(timeouts: dict) -> tuple[int, int]:
-    """(connect, read) for a route: what its transport sets, with Traefik's defaults for the rest.
+def _route_transport(settings: dict) -> tuple[int, int, bool]:
+    """(connect, read, http2) for a route: what its transport sets, with Traefik's defaults for the rest.
 
     Ferrum's own defaults (5s to connect, 30s to wait for the response) are shorter, so the source defaults are written
     out. No limit becomes Ferrum's maximum.
     """
-    return timeouts.get("connect", DEFAULT_DIAL_TIMEOUT_MS), timeouts.get("read", util.MAX_TIMEOUT_MS)
+    return (settings.get("connect", DEFAULT_DIAL_TIMEOUT_MS), settings.get("read", util.MAX_TIMEOUT_MS),
+            settings.get("http2", True))
 
 
 @dataclass
@@ -688,6 +712,10 @@ class _Traefik:
                                 "Remove retry from upload and streaming routes in the generated config, or remove the "
                                 "retry middleware from those routers in the source, or raise "
                                 "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
+
+    def _report_fields(self, struct: str, item: dict, ref: str) -> None:
+        fields = _OBJECT_FIELDS[struct]
+        report_omitted_fields(self.report, PLATFORM, ref, fields.label, fields.omitted(item))
 
     # ------------------------------------------------- canonical typed fields
 
@@ -877,6 +905,7 @@ class _Traefik:
         # in the static configuration, which is not part of the input: without the operator's statement these
         # routes are refused in _outside_controls, with it the frontend below is taken as stated.
         frontends = frozenset({"https" if requires_tls else "http"})
+        self._report_fields("router", router, ref)
         listed = str_list(router.get("entryPoints"))
         entrypoints_problem = None
         if listed is None or any(not item.strip() for item in listed):
@@ -974,6 +1003,7 @@ class _Traefik:
             spec.preserve_host = backend_info.get("preserve_host", True)
             spec.connect_timeout_ms = backend_info.get("connect")
             spec.read_timeout_ms = backend_info.get("read")
+            spec.backend_http2 = backend_info.get("http2", True)
             spec.retry = acc.retry
             spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in acc.plugins]
             for extra_plugin in backend_info.get("plugins", []):
@@ -1297,6 +1327,9 @@ class _Traefik:
 
     def _apply_middleware(self, name: str, mw_type: str, config: dict, acc: _Acc, router_ref: str) -> None:
         ref = f"traefik middleware '{safe_label(name)}'"
+        struct = _TYPED_FIELDS["middleware"].get(mw_type)
+        if struct:
+            self._report_fields(struct, config, ref)
         if mw_type == "stripPrefix":
             prefixes = str_list(config.get("prefixes"))
             if not prefixes:
@@ -1922,7 +1955,7 @@ class _Traefik:
         return plugins, dropped, None
 
     def _transport(self, name: Any, ref: str) -> tuple[TlsSpec, dict, list[str]]:
-        """Backend TLS, forwarding timeouts and refusal reasons for one ``serversTransport`` reference.
+        """Backend TLS, connection settings and refusal reasons for one ``serversTransport`` reference.
 
         Used for direct load balancers and for every weighted child alike. A transport that cannot be
         found, or whose identity controls cannot be reproduced, is a refusal reason, never a silent default.
@@ -1972,7 +2005,14 @@ class _Traefik:
                 problems.append(f"serversTransport {label} has no Ferrum equivalent")
         if isinstance(transport.get("serverName"), str):
             tls.sni = transport["serverName"]
+        http1_only = _file_bool(transport.get("disableHTTP2"))
+        if http1_only is None:
+            problems.append("serversTransport disableHTTP2 is not a boolean")
+        elif http1_only:
+            timeouts["http2"] = False
         forwarding = mapping(transport.get("forwardingTimeouts"))
+        self._report_fields("serversTransport", transport, f"traefik serversTransport '{safe_label(base)}'")
+        self._report_fields("forwardingTimeouts", forwarding, f"traefik serversTransport '{safe_label(base)}'")
         for rw_key in ("readTimeout", "writeTimeout"):
             if util.classify_go_duration(forwarding.get(rw_key), allow_unitless_float=False) != "zero":
                 problems.append(f"serversTransport forwardingTimeouts.{rw_key} (Traefik v3.8+ per-socket deadline) "
@@ -2001,6 +2041,7 @@ class _Traefik:
         h2c = False
         for server in seq(lb.get("servers")):
             url = server.get("url") if isinstance(server, dict) else None
+            self._report_fields("server", mapping(server), ref)
             try:
                 server_scheme, host, port, path = util.split_url(url, {"http": 80, "https": 443, "h2c": 80})
             except util.UrlProblem as exc:
@@ -2043,24 +2084,51 @@ class _Traefik:
         result: dict[str, Any] = {"problems": problems, "preserve_host": pass_host is not False}
         tls, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
         result["problems"].extend(transport_problems)  # same list object as `problems`
-        result["connect"], result["read"] = _route_timeouts(timeouts)
+        result["connect"], result["read"], result["http2"] = _route_transport(timeouts)
         sticky = mapping(mapping(lb.get("sticky")).get("cookie"))
         problems.extend(f"sticky cookie {key} is not a boolean" for key in ("secure", "httpOnly")
                         if _file_bool(sticky.get(key)) is None)
         if problems or scheme is None:
             return result
         health = self._health(lb.get("healthCheck"), scheme, ref)
+        self._report_fields("loadBalancer", lb, ref)
+        passive = self._passive_health(lb.get("passiveHealthCheck"), len(targets), ref)
+        if passive:
+            health = {**(health or {}), "passive": passive}
         if len(targets) == 1 and not health and not sticky and not (scheme == "https" and (tls.sni or tls.san_allow_list)):
             result["backend"] = BackendRef(scheme=scheme, host=targets[0].host, port=targets[0].port, tls=tls)
             return result
         key = f"{name}|{scheme}|{tls.key()}"
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls, health_checks=health)
+            strategy = lb.get("strategy")
+            if strategy not in (None, "", "wrr"):
+                self._strategy(spec, strategy, lb.get("sticky") is not None, ref)
             if lb.get("sticky") is not None:
                 self._sticky_cookie(spec, name, sticky, ref)
             self.plan.upstreams[key] = spec
         result["backend"] = BackendRef(scheme=scheme, upstream_key=key)
         return result
+
+    def _strategy(self, spec: UpstreamSpec, strategy: Any, sticky: bool, ref: str) -> None:
+        if sticky:
+            self.report.warning("traefik-lb-strategy", ref,
+                                "The loadBalancer strategy is not migrated: Traefik uses it to choose the server of a "
+                                "client without the sticky cookie, for which Ferrum hashes the client address.")
+            return
+        mapped = _STRATEGIES.get(strategy) if isinstance(strategy, str) else None
+        if mapped is None:
+            self.report.warning("traefik-lb-strategy", ref,
+                                "The loadBalancer strategy is not one of wrr, p2c, hrw and leasttime; Ferrum uses "
+                                "round robin.")
+            return
+        spec.algorithm, difference = mapped
+        if strategy == "hrw":
+            spec.hash_on = "ip"
+        elif strategy == "p2c":
+            spec.source_ignores_weights = True  # Traefik only leaves servers with weight 0 out
+        self.report.warning("traefik-lb-strategy", ref,
+                            f"The loadBalancer strategy {strategy} maps to Ferrum's {spec.algorithm}: {difference}.")
 
     def _sticky_cookie(self, spec: UpstreamSpec, name: str, sticky: dict, ref: str) -> None:
         """Traefik ``sticky.cookie`` into cookie consistent hashing with Ferrum's own sticky cookie.
@@ -2071,6 +2139,7 @@ class _Traefik:
         ``Max-Age=<ttl_seconds>`` unless ``session_cookie`` is set, and bounds ``ttl_seconds`` at
         86400. Every value Ferrum would refuse at admission is replaced here, with a report finding.
         """
+        self._report_fields("cookie", sticky, ref)
         default_name = f"traefik-{util.slugify(name)}"
         raw_name = sticky.get("name")
         hash_on = hash_on_value("cookie", raw_name) if raw_name else None
@@ -2195,7 +2264,36 @@ class _Traefik:
                                 "active probes do not follow redirects.")
         if health.get("port") or health.get("hostname") or health.get("headers"):
             self.report.warning("traefik-health", ref, "Health-check port/hostname/headers are not migrated.")
+        self._report_fields("healthCheck", health, ref)
         return {"active": entry}
+
+    def _passive_health(self, raw: Any, servers: int, ref: str) -> dict | None:
+        """``passiveHealthCheck``: a server that fails too often rests for as long as the failures were counted.
+
+        Traefik counts connection errors and every 5xx response, and starts over after any other response
+        (pkg/healthcheck/healthcheck.go).
+        """
+        if raw is None:
+            return None
+        attempts = util.as_int(raw.get("maxFailedAttempts", 1)) if isinstance(raw, dict) else None
+        window = (util.parse_go_duration_ms(raw.get("failureWindow", "10s"), allow_unitless_float=False)
+                  if isinstance(raw, dict) else None)
+        if attempts is None or not window:
+            self.report.warning("traefik-health", ref, "passiveHealthCheck has no usable failureWindow or "
+                                "maxFailedAttempts; omitted.")
+            return None
+        if servers < 2:
+            self.report.warning("traefik-health", ref,
+                                "passiveHealthCheck is not migrated for a single server: Traefik answers 503 while the "
+                                "server is marked as failed, whereas Ferrum always sends to it.")
+            return None
+        seconds = max(1, min((window + 999) // 1000, 86_400))
+        self.report.warning("traefik-health", ref,
+                            "passiveHealthCheck mapped approximately to passive health checks: Ferrum counts all "
+                            "failures within the window, whereas Traefik starts over after a successful response, and "
+                            "Ferrum sends to every server again when all of them are marked as failed.")
+        return {"unhealthy_status_codes": list(range(500, 600)), "unhealthy_threshold": max(1, min(attempts, 1000)),
+                "unhealthy_window_seconds": seconds, "healthy_after_seconds": seconds}
 
     def _weighted(self, name: str, weighted: dict, ref: str) -> dict:
         parts: list[tuple[int, list[Target]]] = []
@@ -2205,7 +2303,8 @@ class _Traefik:
         timeout_keys: set[tuple] = set()
         tls_value = TlsSpec()
         problems: list[str] = []
-        dropped_lb_options = any(weighted.get(key) is not None for key in ("healthCheck", "sticky"))
+        lb_options = ("healthCheck", "sticky", "passiveHealthCheck")
+        dropped_lb_options = any(weighted.get(key) is not None for key in lb_options)
         for child in seq(weighted.get("services")):
             if not isinstance(child, dict) or not isinstance(child.get("name"), str):
                 problems.append("weighted child without a name")
@@ -2234,8 +2333,10 @@ class _Traefik:
                 problems.append("loadBalancer.passHostHeader is not a boolean")
             preserve.add(pass_host)
             tls_keys.add(tls_value.key())
-            timeout_keys.add(_route_timeouts(timeouts))
-            dropped_lb_options = dropped_lb_options or any(lb.get(key) is not None for key in ("healthCheck", "sticky"))
+            timeout_keys.add(_route_transport(timeouts))
+            dropped_lb_options = (dropped_lb_options or any(lb.get(key) is not None for key in lb_options)
+                                  or lb.get("strategy") not in (None, "", "wrr"))
+            self._report_fields("loadBalancer", lb, f"traefik service '{safe_label(base)}'")
             # Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 keeps the
             # child out of the rotation. Anything that is not a non-negative integer refuses the route.
             raw_weight = child.get("weight")
@@ -2248,13 +2349,14 @@ class _Traefik:
             problems.append("weighted children differ in scheme, passHostHeader or transport")
         if len(timeout_keys) > 1:
             problems.append("weighted children differ in serversTransport forwardingTimeouts (dialTimeout/"
-                            "responseHeaderTimeout), and Ferrum applies one timeout per route")
+                            "responseHeaderTimeout) or disableHTTP2, and Ferrum applies one setting per route")
         if problems:
             return {"problems": problems}
         if dropped_lb_options:
-            self.report.warning("traefik-weighted-lb-options", ref, "healthCheck/sticky settings of a weighted service "
-                                "or its child load balancers are not migrated: the merged upstream uses weighted "
-                                "round robin without health checks or session stickiness.",
+            self.report.warning("traefik-weighted-lb-options", ref, "healthCheck/passiveHealthCheck/sticky/strategy "
+                                "settings of a weighted service or its child load balancers are not migrated: the "
+                                "merged upstream uses weighted round robin without health checks or session "
+                                "stickiness.",
                                 "Configure Ferrum upstream health_checks or hash_on manually if needed.")
         merged = merge_weighted_targets(parts)
         if merged is None:
@@ -2265,9 +2367,9 @@ class _Traefik:
         key = f"weighted:{name}"
         self.plan.upstreams[key] = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls_value,
                                                 algorithm="weighted_round_robin", cycle_distorts=cycle_distorts)
-        connect, read = next(iter(timeout_keys))
+        connect, read, http2 = next(iter(timeout_keys))
         return {"problems": [], "backend": BackendRef(scheme=next(iter(schemes)), upstream_key=key),
-                "preserve_host": next(iter(preserve)), "connect": connect, "read": read}
+                "preserve_host": next(iter(preserve)), "connect": connect, "read": read, "http2": http2}
 
     # ------------------------------------------------------------- priorities
 

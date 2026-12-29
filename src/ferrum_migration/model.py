@@ -171,6 +171,8 @@ class RouteSpec:
     connect_timeout_ms: int | None = None
     read_timeout_ms: int | None = None
     write_timeout_ms: int | None = None
+    #: ``False``: the source never offers HTTP/2 to an HTTPS backend. Ferrum does by default.
+    backend_http2: bool = True
     retry: dict | None = None
     plugins: list[PluginSpec] = field(default_factory=list)
     #: ``mesh_route_dispatch`` rules without a ``destination``: per-request overrides (timeout, rewrite, response

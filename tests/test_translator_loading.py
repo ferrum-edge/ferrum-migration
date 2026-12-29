@@ -18,7 +18,8 @@ from ferrum_migration.cli import main
 FIXTURES = {"kong": "kong.yaml", "nginx": "nginx.conf", "traefik": "dynamic.yaml", "envoy": "envoy.yaml",
             "istio": "istio.yaml", "tyk": "tyk.json"}
 #: Modules of the package that are shared helpers, not translators.
-HELPERS = {"common", "envoy_fields", "listener_tls", "tyk_endpoints", "tyk_fields", "tyk_middleware", "tyk_oas"}
+HELPERS = {"common", "envoy_fields", "listener_tls", "object_fields", "tyk_endpoints", "tyk_fields", "tyk_middleware",
+           "tyk_oas"}
 # Runs the CLI with some modules made unimportable, then prints the package's loaded modules.
 PROBE = """
 import sys
