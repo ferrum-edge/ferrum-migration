@@ -31,10 +31,9 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
-                     mapping,
+                     lost_cookie_attributes, mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
                      replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering, retry_applies,
-                     report_lost_cookie_attributes,
                      retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
 from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_HASH_COOKIE, ISTIO_HASH_COOKIE_ATTRIBUTE,
@@ -1036,7 +1035,7 @@ class _Istio:
             for note in notes:
                 self.report.warning("istio-retry", ref, note)
             if util.as_int(retries.get("attempts", 0)) != 0:
-                self._retry_unmapped(retries, deadline, ref)
+                self._retry_unmapped(spec, retries, deadline, ref)
         else:
             self.report.info("istio-default-retries", ref, "Istio's implicit default retry policy is not reproduced.")
         if entry.get("fault"):
@@ -1056,15 +1055,16 @@ class _Istio:
             spec.refuse("route headers section is not a mapping")
         self._headers(spec, mapping(raw_headers))
 
-    def _retry_unmapped(self, retries: dict, deadline: int, ref: str) -> None:
+    def _retry_unmapped(self, spec: RouteSpec, retries: dict, deadline: int, ref: str) -> None:
         """Report each ``retries`` setting the Ferrum retry config cannot carry."""
         per_try = retries.get("perTryTimeout")
         limit = util.parse_go_duration_ms(per_try) if per_try is not None else 0
         # Zero means no limit, and Envoy ignores one that is not shorter than the route's timeout.
         if limit is None or (limit > 0 and (deadline == 0 or limit < deadline)):
-            self.report.error("istio-retry", ref, "retries.perTryTimeout is not migrated: Ferrum has no deadline for a "
-                              "single attempt, so a slow attempt that Istio would end can keep running.",
-                              "Lower the route's backend_read_timeout_ms if slow attempts must end sooner.")
+            spec.caveats.append(("error", "istio-retry", ref, "retries.perTryTimeout is not migrated: Ferrum has no "
+                                 "deadline for a single attempt, so a slow attempt that Istio would end can keep "
+                                 "running.",
+                                 "Lower the route's backend_read_timeout_ms if slow attempts must end sooner."))
         if retries.get("backoff") is not None:
             self.report.warning("istio-retry", ref, "retries.backoff is not carried over; Ferrum waits a fixed 100 ms "
                                 "between attempts.")
@@ -1330,7 +1330,9 @@ class _Istio:
         live = [item for item in resolved if item[0] > 0]
         if len(resolved) == 1 or len(live) == 1:
             # One destination receives all the traffic: route to it as it is, with its own policy.
-            spec.backend = (live or resolved)[0][1]["backend"]
+            only = (live or resolved)[0][1]
+            spec.backend = only["backend"]
+            spec.caveats += only["caveats"]
             return
         # Only the destinations that receive traffic form the merged pool and its TLS settings.
         keys = {item[1]["tls_key"] for item in live}
@@ -1440,7 +1442,7 @@ class _Istio:
             several = discovery is not None or len(targets) > 1
             algorithm = ("least_connections" if several and len({target.weight for target in targets}) <= 1
                          else "round_robin")
-        hash_on, cookie_config = hash_policy if hash_policy else (None, None)
+        hash_on, cookie_config, caveats = hash_policy if hash_policy else (None, None, [])
         passive, pool_settings = self._resilience(rule, port, f"istio destination {safe_label(fqdn)}:{port}", targets,
                                                   discovered=discovery is not None)
         if rule is not None and self._effective_policy(rule, port).get("retryBudget") is not None:
@@ -1462,7 +1464,7 @@ class _Istio:
                                                     service_discovery=discovery,
                                                     source_destinations={f"istio:{fqdn}:{port}"})
         return {"backend": BackendRef(scheme=scheme, upstream_key=key), "targets": targets,
-                "tls_key": scheme + tls.key()}
+                "tls_key": scheme + tls.key(), "caveats": caveats}
 
     def _service_port_protocol_problem(self, fqdn: str, port: int | None) -> str | None:
         """The refusal for a destination whose port in the input's Service object only exists as UDP or SCTP.
@@ -2005,14 +2007,15 @@ class _Istio:
                 cookie_hash, cookie_config = envoy_cookie_hash(mapping(consistent["httpCookie"]), self.report,
                                                                "istio-hash", ref)
                 if cookie_hash is not None:
-                    algorithm, hash_on = "consistent_hashing", (cookie_hash, cookie_config)
-                    report_lost_cookie_attributes(mapping(consistent["httpCookie"]), self.report, "istio-hash", ref)
+                    # Ferrum issues this cookie only if the destination is not merged into a weighted split.
+                    lost = lost_cookie_attributes(mapping(consistent["httpCookie"]), "istio-hash", ref)
+                    algorithm, hash_on = "consistent_hashing", (cookie_hash, cookie_config, lost)
             elif consistent.get("useSourceIp"):
                 algorithm, hash_on = "consistent_hashing", "ip"
             else:
                 self.report.warning("istio-hash", ref, "consistentHash source has no equivalent; round robin.")
-        # (hash_on, hash_on_cookie_config), or None without consistent hashing.
-        hash_policy = hash_on if isinstance(hash_on, tuple) else ((hash_on, None) if hash_on else None)
+        # (hash_on, hash_on_cookie_config, caveats of the route), or None without consistent hashing.
+        hash_policy = hash_on if isinstance(hash_on, tuple) else ((hash_on, None, []) if hash_on else None)
         return tls, scheme, algorithm, hash_policy, None
 
 

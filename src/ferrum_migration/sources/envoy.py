@@ -20,7 +20,7 @@ from typing import Any
 
 from .. import util
 from ..errors import InputError
-from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import BackendRef, HostScope, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
@@ -30,9 +30,8 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
                      envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
-                     header_name_ok, header_value_ok, is_gateway_owned_request_header, mapping,
+                     header_name_ok, header_value_ok, is_gateway_owned_request_header, lost_cookie_attributes, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
-                     report_lost_cookie_attributes,
                      request_header_rule, request_id_plugin, retry_adds_buffering, retry_buffering_message,
                      retry_from_policy, selection_targets, seq,
                      split_csv, str_list,
@@ -402,9 +401,6 @@ class _Envoy:
         self.redirect_vhosts: list[tuple[str, list[str] | None, int | None, list[RouteSpec]]] = []
         self._cors_origin_cache: dict[int, tuple[Any, list[Any], str | None, str]] = {}
         self._cors_config_cache: dict[tuple, tuple[Any, dict | None, str | None]] = {}
-        # Upstream key -> how health checks are weaker in Ferrum, as (cluster ref, message), reported for the
-        # upstreams that serve a route.
-        self._weaker_health: dict[str, dict[tuple[str, str], None]] = {}
         # Hash policy key (as passed to _cluster and part of the upstream key) -> (hash_on, cookie config).
         self._hash_policies: dict[str, tuple[str, dict | None]] = {}
         # The routes that hash a cookie into a consistent-hashing upstream, with their hash policy key.
@@ -436,7 +432,6 @@ class _Envoy:
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         # Run once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
-        self.plan.final_route_reports.append(self._report_weaker_health)
         self.plan.final_route_reports.append(self._settle_shared_cookies)
         return self.plan
 
@@ -1518,8 +1513,8 @@ class _Envoy:
                 and self.plan.upstreams[spec.backend.upstream_key].algorithm == "consistent_hashing":
             if hash_on in self._hash_policies:
                 self._cookie_routes.append((spec, hash_on))
-            report_lost_cookie_attributes(mapping(mapping(hash_policies[hash_entry - 1]).get("cookie")), self.report,
-                                          "envoy-hash", ref)
+            spec.caveats += lost_cookie_attributes(mapping(mapping(hash_policies[hash_entry - 1]).get("cookie")),
+                                                   "envoy-hash", ref)
             if len(hash_policies) > 1:
                 self.report.warning("envoy-hash", ref,
                                     f"The route has {len(hash_policies)} hash_policy entries; Envoy combines them, or "
@@ -2101,7 +2096,11 @@ class _Envoy:
                 self.report.warning("envoy-lb-policy", ref, "Load-balancing policy has no equivalent; round robin.")
             weaker: dict[str, None] = {}
             spec.health_checks = self._health(raw, ref, weaker)
-            self._weaker_health[key] = {(ref, message): None for message in weaker}
+            spec.caveats += [("error", "envoy-health", ref, message,
+                              "Check that Ferrum's probe fails when the backend must not get requests, or monitor it "
+                              "separately.") for message in weaker]
+            if scheme == "https":
+                spec.caveats += _lost_upstream_sessions(raw, ref)
             if scheme == "https" and spec.health_checks and spec.health_checks["active"].get("probe_type") != "tcp":
                 # Envoy probes through the cluster's transport socket; a Ferrum probe is plaintext unless told otherwise.
                 spec.health_checks["active"]["use_tls"] = True
@@ -2462,7 +2461,6 @@ class _Envoy:
         if restricts_ferrum(_tls_versions(params), params.get("cipher_suites"), params.get("ecdh_curves")):
             problems.append("upstream TLS versions, cipher suites or curves (tls_params) are limited more than "
                             "Ferrum's, which cannot be set per cluster")
-        self._report_upstream_sessions(config, common, ref)
         tls = TlsSpec(verify=False)
         if any(present(common.get(key)) for key in ("validation_context_sds_secret_config",
                                                     "tls_certificate_sds_secret_configs",
@@ -2566,39 +2564,6 @@ class _Envoy:
             problems.append("auto_sni_san_validation checks backend certificates against the server name that Envoy "
                             "sends, which is not known or not the one that Ferrum would send")
         return tls, "https", problems
-
-    def _report_upstream_sessions(self, config: dict, common: dict, ref: str) -> None:
-        """Report the session and protocol limits of an UpstreamTlsContext that Ferrum has no setting for."""
-        if config.get("max_session_keys") is not None and not _proto_uint32(config["max_session_keys"]):
-            self.report.error("envoy-upstream-tls", ref,
-                              "max_session_keys turns TLS session resumption off, so Envoy makes a full handshake for "
-                              "every new connection, with the certificate check that the cluster configures. Ferrum "
-                              "resumes sessions, which skips that, and has no setting for it.",
-                              "Turn session resumption off in the backend, or accept resumed sessions.")
-        protocols = common.get("alpn_protocols")
-        if not present(protocols):
-            return
-        listed = {str(name) for name in seq(protocols)}
-        if "h2" not in listed:
-            self.report.error("envoy-upstream-tls", ref,
-                              "alpn_protocols does not list h2. Ferrum offers h2 and http/1.1, so the backend can "
-                              "select HTTP/2.",
-                              "Set pool_enable_http2 to false on the migrated routes, turn HTTP/2 off in the backend, "
-                              "or accept HTTP/2 to it.")
-        elif listed != {"h2", "http/1.1"}:
-            self.report.warning("envoy-upstream-tls", ref,
-                                "alpn_protocols is not migrated. Ferrum offers h2 and http/1.1, and the backend "
-                                "selects the version.")
-
-    def _report_weaker_health(self) -> None:
-        """Only for upstreams that serve a route: a cluster without weight gets no requests."""
-        for spec in self.plan.routes:
-            upstream = None if spec.skip or spec.refusals or spec.backend is None else \
-                self.plan.upstreams.get(spec.backend.upstream_key or "")
-            for ref, message in self._weaker_health.get(upstream.key, ()) if upstream is not None else ():
-                self.report.error("envoy-health", ref, message,
-                                  "Check that Ferrum's probe fails when the backend must not get requests, or monitor "
-                                  "it separately.")
 
     def _health(self, raw: dict, ref: str, weaker: dict[str, None]) -> dict | None:
         """The active health check. ``weaker`` collects how it proves less than the source's."""
@@ -2744,11 +2709,12 @@ class _Envoy:
         checks = [(member.health_checks or {}).get("active") for member in members]
         shared_check = checks[0] if all(check == checks[0] for check in checks) else None
         if shared_check is None and any(seq(self.clusters[member.name].get("health_checks")) for member in members):
-            self.report.error("envoy-health", spec.ref,
-                              "The weighted clusters' active health checks are not migrated for this route: Ferrum "
-                              "serves the split from one merged upstream with one check, and the clusters do not have "
-                              "the same one. Endpoints that fail their check keep getting requests.",
-                              "Add health_checks.active to the merged upstream if one check fits all its targets.")
+            spec.caveats.append((
+                "error", "envoy-health", spec.ref,
+                "The weighted clusters' active health checks are not migrated for this route: Ferrum serves the split "
+                "from one merged upstream with one check, and the clusters do not have the same one. Endpoints that "
+                "fail their check keep getting requests.",
+                "Add health_checks.active to the merged upstream if one check fits all its targets."))
         if any(self.plan.upstreams[r["backend"].upstream_key].algorithm == "consistent_hashing" for r in live):
             self.report.warning("envoy-hash", spec.ref,
                                 "Each weighted cluster hashes over its own hosts; Ferrum serves the split from one "
@@ -2769,9 +2735,8 @@ class _Envoy:
                                                     source_destinations=destinations,
                                                     health_checks={"active": dict(shared_check)}
                                                     if shared_check else None,
-                                                    cycle_distorts=False)
-            self._weaker_health[key] = {
-                entry: None for member in members for entry in self._weaker_health.get(member.key, ())}
+                                                    cycle_distorts=False,
+                                                    caveats=[entry for member in members for entry in member.caveats])
         # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
         self.plan.upstreams[key].cycle_distorts |= cycle_distorts
         return {"problems": [], "backend": BackendRef(scheme=first["backend"].scheme, upstream_key=key),
@@ -2788,6 +2753,31 @@ _DENOMINATOR_ENUM = {0: 100, 1: 10_000, 2: 1_000_000}
 
 _ENVOY_LB_POLICY_NUMBERS = {0: "ROUND_ROBIN", 1: "LEAST_REQUEST", 2: "RING_HASH", 3: "RANDOM", 5: "MAGLEV",
                             6: "CLUSTER_PROVIDED", 7: "LOAD_BALANCING_POLICY_CONFIG"}
+
+
+def _lost_upstream_sessions(raw: dict, ref: str) -> list[ReportEntry]:
+    """The session and protocol limits of a cluster's UpstreamTlsContext that Ferrum has no setting for."""
+    config = mapping(mapping(raw["transport_socket"]).get("typed_config"))
+    lost: list[ReportEntry] = []
+    if config.get("max_session_keys") is not None and not _proto_uint32(config["max_session_keys"]):
+        lost.append(("error", "envoy-upstream-tls", ref,
+                     "max_session_keys turns TLS session resumption off, so Envoy makes a full handshake for every new "
+                     "connection, with the certificate check that the cluster configures. Ferrum resumes sessions, "
+                     "which skips that, and has no setting for it.",
+                     "Turn session resumption off in the backend, or accept resumed sessions."))
+    protocols = mapping(config.get("common_tls_context")).get("alpn_protocols")
+    listed = {str(name) for name in seq(protocols)}
+    if present(protocols) and "h2" not in listed:
+        lost.append(("error", "envoy-upstream-tls", ref,
+                     "alpn_protocols does not list h2. Ferrum offers h2 and http/1.1, so the backend can select "
+                     "HTTP/2.",
+                     "Set pool_enable_http2 to false on the migrated routes, turn HTTP/2 off in the backend, or accept "
+                     "HTTP/2 to it."))
+    elif present(protocols) and listed != {"h2", "http/1.1"}:
+        lost.append(("warning", "envoy-upstream-tls", ref,
+                     "alpn_protocols is not migrated. Ferrum offers h2 and http/1.1, and the backend selects the "
+                     "version.", None))
+    return lost
 
 
 def _expected_statuses(raw: Any) -> list[int] | None:

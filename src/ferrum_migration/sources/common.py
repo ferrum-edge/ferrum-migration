@@ -13,7 +13,7 @@ from typing import Any, NamedTuple
 from .. import matching, util
 from ..errors import InputError
 from ..limits import Limits
-from ..model import PluginSpec, RouteSpec, Target, UpstreamSpec
+from ..model import PluginSpec, ReportEntry, RouteSpec, Target, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..report import Report
 from .envoy_fields import field_names
@@ -439,13 +439,14 @@ def _hash_cookie_attributes(cookie: dict) -> tuple[dict[str, Any], list[str]]:
     return config, sorted(lost)
 
 
-def report_lost_cookie_attributes(cookie: dict, report: Report, code: str, ref: str) -> None:
-    """For a hash cookie that Ferrum issues, name the ``attributes`` it is sent without."""
+def lost_cookie_attributes(cookie: dict, code: str, ref: str) -> list[ReportEntry]:
+    """For a route whose hash cookie Ferrum issues, name the ``attributes`` it is sent without."""
     lost = _hash_cookie_attributes(cookie)[1]
-    if lost:
-        report.error(code, ref, f"The hash cookie attribute(s) {field_names(lost)} are not migrated: Ferrum sends its "
-                                "cookie without them, so a restriction they set is lost.",
-                     "Check that the cookie may be sent without them.")
+    if not lost:
+        return []
+    return [("error", code, ref, f"The hash cookie attribute(s) {field_names(lost)} are not migrated: Ferrum sends its "
+             "cookie without them, so a restriction they set is lost.",
+             "Check that the cookie may be sent without them.")]
 
 
 def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tuple[str | None, dict | None]:
@@ -455,7 +456,7 @@ def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tupl
     uses another key if the source has one, and round robin otherwise). Envoy
     (``source/common/http/hash_policy.cc``) generates the cookie only when ``ttl`` is set: ``Max-Age`` is the ttl's
     whole seconds, and a ttl under one second (zero included) gives a session cookie; the cookie is ``HttpOnly`` with
-    the configured ``path`` and ``attributes`` (see ``report_lost_cookie_attributes``).
+    the configured ``path`` and ``attributes`` (see ``lost_cookie_attributes``).
 
     Without ``ttl`` the source only reads a cookie the application owns and hashes its value. Ferrum
     cannot do that: its cookie hashing resolves a gateway-issued binding, and a value it did not issue

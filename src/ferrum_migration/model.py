@@ -50,6 +50,11 @@ class Target:
     weight: int = 1
 
 
+#: A report entry that waits until the routes are final: (severity, code, ref, message, action). The emitter reports
+#: the ``caveats`` of a route that reaches the output, and of the plugins and the upstream that this route uses.
+ReportEntry = tuple[str, str, str, str, str | None]
+
+
 @dataclass
 class UpstreamSpec:
     key: str
@@ -78,6 +83,7 @@ class UpstreamSpec:
     #: Ferrum's round-robin cycle for the weights changes a target's share by more than the tolerance. Set where the
     #: source's own shares are known: by a merge, otherwise by the emitter before it fits the weights.
     cycle_distorts: bool | None = None
+    caveats: list[ReportEntry] = field(default_factory=list)
 
 
 @dataclass
@@ -102,18 +108,19 @@ class PluginSpec:
     ref: str = ""
     shared_key: str | None = None
     trigger: dict | None = None
+    caveats: list[ReportEntry] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class AnswerHeaders:
     """Response headers the source adds to an answer that the emitter generates.
 
-    ``lost`` holds the report entries (severity, code, ref, message, action) for those Ferrum cannot send. The emitter
-    adds them to the report when it generates such an answer.
+    ``lost`` holds the report entries for those Ferrum cannot send. The emitter adds them to the report when it
+    generates such an answer.
     """
 
     headers: dict[str, str] = field(default_factory=dict)
-    lost: tuple[tuple[str, str, str, str, str | None], ...] = ()
+    lost: tuple[ReportEntry, ...] = ()
 
 
 @dataclass
@@ -212,6 +219,8 @@ class RouteSpec:
     #: What the source adds to that redirect, and to its own 404 for a path this route's scope does not serve.
     bare_path_headers: AnswerHeaders = AnswerHeaders()
     not_found_headers: AnswerHeaders = AnswerHeaders()
+    #: A caveat about the backend belongs here only if ``backend`` answers the route.
+    caveats: list[ReportEntry] = field(default_factory=list)
     # Maintained by the emitter.
     path_ok: bool = True
     trailing_slash: bool = False

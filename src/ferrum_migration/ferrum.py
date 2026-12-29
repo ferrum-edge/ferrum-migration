@@ -214,6 +214,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _report_deferred_listener_defaults(plan, candidates, mode, report)
     _report_timeout_semantics(plan, routes, report)
     _report_rejected_request_paths(routes, report)
+    _report_route_caveats(plan, routes, report)
     stats = builder.stats(routes, candidates)
     stats["tls_only"] = tls_only
     stats["frontend_protocols"] = mode
@@ -3944,6 +3945,21 @@ def _report_routes(routes: list[RouteSpec], report: Report, mode: str) -> None:
                 reasons += f"; and {len(route.refusals) - 6} more"
             report.error("route-refused", route.ref, f"Not migrated: {reasons}. {outcome}",
                          "Recreate this route manually in Ferrum after reviewing the reasons.")
+
+
+def _report_route_caveats(plan: Plan, routes: list[RouteSpec], report: Report) -> None:
+    """Report the entries that wait for the routes that reach the output (``ReportEntry``)."""
+    for route in routes:
+        if route.skip or route.refusals:
+            continue
+        holders: list[RouteSpec | PluginSpec | UpstreamSpec] = [route, *route.plugins]
+        own = {plugin.name for plugin in route.plugins}
+        holders += (plugin for plugin in plan.global_plugins if plugin.name not in own)
+        if route.backend is not None and route.backend.upstream_key and route.termination is None:
+            holders.append(plan.upstreams[route.backend.upstream_key])
+        for holder in holders:
+            for entry in holder.caveats:
+                report.add(*entry)
 
 
 # What each source's projected read timeout meant there (only values the translators actually copy).

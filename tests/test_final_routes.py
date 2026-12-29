@@ -17,6 +17,7 @@ def named(report, code, fragment=""):
 
 class EnvoyFinalRoutesTest(unittest.TestCase):
     COOKIE = {"name": "s", "ttl": "60s", "path": "/"}
+    TCP_CHECK = {"timeout": "1s", "interval": "5s", "unhealthy_threshold": 1, "healthy_threshold": 1}
 
     @staticmethod
     def listener(routes, port=80, tls=False):
@@ -44,6 +45,57 @@ class EnvoyFinalRoutesTest(unittest.TestCase):
             "listeners": list(listeners), "clusters": clusters}}), **options)
         assert_structurally_valid(self, result.config)
         return result.config, report
+
+    def cases(self):
+        """(code, part of the message, action, clusters) of every entry about an upstream or its use."""
+        def tls(config=None, **common):
+            return {"c": {"transport_socket": {"name": "envoy.transport_sockets.tls", "typed_config": {
+                "@type": TYPE + "transport_sockets.tls.v3.UpstreamTlsContext", **(config or {}),
+                "common_tls_context": {"validation_context": {"trusted_ca": {"filename": "/etc/synthetic/ca.pem"}},
+                                       **common}}}}}
+        plain = {"cluster": "c"}
+        split = {"weighted_clusters": {"clusters": [{"name": name, "weight": 50} for name in ("c", "d")]}}
+        check = {"health_checks": [{**self.TCP_CHECK, "tcp_health_check": {}}]}
+        weaker = {"health_checks": [{**self.TCP_CHECK, "tcp_health_check": {
+            "send": {"text": "50"}, "receive": [{"text": "4F"}]}}]}
+        cookie = {"cookie": {**self.COOKIE, "attributes": [{"name": "Partitioned"}]}}
+        return (
+            ("envoy-hash", "Partitioned", {**plain, "hash_policy": [cookie]}, {"c": {"lb_policy": "RING_HASH"}}),
+            ("envoy-upstream-tls", "max_session_keys", plain, tls({"max_session_keys": 0})),
+            ("envoy-upstream-tls", "alpn_protocols", plain, tls(alpn_protocols=["http/1.1"])),
+            ("envoy-upstream-tls", "alpn_protocols", split,
+             {**tls(), "d": tls(alpn_protocols=["http/1.1"])["c"]}),
+            ("envoy-health", "do not have the same one", split, {"c": check, "d": {}}),
+            ("envoy-health", "receive", plain, {"c": weaker}),
+            ("envoy-health", "receive", split, {"c": check, "d": weaker}))
+
+    def test_entries_need_a_live_route(self):
+        everything, ok = {"prefix": "/"}, {"cluster": "ok"}
+        for code, fragment, action, clusters in self.cases():
+            refused = {**action, "future_field": 1}
+            for reported, routes in (
+                    (True, [("/x", action)]),
+                    (True, [("/x", action), ("/x/old", action)]),  # the second is unreachable
+                    (True, [("/x", action), ("/y", refused)]), (True, [("/y", refused), ("/x", action)]),
+                    (False, [(everything, ok), ("/x", action)]),
+                    (False, [("/y", refused), ("/x", ok)])):
+                with self.subTest(code=code, fragment=fragment, routes=[match for match, _action in routes]):
+                    config, report = self.convert(self.listener(routes), clusters=clusters)
+                    self.assertEqual(named(report, code, fragment), reported)
+                    self.assertEqual(len(live_routes(config)), 1)
+                    if routes[0][0] is everything:
+                        self.assertEqual(codes(report, "error"), set())
+
+    def test_entries_follow_the_listeners_that_ferrum_opens(self):
+        for code, fragment, action, clusters in self.cases():
+            for plain, secure, reported in ((action, {"cluster": "ok"}, False), ({"cluster": "ok"}, action, True),
+                                            (action, action, True)):
+                with self.subTest(code=code, fragment=fragment, reported=reported):
+                    config, report = self.convert(self.listener([("/a", plain)]),
+                                                  self.listener([("/b", secure)], 443, tls=True),
+                                                  clusters=clusters, tls_only=True)
+                    self.assertEqual([path for path, _hosts in live_routes(config)], ["/b"])
+                    self.assertEqual(named(report, code, fragment), reported)
 
     def hashed(self, *attributes, **cookie):
         cookie = {**self.COOKIE, "attributes": [{"name": name} for name in attributes], **cookie}
@@ -88,6 +140,61 @@ class EnvoyFinalRoutesTest(unittest.TestCase):
                 routes = list(zip(("/a", "/b", "/d"), actions))
                 config, report = self.convert(self.listener(routes), clusters=clusters)
                 self.assert_cookie(config, report, "/b" if dead in actions else "/a", kept, conflict)
+
+
+class IstioFinalRoutesTest(unittest.TestCase):
+    PARTITIONED = {"loadBalancer": {"consistentHash": {"httpCookie": {
+        "name": "s", "ttl": "0s", "path": "/", "attributes": [{"name": "Partitioned"}]}}}}
+
+    def convert(self, routes, policies=None):
+        """``routes`` holds (path prefix, {service: weight}, fields); ``policies`` holds the traffic policies."""
+        def resource(kind, name, spec):
+            return {"apiVersion": "networking.istio.io/v1", "kind": kind,
+                    "metadata": {"name": name, "namespace": "istio-system"}, "spec": spec}
+        http = [{"match": [{"uri": {"prefix": prefix}}], "route": [
+            {"destination": {"host": f"{name}.example.net", "port": {"number": 80}}, "weight": weight}
+            for name, weight in destinations.items()], **fields} for prefix, destinations, fields in routes]
+        docs = [resource("Gateway", "gw", {"selector": {"istio": "ingressgateway"}, "servers": [
+            {"port": {"number": 80, "name": "http", "protocol": "HTTP"}, "hosts": ["a.example.com"]}]}),
+                resource("VirtualService", "a", {"hosts": ["a.example.com"], "gateways": ["gw"], "http": http})]
+        for name in ("b", "c"):
+            docs.append(resource("ServiceEntry", name, {
+                "hosts": [f"{name}.example.net"], "ports": [{"number": 80, "name": "http", "protocol": "HTTP"}],
+                "resolution": "STATIC", "endpoints": [{"address": "10.0.0.1"}, {"address": "10.0.0.2"}]}))
+        for name, policy in (policies or {}).items():
+            docs.append(resource("DestinationRule", name, {"host": f"{name}.example.net", "trafficPolicy": policy}))
+        result, report, _ = migrate("istio", yaml.safe_dump_all(docs))
+        assert_structurally_valid(self, result.config)
+        return result.config, report
+
+    def test_cookie_attributes_need_a_route_that_issues_the_cookie(self):
+        both, refused = {"b": 50, "c": 50}, {"corsPolicy": {"allowCredentials": "yes"}}
+        for reported, routes in (
+                (True, [("/", {"b": 100}, {})]), (True, [("/", {"b": 100, "c": 0}, {})]),
+                (False, [("/", both, {})]), (False, [("/", {"b": 0, "c": 100}, {})]),
+                (False, [("/", {"c": 100}, {}), ("/old", {"b": 100}, {})]),
+                (False, [("/x", {"b": 100}, refused), ("/y", {"c": 100}, {})]),
+                (True, [("/", {"b": 100}, {}), ("/old", {"b": 100}, {})]),
+                (True, [("/x", {"b": 100}, refused), ("/y", {"b": 100}, {})]),
+                (True, [("/x", both, {}), ("/y", {"b": 100}, {})])):
+            with self.subTest(routes=routes):
+                config, report = self.convert(routes, {"b": self.PARTITIONED})
+                self.assertTrue(live_routes(config))
+                self.assertEqual(named(report, "istio-hash", "Partitioned"), reported)
+                self.assertEqual(any("hash_on_cookie_config" in item for item in config["upstreams"]), reported)
+
+    def test_retry_limits_need_a_live_route(self):
+        limited = {"retries": {"attempts": 3, "retryOn": "connect-failure", "perTryTimeout": "2s"}}
+        refused = {**limited, "corsPolicy": {"allowCredentials": "yes"}}
+        for fragment, policies in (("perTryTimeout", {}), ("retryBudget", {"b": {"retryBudget": {}}})):
+            for reported, routes in (
+                    (True, [("/", limited)]), (True, [("/x", refused), ("/y", limited)]),
+                    (True, [("/", limited), ("/old", limited)]),
+                    (False, [("/", {}), ("/old", limited)]), (False, [("/x", refused), ("/y", {})])):
+                with self.subTest(fragment=fragment, routes=routes):
+                    config, report = self.convert([(path, {"b": 100}, fields) for path, fields in routes], policies)
+                    self.assertEqual(len(live_routes(config)), 1)
+                    self.assertEqual(named(report, "istio-retry", fragment), reported)
 
 
 if __name__ == "__main__":
