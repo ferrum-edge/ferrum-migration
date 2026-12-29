@@ -359,7 +359,7 @@ class EnvoySemanticsTest(unittest.TestCase):
         self.assertEqual(named("error", checked), "")
         # Values that ask for what Ferrum does anyway.
         checked = {"http_health_check": {"path": "/z", "method": "GET", "codec_client_type": "HTTP1"},
-                   "reuse_connection": True}
+                   "reuse_connection": True, "unhealthy_threshold": 1}
         self.assertEqual(named("warning", checked, endpoint={"health_check_config": {"port_value": 80}}),
                          "Active health checks mapped approximately.")
 

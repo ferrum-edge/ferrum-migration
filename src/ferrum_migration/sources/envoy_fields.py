@@ -15,17 +15,21 @@ from typing import Any
 
 from ..redact import safe_label
 
-_MAX_NAMED_FIELDS = 6
+MAX_REFUSED_NAMES = 6
 
 
 def _names(*groups: str) -> frozenset[str]:
     return frozenset(name for group in groups for name in group.split())
 
 
-def field_names(names: list[str]) -> str:
-    """Field names for a message: labels only, never values, and at most a few of them."""
-    shown = ", ".join(safe_label(name, 60) for name in names[:_MAX_NAMED_FIELDS])
-    return shown if len(names) <= _MAX_NAMED_FIELDS else f"{shown} and {len(names) - _MAX_NAMED_FIELDS} more"
+def field_names(names: list[str], limit: int | None = None) -> str:
+    """Field names for a message: labels only, never values.
+
+    A message about something that is migrated without these fields names all of them. A refusal can repeat for many
+    routes and passes ``limit``.
+    """
+    shown = ", ".join(safe_label(name, 60) for name in names[:limit])
+    return shown if limit is None or len(names) <= limit else f"{shown} and {len(names) - limit} more"
 
 
 @dataclass(frozen=True)
@@ -193,6 +197,7 @@ HASH_POLICY = MessageFields(
     "hash_policy", read=_names("header cookie connection_properties query_parameter filter_state terminal"))
 HASH_POLICY_HEADER = MessageFields("hash_policy header", read=_names("header_name"), omitted=_names("regex_rewrite"))
 HASH_POLICY_COOKIE = MessageFields("hash_policy cookie", read=_names("name ttl path attributes"))
+HASH_POLICY_COOKIE_ATTRIBUTE = MessageFields("hash_policy cookie attributes entry", read=_names("name value"))
 HASH_POLICY_CONNECTION = MessageFields("hash_policy connection_properties", read=_names("source_ip"))
 WEIGHTED_CLUSTERS = MessageFields(
     "weighted_clusters",
@@ -226,6 +231,13 @@ CLUSTER = MessageFields(
         "http2_protocol_options protocol_selection ring_hash_lb_config maglev_lb_config least_request_lb_config",
         "round_robin_lb_config"),
 )
+CIRCUIT_BREAKERS = MessageFields("circuit_breakers", read=_names("thresholds per_host_thresholds"))
+CIRCUIT_BREAKER_THRESHOLDS = MessageFields(
+    "circuit_breakers thresholds entry",
+    read=_names("priority max_connections max_pending_requests max_requests max_retries retry_budget",
+                "max_connection_pools"),
+    inert=_names("track_remaining"),
+)
 # A health check only decides which endpoints stay in rotation, so no field refuses the cluster. ``omitted`` fields
 # change how or when a probe is sent (a warning names them). A field that no group lists can decide what counts as
 # healthy, such as another port or an expected reply, and is an error.
@@ -243,6 +255,7 @@ HEALTH_CHECK_HTTP = MessageFields(
     "http_health_check", read=_names("path expected_statuses"), inert=_names("response_buffer_size"),
     omitted=_names("host method send request_headers_to_add request_headers_to_remove retriable_statuses",
                    "codec_client_type"))
+HEALTH_CHECK_STATUSES = MessageFields("expected_statuses entry", read=_names("start end"))
 # Envoy sends nothing unless it also expects a reply (tcp_health_checker_impl.cc).
 HEALTH_CHECK_TCP = MessageFields("tcp_health_check", inert=_names("send"), omitted=_names("proxy_protocol_config"))
 HEALTH_CHECK_GRPC = MessageFields("grpc_health_check", read=_names("service_name"),
@@ -256,6 +269,7 @@ COMMON_LB_CONFIG = MessageFields(
     inert=_names("update_merge_window close_connections_on_host_set_change override_host_status"),
     omitted=_names("consistent_hashing_lb_config ignore_new_hosts_until_first_hc"),
 )
+COMMON_LB_PANIC_THRESHOLD = MessageFields("common_lb_config healthy_panic_threshold", read=_names("value"))
 COMMON_LB_LOCALITY_WEIGHTED = MessageFields("common_lb_config locality_weighted_lb_config")
 COMMON_LB_ZONE_AWARE = MessageFields(
     "common_lb_config zone_aware_lb_config",
@@ -265,11 +279,18 @@ COMMON_LB_ZONE_AWARE = MessageFields(
 # named_endpoints, endpoint_name, load_balancer_endpoints and leds_cluster_locality_config supply endpoints the
 # translator does not read.
 LOAD_ASSIGNMENT = MessageFields("load_assignment", read=_names("cluster_name endpoints policy"))
+LOAD_ASSIGNMENT_POLICY = MessageFields(
+    "load_assignment policy",
+    read=_names("overprovisioning_factor weighted_priority_health"),
+    inert=_names("endpoint_stale_after"),  # only for assignments that a management server sends
+    omitted=_names("drop_overloads"),  # a load limit, like circuit_breakers
+)
 LOCALITY_ENDPOINTS = MessageFields(
     "load_assignment endpoints entry",
     read=_names("locality lb_endpoints load_balancing_weight priority"),
     inert=_names("metadata proximity"),
 )
+LOCALITY = MessageFields("locality", read=_names("region zone sub_zone"))
 LB_ENDPOINT = MessageFields("lb_endpoints entry", read=_names("endpoint health_status load_balancing_weight"),
                             inert=_names("metadata"))
 ENDPOINT = MessageFields("endpoint", read=_names("address health_check_config"),

@@ -125,26 +125,71 @@ class EnvoyHashPolicyTest(EnvoyLoadBalancingCase):
                 _result, report = self.hashed(cookie, lb_policy="ROUND_ROBIN")  # no cookie is issued
                 self.assertNotIn("envoy-hash", codes(report))
 
-    def test_shared_cookie_with_weaker_attributes_is_an_error(self):
-        secure = [{"name": "Secure"}]
-        for first, second, severity in ((None, secure, "error"), (secure, None, "warning"),
-                                        (secure, [{"name": "SameSite", "value": "Strict"}], "error")):
+    def test_cookie_of_the_application_is_not_issued(self):
+        reads = {"cookie": {"name": "s"}}
+        for policies in (({**reads, "terminal": True}, self.COOKIE), (self.COOKIE, reads)):
+            with self.subTest(policies=policies):
+                result, report = self.hashed(*policies)
+                self.assertEqual(self.upstream(result)["algorithm"], "round_robin")
+                self.assertIn("Another hash_policy entry reads the same cookie without a ttl",
+                              messages(report, "envoy-hash", "warning"))
+        for policy, hash_on in ((self.HEADER, "header:x-u"), ({"cookie": {**self.COOKIE["cookie"], "name": "t"}},
+                                                              "cookie:t")):
+            with self.subTest(hash_on=hash_on):
+                result, _report = self.hashed(reads, self.COOKIE, policy)
+                self.assertEqual(self.upstream(result)["hash_on"], hash_on)
+
+    def share_cookie(self, first, second, split=()):
+        """Two routes that hash one cookie into the cluster; ``split`` names the clusters of the second route."""
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        clusters = doc["static_resources"]["clusters"]
+        clusters[0]["lb_policy"] = "RING_HASH"
+        clusters += [{**copy.deepcopy(clusters[0]), "name": name} for name in split if name != "c"]
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        target = {"weighted_clusters": {"clusters": [{"name": name, "weight": 50} for name in split]}} if split \
+            else {"cluster": "c"}
+        hcm["route_config"]["virtual_hosts"][0]["routes"] = [
+            {"match": {"path_separated_prefix": path},
+             "route": {**action, "hash_policy": [{"cookie": {**self.COOKIE["cookie"], **cookie}}]}}
+            for path, action, cookie in (("/api", {"cluster": "c"}, first), ("/b", target, second))]
+        return migrate("envoy", yaml.safe_dump(doc))[1]
+
+    def test_shared_cookie_with_weaker_settings_is_an_error(self):
+        def attribute(name, value=None):
+            return {"attributes": [{"name": name, **({"value": value} if value else {})}]}
+        secure, strict, lax, none = (attribute("Secure"), attribute("SameSite", "Strict"), attribute("SameSite", "Lax"),
+                                     attribute("SameSite", "None"))
+        domain, subdomain, other = (attribute("Domain", value) for value in (
+            "example.com", "shop.Example.com", "notexample.com"))
+        for first, second, severity in (
+            ({}, secure, "error"), (secure, {}, "warning"), (secure, strict, "error"),
+            (lax, strict, "error"), (strict, lax, "warning"), ({}, lax, "error"), (none, {}, "error"),
+            ({}, none, "warning"),
+            (domain, {}, "error"), ({}, domain, "warning"),
+            (domain, subdomain, "error"), (subdomain, domain, "warning"),
+            (domain, other, "error"), (other, domain, "error"),
+            ({"path": "/"}, {"path": "/a"}, "error"), ({"path": "/a"}, {"path": "/"}, "warning"),
+            ({"path": "/a"}, {"path": "/a/b"}, "error"), ({"path": "/a/b"}, {"path": "/a"}, "warning"),
+            ({"path": "/ab"}, {"path": "/a"}, "error"), ({"path": "/a"}, {"path": "/a/"}, "error"),
+            ({"path": "/a/"}, {"path": "/a"}, "warning"), ({"ttl": "9s"}, {"ttl": "5s"}, "warning"),
+            (secure, secure, None),
+        ):
             with self.subTest(first=first, second=second):
-                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
-                doc["static_resources"]["clusters"][0]["lb_policy"] = "RING_HASH"
-                hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
-                hcm["route_config"]["virtual_hosts"][0]["routes"] = [
-                    {"match": {"path_separated_prefix": path}, "route": {"cluster": "c", "hash_policy": [
-                        {"cookie": {**self.COOKIE["cookie"], "attributes": attributes}}]}}
-                    for path, attributes in (("/api", first), ("/b", second))]
-                _result, report, _plan = migrate("envoy", yaml.safe_dump(doc))
-                self.assertIn("envoy-hash-cookie-conflict", codes(report, severity))
+                self.assertEqual({item.severity for item in self.share_cookie(first, second).caveats
+                                  if item.code == "envoy-hash-cookie-conflict"}, {severity} - {None})
+
+    def test_cookie_that_a_split_does_not_issue_is_no_conflict(self):
+        secure = {"attributes": [{"name": "Secure"}]}
+        self.assertNotIn("envoy-hash-cookie-conflict", codes(self.share_cookie({}, secure, split=("c", "d"))))
+        self.assertIn("envoy-hash-cookie-conflict", codes(self.share_cookie({}, secure, split=("c",)), "error"))
 
     def test_unknown_fields_refuse_the_route(self):
         for policies in (({"future_field": {"x": 1}},), (self.HEADER, {"future_field": {"x": 1}}),
                          ({"connection_properties": {"source_ip": True, "future_field": 1}},),
                          ({"header": {"header_name": "X-U", "future_field": 1}},),
-                         ({"cookie": {"name": "s", "ttl": "0s", "future_field": 1}},)):
+                         ({"cookie": {"name": "s", "ttl": "0s", "future_field": 1}},),
+                         ({"cookie": {"name": "s", "ttl": "0s", "attributes": [
+                             {"name": "Secure", "future_field": 1}]}},)):
             with self.subTest(policies=policies):
                 result, report = self.hashed(*policies)
                 self.assertEqual(live_routes(result.config), [])
@@ -175,11 +220,38 @@ class EnvoyCommonLbConfigTest(EnvoyLoadBalancingCase):
 
     def test_unknown_fields_refuse_the_cluster(self):
         for config in ({"future_field": {"x": 1}}, {"zone_aware_lb_config": {"future_field": True}},
-                       {"locality_weighted_lb_config": {"future_field": True}}):
+                       {"locality_weighted_lb_config": {"future_field": True}},
+                       {"healthy_panic_threshold": {"value": 0, "future_field": True}}):
             with self.subTest(config=config):
                 result, report = self.convert({"common_lb_config": config})
                 self.assertEqual(live_routes(result.config), [])
                 self.assertIn("future_field", messages(report, "route-refused"))
+
+    def test_panic_threshold_that_cannot_be_read_refuses_the_cluster(self):
+        for value, read in (("half", False), (150, False), ("20", True), ("12.5", True)):
+            with self.subTest(value=value):
+                result, report = self.convert({"common_lb_config": {"healthy_panic_threshold": {"value": value}}})
+                self.assertEqual(len(live_routes(result.config)), int(read))
+                self.assertEqual("invalid healthy_panic_threshold" in messages(report, "route-refused"), not read)
+
+    def test_nested_messages_are_checked(self):
+        for breakers in ({"future_field": 1}, {"thresholds": [{"max_requests": 5, "future_field": 1}]},
+                         {"per_host_thresholds": [{"max_connections": 5, "future_field": 1}]}):
+            with self.subTest(breakers=breakers):
+                result, report = self.convert({"circuit_breakers": breakers})
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn("future_field", messages(report, "route-refused"))
+        for policy, locality, named in (({"future_field": 1}, None, "load_assignment policy field(s) future_field"),
+                                        (None, {"zone": "a", "future_field": 1}, "locality field(s) future_field"),
+                                        ({"drop_overloads": [{"category": "secret-value"}]}, {"zone": "a"}, None)):
+            with self.subTest(policy=policy, locality=locality):
+                assignment = minimal_bootstrap({"prefix": "/"})["static_resources"]["clusters"][0]["load_assignment"]
+                assignment["endpoints"][0]["locality"] = locality
+                result, report = self.convert({"load_assignment": {**assignment, "policy": policy}})
+                self.assertEqual(live_routes(result.config) == [], named is not None)
+                self.assertIn(named or "", messages(report, "route-refused"))
+                self.assertEqual("load_assignment policy field(s) drop_overloads"
+                                 in messages(report, "envoy-fields-omitted"), named is None)
 
 
 class EnvoyCertificatesTest(unittest.TestCase):
@@ -251,7 +323,8 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
                                       {"transport_socket": TLS})
         self.assertEqual(self.active(result), {**self.COMMON, "probe_type": "grpc", "grpc_service_name": "s",
                                                "use_tls": True})
-        self.assertIn("grpc_health_check field(s) authority", messages(report, "envoy-health"))
+        self.assertIn("grpc_health_check field(s) authority. It asks the target address, so its result can differ.",
+                      messages(report, "envoy-health", "warning"))
         self.assertNotIn("a.example.com", messages(report, "envoy-health"))
 
     def test_expected_statuses(self):
@@ -278,7 +351,8 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
                                       endpoint={"health_check_config": {"port_value": 8081, "hostname": "secret-value"}})
         self.assertEqual(self.active(result)["http_path"], "/healthz")
         self.assertIn("no setting for health_checks field(s) unhealthy_interval; http_health_check field(s) "
-                      "codec_client_type, host, method; endpoint health_check_config field(s) hostname.",
+                      "codec_client_type, host, method; endpoint health_check_config field(s) hostname. It asks the "
+                      "target address with GET, so its result can differ.",
                       messages(report, "envoy-health", "warning"))
         # These can decide which endpoints count as healthy.
         self.assertIn("leaves out health_checks field(s) alt_port; http_health_check field(s) future_field; endpoint "
@@ -290,6 +364,39 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
                                         "reuse_connection": False})
         self.assertIn("health_checks field(s) interval_jitter, reuse_connection.", messages(report, "envoy-health"))
         self.assertNotIn("envoy-health", codes(report, "error"))
+
+    def test_every_omitted_field_is_named(self):
+        timing = ["healthy_edge_interval", "initial_jitter", "interval_jitter", "interval_jitter_percent",
+                  "no_traffic_interval", "unhealthy_edge_interval", "unhealthy_interval"]
+        unknown = [f"future_{number}" for number in range(9)]
+        _result, report = self.checked({"tcp_health_check": {}, **dict.fromkeys(timing, "77s"),
+                                        **dict.fromkeys(unknown, "secret-value")})
+        self.assertIn(f"health_checks field(s) {', '.join(timing)}.", messages(report, "envoy-health", "warning"))
+        self.assertIn(f"health_checks field(s) {', '.join(unknown)}, so", messages(report, "envoy-health", "error"))
+        self.assertNotIn("secret-value", messages(report, "envoy-health"))
+        self.assertNotIn("77", messages(report, "envoy-health"))
+
+    def test_threshold_differences_are_reported(self):
+        for check, counted in (({"http_health_check": {"path": "/healthz"}}, True), ({"grpc_health_check": {}}, True),
+                               ({"tcp_health_check": {}}, False)):
+            for threshold in (1, 3):
+                with self.subTest(check=check, threshold=threshold):
+                    result, report = self.checked({**check, "unhealthy_threshold": threshold})
+                    self.assertEqual(self.active(result)["unhealthy_threshold"], threshold)
+                    self.assertEqual("Ferrum counts every failed probe" in messages(report, "envoy-health", "warning"),
+                                     counted and threshold > 1)
+        for name, value, lowered in (("healthy_threshold", 10_001, True), ("unhealthy_threshold", 10_001, True),
+                                     ("healthy_threshold", 10_000, False)):
+            with self.subTest(name=name, value=value):
+                result, report = self.checked({"tcp_health_check": {}, name: value})
+                self.assertEqual(self.active(result)[name], 10_000)
+                self.assertEqual(f"check's {name} was lowered to 10000" in messages(report, "envoy-health", "warning"),
+                                 lowered)
+
+    def test_unknown_field_of_expected_statuses_is_an_error(self):
+        _result, report = self.checked({"http_health_check": {"path": "/healthz", "expected_statuses": [
+            {"start": 200, "end": 201, "future_field": 1}]}})
+        self.assertIn("expected_statuses entry field(s) future_field", messages(report, "envoy-health", "error"))
 
     def test_cluster_that_stops_serving_is_an_error(self):
         http = {"http_health_check": {"path": "/healthz"}}
@@ -317,7 +424,7 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
         port = endpoint["address"]["socket_address"]["port_value"]
         _result, report = self.checked(
             {"http_health_check": {"path": "/healthz", "method": "GET", "codec_client_type": "HTTP1"},
-             "reuse_connection": True, "always_log_health_check_failures": True},
+             "reuse_connection": True, "always_log_health_check_failures": True, "unhealthy_threshold": 1},
             endpoint={"health_check_config": {"port_value": port, "disable_active_health_check": False}})
         self.assertEqual(messages(report, "envoy-health"), "Active health checks mapped approximately.")
 
@@ -360,6 +467,33 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
         upstream, report = self.split([weaker], [{"tcp_health_check": {}}])
         self.assertIn("active", upstream["health_checks"])
         self.assertIn("receive", messages(report, "envoy-health", "error"))
+
+    def test_split_names_the_lost_fields_of_every_cluster(self):
+        http = {"path": "/healthz"}
+        _upstream, report = self.split([{"http_health_check": {**http, "host": "a.example.com"}}],
+                                       [{"http_health_check": {**http, "method": "HEAD"}}])
+        for ref, name in (("envoy cluster 'c'", "host"), ("envoy cluster 'd'", "method")):
+            self.assertIn(f"http_health_check field(s) {name}.", " ".join(
+                item.message for item in report.caveats if (item.ref, item.severity) == (ref, "warning")))
+
+    def test_splits_of_routes_with_one_name_keep_their_reports(self):
+        weaker = {"send": {"text": "50"}, "receive": [{"text": "4F"}]}
+        for checks in ((weaker, {}), ({}, weaker)):
+            with self.subTest(checks=checks):
+                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+                resources = doc["static_resources"]
+                cluster = resources["clusters"].pop()
+                hcm = resources["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+                routes = hcm["route_config"]["virtual_hosts"][0]["routes"] = []
+                for number, check in enumerate(checks):
+                    names = [f"c{number}", f"d{number}"]
+                    resources["clusters"] += [{**copy.deepcopy(cluster), "name": name,
+                                               "health_checks": [{**self.BASE, "tcp_health_check": check}]}
+                                              for name in names]
+                    routes.append({"name": "r", "match": {"path_separated_prefix": f"/p{number}"}, "route": {
+                        "weighted_clusters": {"clusters": [{"name": name, "weight": 50} for name in names]}}})
+                _result, report, _plan = migrate("envoy", yaml.safe_dump(doc))
+                self.assertIn("receive", messages(report, "envoy-health", "error"))
 
     def test_check_of_a_cluster_without_weight_is_no_error(self):
         weights = {"weighted_clusters": {"clusters": [{"name": "c", "weight": 0}, {"name": "d", "weight": 100}]}}

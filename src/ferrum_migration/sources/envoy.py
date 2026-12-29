@@ -26,7 +26,7 @@ from ..safe_load import load_structured
 from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
                      STREAMED_GRPC_RETRY_NOTE, STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, EnvoyHeaderRules,
                      PanicRule, SourceContext, apply_first_match_order, apply_termination_response_headers,
-                     check_route_budget, choose_main_port, compression_config,
+                     check_route_budget, choose_main_port, compression_config, cookie_attributes,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
                      envoy_sanitized_headers,
                      fault_injection_config, hash_on_value,
@@ -37,14 +37,16 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
                      retry_from_policy, selection_targets, seq,
                      split_csv, str_list,
                      streaming_body_limit_message)
-from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, COMMON_LB_CONFIG,
-                           COMMON_LB_LOCALITY_WEIGHTED, COMMON_LB_ZONE_AWARE, DATA_SOURCE,
+from .envoy_fields import (CIRCUIT_BREAKER_THRESHOLDS, CIRCUIT_BREAKERS, CLUSTER, CLUSTER_WEIGHT,
+                           COMMON_HTTP_OPTIONS, COMMON_LB_CONFIG,
+                           COMMON_LB_LOCALITY_WEIGHTED, COMMON_LB_PANIC_THRESHOLD, COMMON_LB_ZONE_AWARE, DATA_SOURCE,
                            DIRECT_RESPONSE, DIRECT_RESPONSE_BODY, ENDPOINT, EXTENSION, FILTER_CHAIN, HASH_POLICY,
-                           HASH_POLICY_CONNECTION, HASH_POLICY_COOKIE, HASH_POLICY_HEADER, HCM, HEALTH_CHECK,
-                           HEALTH_CHECK_CONFIG,
-                           HEALTH_CHECK_GRPC, HEALTH_CHECK_HTTP, HEALTH_CHECK_TCP, HTTP1_OPTIONS, HTTP_FILTER,
-                           LB_ENDPOINT, LISTENER,
-                           LISTENER_FILTER, LOAD_ASSIGNMENT, LOCALITY_ENDPOINTS, REDIRECT, ROUTE, ROUTE_ACTION,
+                           HASH_POLICY_CONNECTION, HASH_POLICY_COOKIE, HASH_POLICY_COOKIE_ATTRIBUTE,
+                           HASH_POLICY_HEADER, HCM, HEALTH_CHECK, HEALTH_CHECK_CONFIG,
+                           HEALTH_CHECK_GRPC, HEALTH_CHECK_HTTP, HEALTH_CHECK_STATUSES, HEALTH_CHECK_TCP,
+                           HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
+                           LISTENER_FILTER, LOAD_ASSIGNMENT, LOAD_ASSIGNMENT_POLICY, LOCALITY, LOCALITY_ENDPOINTS,
+                           MAX_REFUSED_NAMES, REDIRECT, ROUTE, ROUTE_ACTION,
                            ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, TLS_PARAMS, UPGRADE,
                            UPSTREAM_AUTO_SNI, UPSTREAM_CERTIFICATE, UPSTREAM_COMMON_TLS, UPSTREAM_HTTP_OPTIONS,
                            UPSTREAM_TLS, UPSTREAM_VALIDATION, UPSTREAM_VALIDATION_DEFAULTS, VIRTUAL_HOST,
@@ -395,7 +397,7 @@ class _Envoy:
         self.redirect_vhosts: list[tuple[str, list[str] | None, int | None, list[RouteSpec]]] = []
         self._cors_origin_cache: dict[int, tuple[Any, list[Any], str | None, str]] = {}
         self._cors_config_cache: dict[tuple, tuple[Any, dict | None, str | None]] = {}
-        # Cluster ref -> how its health checks are weaker in Ferrum, reported for the routes that use the cluster.
+        # Upstream key -> how its health check is weaker in Ferrum, reported for the upstreams that serve a route.
         self._weaker_health: dict[str, dict[str, None]] = {}
         # Hash policy key (as passed to _cluster and part of the upstream key) -> (hash_on, cookie config).
         self._hash_policies: dict[str, tuple[str, dict | None]] = {}
@@ -456,8 +458,8 @@ class _Envoy:
         unsupported = fields.unsupported(message)
         if not unsupported:
             return None
-        return (f"{fields.label} field(s) {field_names(unsupported)} are not supported and can change which requests "
-                "are served or what the backend receives")
+        return (f"{fields.label} field(s) {field_names(unsupported, MAX_REFUSED_NAMES)} are not supported and can "
+                "change which requests are served or what the backend receives")
 
     # -------------------------------------------------------------- listeners
 
@@ -568,8 +570,8 @@ class _Envoy:
             unsupported = LISTENER_FILTER.unsupported(listener_filter)
             if unsupported:
                 self.report.error("envoy-listener-filter-unsupported", ref,
-                                  f"Listener filter field(s) {field_names(unsupported)} are not migrated; listener "
-                                  "skipped (fail closed).")
+                                  f"Listener filter field(s) {field_names(unsupported, MAX_REFUSED_NAMES)} are not "
+                                  "migrated; listener skipped (fail closed).")
                 return
             kind = _kind(listener_filter)
             if kind == "proxy_protocol":
@@ -1504,6 +1506,7 @@ class _Envoy:
         spec.connect_timeout_ms = backend.get("connect")
         if hash_policies and spec.backend is not None \
                 and self.plan.upstreams[spec.backend.upstream_key].algorithm == "consistent_hashing":
+            self._report_shared_cookie(self.plan.upstreams[spec.backend.upstream_key], hash_on)
             report_lost_cookie_attributes(mapping(mapping(hash_policies[hash_entry - 1]).get("cookie")), self.report,
                                           "envoy-hash", ref)
             if len(hash_policies) > 1:
@@ -1984,11 +1987,15 @@ class _Envoy:
     def _hash_on(self, spec: RouteSpec, policies: list, ref: str) -> tuple[str | None, int]:
         """The key and the number of the first ``hash_policy`` entry that Ferrum can hash on."""
         hash_on, used = None, 0
+        # A cookie that one entry reads without a ttl belongs to the application, whatever the other entries say.
+        application_cookies = [cookie.get("name") for cookie in (mapping(mapping(policy).get("cookie"))
+                                                                 for policy in policies) if cookie.get("ttl") is None]
         for number, policy in enumerate(map(mapping, policies), start=1):
             header, cookie = mapping(policy.get("header")), mapping(policy.get("cookie"))
             connection = mapping(policy.get("connection_properties"))
             for fields, message in ((HASH_POLICY, policy), (HASH_POLICY_HEADER, header), (HASH_POLICY_COOKIE, cookie),
-                                    (HASH_POLICY_CONNECTION, connection)):
+                                    (HASH_POLICY_CONNECTION, connection),
+                                    *((HASH_POLICY_COOKIE_ATTRIBUTE, item) for item in cookie_attributes(cookie))):
                 problem = self._fields_problem(fields, message, ref)
                 if problem:
                     spec.refuse(problem)
@@ -2000,6 +2007,11 @@ class _Envoy:
                 if hash_on is None:
                     self.report.warning("envoy-hash", ref, "The hash header name is not an HTTP token Ferrum accepts; "
                                         "without another usable key, round robin is used (stickiness lost).")
+            elif cookie.get("name") and cookie.get("ttl") is not None and cookie["name"] in application_cookies:
+                self.report.warning("envoy-hash", ref, "Another hash_policy entry reads the same cookie without a ttl, "
+                                    "so the application sets it. Ferrum would replace it with its own binding, so "
+                                    "cookie hashing was not migrated; without another usable key, round robin is used "
+                                    "(stickiness lost).")
             elif cookie.get("name"):
                 cookie_hash, cookie_config = envoy_cookie_hash(cookie, self.report, "envoy-hash", ref)
                 if cookie_hash is not None:
@@ -2008,6 +2020,19 @@ class _Envoy:
             elif connection.get("source_ip"):
                 hash_on = "ip"
         return hash_on, used
+
+    def _report_shared_cookie(self, upstream: UpstreamSpec, hash_on: str | None) -> None:
+        """Report a route whose cookie settings differ from those of the first route with this cluster and cookie."""
+        kept, wanted = upstream.hash_on_cookie_config, self._hash_policies.get(hash_on or "", (None, None))[1]
+        if kept is None or wanted is None or kept == wanted:
+            return
+        weaker = _cookie_less_restricted(kept, wanted)
+        (self.report.error if weaker else self.report.warning)(
+            "envoy-hash-cookie-conflict", upstream.ref,
+            "Routes hash the same cookie into this cluster with different cookie settings (ttl, path or attributes). "
+            "Ferrum keeps one upstream with the first route's settings so the affinity stays shared"
+            + (", and they restrict the cookie less than this route's" if weaker else "")
+            + "; reconcile the cookie settings manually.")
 
     # ---------------------------------------------------------------- clusters
 
@@ -2030,19 +2055,8 @@ class _Envoy:
         hash_key, cookie_config = self._hash_policies.get(hash_on, (hash_on, None)) if hash_on else (None, None)
         # One upstream per cluster and hashing key: routes that hash the same cookie into one cluster share
         # Envoy's affinity, so they must share one Ferrum upstream (its bindings are per upstream). The first
-        # route's cookie policy is kept and a differing one is reported.
+        # route's cookie policy is kept and a differing one is reported (_report_shared_cookie).
         key = f"{name}|{hash_key}"
-        existing = self.plan.upstreams.get(key)
-        if existing is not None and existing.hash_on_cookie_config is not None and cookie_config is not None \
-                and existing.hash_on_cookie_config != cookie_config:
-            weaker = any(kept < wanted for kept, wanted in zip(_cookie_restrictions(existing.hash_on_cookie_config),
-                                                               _cookie_restrictions(cookie_config)))
-            (self.report.error if weaker else self.report.warning)(
-                "envoy-hash-cookie-conflict", ref,
-                "Routes hash the same cookie into this cluster with different cookie settings (ttl, path or "
-                "attributes). Ferrum keeps one upstream with the first route's settings so the affinity stays shared"
-                + (", and they restrict the cookie less than this route's" if weaker else "")
-                + "; reconcile the cookie settings manually.")
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls,
                                 source_destinations={f"envoy:{name}"})
@@ -2062,7 +2076,7 @@ class _Envoy:
                                         "use; using round robin.")
             elif policy not in ("ROUND_ROBIN", "LEAST_REQUEST", "RANDOM"):
                 self.report.warning("envoy-lb-policy", ref, "Load-balancing policy has no equivalent; round robin.")
-            spec.health_checks = self._health(raw, ref)
+            spec.health_checks = self._health(raw, ref, self._weaker_health.setdefault(key, {}))
             if scheme == "https" and spec.health_checks and spec.health_checks["active"].get("probe_type") != "tcp":
                 # Envoy probes through the cluster's transport socket; a Ferrum probe is plaintext unless told otherwise.
                 spec.health_checks["active"]["use_tls"] = True
@@ -2102,15 +2116,25 @@ class _Envoy:
     def _cluster_problems(self, raw: dict, ref: str) -> list[str]:
         """Cluster settings that decide which endpoints a request reaches or what is sent to them."""
         common_lb = mapping(raw.get("common_lb_config"))
+        panic_threshold = common_lb.get("healthy_panic_threshold")
+        breakers = mapping(raw.get("circuit_breakers"))
         problems = [self._fields_problem(CLUSTER, raw, ref), self._fields_problem(COMMON_LB_CONFIG, common_lb, ref),
                     self._fields_problem(COMMON_LB_ZONE_AWARE, mapping(common_lb.get("zone_aware_lb_config")), ref),
                     self._fields_problem(COMMON_LB_LOCALITY_WEIGHTED,
                                          mapping(common_lb.get("locality_weighted_lb_config")), ref),
+                    self._fields_problem(COMMON_LB_PANIC_THRESHOLD, mapping(panic_threshold), ref),
+                    self._fields_problem(CIRCUIT_BREAKERS, breakers, ref),
                     self._fields_problem(EXTENSION, mapping(raw.get("transport_socket")), ref)]
+        problems += [self._fields_problem(CIRCUIT_BREAKER_THRESHOLDS, mapping(entry), ref)
+                     for key in ("thresholds", "per_host_thresholds") for entry in seq(breakers.get(key))]
+        if _envoy_panic_threshold(panic_threshold) is None:
+            problems.append("common_lb_config has an invalid healthy_panic_threshold")
         assignment = mapping(raw.get("load_assignment"))
-        problems.append(self._fields_problem(LOAD_ASSIGNMENT, assignment, ref))
+        problems += [self._fields_problem(LOAD_ASSIGNMENT, assignment, ref),
+                     self._fields_problem(LOAD_ASSIGNMENT_POLICY, mapping(assignment.get("policy")), ref)]
         for locality in seq(assignment.get("endpoints")):
-            problems.append(self._fields_problem(LOCALITY_ENDPOINTS, mapping(locality), ref))
+            problems += [self._fields_problem(LOCALITY_ENDPOINTS, mapping(locality), ref),
+                         self._fields_problem(LOCALITY, mapping(mapping(locality).get("locality")), ref)]
             for lb_endpoint in seq(mapping(locality).get("lb_endpoints")):
                 endpoint = mapping(mapping(lb_endpoint).get("endpoint"))
                 socket = mapping(mapping(endpoint.get("address")).get("socket_address"))
@@ -2540,18 +2564,18 @@ class _Envoy:
         for spec in self.plan.routes:
             upstream = None if spec.skip or spec.refusals or spec.backend is None else \
                 self.plan.upstreams.get(spec.backend.upstream_key or "")
-            for message in self._weaker_health.get(upstream.ref, ()) if upstream is not None else ():
+            for message in self._weaker_health.get(upstream.key, ()) if upstream is not None else ():
                 self.report.error("envoy-health", upstream.ref, message,
                                   "Check that Ferrum's probe fails when the backend must not get requests, or monitor "
                                   "it separately.")
 
-    def _health(self, raw: dict, ref: str) -> dict | None:
-        weaker = self._weaker_health.setdefault(ref, {})
+    def _health(self, raw: dict, ref: str, weaker: dict[str, None]) -> dict | None:
+        """The active health check. ``weaker`` collects how it proves less than the source's."""
         checks = [mapping(check) for check in seq(raw.get("health_checks"))]
         if len(checks) > 1:
             weaker[f"The cluster has {len(checks)} health checks. Ferrum runs one: the first that it supports."] = None
         for check in checks:
-            probe = self._probe(check, ref)
+            probe = self._probe(check, weaker)
             if probe is None:
                 continue
             raw_healthy = check.get("healthy_threshold")
@@ -2568,12 +2592,27 @@ class _Envoy:
                      "healthy_threshold": max(1, min(healthy_thr, 10_000)),
                      "unhealthy_threshold": max(1, min(unhealthy_thr, 10_000))}
             criteria, unmapped = _unmapped_health_fields(check, raw)
+            tcp = probe.get("probe_type") == "tcp"
             if unmapped:
+                asks = "" if tcp else (" It asks the target address" + (" with GET" if "http_path" in probe else "")
+                                       + ", so its result can differ.")
                 self.report.warning("envoy-health", ref, "Active health checks mapped approximately. Ferrum's probe "
-                                    f"has no setting for {unmapped}.", "Check that the backends pass Ferrum's probe.")
+                                    f"has no setting for {unmapped}.{asks}",
+                                    "Check that Ferrum's probe passes and fails when the source's check does.")
             else:
                 self.report.warning("envoy-health", ref, "Active health checks mapped approximately.")
-            tcp = probe.get("probe_type") == "tcp"
+            if unhealthy_thr > 1 and not tcp:
+                # HealthCheckerImplBase setUnhealthy counts network failures and retriable statuses only.
+                self.report.warning("envoy-health", ref,
+                                    "unhealthy_threshold is copied, but Ferrum counts every failed probe toward it. "
+                                    "Envoy takes an endpoint out at once when it answers a probe with a failure other "
+                                    "than one of the retriable_statuses.",
+                                    "Lower unhealthy_threshold if such an endpoint must leave the rotation sooner.")
+            lowered = [name for name, value in (("healthy_threshold", healthy_thr),
+                                                ("unhealthy_threshold", unhealthy_thr)) if value > 10_000]
+            if lowered:
+                self.report.warning("envoy-health", ref, f"The active health check's {' and '.join(lowered)} was "
+                                    "lowered to 10000, Ferrum's maximum.")
             if tcp and _kind(raw.get("transport_socket")) == "tls":
                 criteria = "the TLS handshake" + (f"; {criteria}" if criteria else "")
             if criteria:
@@ -2590,7 +2629,7 @@ class _Envoy:
             return {"active": entry}
         return None
 
-    def _probe(self, check: dict, ref: str) -> dict | None:
+    def _probe(self, check: dict, weaker: dict[str, None]) -> dict | None:
         """What Ferrum probes for this check, or None when it has no such probe (reported)."""
         if isinstance(check.get("tcp_health_check"), dict):
             return {"probe_type": "tcp"}
@@ -2603,16 +2642,16 @@ class _Envoy:
         http = mapping(check.get("http_health_check"))
         path = http.get("path")
         if not isinstance(path, str):
-            self._weaker_health[ref]["The active health check is not an HTTP, TCP or gRPC check that Ferrum can run. "
-                                     + _CHECK_OMITTED] = None
+            weaker["The active health check is not an HTTP, TCP or gRPC check that Ferrum can run. "
+                   + _CHECK_OMITTED] = None
             return None
         if not path.startswith("/") or len(path.encode("utf-8")) > util.MAX_BACKEND_PATH_LENGTH \
                 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
-            self._weaker_health[ref]["The active health check's path is not representable. " + _CHECK_OMITTED] = None
+            weaker["The active health check's path is not representable. " + _CHECK_OMITTED] = None
             return None
         statuses = _expected_statuses(http.get("expected_statuses"))
         if statuses is None:
-            self._weaker_health[ref]["The active health check's expected_statuses is invalid. " + _CHECK_OMITTED] = None
+            weaker["The active health check's expected_statuses is invalid. " + _CHECK_OMITTED] = None
             return None
         return {"http_path": path, "healthy_status_codes": statuses}
 
@@ -2700,8 +2739,8 @@ class _Envoy:
                                                     if shared_check else None,
                                                     cycle_distorts=False)
             if shared_check:
-                self._weaker_health[spec.ref] = {
-                    message: None for member in members for message in self._weaker_health.get(member.ref, ())}
+                self._weaker_health[key] = {
+                    message: None for member in members for message in self._weaker_health.get(member.key, ())}
         # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
         self.plan.upstreams[key].cycle_distorts |= cycle_distorts
         return {"problems": [], "backend": BackendRef(scheme=first["backend"].scheme, upstream_key=key),
@@ -2745,7 +2784,8 @@ def _unmapped_health_fields(check: dict, raw: dict) -> tuple[str, str]:
             if value not in _ENVOY_PROBE_DEFAULTS.get(key, ())}
     messages = [(HEALTH_CHECK, check), (HEALTH_CHECK_HTTP, http),
                 (HEALTH_CHECK_TCP, mapping(check.get("tcp_health_check"))),
-                (HEALTH_CHECK_GRPC, mapping(check.get("grpc_health_check")))]
+                (HEALTH_CHECK_GRPC, mapping(check.get("grpc_health_check"))),
+                *((HEALTH_CHECK_STATUSES, mapping(item)) for item in seq(http.get("expected_statuses")))]
     for locality in map(mapping, seq(mapping(raw.get("load_assignment")).get("endpoints"))):
         if util.as_int(locality.get("priority", 0)):
             continue  # Failover endpoints are not migrated.
@@ -2768,10 +2808,25 @@ def _unmapped_health_fields(check: dict, raw: dict) -> tuple[str, str]:
     return first, second
 
 
-def _cookie_restrictions(config: dict) -> tuple[bool, int, bool]:
-    """How far ``Secure``, ``SameSite`` and a missing ``Domain`` restrict where a sticky cookie is sent."""
-    return (config.get("secure") is True, {"Lax": 1, "Strict": 2}.get(config.get("same_site"), 0),
-            "domain" not in config)
+def _cookie_less_restricted(kept: dict, wanted: dict) -> bool:
+    """Whether a browser sends the sticky cookie with the ``kept`` settings where the ``wanted`` ones forbid it.
+
+    RFC 6265: without a domain only the host that set the cookie gets it, a domain covers its subdomains, and a path
+    covers the paths below it. Browsers treat a missing ``SameSite`` as ``Lax`` or as ``None``.
+    """
+    if wanted.get("secure") is True and kept.get("secure") is not True:
+        return True
+    kept_site, wanted_site = ({"None": 0, "Lax": 2, "Strict": 3}.get(config.get("same_site"), 1)
+                              for config in (kept, wanted))
+    if kept_site < wanted_site:
+        return True
+    kept_domain, wanted_domain = (config.get("domain", "").lower().lstrip(".") for config in (kept, wanted))
+    if kept_domain and kept_domain != wanted_domain \
+            and not (wanted_domain and kept_domain.endswith("." + wanted_domain)):
+        return True
+    kept_path, wanted_path = kept["path"], wanted["path"]
+    return kept_path != wanted_path \
+        and not kept_path.startswith(wanted_path if wanted_path.endswith("/") else wanted_path + "/")
 
 
 def _envoy_lb_policy(raw: dict) -> str:
@@ -2847,6 +2902,8 @@ def _envoy_panic_threshold(value: Any) -> int | None:
     if value is None:
         return 50
     raw = value.get("value", 0.0) if isinstance(value, dict) and set(value) <= {"value"} else None
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)?", raw):  # ProtoJSON also accepts numbers as strings
+        raw = float(raw)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0.0 <= raw <= 100.0:
         return None
     return int(raw + 0.5)

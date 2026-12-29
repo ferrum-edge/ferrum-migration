@@ -415,12 +415,17 @@ def replaced_prefix_keeps_double_slash(kind: str, source_path: str | None, rewri
     return path != "/" and not path.endswith("/") and rewrite.endswith("/")
 
 
+def cookie_attributes(cookie: dict) -> list[dict]:
+    """The ``attributes`` entries of a hash cookie."""
+    raw = cookie.get("attributes")
+    return [mapping(item) for item in (raw if isinstance(raw, list) else [raw] if raw else [])]
+
+
 def _hash_cookie_attributes(cookie: dict) -> tuple[dict[str, Any], list[str]]:
     """The Ferrum settings for a hash cookie's ``attributes``, and the names of those that Ferrum cannot set."""
     config: dict[str, Any] = {}
     lost: set[str] = set()
-    raw = cookie.get("attributes")
-    for attribute in map(mapping, raw if isinstance(raw, list) else [raw] if raw else []):
+    for attribute in cookie_attributes(cookie):
         name, value = str(attribute.get("name") or "unnamed"), attribute.get("value")
         kind, same_site = name.lower(), value.capitalize() if isinstance(value, str) else ""
         if kind == "secure":
@@ -446,11 +451,11 @@ def report_lost_cookie_attributes(cookie: dict, report: Report, code: str, ref: 
 def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tuple[str | None, dict | None]:
     """Envoy ``hash_policy.cookie`` / Istio ``consistentHash.httpCookie`` into Ferrum cookie hashing.
 
-    Returns ``(hash_on, hash_on_cookie_config)``, or ``(None, None)`` (the caller falls back to round
-    robin; this function reports why). Envoy (``source/common/http/hash_policy.cc``) generates the
-    cookie only when ``ttl`` is set: ``Max-Age`` is the ttl's whole seconds, and a ttl under one second
-    (zero included) gives a session cookie; the cookie is ``HttpOnly`` with the configured ``path`` and ``attributes``
-    (see ``report_lost_cookie_attributes``).
+    Returns ``(hash_on, hash_on_cookie_config)``, or ``(None, None)`` (this function reports why; the caller
+    uses another key if the source has one, and round robin otherwise). Envoy
+    (``source/common/http/hash_policy.cc``) generates the cookie only when ``ttl`` is set: ``Max-Age`` is the ttl's
+    whole seconds, and a ttl under one second (zero included) gives a session cookie; the cookie is ``HttpOnly`` with
+    the configured ``path`` and ``attributes`` (see ``report_lost_cookie_attributes``).
 
     Without ``ttl`` the source only reads a cookie the application owns and hashes its value. Ferrum
     cannot do that: its cookie hashing resolves a gateway-issued binding, and a value it did not issue
