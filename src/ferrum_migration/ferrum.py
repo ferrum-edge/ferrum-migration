@@ -203,6 +203,8 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     candidates = _finalize_https_redirects(plan, routes, candidates, mode, options, report, staged_report,
                                            pre_closure_state)
     _assert_frontend_protocols(candidates, mode)
+    for final_route_report in plan.final_route_reports:
+        final_route_report()
     builder = _Builder(plan, options, report)
     config = builder.build(candidates)
     _assert_backend_tls_verified(config)
@@ -212,8 +214,6 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _report_deferred_listener_defaults(plan, candidates, mode, report)
     _report_timeout_semantics(plan, routes, report)
     _report_rejected_request_paths(routes, report)
-    for final_route_report in plan.final_route_reports:
-        final_route_report()
     stats = builder.stats(routes, candidates)
     stats["tls_only"] = tls_only
     stats["frontend_protocols"] = mode

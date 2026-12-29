@@ -430,14 +430,14 @@ class _Envoy:
         for info in infos:
             self._listener(info)
         self._resolve_https_redirects()
-        self._settle_shared_cookies()
         # Each route records its one source frontend (RouteSpec.protocols). The emitter keeps a plaintext
         # listener's routes off Ferrum's HTTPS listener (and vice versa) for every host, which also covers TLS
         # listeners that were skipped (RDS, filter_chain_match) after their port and certificate were recorded.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
-        # Counted once the emitter has applied its own refusals.
+        # Run once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
         self.plan.final_route_reports.append(self._report_weaker_health)
+        self.plan.final_route_reports.append(self._settle_shared_cookies)
         return self.plan
 
     def _report_retry_buffering(self) -> None:
@@ -2038,7 +2038,8 @@ class _Envoy:
 
     def _settle_shared_cookies(self) -> None:
         """Give each upstream the cookie settings of the first route that hashes into it, and report the routes whose
-        settings differ. A weighted split also creates the upstreams of its clusters, but does not hash into them."""
+        settings differ. Only routes that reach the output count: another one must not decide what a live route's
+        clients get. A weighted split also creates the upstreams of its clusters, but does not hash into them."""
         for spec, hash_on in self._cookie_routes:
             if spec.skip or spec.refusals or spec.backend is None:
                 continue
@@ -2076,8 +2077,8 @@ class _Envoy:
             return result
         hash_key = self._hash_policies.get(hash_on, (hash_on, None))[0] if hash_on else None
         # One upstream per cluster and hashing key: routes that hash the same cookie into one cluster share
-        # Envoy's affinity, so they must share one Ferrum upstream (its bindings are per upstream). The first
-        # route's cookie policy is kept and a differing one is reported (_settle_shared_cookies).
+        # Envoy's affinity, so they must share one Ferrum upstream (its bindings are per upstream). Its cookie policy
+        # follows once the routes are final (_settle_shared_cookies).
         key = f"{name}|{hash_key}"
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls,
