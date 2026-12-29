@@ -2906,12 +2906,12 @@ class _Nginx:
             route.refuse("serves local content (no proxy_pass/grpc_pass/return)")
             return route
         self._apply_proxy(route, proxy, scope, ref)
-        if scope.limit_rate_ref is not None and not route.refusals:
-            self.report.error("nginx-limit-rate", scope.limit_rate_ref,
-                              "limit_rate is not migrated: Ferrum does not limit the speed of a response, so clients "
-                              "can receive data faster than from NGINX.",
-                              "Limit the bandwidth in front of Ferrum or at the backend if clients rely on it being "
-                              "bounded.")
+        if scope.limit_rate_ref is not None:
+            route.caveats.append(("error", "nginx-limit-rate", scope.limit_rate_ref,
+                                  "limit_rate is not migrated: Ferrum does not limit the speed of a response, so "
+                                  "clients can receive data faster than from NGINX.",
+                                  "Limit the bandwidth in front of Ferrum or at the backend if clients rely on it "
+                                  "being bounded."))
         if access_config:
             route.plugins.insert(0, PluginSpec("ip_restriction", access_config, ref))
             self._ip_control(route, scope)
@@ -2963,11 +2963,7 @@ class _Nginx:
         added = scope.add_headers.on_answer(route.termination["status_code"], redirect=bool(own))
         if added.headers:
             route.termination["headers"] = {**own, **added.headers}
-        self._report_lost_headers(added)
-
-    def _report_lost_headers(self, headers: AnswerHeaders) -> None:
-        for entry in headers.lost:
-            self.report.add(*entry)
+        route.caveats += added.lost
 
     def _return_content_type(self, route: RouteSpec, scope: _Scope) -> str:
         """The Content-Type NGINX gives a ``return`` text response (ngx_http_set_content_type).
@@ -3230,11 +3226,12 @@ class _Nginx:
                         fail_timeout_raw = flag[13:]
                     elif flag.startswith("max_conns="):
                         if util.as_int(flag[10:]) != 0:
-                            self.report.error("nginx-upstream-max-conns", ref,
-                                              "max_conns is not migrated: Ferrum does not limit the connections to an "
-                                              "upstream target, so a server can receive more than from NGINX.",
-                                              "Limit the connections at the servers themselves, or bound the requests "
-                                              "in flight per target with Ferrum's adaptive_concurrency plugin.")
+                            spec.caveats.append((
+                                "error", "nginx-upstream-max-conns", ref,
+                                "max_conns is not migrated: Ferrum does not limit the connections to an upstream "
+                                "target, so a server can receive more than from NGINX.",
+                                "Limit the connections at the servers themselves, or bound the requests in flight per "
+                                "target with Ferrum's adaptive_concurrency plugin."))
                     elif flag != "resolve":  # Ferrum resolves target names again when their DNS records expire
                         self.report.warning("nginx-upstream-server-parameter", ref, "Upstream server parameter "
                                             f"{safe_label(flag.split('=', 1)[0], 40)} is not migrated.")
@@ -3386,7 +3383,7 @@ class _Nginx:
             rule, _problem = response_header_rule("remove", name)
             if rule:
                 response_rules.append(rule)
-        self._report_lost_headers(added)
+        route.caveats += added.lost
         response_rules += [{"operation": "update", "target": "header", "key": name, "value": value}
                            for name, value in added.headers.items()]
         replaced = sorted(set(scope.add_headers.replacing) - {name.lower() for name in hidden})

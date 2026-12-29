@@ -197,5 +197,54 @@ class IstioFinalRoutesTest(unittest.TestCase):
                     self.assertEqual(named(report, "istio-retry", fragment), reported)
 
 
+class NginxFinalRoutesTest(unittest.TestCase):
+    def convert(self, servers, upstream="server a.internal:8080;", **options):
+        result, report, _ = migrate("nginx", f"http {{ upstream pool {{ {upstream} }} {servers} }}", "nginx", **options)
+        assert_structurally_valid(self, result.config)
+        return [path for path, _hosts in live_routes(result.config)], report
+
+    def test_entries_need_a_live_route(self):
+        for code, setting, upstream in (
+                ("nginx-limit-rate", "limit_rate 100k;", "server a.internal:8080;"),
+                ("nginx-upstream-max-conns", "", "server a.internal:8080 max_conns=5;"),
+                ("nginx-add-header", "add_header Content-Security-Policy $policy;", "server a.internal:8080;")):
+            live = f"location /x/ {{ {setting} proxy_pass http://pool; }}"
+            refused = f"location /y/ {{ {setting} limit_conn z 1; proxy_pass http://pool; }}"
+            other = "location /z/ { proxy_pass http://b.internal:8080; }"
+            regex = "location ~ /x/v1 { proxy_pass http://b.internal:8080; }"
+            for locations, paths, reported in ((live, ["/x"], True), (live + refused, ["/x"], True),
+                                               (refused + live, ["/x"], True), (refused + other, ["/z"], False),
+                                               (live + regex, [], False)):
+                with self.subTest(code=code, locations=locations):
+                    found, report = self.convert(f"server {{ listen 80; {locations} }}", upstream)
+                    self.assertEqual(found, paths)
+                    self.assertEqual(named(report, code), reported)
+            for plain, secure, reported in ((live, other, False), (live, live, True), (other, live, True)):
+                with self.subTest(code=code, plain=plain, secure=secure):
+                    found, report = self.convert(
+                        "ssl_certificate /a.crt; ssl_certificate_key /a.key; server { listen 80 default_server; "
+                        "listen 443 ssl default_server; return 404; } server { listen 80; server_name a.example.com; "
+                        f"{plain} }} server {{ listen 443 ssl; server_name b.example.com; {secure} }}",
+                        upstream, tls_only=True)
+                    self.assertEqual(found, ["/z" if secure is other else "/x"])
+                    self.assertEqual(named(report, code), reported)
+
+    def test_connection_limit_needs_a_migrated_upstream(self):
+        for server in ("b.internal service=http resolve", "unix:/run/app.sock", "b.internal:99999"):
+            with self.subTest(server=server):
+                found, report = self.convert("server { listen 80; location /x/ { proxy_pass http://pool; } }",
+                                             f"server a.internal:8080 max_conns=5; server {server};")
+                self.assertEqual(found, [])
+                self.assertIn("route-refused", codes(report, "error"))
+                self.assertNotIn("nginx-upstream-max-conns", codes(report))
+
+    def test_lost_headers_of_an_answer_need_a_live_route(self):
+        for extra, reported in (("", True), ("limit_conn z 1; if ($slow) { return 503; }", False)):
+            with self.subTest(extra=extra):
+                _found, report = self.convert("server { listen 80; location = /x { add_header X-Frame-Options $frame; "
+                                              f"{extra} return 200 ok; }} }}")
+                self.assertEqual(named(report, "nginx-add-header"), reported)
+
+
 if __name__ == "__main__":
     unittest.main()
