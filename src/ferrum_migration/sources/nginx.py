@@ -21,7 +21,7 @@ from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec,
 from ..redact import safe_label
 from . import BARE_ADDRESSES_ASSERTION_FLAG
 from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, RATE_LIMIT_CAPPED_ACTION, SourceContext,
-                     check_route_budget, choose_main_port,
+                     add_termination_headers, check_route_budget, choose_main_port,
                      compression_config, correlation_id_header_ok, header_name_ok, header_value_ok,
                      is_edge_sensitive_template_header, rate_limit_capped_message, rate_limit_quantity,
                      replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
@@ -221,6 +221,15 @@ NEXT_UPSTREAM_CONDITIONS = {"error", "timeout", "invalid_header", "http_500", "h
 NGINX_IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"]
 #: NGINX's default client_max_body_size (1m).
 NGINX_DEFAULT_BODY_SIZE = 1024 * 1024
+#: Statuses that carry an ``add_header`` without ``always`` (ngx_http_headers_module).
+ADD_HEADER_STATUSES = frozenset({200, 201, 204, 206, 301, 302, 303, 304, 307, 308})
+#: Response headers that protect the user of a browser. Without one the migrated route is less strict than the source.
+BROWSER_PROTECTION_HEADERS = frozenset({
+    "clear-site-data", "content-security-policy", "cross-origin-embedder-policy", "cross-origin-opener-policy",
+    "cross-origin-resource-policy", "feature-policy", "permissions-policy", "referrer-policy",
+    "strict-transport-security", "x-content-type-options", "x-frame-options", "x-permitted-cross-domain-policies",
+    "x-xss-protection",
+})
 HTTP_REF = "nginx http"
 #: What the operator checks before giving the ``BARE_ADDRESSES_ASSERTION_FLAG`` statement
 #: (shared by the error actions and the warning).
@@ -2708,6 +2717,7 @@ class _Nginx:
             return route
         if deny_all:
             route.termination = {"status_code": 403, "content_type": "application/json", "message": "Forbidden"}
+            self._termination_headers(route, scope)
             return route
         if proxy is None:
             route.refuse("serves local content (no proxy_pass/grpc_pass/return)")
@@ -2755,6 +2765,29 @@ class _Nginx:
                 route.refuse("the effective default_type is not a representable Content-Type value")
                 return
             route.termination = {"status_code": code, "content_type": content_type, "body": value}
+        self._termination_headers(route, scope)
+
+    def _termination_headers(self, route: RouteSpec, scope: _Scope) -> None:
+        """Put the scope's ``add_header`` values on a response NGINX sends itself (``return``, ``deny all``)."""
+        headers: list[tuple[str, str]] = []
+        for entry in scope.arrays.get("add_header", []):
+            if "always" not in entry[2:] and route.termination["status_code"] not in ADD_HEADER_STATUSES:
+                continue
+            if len(entry) < 2 or "$" in entry[1]:
+                self._add_header_lost(route.ref, entry[0] if entry else "", "its value depends on variables")
+            elif entry[1]:  # NGINX sends no header for an empty value
+                headers.append((entry[0], entry[1]))
+        for name, problem in add_termination_headers(route.termination, headers):
+            self._add_header_lost(route.ref, name, problem)
+
+    def _add_header_lost(self, ref: str, name: str, problem: str) -> None:
+        message = f"add_header {safe_label(name, 40)} was not migrated ({problem})."
+        if name.lower() in BROWSER_PROTECTION_HEADERS:
+            self.report.error("nginx-add-header", ref, f"{message} Browsers no longer get the protection it asks for.",
+                              "Give the header one fixed value in a copy of the input and convert again, or add it to "
+                              "the migrated route.")
+        else:
+            self.report.warning("nginx-add-header", ref, message)
 
     def _return_content_type(self, route: RouteSpec, scope: _Scope) -> str:
         """The Content-Type NGINX gives a ``return`` text response (ngx_http_set_content_type).
@@ -3135,7 +3168,7 @@ class _Nginx:
         response_rules: list[dict] = []
         for entry in scope.arrays.get("add_header", []):
             if len(entry) < 2 or "$" in entry[1]:
-                self.report.warning("nginx-add-header", ref, "An add_header with variables was not migrated.")
+                self._add_header_lost(ref, entry[0] if entry else "", "its value depends on variables")
                 continue
             rule, problem = response_header_rule("update", entry[0], entry[1])
             if rule:
@@ -3144,7 +3177,7 @@ class _Nginx:
                     self.report.warning("nginx-add-header-always", ref, "add_header applied only to 2xx/3xx in NGINX; "
                                         "Ferrum sets it on every response.")
             else:
-                self.report.warning("nginx-add-header", ref, f"add_header not migrated ({problem}).")
+                self._add_header_lost(ref, entry[0], problem or "invalid header")
         for entry in scope.arrays.get("proxy_hide_header", []):
             if entry:
                 rule, _problem = response_header_rule("remove", entry[0])

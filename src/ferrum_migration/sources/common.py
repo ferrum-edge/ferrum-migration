@@ -990,6 +990,34 @@ def apply_termination_response_headers(
     spec.termination = term
 
 
+def add_termination_headers(termination: dict, headers: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Add response headers with fixed values to a ``request_termination`` config.
+
+    Returns ``(name, problem)`` for every header Ferrum cannot send there; the caller reports them.
+    """
+    added = dict(termination.get("headers") or {})
+    lost: list[tuple[str, str]] = []
+    for name, value in headers:
+        rule, problem = response_header_rule("update", name, value)
+        if rule is not None:
+            key = rule["key"]
+            if key in _TERMINATION_RESERVED_HEADERS or key.startswith(("x-ferrum-", "grpc-")):
+                problem = f"response header {key} cannot be set on Ferrum request_termination"
+            elif not header_value_ok(value, strict_ws=True) or len(value) > _TERMINATION_MAX_HEADER_VALUE_BYTES:
+                problem = f"response header {key} has a value Ferrum cannot represent"
+            elif added.get(key, value) != value:
+                problem = f"response header {key} is set more than once, and Ferrum sends one value"
+            elif key not in added and len(added) >= _TERMINATION_MAX_HEADERS:
+                problem = f"Ferrum request_termination sends at most {_TERMINATION_MAX_HEADERS} headers"
+        if rule is None or problem:
+            lost.append((name, problem or "invalid header"))
+        else:
+            added[key] = value
+    if added:
+        termination["headers"] = added
+    return lost
+
+
 # ----------------------------------------------------------------- CORS
 
 def _cors_prefix_is_effectively_universal(prefix: str) -> bool:
