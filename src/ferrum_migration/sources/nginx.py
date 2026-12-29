@@ -19,7 +19,7 @@ from ..envprofile import writable_setting
 from ..errors import InputError
 from ..limits import Limits
 from ..model import (AnswerHeaders, BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target,
-                     TlsSpec, UpstreamSpec)
+                     TlsSpec, UpstreamSpec, upstream_key)
 from ..redact import safe_label
 from . import BARE_ADDRESSES_ASSERTION_FLAG
 from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, RATE_LIMIT_CAPPED_ACTION, SourceContext,
@@ -3018,7 +3018,7 @@ class _Nginx:
                 route.refuse("backend host/port is invalid")
                 return
             if scheme == "https" and (tls.sni or tls.san_allow_list):
-                key = f"direct:{parsed[0]}:{parsed[1]}|{scheme}|{tls.key()}"
+                key = "direct:" + upstream_key(*parsed, scheme, tls.key())
                 if key not in self.plan.upstreams:
                     self.plan.upstreams[key] = UpstreamSpec(
                         key=key, name=f"{parsed[0]}-{parsed[1]}", ref=ref,
@@ -3178,7 +3178,7 @@ class _Nginx:
         return tls, problems
 
     def _upstream(self, name: str, tls: TlsSpec, scheme: str) -> str | None:
-        key = f"{name}|{scheme}|{tls.key()}"
+        key = upstream_key(name, scheme, tls.key())
         if key in self.plan.upstreams:
             return key
         block = self.upstream_blocks[name]

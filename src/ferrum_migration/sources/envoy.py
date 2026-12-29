@@ -20,7 +20,8 @@ from typing import Any
 
 from .. import util
 from ..errors import InputError
-from ..model import BackendRef, HostScope, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import (BackendRef, HostScope, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec,
+                     upstream_key)
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
@@ -2074,7 +2075,7 @@ class _Envoy:
         # One upstream per cluster and hashing key: routes that hash the same cookie into one cluster share
         # Envoy's affinity, so they must share one Ferrum upstream (its bindings are per upstream). Its cookie policy
         # follows once the routes are final (_settle_shared_cookies).
-        key = f"{name}|{hash_key}"
+        key = upstream_key(name, hash_key)
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls,
                                 source_destinations={f"envoy:{name}"})

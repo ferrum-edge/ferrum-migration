@@ -52,7 +52,7 @@ from typing import Any
 
 from .. import matching, util
 from ..errors import InputError
-from ..model import BackendRef, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import BackendRef, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec, upstream_key
 from ..redact import safe_label
 from ..safe_load import load_structured
 from . import CONTROLS_ASSERTION_FLAG
@@ -2129,7 +2129,7 @@ class _Traefik:
         if len(targets) == 1 and not health and not sticky and not (scheme == "https" and (tls.sni or tls.san_allow_list)):
             result["backend"] = BackendRef(scheme=scheme, host=targets[0].host, port=targets[0].port, tls=tls)
             return result
-        key = f"{name}|{scheme}|{tls.key()}"
+        key = upstream_key(name, scheme, tls.key())
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls, health_checks=health)
             strategy = lb.get("strategy")

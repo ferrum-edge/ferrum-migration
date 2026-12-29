@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -18,10 +19,13 @@ class TlsSpec:
     san_allow_list: list[str] = field(default_factory=list)
 
     def key(self) -> str:
-        return "|".join([
-            "v" if self.verify else "nv", self.ca_path or "", self.client_cert_path or "",
-            self.client_key_path or "", self.sni or "", ",".join(self.san_allow_list),
-        ])
+        return upstream_key(self.verify, self.ca_path or "", self.client_cert_path or "", self.client_key_path or "",
+                            self.sni or "", self.san_allow_list)
+
+
+def upstream_key(*parts: object) -> str:
+    """One string for ``parts``. Names and paths of the input can hold any separator, so the parts are not joined."""
+    return json.dumps(parts, sort_keys=True)
 
 
 #: Ferrum's TLS 1.3 and TLS 1.2 cipher suites in its default order, the key exchange groups it can be told to use, and

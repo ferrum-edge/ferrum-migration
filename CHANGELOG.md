@@ -119,6 +119,8 @@ output.
 
 ### Fixed
 
+- **Upstreams:** Envoy, Istio, NGINX and Traefik backends whose names, certificate paths or cookie names contain `|`
+  always get upstreams of their own.
 - **NGINX:** Answers that Ferrum sends itself carry the `add_header` values that apply to them: `return` and `deny
   all` locations, the redirect of a bare path, and the 404 for a path that no location matches. As in NGINX, a header
   without `always` is sent only with certain statuses. Requests that no route takes get a 404 with the headers that
