@@ -49,8 +49,8 @@ from .envoy_fields import (CIRCUIT_BREAKER_THRESHOLDS, CIRCUIT_BREAKERS, CLUSTER
                            MAX_REFUSED_NAMES, REDIRECT, ROUTE, ROUTE_ACTION,
                            ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, TLS_PARAMS, UPGRADE,
                            UPSTREAM_AUTO_SNI, UPSTREAM_CERTIFICATE, UPSTREAM_COMMON_TLS, UPSTREAM_HTTP_OPTIONS,
-                           UPSTREAM_TLS, UPSTREAM_VALIDATION, UPSTREAM_VALIDATION_DEFAULTS, VIRTUAL_HOST,
-                           WEIGHTED_CLUSTERS, MessageFields, field_names, present)
+                           UPSTREAM_SAN, UPSTREAM_TLS, UPSTREAM_VALIDATION, UPSTREAM_VALIDATION_DEFAULTS,
+                           VIRTUAL_HOST, WEIGHTED_CLUSTERS, MessageFields, field_names, present)
 from .listener_tls import record_listener_tls, restricts_ferrum, version_range
 
 PLATFORM = "envoy"
@@ -361,23 +361,27 @@ def _http_option_holders(raw: dict) -> list[dict]:
             if present(holder.get("upstream_http_protocol_options"))]
 
 
-def _same_server_names(raw: dict, sni: str | None, auto_host_sni: bool) -> bool:
-    """Whether Envoy and Ferrum send every endpoint of a cluster the same DNS name as TLS server name.
+def _same_server_names(raw: dict, targets: list[Target], sni: str | None, auto_host_sni: bool) -> bool:
+    """Whether Envoy and Ferrum send every endpoint of a cluster that has a target the same DNS name as TLS server name.
 
     Envoy sends ``sni``. With ``auto_host_sni`` the endpoint's ``hostname`` comes first, which is its address when a DNS
     cluster does not set it. Ferrum sends ``sni``, or the address when there is none.
     """
     dns_cluster = str(raw.get("type", "STATIC")).upper() in ("STRICT_DNS", "LOGICAL_DNS")
+    addresses = {(target.host, target.port) for target in targets}
     endpoints = [mapping(mapping(item).get("endpoint"))
                  for locality in seq(mapping(raw.get("load_assignment")).get("endpoints"))
                  for item in seq(mapping(locality).get("lb_endpoints"))]
     for endpoint in endpoints:
-        address = mapping(mapping(endpoint.get("address")).get("socket_address")).get("address")
+        socket = mapping(mapping(endpoint.get("address")).get("socket_address"))
+        address = socket.get("address")
+        if not isinstance(address, str) or (address, util.parse_port(socket.get("port_value"))) not in addresses:
+            continue  # it gets no requests from Ferrum
         hostname = (endpoint.get("hostname") or (address if dns_cluster else None)) if auto_host_sni else None
         sent = hostname or sni
         if util.backend_tls_san_kind(sent) != "DNS" or sent.lower() != str(sni or address).lower():
             return False
-    return bool(endpoints)
+    return bool(addresses)
 
 
 def _only_upstream_codec(filters: Any) -> bool:
@@ -537,7 +541,8 @@ class _Envoy:
                                 "suggested.")
         else:
             version = "v2" if "V1" in disallowed else "v1" if "V2" in disallowed else "auto"
-            self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol is only suggested in ferrum.conf.")
+            self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol is only suggested in ferrum.conf, and "
+                                "not in a cp profile.")
         if config.get("rules") or config.get("pass_through_tlvs"):
             self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol TLV rules are not migrated.")
         if settings.proxy_protocol and settings.proxy_protocol_version != version:
@@ -2045,7 +2050,7 @@ class _Envoy:
         if raw.get("cluster_type") or cluster_type not in ("STATIC", "STRICT_DNS", "LOGICAL_DNS"):
             return {"problems": [f"cluster {safe_label(name, 48)} uses dynamic or custom discovery"]}
         targets, problems, left_out, locality_dropped = self._endpoints(raw, ref)
-        tls, scheme, tls_problems = self._upstream_tls(raw, ref)
+        tls, scheme, tls_problems = self._upstream_tls(raw, targets, ref)
         problems += tls_problems + self._cluster_problems(raw, ref)
         result: dict[str, Any] = {"problems": problems}
         connect = util.proto_duration_ms(raw.get("connect_timeout")) if raw.get("connect_timeout") else 5_000
@@ -2387,7 +2392,7 @@ class _Envoy:
         return ("the healthy endpoints carry only part of the load and Envoy sends the rest to a failover priority, "
                 "which Ferrum does not reproduce")
 
-    def _upstream_tls(self, raw: dict, ref: str) -> tuple[TlsSpec, str, list[str]]:
+    def _upstream_tls(self, raw: dict, targets: list[Target], ref: str) -> tuple[TlsSpec, str, list[str]]:
         if raw.get("transport_socket_matches"):
             return TlsSpec(), "http", ["cluster transport_socket_matches is not migrated"]
         if not present(raw.get("transport_socket")):
@@ -2463,6 +2468,10 @@ class _Envoy:
                     if not isinstance(typed_matcher, dict):
                         problems.append("malformed typed SAN matcher")
                         continue
+                    problem = self._fields_problem(UPSTREAM_SAN, typed_matcher, ref)
+                    if problem:
+                        problems.append(problem)
+                        continue
                     san_type = str(typed_matcher.get("san_type", "")).upper()
                     matcher = typed_matcher.get("matcher")
                     if san_type not in ("DNS", "IP_ADDRESS"):
@@ -2507,7 +2516,9 @@ class _Envoy:
         certificates = common.get("tls_certificates")
         if present(certificates) and not isinstance(certificates, list):
             problems.append("tls_certificates cannot be read")
-        for cert in map(mapping, seq(certificates)[:1]):
+        if len(seq(certificates)) > 1:
+            problems.append("several client certificates (tls_certificates) are not supported")
+        for cert in map(mapping, seq(certificates)):
             chain = _message(cert, "certificate_chain", problems)
             key = _message(cert, "private_key", problems)
             problems += filter(None, [self._fields_problem(UPSTREAM_CERTIFICATE, cert, ref),
@@ -2525,11 +2536,11 @@ class _Envoy:
                 problems.append("sni cannot be read")
         auto = [mapping(holder["upstream_http_protocol_options"]) for holder in _http_option_holders(raw)]
         if any(_may_be_true(options.get("auto_san_validation")) for options in auto):
-            problems.append("auto_san_validation checks backend certificates against the host of each request, which "
-                            "Ferrum does not do")
+            problems.append("auto_san_validation checks backend certificates against the server name Envoy takes from "
+                            "each request, which Ferrum does not do")
         if _may_be_true(config.get("auto_sni_san_validation")) and (
                 any(_may_be_true(options.get("auto_sni")) for options in auto)
-                or not _same_server_names(raw, tls.sni, _may_be_true(config.get("auto_host_sni")))):
+                or not _same_server_names(raw, targets, tls.sni, _may_be_true(config.get("auto_host_sni")))):
             # Ferrum checks the certificate against the server name it sends (src/tls/backend.rs), so it makes the same
             # check when that name is the one Envoy sends.
             problems.append("auto_sni_san_validation checks backend certificates against the server name that Envoy "
@@ -2540,9 +2551,9 @@ class _Envoy:
         """Report the session and protocol limits of an UpstreamTlsContext that Ferrum has no setting for."""
         if config.get("max_session_keys") is not None and not _proto_uint32(config["max_session_keys"]):
             self.report.error("envoy-upstream-tls", ref,
-                              "max_session_keys turns TLS session resumption off, so Envoy checks the backend's "
-                              "certificate on every new connection. Ferrum resumes sessions without that check and has "
-                              "no setting for it.",
+                              "max_session_keys turns TLS session resumption off, so Envoy makes a full handshake for "
+                              "every new connection, with the certificate check that the cluster configures. Ferrum "
+                              "resumes sessions, which skips that, and has no setting for it.",
                               "Turn session resumption off in the backend, or accept resumed sessions.")
         protocols = common.get("alpn_protocols")
         if not present(protocols):
@@ -2550,13 +2561,14 @@ class _Envoy:
         listed = {str(name) for name in seq(protocols)}
         if "h2" not in listed:
             self.report.error("envoy-upstream-tls", ref,
-                              "alpn_protocols does not list h2. Ferrum offers h2 and http/1.1, so it uses HTTP/2 with a "
-                              "backend that supports it.",
-                              "Turn HTTP/2 off in the backend, or accept HTTP/2 to it.")
+                              "alpn_protocols does not list h2. Ferrum offers h2 and http/1.1, so the backend can "
+                              "select HTTP/2.",
+                              "Set pool_enable_http2 to false on the migrated routes, turn HTTP/2 off in the backend, "
+                              "or accept HTTP/2 to it.")
         elif listed != {"h2", "http/1.1"}:
             self.report.warning("envoy-upstream-tls", ref,
-                                "alpn_protocols is not migrated. Ferrum offers h2 and http/1.1, so the backend chooses "
-                                "between these two.")
+                                "alpn_protocols is not migrated. Ferrum offers h2 and http/1.1, and the backend "
+                                "selects the version.")
 
     def _report_weaker_health(self) -> None:
         """Only for upstreams that serve a route: a split that loses its checks has its own report, and a cluster

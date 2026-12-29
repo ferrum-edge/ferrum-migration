@@ -710,6 +710,12 @@ class CliTest(unittest.TestCase):
                                      basic_auth)
                     self.assertEqual(any(step.startswith("Provide the frontend certificate and key paths")
                                          for step in before), platform == "nginx" and mode != "cp")
+                    # Every step that clears the environment keeps the secret in either form.
+                    clears = [step for step in steps
+                              if "make sure nothing else sets them" in step or "no FERRUM_* variable is set" in step]
+                    self.assertEqual(len(clears), 2 if mode == "file" else 1)
+                    for step in clears:
+                        self.assertIn("FERRUM_BASIC_AUTH_HMAC_SECRET or ", step)
                     # The Markdown report lists the same steps in the same order.
                     markdown = self.read(out, "migration-report.md")
                     self.assertLess(markdown.index("Put every certificate, key and CA file"),

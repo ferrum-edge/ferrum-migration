@@ -1034,12 +1034,17 @@ def apply_termination_response_headers(
     spec.termination = term
 
 
+#: Response headers whose values are a list, so that several of them mean the same as one with a comma between them.
+_LIST_RESPONSE_HEADERS = frozenset({"cache-control", "content-security-policy"})
+
+
 def fixed_response_headers(headers: Iterable[tuple[str, str]], *, local: bool = False, present: Collection[str] = (),
                            ) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
     """The headers with fixed values that Ferrum can add to a response, by lower-case name.
 
     ``local``: Ferrum sends the response itself (``request_termination``) and it already has the headers ``present``;
-    otherwise a ``response_transformer`` adds them to the backend's response. Ferrum sends one value for each name.
+    otherwise a ``response_transformer`` adds them to the backend's response. Ferrum sends one value for each name, so
+    the values of a list header are joined.
     Also returns ``(name, value, problem)`` for every header that cannot be added. The problem does not contain the
     name, so that a caller can list the headers that share it.
     """
@@ -1048,13 +1053,16 @@ def fixed_response_headers(headers: Iterable[tuple[str, str]], *, local: bool = 
     for name, value in headers:
         problem = _response_header_problem(name, value)
         key = name.lower()
+        joined = key in _LIST_RESPONSE_HEADERS and kept.get(key, value) != value
+        if joined:
+            value = f"{kept[key]}, {value}"
         if problem is None and local:
             if key in _TERMINATION_RESERVED_HEADERS or key.startswith(("x-ferrum-", "grpc-")):
                 problem = "Ferrum does not accept the header on an answer it sends itself"
             elif not header_value_ok(value, strict_ws=True) or len(value) > _TERMINATION_MAX_HEADER_VALUE_BYTES:
                 problem = "Ferrum does not accept the value on an answer it sends itself"
         if problem is None:
-            if key in present or kept.get(key, value) != value:
+            if key in present or not joined and kept.get(key, value) != value:
                 problem = "it is set more than once, and Ferrum sends one value for each header"
             elif local and key not in kept and len(kept) + len(present) >= _TERMINATION_MAX_HEADERS:
                 problem = f"Ferrum adds at most {_TERMINATION_MAX_HEADERS} headers to an answer it sends itself"

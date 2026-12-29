@@ -109,10 +109,13 @@ def _words(value: Any) -> str:
 
 
 def restricts_ferrum(versions: tuple[bool, bool] | None, suites: Any, groups: Any) -> bool:
-    """Whether a source TLS client accepts less than Ferrum's defaults do, or cannot be compared with them."""
+    """Whether a source TLS client accepts less than Ferrum's defaults do, or cannot be compared with them.
+
+    ``versions``: whether it accepts TLS 1.2 and TLS 1.3 (None: unreadable). Ferrum offers both.
+    """
     suites, groups = _words(suites), _words(groups)
     accepted = exchange_groups(groups) if groups else frozenset(KEY_EXCHANGE_GROUPS)
-    return (versions is None or not versions[0]
+    return (versions is None or not all(versions)
             or bool(suites) and tls12_suites(suites) != frozenset(TLS12_SUITES)
             or accepted is None or not accepted >= DEFAULT_KEY_EXCHANGE_GROUPS)
 

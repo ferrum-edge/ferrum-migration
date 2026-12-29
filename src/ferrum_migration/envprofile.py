@@ -395,8 +395,8 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                     "over env_file), Kubernetes `env` entries and later envFrom sources, and FERRUM_*_SOURCE aliases "
                     "(for example FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE, which wins over the *_PATH setting). "
                     f"Make later changes to active settings in {ENV_FILE_NAME} as well as ferrum.conf. Keep secret "
-                    "*_FILE variables (for example FERRUM_BASIC_AUTH_HMAC_SECRET_FILE) in the environment: Ferrum reads "
-                    "them only from there.")
+                    "variables (for example FERRUM_BASIC_AUTH_HMAC_SECRET or FERRUM_BASIC_AUTH_HMAC_SECRET_FILE) in "
+                    "the environment: Ferrum reads *_FILE variables only from there.")
     if run_mode == "cp":
         steps.append(f"Environment variables override ferrum.conf: Ferrum Edge reads it only for settings the "
                      f"environment does not set, and the official Ferrum Edge container image sets "
@@ -434,13 +434,14 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
     if run_mode == "file":
         steps.append(f"Validate offline: `ferrum-edge validate --mode file --settings ferrum.conf --spec {resources_name}`.")
         steps.append(f"Try it: `ferrum-edge run --mode file --settings ferrum.conf --spec {resources_name}` in a shell "
-                     "where no FERRUM_* variable other than secret *_FILE settings is set, or in a container: "
+                     "where no FERRUM_* variable is set except secrets (for example FERRUM_BASIC_AUTH_HMAC_SECRET or a "
+                     "*_FILE variable), or in a container: "
                      f"`docker run --user \"$(id -u):$(id -g)\" --env-file {ENV_FILE_NAME} -v \"$PWD\":/cfg:ro "
                      f"docker.io/ferrumedge/ferrum-edge:v1.5.0 run --mode file --settings /cfg/ferrum.conf --spec /cfg/{resources_name}`. "
                      "The output files are private to you (mode 0600), so the container runs as your user to read "
                      "them; also mount the certificate files at the paths the profile names (readable by that user), "
-                     "pass secret *_FILE variables with -e and mount their files, and publish the ports the profile "
-                     "sets.")
+                     "pass secret variables with -e and mount the files that *_FILE variables name, and publish the "
+                     "ports the profile sets.")
     else:
         steps.append(f"Validate the resources in file mode first: `ferrum-edge validate -m file -c {resources_name}`.")
         steps.append("Import them through Ferrum's Admin API yourself. First convert them to JSON and drop the "
@@ -457,8 +458,8 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
         steps.append("This tool performs no network I/O, never connects to a live database, and has not "
                      "runtime-tested either import path.")
     if basic_auth_used:
-        steps.append("Create Basic-auth credentials in Ferrum's hmac_sha256 format with the secret of "
-                     "FERRUM_BASIC_AUTH_HMAC_SECRET_FILE; source password hashes cannot be converted.")
+        steps.append("Create Basic-auth credentials in Ferrum's hmac_sha256 format with that Basic-auth HMAC secret; "
+                     "source password hashes cannot be converted.")
     if secrets_emitted:
         steps.append(f"{resources_name} contains {secrets_emitted} plaintext credential(s): keep it private "
                      "(mode 0600) and never commit it.")

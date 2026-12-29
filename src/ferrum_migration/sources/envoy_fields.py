@@ -323,7 +323,8 @@ UPSTREAM_COMMON_TLS = MessageFields(
 )
 TLS_PARAMS = MessageFields("tls_params", read=_names("tls_minimum_protocol_version tls_maximum_protocol_version",
                                                      "cipher_suites ecdh_curves"))
-# Known fields of the validation context that are not listed narrow what Envoy accepts; their defaults do not.
+# The other known fields of the validation context change which certificates Envoy accepts, unless they are at their
+# default. Ferrum has no setting for them.
 UPSTREAM_VALIDATION = MessageFields(
     "upstream validation_context",
     read=_names("trusted_ca match_subject_alt_names match_typed_subject_alt_names"))
@@ -332,6 +333,7 @@ UPSTREAM_VALIDATION_DEFAULTS = {
     "require_signed_certificate_timestamp": (False, {"value": False}),
     "trust_chain_verification": ("VERIFY_TRUST_CHAIN", 0),
 }
+UPSTREAM_SAN = MessageFields("match_typed_subject_alt_names entry", read=_names("san_type matcher"))
 # ocsp_staple and signed_certificate_timestamp only matter to a TLS server.
 UPSTREAM_CERTIFICATE = MessageFields("upstream tls_certificates entry", read=_names("certificate_chain private_key"),
                                      inert=_names("watched_directory ocsp_staple signed_certificate_timestamp"))

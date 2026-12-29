@@ -16,7 +16,7 @@ from ferrum_migration.cli import main as cli_main
 from ferrum_migration.envprofile import render
 from ferrum_migration.errors import InputError
 from ferrum_migration.limits import Limits
-from ferrum_migration.sources.nginx import parse
+from ferrum_migration.sources.nginx import parse, tokenize
 
 
 def nginx(text, **kwargs):
@@ -4782,12 +4782,16 @@ class NginxReturnContentTypeTest(unittest.TestCase):
         self.assertEqual(status["=/bare"], "refused")
 
     def test_default_type_whitespace_and_escapes(self):
-        # Ferrum accepts surrounding whitespace in content_type; escapes are not decoded, so they fail closed.
+        # Ferrum accepts surrounding whitespace in content_type, but no line break.
         result, _, _ = self._convert("", "", "location = /a { default_type 'application/json '; return 200 '{}'; }")
         self.assertEqual(self._content_type(result, "=/a").strip(), "application/json")
-        result, _, _ = self._convert("", "", "location = /b { default_type 'application/json; profile=\\\"x\\\"'; "
-                                             "return 200 '{}'; }")
-        self.assertEqual(one_proxy(self, result.config, "=/b")["labels"]["ferrum-migration/status"], "refused")
+        result, _, _ = self._convert("", "types { 'application/x\\ty' json; }",
+                                     "location = /b { default_type 'application/json; profile=\\\"x\\\"'; "
+                                     "return 200 '{}'; } location = /b.json { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/b"), 'application/json; profile="x"')
+        self.assertEqual(self._content_type(result, "=/b.json"), "application/x\ty")
+        result, _, _ = self._convert("", "", "location = /c { default_type 'a/b\\nc'; return 200 '{}'; }")
+        self.assertEqual(one_proxy(self, result.config, "=/c")["labels"]["ferrum-migration/status"], "refused")
 
     def test_inline_and_empty_types_blocks(self):
         # An inline types block is read; an empty one turns extension mapping off (no caveat).
@@ -4926,6 +4930,47 @@ class NginxBackendAndBandwidthLimitTest(unittest.TestCase):
                 self.assertFalse(report.has_errors)
 
 
+class NginxTokenEscapeTest(unittest.TestCase):
+    """The escapes NGINX decodes in a token, with or without quotes."""
+
+    def test_escapes_are_decoded_once(self):
+        for written, value in ((r"\t", "\t"), (r"\r", "\r"), (r"\n", "\n"), (r"\"", '"'), (r"\'", "'"), (r"\\", "\\"),
+                               (r"\\t", r"\t"), (r"\.", r"\."), (r"\d", r"\d"), (r"\$", r"\$"), (r"\;", r"\;"),
+                               (r"\ ", r"\ ")):
+            for quote in ("", '"', "'"):
+                with self.subTest(written=written, quote=quote):
+                    tokens = tokenize(f"name {quote}a{written}b{quote};", Limits())
+                    self.assertEqual([token for token, _line, _special in tokens], ["name", f"a{value}b", ";"])
+
+    def test_header_values(self):
+        for answer, name in (("return 200 ok;", "request_termination"),
+                             ("proxy_hide_header Content-Security-Policy; proxy_pass http://app.internal:8080;",
+                              "response_transformer")):
+            for written, severity in ((r"default-src\t'none'", None), (r"default-src 'none'\r\nX-Env: a", "error")):
+                with self.subTest(answer=answer, written=written):
+                    result, report, _ = nginx("""\
+                        server {
+                          listen 80;
+                          location /x/ { add_header Content-Security-Policy "%s" always; %s }
+                        }
+                        """ % (written, answer))
+                    assert_structurally_valid(self, result.config)
+                    self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-add-header"],
+                                     [severity] if severity else [])
+                    output = json.dumps(result.config)
+                    self.assertEqual(json.dumps("default-src\t'none'") in output, severity is None)
+                    self.assertNotIn("X-Env", output)
+                    if severity is None:
+                        plugin(self, result.config, one_proxy(self, result.config, "/x"), name)
+
+    def test_return_text(self):
+        result, _, _ = nginx(r"""
+            server { listen 80; location = /x { return 200 "a\n\"b\"\n"; } }
+            """)
+        config = plugin(self, result.config, one_proxy(self, result.config, "=/x"), "request_termination")["config"]
+        self.assertEqual(config["body"], 'a\n"b"\n')
+
+
 class NginxLocalAnswerHeaderTest(unittest.TestCase):
     """``add_header`` on a response NGINX sends itself: ``return`` and ``deny all``."""
 
@@ -4991,11 +5036,42 @@ class NginxLocalAnswerHeaderTest(unittest.TestCase):
     def test_repeated_header(self):
         same = "add_header X-Frame-Options DENY always; add_header x-frame-options DENY always;"
         self.assertEqual(self._headers("location /x/ { %s deny all; }" % same), {"x-frame-options": "DENY"})
-        result, report, _ = self._convert("location /x/ { add_header Content-Security-Policy \"default-src 'none'\" "
-                                          "always; add_header Content-Security-Policy \"img-src 'self'\" always; "
-                                          "deny all; }")
-        self.assertEqual(self._config(result)["headers"], {"content-security-policy": "default-src 'none'"})
+        result, report, _ = self._convert("location /x/ { add_header Permissions-Policy camera=() always; "
+                                          "add_header Permissions-Policy usb=() always; deny all; }")
+        self.assertEqual(self._config(result)["headers"], {"permissions-policy": "camera=()"})
         self.assertIn("nginx-add-header", codes(report, "error"))
+
+    def test_repeated_list_header_is_joined(self):
+        lines = ("add_header Cache-Control max-age=3600; add_header cache-control no-cache; "
+                 "add_header Content-Security-Policy \"default-src 'none'\"; "
+                 "add_header Content-Security-Policy \"img-src 'self'\"; add_header Cache-Control private;")
+        joined = {"cache-control": "max-age=3600, no-cache, private",
+                  "content-security-policy": "default-src 'none', img-src 'self'"}
+        self.assertEqual(self._headers("location /x/ { %s return 200 ok; }" % lines), joined)
+        rules, report = self._rules(lines)
+        self.assertEqual(rules, [("update", name, value) for name, value in joined.items()])
+        self.assertNotIn("nginx-add-header", codes(report))
+        # request_termination accepts at most 4096 bytes for one value.
+        result, report, _ = self._convert("location /x/ { add_header Cache-Control no-store always; "
+                                          "add_header Cache-Control x=%s always; deny all; }" % ("a" * 4090))
+        self.assertEqual(self._config(result)["headers"], {"cache-control": "no-store"})
+        self.assertIn("nginx-add-header", codes(report))
+
+    def test_repeated_origin_permission_is_not_sent(self):
+        # A browser refuses a response that has the header twice, whatever the values are.
+        for name in ("Access-Control-Allow-Origin", "access-control-allow-credentials"):
+            for second in ("true", "'*'", "$origin"):
+                with self.subTest(name=name, second=second):
+                    lines = f"add_header {name} true always; add_header {name} {second} always;"
+                    result, report, _ = self._convert("location /x/ { %s add_header X-Env a always; deny all; }" % lines)
+                    self.assertEqual(self._config(result)["headers"], {"x-env": "a"})
+                    self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-add-header"], ["warning"])
+                    rules, report = self._rules(lines)
+                    self.assertEqual(rules, [("remove", name.lower(), None)])
+                    self.assertFalse(report.has_errors)
+        once = "add_header Access-Control-Allow-Origin https://a.test; add_header Access-Control-Allow-Origin '';"
+        self.assertEqual(self._headers("location /x/ { %s return 200 ok; }" % once),
+                         {"access-control-allow-origin": "https://a.test"})
 
     def test_lost_protection_header_is_an_error(self):
         value = "\"script-src 'nonce-$request_id'\""
@@ -5087,6 +5163,57 @@ class NginxLocalAnswerHeaderTest(unittest.TestCase):
                 result, _, _ = self._convert(location, header)
                 self.assertNotIn("~/(?:.*)", [proxy.get("listen_path") for proxy in result.config["proxies"]])
 
+    def test_default_answer_keeps_its_path_apart_from_a_named_regex(self):
+        result, report, _ = nginx("""\
+            server { listen 80 default_server; add_header X-Frame-Options DENY always; location = /z { return 200 ok; } }
+            server { listen 80; server_name a.example.test; location ~ ^/(?:.*)$ { return 200 a; } }
+            """)
+        assert_structurally_valid(self, result.config)
+        last = result.config["proxies"][-1]
+        self.assertEqual((last["listen_path"], last.get("hosts")), ("~/(?:(?:.*))", None))
+        self.assertEqual(self._config(result, last["listen_path"])["headers"], {"x-frame-options": "DENY"})
+        self.assertFalse(report.has_errors)
+
+    def test_default_server_without_locations_answers_with_its_headers(self):
+        result, report, _ = nginx("""\
+            server { listen 80 default_server; add_header X-Frame-Options DENY always; root /srv; }
+            server { listen 80; server_name a.example.test; location / { proxy_pass http://app.internal:8080; } }
+            """)
+        self.assertEqual(self._config(result, "~/(?:.*)")["headers"], {"x-frame-options": "DENY"})
+        self.assertFalse(report.has_errors)
+
+    def _two_defaults(self, plain: str, tls: str, named: str = "listen 80; listen 443 ssl;"):
+        """Convert different default servers for the two main listeners; returns the headers of the shared 404."""
+        certificate = "ssl_certificate /etc/tls/a.crt; ssl_certificate_key /etc/tls/a.key;"
+        result, report, _ = nginx(f"""\
+            server {{ listen 80 default_server; {plain} }}
+            server {{ listen 443 ssl default_server; {certificate} {tls} }}
+            server {{ {named} {certificate} server_name a.example.test; location / {{ return 200 ok; }} }}
+            """)
+        assert_structurally_valid(self, result.config)
+        entries = [(c.severity, c.message) for c in report.caveats if c.code == "nginx-add-header"]
+        if not any(proxy.get("listen_path") == "~/(?:.*)" for proxy in result.config["proxies"]):
+            return None, entries
+        return self._config(result, "~/(?:.*)")["headers"], entries
+
+    def test_two_default_servers_share_one_answer(self):
+        shared, own = "add_header X-Env a always; ", "add_header %s always;"
+        for location in ("", "location = /z { return 200 ok; }"):
+            for header, severity in (("Clear-Site-Data '\"cookies\"'", "error"), ("X-Own a", "warning")):
+                with self.subTest(location=location, header=header):
+                    plain, tls = f"{shared} {own % header} {location}", f"{shared} {location}"
+                    for servers in ((plain, tls), (tls, plain)):
+                        headers, ((reported, message),) = self._two_defaults(*servers)
+                        self.assertEqual(headers, {"x-env": "a"})
+                        self.assertEqual(reported, severity)
+                        self.assertIn(header.split()[0].lower(), message)
+        headers, entries = self._two_defaults(own % "X-Env a", own % "X-Env b")
+        self.assertIsNone(headers)
+        self.assertEqual([severity for severity, _message in entries], ["warning"])
+        # Ferrum does not open the plaintext listener here, so its default server does not count.
+        headers, entries = self._two_defaults(own % "X-Env a", own % "X-Frame-Options DENY", "listen 443 ssl;")
+        self.assertEqual((headers, entries), ({"x-frame-options": "DENY"}, []))
+
     def test_header_lost_on_a_generated_answer(self):
         server = "add_header Content-Security-Policy $csp always;"
         own = "add_header X-Own 1; proxy_pass http://app.internal;"
@@ -5106,9 +5233,9 @@ class NginxLocalAnswerHeaderTest(unittest.TestCase):
         return [(rule["operation"], rule["key"], rule.get("value")) for rule in rules["rules"]], report
 
     def test_proxied_route_sends_one_value_for_each_header(self):
-        rules, report = self._rules("add_header Content-Security-Policy \"default-src 'none'\" always; "
-                                    "add_header content-security-policy \"img-src 'self'\" always;")
-        self.assertEqual(rules, [("update", "content-security-policy", "default-src 'none'")])
+        rules, report = self._rules("add_header Permissions-Policy camera=() always; "
+                                    "add_header permissions-policy usb=() always;")
+        self.assertEqual(rules, [("update", "permissions-policy", "camera=()")])
         self.assertIn("nginx-add-header", codes(report, "error"))
         rules, report = self._rules("add_header X-Env a always; add_header X-Env b always;")
         self.assertEqual(rules, [("update", "x-env", "a")])
@@ -5124,13 +5251,83 @@ class NginxLocalAnswerHeaderTest(unittest.TestCase):
         self.assertEqual(rules, [("remove", "x-frame-options", None), ("update", "x-frame-options", "DENY")])
         self.assertFalse(report.has_errors)
 
+    def _error_messages(self, code: str, locations: str, server_extra: str = ""):
+        _, report, _ = self._convert(locations, server_extra)
+        return [(c.severity, c.message) for c in report.caveats if c.code == code]
+
+    def test_value_that_may_replace_a_stricter_one_is_an_error(self):
+        proxied = "location /x/ { add_header %s always; %s proxy_pass http://app.internal:8080; }"
+        for header in ("X-Frame-Options SAMEORIGIN", "Content-Security-Policy \"img-src 'self'\"",
+                       "Cache-Control no-cache", "Referrer-Policy 'no-referrer, origin'",
+                       "Strict-Transport-Security max-age=60", "Access-Control-Allow-Origin https://b.test"):
+            name = header.split()[0]
+            with self.subTest(header=header):
+                (severity, message), = self._error_messages("nginx-add-header-replaced", proxied % (header, ""))
+                self.assertEqual(severity, "error")
+                self.assertIn(name.lower(), message)
+                self.assertEqual(self._error_messages("nginx-add-header-replaced", proxied % (
+                    header, "proxy_hide_header %s;" % name.upper())), [])
+                self.assertEqual(len(self._error_messages("nginx-add-header-replaced", proxied % (
+                    header, "grpc_hide_header %s;" % name))), 1)
+        for header in ("X-Frame-Options deny", "X-Content-Type-Options nosniff", "Referrer-Policy no-referrer",
+                       "Cache-Control 'max-age=0, no-store'", "X-Env a", "Access-Control-Allow-Methods GET"):
+            with self.subTest(header=header):
+                _, report, _ = self._convert(proxied % (header, ""))
+                self.assertFalse(report.has_errors)
+
+    def test_replaced_headers_share_one_entry(self):
+        routes = " ".join("location /x%d/ { add_header Permissions-Policy usb=(%s) always; %s "
+                          "proxy_pass http://app.internal:8080; }"
+                          % (index, "" if index else "self", "add_header Referrer-Policy origin always;" * (index == 2))
+                          for index in range(3))
+        (severity, message), = self._error_messages("nginx-add-header-replaced", routes)
+        self.assertEqual(severity, "error")
+        self.assertIn("permissions-policy, referrer-policy.", message)
+        # Neither an answer of the gateway nor a refused route replaces a value of the backend.
+        for location in ("location /x/ { add_header Permissions-Policy usb=() always; deny all; }",
+                         "location /x/ { add_header Permissions-Policy usb=() always; if ($a) { return 403; } "
+                         "proxy_pass http://app.internal:8080; }"):
+            with self.subTest(location=location):
+                self.assertEqual(self._error_messages("nginx-add-header-replaced", location), [])
+
+    def test_origin_permission_on_error_answers_is_an_error(self):
+        lines = "add_header Access-Control-Allow-Origin '*'%s; add_header Access-Control-Allow-Methods GET%s;"
+        routes = " ".join("location /x%d/ { %%s proxy_pass http://app.internal:8080; }" % index for index in range(2))
+        without = lines % ("", "")
+        (severity, message), = self._error_messages("nginx-add-header-always", routes % (without, without))
+        self.assertEqual(severity, "error")
+        self.assertIn("access-control-allow-origin, access-control-allow-methods", message)
+        always = lines % (" always", " always")
+        self.assertEqual(self._error_messages("nginx-add-header-always", routes % (always, always)), [])
+        # Other headers stay a warning, for each location.
+        entries = self._error_messages("nginx-add-header-always", routes % (without + " add_header X-Env a;", always))
+        self.assertEqual(sorted(severity for severity, _message in entries), ["error", "warning"])
+
+    def test_empty_value_clears_a_validator_of_the_backend(self):
+        rules, report = self._rules("add_header ETag '' always; add_header last-modified ''; add_header X-Env '';")
+        self.assertEqual(rules, [("remove", "etag", None), ("remove", "last-modified", None)])
+        self.assertFalse(report.has_errors)
+
+    def test_hidden_headers_follow_the_proxy_module(self):
+        for directive, target, removed in (("proxy_hide_header", "proxy_pass http", True),
+                                           ("grpc_hide_header", "proxy_pass http", False),
+                                           ("proxy_hide_header", "grpc_pass grpc", False),
+                                           ("grpc_hide_header", "grpc_pass grpc", True)):
+            with self.subTest(directive=directive, target=target):
+                result, report, _ = self._convert("location /x/ { add_header X-Env a always; %s://app.internal:8080; }"
+                                                  % target, "%s X-Internal;" % directive)
+                self.assertFalse(report.has_errors)
+                config = plugin(self, result.config, one_proxy(self, result.config, "/x"), "response_transformer")
+                removals = [rule["key"] for rule in config["config"]["rules"] if rule["operation"] == "remove"]
+                self.assertEqual(removals, ["x-internal"] if removed else [])
+
     def test_only_a_lost_restriction_is_an_error(self):
         many = " ".join("add_header X-Env-%d test always;" % index for index in range(32))
         for lost, severity in (("Cache-Control no-store", "error"), ("Cache-Control 'max-age=0, Private'", "error"),
                                ("Cache-Control 'public, max-age=60'", "warning"), ("Origin-Agent-Cluster ?1", "error"),
                                ("Origin-Agent-Cluster ?0", "warning"), ("Document-Policy document-write=?0", "error")):
             name = lost.split()[0]
-            for extra in (many, "add_header %s other always;" % name):
+            for extra in (many, "add_header %s other always;" % name)[:1 if name == "Cache-Control" else 2]:
                 with self.subTest(lost=lost, extra=extra[:40]):
                     _, report, _ = self._convert("location /x/ { %s add_header %s always; deny all; }" % (extra, lost))
                     self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-add-header"], [severity])

@@ -389,8 +389,8 @@ class Plan:
     global_plugins: list[PluginSpec] = field(default_factory=list)
     global_refusals: list[str] = field(default_factory=list)
     host_scopes: list[HostScope] = field(default_factory=list)
-    #: The scope without host names that answers what no other scope takes, when its own 404 has response headers.
-    default_scope: HostScope | None = None
+    #: By the main listeners Ferrum opens: the scope without host names that answers what no other scope takes.
+    default_scopes: dict[frozenset[str], HostScope] = field(default_factory=dict)
     collapsed_protocols: dict[str, list[str]] = field(default_factory=dict)
     owned_hosts_by_proto: dict[str, HostOwnershipIndex] = field(default_factory=dict)
     #: Exact/identical host entries already claimed by an earlier server whose listener was dropped (e.g. ssl_conf_command),
