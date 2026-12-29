@@ -4876,6 +4876,11 @@ class NginxBackendAndBandwidthLimitTest(unittest.TestCase):
         self.assertEqual(live_routes(result.config), [])
         self.assertTrue(report.has_errors)
 
+    def test_servers_from_srv_records_leave_no_live_route(self):
+        result, report, _ = self._convert("server a.internal service=http resolve; server b.internal:8080;")
+        self.assertEqual(live_routes(result.config), [])
+        self.assertIn("nginx-upstream-service", codes(report, "error"))
+
     def test_other_server_parameters_are_named(self):
         result, report, _ = self._convert("server a.internal:8080 weight=2 slow_start=30s resolve; "
                                           "server b.internal:8080 route=test-only-route;")
@@ -4895,10 +4900,26 @@ class NginxBackendAndBandwidthLimitTest(unittest.TestCase):
                 self.assertIn("nginx-limit-rate", codes(report, "error"))
                 self.assertNotIn("nginx-directive-omitted", codes(report))
 
+    def test_limit_rate_of_a_block_is_reported_once(self):
+        result, report, _ = nginx("""\
+            server {
+              listen 80;
+              limit_rate 100k;
+              location /x/ { proxy_pass http://app.internal:8080; }
+              location /y/ { proxy_pass http://app.internal:8080; }
+              location /z/ { limit_rate 1k; proxy_pass http://app.internal:8080; }
+            }
+            """)
+        refs = [c.ref for c in report.caveats if c.code == "nginx-limit-rate"]
+        self.assertEqual(len(refs), 2)
+        self.assertTrue(refs[0].startswith("nginx server"))
+        self.assertIn("/z/", refs[1])
+
     def test_limit_rate_without_effect_is_not_reported(self):
-        for extra in ("limit_rate 0;", "limit_rate_after 500k;"):
+        for extra in (("limit_rate 0;", ""), ("limit_rate_after 500k;", ""), ("limit_rate 0;", "limit_rate 100k;"),
+                      ("", "location = /ok { limit_rate 1k; return 200 ok; }")):
             with self.subTest(extra=extra):
-                _, report, _ = self._convert("server a.internal:8080;", extra)
+                _, report, _ = self._convert("server a.internal:8080;", *extra)
                 self.assertNotIn("nginx-limit-rate", codes(report))
                 self.assertNotIn("nginx-directive-omitted", codes(report))
                 self.assertFalse(report.has_errors)

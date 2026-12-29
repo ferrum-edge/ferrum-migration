@@ -285,6 +285,8 @@ class _AddHeaders:
 class _Scope:
     arrays: dict[str, list[list[str]]] = field(default_factory=dict)
     add_headers: _AddHeaders = field(default_factory=lambda: _AddHeaders(HTTP_REF))
+    #: The effective ``limit_rate`` (None: unlimited) and the block that sets it.
+    limit_rate_ref: str | None = None
     body_size: int | None = None
     timeouts: dict[str, int] = field(default_factory=dict)
     next_upstream: dict[str, list[str]] = field(default_factory=dict)
@@ -378,7 +380,7 @@ class _Nginx:
 
     def apply(self, parent: _Scope, directives: list[Directive], ref: str) -> _Scope:
         child = _Scope(arrays=dict(parent.arrays), add_headers=parent.add_headers,
-                       body_size=parent.body_size, timeouts=dict(parent.timeouts),
+                       limit_rate_ref=parent.limit_rate_ref, body_size=parent.body_size, timeouts=dict(parent.timeouts),
                        next_upstream=dict(parent.next_upstream),
                        next_upstream_tries=dict(parent.next_upstream_tries),
                        next_upstream_timeout=dict(parent.next_upstream_timeout),
@@ -528,12 +530,7 @@ class _Nginx:
                                         "(//) with HTTP 400 regardless of NGINX's merge_slashes setting; review routes "
                                         "that rely on raw consecutive slashes.")
             elif name == "limit_rate":
-                if not args or util.parse_nginx_size(args[0]) != 0:
-                    self.report.error("nginx-limit-rate", ref,
-                                      "limit_rate is not migrated: Ferrum does not limit the speed of a response, so "
-                                      "clients can receive data faster than from NGINX.",
-                                      "Limit the bandwidth in front of Ferrum or at the backend if clients rely on "
-                                      "it being bounded.")
+                child.limit_rate_ref = None if args and util.parse_nginx_size(args[0]) == 0 else ref
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
                 continue
             elif name in COSMETIC_IGNORED:
@@ -2790,6 +2787,12 @@ class _Nginx:
             route.refuse("serves local content (no proxy_pass/grpc_pass/return)")
             return route
         self._apply_proxy(route, proxy, scope, ref)
+        if scope.limit_rate_ref is not None and not route.refusals:
+            self.report.error("nginx-limit-rate", scope.limit_rate_ref,
+                              "limit_rate is not migrated: Ferrum does not limit the speed of a response, so clients "
+                              "can receive data faster than from NGINX.",
+                              "Limit the bandwidth in front of Ferrum or at the backend if clients rely on it being "
+                              "bounded.")
         if access_config:
             route.plugins.insert(0, PluginSpec("ip_restriction", access_config, ref))
             self._ip_control(route, scope)
@@ -3082,6 +3085,13 @@ class _Nginx:
                                         "sends them only requests already bound to them, and a Ferrum target would "
                                         "receive new ones.")
                     continue
+                if any(flag.startswith("service=") for flag in flags):
+                    self.report.error("nginx-upstream-service", ref, "service= is not migrated: NGINX sends the "
+                                      "requests to the hosts and ports of the server's DNS SRV records, not to the "
+                                      "address of the server line.",
+                                      "List the hosts and ports in a copy of the input, or configure Ferrum's DNS-SRV "
+                                      "service discovery for the upstream.")
+                    return None
                 if directive.args[0].startswith("unix:"):
                     self.report.error("nginx-upstream-unix", ref, "unix: socket upstream servers are not supported.")
                     return None
