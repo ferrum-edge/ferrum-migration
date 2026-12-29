@@ -6,7 +6,7 @@ import unittest
 import yaml
 
 from helpers import answer, assert_structurally_valid, codes, live_routes, migrate, one_proxy, own_plugins_of, plugin, \
-    plugins_of, proxies, read_fixture, upstream_of
+    plugins_of, proxies, read_fixture, rendered_profile, upstream_of
 
 from ferrum_migration.errors import InputError
 from ferrum_migration.limits import Limits
@@ -1091,11 +1091,29 @@ class TraefikCanonicalSchemaTest(unittest.TestCase):
                 self.assertEqual(typed_field_problems(doc), [])
                 _result, _report, plan = asserted(yaml.safe_dump(doc))
                 self.assertEqual(plan.settings.frontend_cert_pairs, expected)
-        # Next to a certificate that cannot be read, the only file pair is not the source's only certificate.
-        doc["tls"] = {"certificates": [pair, {key: "-----BEGIN SYNTHETIC-----" for key in pair}]}
-        _result, _report, plan = asserted(yaml.safe_dump(doc))
-        self.assertEqual(len(plan.settings.frontend_cert_pairs), 1)
-        self.assertTrue(plan.settings.frontend_certs_unread)
+
+    def test_unread_certificate_leaves_the_choice_to_the_operator(self):
+        pair = {"certFile": "/etc/test-only/server.crt", "keyFile": "/etc/test-only/server.key"}
+        inline = {key: "-----BEGIN SYNTHETIC-----" for key in pair}
+        for tls, router_tls, unread, error in (
+            ({}, {}, False, False),
+            ({"certificates": [pair, inline]}, {}, True, True),
+            ({"stores": {"default": {"defaultCertificate": inline}}}, {}, True, True),
+            ({"stores": {"other": {"defaultCertificate": inline}}}, {}, False, False),
+            ({"stores": {"default": {"defaultGeneratedCert": {"resolver": "le"}}}}, {}, True, False),
+            ({}, {"certResolver": "le"}, True, False),
+        ):
+            with self.subTest(tls=tls, router_tls=router_tls):
+                doc = {"http": {"routers": {"r": {"rule": "Host(`a.example.test`)", "service": "s", "tls": router_tls}},
+                                "services": {"s": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}}}},
+                       "tls": {"certificates": [pair], **tls}}
+                result, report, plan = asserted(yaml.safe_dump(doc))
+                self.assertEqual(plan.settings.frontend_cert_pairs, [(pair["certFile"], pair["keyFile"])])
+                self.assertEqual("traefik-inline-cert" in codes(report, "error"), error)
+                profile = rendered_profile(plan, result)[0]
+                self.assertEqual("The source used several certificates" in profile, unread)
+                self.assertEqual(pair["certFile"] in profile, not unread)
+                self.assertNotIn("SYNTHETIC", profile)
 
 
 class TraefikParentRefsTest(unittest.TestCase):

@@ -19,7 +19,7 @@ def approximate(report):
 
 
 class TraefikDefaultTimeoutsTest(unittest.TestCase):
-    def _convert(self, forwarding=None, second=None):
+    def _convert(self, forwarding=None, second=None, weights=(None, None)):
         """One router; with ``second``, a weighted service whose children use the two sets of forwardingTimeouts."""
         services = {"a": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}}}
         transports = {}
@@ -29,7 +29,8 @@ class TraefikDefaultTimeoutsTest(unittest.TestCase):
                 services[name]["loadBalancer"]["serversTransport"] = name
                 transports[name] = {"forwardingTimeouts": value}
         if second is not None:
-            services["split"] = {"weighted": {"services": [{"name": "a"}, {"name": "b"}]}}
+            services["split"] = {"weighted": {"services": [
+                {"name": name, "weight": weight} for name, weight in zip("ab", weights)]}}
         doc = {"http": {"routers": {"r": {"rule": "Host(`a.example.com`)", "service": "split" if second else "a"}},
                         "services": services, "serversTransports": transports}}
         result, report, _ = migrate("traefik", yaml.safe_dump(doc), traefik_controls_asserted=True)
@@ -61,6 +62,14 @@ class TraefikDefaultTimeoutsTest(unittest.TestCase):
         self.assertEqual(timeouts(proxy), (30_000, DAY_MS))
         proxy, _report = self._convert({"dialTimeout": "31s"}, {"responseHeaderTimeout": "0s"})
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+
+    def test_timeouts_of_a_child_without_requests_do_not_count(self):
+        live, idle = {"dialTimeout": "2s"}, {"dialTimeout": "0s"}
+        for forwarding, second, weights in ((live, idle, (1, 0)), (idle, live, (0, 1))):
+            with self.subTest(weights=weights):
+                proxy, _report = self._convert(forwarding, second, weights=weights)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertEqual(timeouts(proxy), (2000, DAY_MS))
 
 
 class IstioDefaultTimeoutsTest(unittest.TestCase):

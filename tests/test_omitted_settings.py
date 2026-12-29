@@ -4,7 +4,7 @@ import unittest
 
 import yaml
 
-from helpers import codes, live_routes, migrate, one_proxy, plugin
+from helpers import codes, live_routes, migrate, one_proxy, plugin, rendered_profile
 
 from ferrum_migration.errors import InputError
 from ferrum_migration.sources.kong import _PLUGIN_HANDLERS
@@ -134,6 +134,30 @@ class TraefikOmittedSettingsTest(unittest.TestCase):
         _proxy, report = self._split((0, {"passiveHealthCheck": {}}), (1, {}))
         self.assertNotIn("traefik-weighted-lb-options", codes(report))
 
+    def test_health_check_errors_need_a_served_route(self):
+        servers = {"servers": [{"url": "http://10.0.0.1:80"}, {"url": "http://10.0.0.2:80"}]}
+        services = {
+            "plain": {"loadBalancer": servers},
+            "passive": {"loadBalancer": {**servers, "passiveHealthCheck": {}}},
+            "single": {"loadBalancer": {"servers": servers["servers"][:1], "passiveHealthCheck": {}}},
+            "split": {"weighted": {"services": [{"name": "passive"}, {"name": "plain"}]}},
+            "mirrored": {"mirroring": {"service": "passive"}},
+        }
+        for service, code in (("passive", "traefik-health"), ("single", "traefik-health"),
+                              ("split", "traefik-weighted-lb-options"), ("mirrored", "traefik-health")):
+            for served in (True, False):
+                with self.subTest(service=service, served=served):
+                    routers = {"live": {"rule": "Host(`a.example.com`)", "tls": {}, "service": "plain"},
+                               "other": {"rule": "Host(`a.example.com`)", "service": service}}
+                    if served:
+                        routers["other"].update(rule="Host(`b.example.com`)", tls={})
+                    else:
+                        routers["other"]["middlewares"] = ["https"]
+                    doc = {"http": {"routers": routers, "services": services,
+                                    "middlewares": {"https": {"redirectScheme": {"scheme": "https"}}}}}
+                    _result, report, _ = migrate("traefik", yaml.safe_dump(doc), traefik_controls_asserted=True)
+                    self.assertEqual(codes(report, "error"), {code} if served else set())
+
     def test_sibling_paths_do_not_reach_a_route_with_another_protocol(self):
         # Traefik's PathPrefix(`/api`) also matches /apix, which Ferrum sends to the route for /.
         for transport, equal in (("h2", True), ("h1", False)):
@@ -162,6 +186,13 @@ class TraefikOmittedSettingsTest(unittest.TestCase):
             ("futureField", {"balancer": {"futureField": {"secret-value": True}}}),
             ("futureField", {"balancer": {"sticky": {"cookie": {"name": "s", "futureField": "secret-value"}}}}),
             ("futureField", {"router": {"futureField": "secret-value"}}),
+            ("futureField", {"router": {"tls": {"futureField": "secret-value"}}}),
+            ("futureField", {"balancer": {"sticky": {"cookie": {"name": "s"}, "futureField": "secret-value"}}}),
+            ("futureField", {"middleware": {"rateLimit": {"average": 5, "sourceCriterion": {
+                "futureField": "secret-value"}}}}),
+            ("futureField", {"middleware": {"chain": {"middlewares": [], "futureField": "secret-value"}}}),
+            (", ".join(f"future{number}" for number in range(9)),
+             {"balancer": {f"future{number}": "secret-value" for number in range(9)}}),
         )
         for name, options in cases:
             with self.subTest(name=name):
