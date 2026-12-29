@@ -15,12 +15,16 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 - Istio routes whose DestinationRule sets `proxyProtocol`, and routes to a ServiceEntry with a `workloadSelector` or
   with `resolution: STATIC` and no endpoints.
 - Istio routes to a host that has both a ServiceEntry and a Kubernetes `Service` in the input, when the Service cannot
-  be the target: it does not declare the destination port for TCP, has several ports and the route names none, is an
-  ExternalName, has a restricting `networking.istio.io/exportTo` annotation, or is in the input more than once. Also
-  when a ServiceEntry that names the host exactly has endpoints.
+  be the target: it does not declare the destination port, has several ports and the route names none, or is an
+  ExternalName. Also when a ServiceEntry that names the host exactly has endpoints.
+- Istio routes to a host whose Kubernetes `Service` in the input lists the destination port only for UDP or SCTP
+  (before, only with `--kubernetes-service-discovery`), has a restricting `networking.istio.io/exportTo` annotation, or
+  has `~` there while no ServiceEntry supplies the destination. Also when the input holds different `Service` objects
+  of that name.
 - Istio routes to a headless Kubernetes Service in the input that Ferrum would reach by its DNS name, unless the
   Service has a `selector` and its pods listen on the Service port. With `--kubernetes-service-discovery`, Ferrum reads
   the port of the pods.
+- Istio routes whose destination host ends with a dot, or whose destination `port` has no valid number.
 - Envoy routes and clusters with an unknown field in `hash_policy`, `common_lb_config`, `circuit_breakers`, or the
   `policy` or `locality` of a `load_assignment`, and clusters with a `healthy_panic_threshold` that is not a
   percentage (`route-refused`). The same applies to the messages inside them, except inside a message that the report
@@ -40,8 +44,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ### Errors now (exit 4), converted before with a warning or without an entry
 
-Except for the listener certificate, these errors are reported only when they concern a route or an answer in the
-output.
+Except for the listener certificate and the ServiceEntry hosts, these errors are reported only when they concern a
+route or an answer in the output.
 
 - **Kong:** `healthchecks.threshold` above 0 of an upstream that serves a route (`kong-health-threshold`), with or
   without a health check.
@@ -59,7 +63,8 @@ output.
   (`envoy-hash-cookie-conflict`).
 - **Envoy certificates:** a second, inline certificate of a listener.
 - **Istio:** `retries.perTryTimeout` of a route without a timeout or with a longer one, and
-  `trafficPolicy.retryBudget` of a route that retries (`istio-retry`).
+  `trafficPolicy.retryBudget` of a route that retries (`istio-retry`). A ServiceEntry whose `hosts` is missing, empty
+  or not a list of strings (`istio-serviceentry-hosts`); it is ignored, as before.
 - **NGINX:** A `limit_rate` other than `0` that applies to a migrated `proxy_pass` or `grpc_pass` location is reported
   as an error (`nginx-limit-rate`, exit 4), because Ferrum does not limit the speed of a response. It was a warning.
   `limit_rate_after` alone gets no warning any more, only its name in the info entry `nginx-directives-skipped`.
@@ -154,8 +159,9 @@ output.
 - **Istio:** The warning about plaintext to the backend (`istio-no-destination-rule`) also covers a DestinationRule
   without `tls` settings. It says that workloads that accept both get plaintext where Istio's automatic mTLS
   encrypted the traffic.
-- **Istio service discovery:** The report no longer asks you to add the cluster CA to Ferrum's trust store, because
-  Ferrum Edge verifies the API server against the mounted service-account CA.
+- **Istio service discovery:** A Service port that is listed for both TCP and UDP uses Kubernetes service discovery.
+  The report no longer asks you to add the cluster CA to Ferrum's trust store, because Ferrum Edge verifies the API
+  server against the mounted service-account CA.
 - **Client addresses:** The warning about client addresses names `FERRUM_REAL_IP_HEADER` only when the profile sets
   it. Reports and documentation say that a `cp` profile leaves out the optional suggestions.
 - **Documentation:** The mapping tables list the features that are dropped with only a warning (Kong `acme`, Traefik

@@ -97,6 +97,16 @@ class KubernetesDiscoveryTest(unittest.TestCase):
             self.assertIn(needle, text)
         self.assertNotIn("system trust store", text)
 
+    def test_tcp_port_that_is_listed_for_udp_too_is_discovered(self):
+        tcp, udp = "{name: web, port: 8080, targetPort: 8000}", "{name: quic, port: 8080, protocol: UDP}"
+        for ports in (f"[{tcp}, {udp}]", f"[{udp}, {tcp}]"):
+            for extra in ("", "  clusterIP: None\n"):
+                with self.subTest(ports=ports, extra=extra):
+                    result, report, _plan = convert(route("/a", "a"), service("a", ports, extra))
+                    self.assertNotIn("istio-k8s-sd-port", codes(report))
+                    discovery = upstream_of_path(result.config, "/a")["service_discovery"]
+                    self.assertEqual(discovery["kubernetes"]["port_name"], "web")
+
 
 class ExactOrReportedTest(unittest.TestCase):
     def test_node_local_and_unready_policies_keep_dns(self):  # F2
@@ -221,6 +231,63 @@ class ServiceTargetTest(unittest.TestCase):
                 self.assertIn(reason, messages(report, "route-refused"))
 
 
+class DestinationServiceTest(ServiceTargetTest):
+    """What a Kubernetes Service in the input decides about its destination, with and without discovery."""
+
+    HIDDEN_ENTRY = ("apiVersion: networking.istio.io/v1\nkind: ServiceEntry\nmetadata: {name: se, namespace: shop}\n"
+                    f"spec: {{hosts: [{ServiceTargetTest.HOST}], exportTo: ['~']}}\n")
+
+    def test_service_out_of_reach_refuses_the_route(self):
+        for value, reason in (("~", "exported to no namespace"), (".", "restricted networking.istio.io/exportTo"),
+                              ("shop,other", "restricted networking.istio.io/exportTo")):
+            document = self.SERVICE.replace(
+                "namespace: shop", f"namespace: shop, annotations: {{networking.istio.io/exportTo: '{value}'}}")
+            for others in ((), (self.HIDDEN_ENTRY,)):
+                self.assert_refused(reason, document, *others)
+        for value in ("'*'", "''", "null"):
+            document = self.SERVICE.replace(
+                "namespace: shop", f"namespace: shop, annotations: {{networking.istio.io/exportTo: {value}}}")
+            self.assertEqual(self.targets(document)[0], [(self.HOST, 8080)])
+
+    def test_different_objects_of_one_service_refuse_the_route(self):
+        headless = self.SERVICE + "  clusterIP: None\n"
+        for documents in ((self.SERVICE, headless), (headless, self.SERVICE), (self.SERVICE, headless, self.SERVICE)):
+            for others in ((), (self.HIDDEN_ENTRY,)):
+                self.assert_refused("different Kubernetes Service objects", *documents, *others, modes=(False,))
+        self.assert_refused("headless Kubernetes Service", headless, headless, modes=(False,))
+        self.assertEqual(self.targets(self.SERVICE, self.SERVICE)[0], [(self.HOST, 8080)])
+
+    def test_port_that_is_not_tcp_refuses_the_route(self):
+        for protocol in ("UDP", "SCTP"):
+            self.assert_refused(f"uses {protocol}, not TCP",
+                                service("orders", f"[{{name: a, port: 8080, protocol: {protocol}}}]"))
+        both = service("orders", "[{name: a, port: 8080, protocol: UDP}, {name: b, port: 8080}]")
+        self.assertEqual(self.targets(both)[0], [(self.HOST, 8080)])
+
+    def test_host_with_a_trailing_dot_refuses_the_route(self):
+        for host in (self.HOST + ".", "orders.", "a.example.test."):
+            for documents in ((), (self.SERVICE,)):
+                self.assert_refused("ends with a dot", *documents, routes=route("/a", host))
+
+    def test_port_without_a_valid_number_refuses_the_route(self):
+        single = service("orders", "[{name: https, port: 8080}]")
+        for port in ("9443", "{name: https}", "{}", "{number: null}", "[8080]"):
+            routes = route("/a", self.HOST).replace("port: {number: 8080}", f"port: {port}")
+            self.assertIn(f"port: {port}", routes)
+            self.assert_refused("not a valid port number", single, routes=routes)
+        absent = route("/a", self.HOST).replace("port: {number: 8080}", "port: null")
+        self.assertIsNotNone(self.targets(single, routes=absent, discovery=True)[0])
+
+    def test_unreadable_service_entry_hosts_are_an_error(self):
+        for hosts, reported in ((f"[{self.HOST}, null]", True), ("{a: b}", True), ("[]", True), ("null", True),
+                                (f"[{self.HOST}]", False)):
+            with self.subTest(hosts=hosts):
+                entry = self.HIDDEN_ENTRY.replace(f"[{self.HOST}], exportTo: ['~']", f"{hosts}, resolution: NONE")
+                self.assertIn(hosts, entry)
+                report = self.targets(self.SERVICE, entry)[2]
+                self.assertEqual("istio-serviceentry-hosts" in codes(report, "error"), reported)
+
+
 class DecoratedServiceTest(ServiceTargetTest):
     """A ServiceEntry for the host of a Kubernetes Service. Istio keeps the Service (``SidecarScope``)."""
 
@@ -305,8 +372,8 @@ class DecoratedServiceTest(ServiceTargetTest):
                 for reason, document in cases:
                     self.assert_refused(reason, self.entry(spec, host=host), document)
                 # With --kubernetes-service-discovery, several objects reject the whole input.
-                self.assert_refused("several Kubernetes Service objects", self.entry(spec, host=host), self.SERVICE,
-                                    self.SERVICE, modes=(False,))
+                self.assert_refused("different Kubernetes Service objects", self.entry(spec, host=host), self.SERVICE,
+                                    self.SERVICE + "  clusterIP: None\n", modes=(False,))
 
     def test_entry_with_addresses_of_its_own_refuses_the_route(self):
         for addresses in ("endpoints: [{address: 10.0.0.1}]", "workloadSelector: {labels: {app: a}}",
@@ -388,7 +455,33 @@ class HeadlessServiceTest(ServiceTargetTest):
             self.assertNotIn("selector", selectorless)
             self.assert_refused(self.REASON, selectorless, *others, modes=(False,))
         self.assert_refused(self.REASON, self.headless(""), routes=route("/a", self.HOST, "9000"), modes=(False,))
-        self.assert_refused(self.REASON, self.headless(", protocol: UDP"), modes=(False,))
+
+    def test_malformed_evidence_is_none(self):
+        for port in ("false", "[]", "''", "'8080'", "8080.0", "{}"):
+            self.assert_refused(self.REASON, self.headless(f", targetPort: {port}"), modes=(False,))
+        for selector in ("true", "{}", "[app]", "orders", "null"):
+            document = self.headless("").replace("selector: {app: orders}", f"selector: {selector}")
+            self.assertIn(f"selector: {selector}", document)
+            self.assert_refused(self.REASON, document, modes=(False,))
+
+    def test_discovery_is_recommended_only_where_it_helps(self):
+        advice, other = "convert with --kubernetes-service-discovery", service("b", "[{port: 8080}]")
+        port = ", targetPort: 8000"
+        self.assert_refused(advice, self.headless(port), modes=(False,))
+        for documents, routes in (((self.headless(port), other), self.SPLIT),
+                                  ((self.headless(port, "  publishNotReadyAddresses: true\n"),), None),
+                                  ((self.headless(port, "  internalTrafficPolicy: Local\n"),), None),
+                                  ((self.headless(port),), route("/a", self.HOST, "9000"))):
+            with self.subTest(documents=documents, routes=routes):
+                report = self.targets(*documents, routes=routes)[2]
+                self.assertIn(self.REASON, messages(report, "route-refused"))
+                self.assertNotIn(advice, messages(report, "route-refused"))
+
+    def test_retained_name_is_described(self):
+        unready = "  publishNotReadyAddresses: true\n"
+        for document, text in ((self.headless("", unready), "DNS name (its pods)"),
+                               (service("orders", "[{port: 8080}]", unready), "DNS name (the Service's cluster IP)")):
+            self.assertIn(text, messages(self.targets(document, discovery=True)[2], "istio-k8s-sd-port"))
 
     def test_discovery_reads_the_port_of_the_pods(self):
         for others in ((), (self.ENTRY,)):
@@ -430,6 +523,14 @@ class PlaintextNoticeTest(ServiceTargetTest):
                     _targets, _upstream, report = self.targets(*documents, *rules)
                     self.assertEqual("istio-no-destination-rule" in codes(report, "warning"), reported)
                     self.assertEqual("get plaintext" in messages(report, "istio-no-destination-rule"), reported)
+
+    def test_destination_without_traffic_is_not_reported(self):
+        for weight, reported in ((0, False), (50, True)):
+            split = (f"    - name: a\n      match: [{{uri: {{prefix: /a}}}}]\n      route:\n"
+                     f"        - {{destination: {{host: b, port: {{number: 8080}}}}, weight: {weight}}}\n"
+                     f"        - {{destination: {{host: orders, port: {{number: 8080}}}}, weight: {100 - weight}}}\n")
+            _targets, _upstream, report = self.targets(destination_rule("{tls: {mode: SIMPLE}}"), routes=split)
+            self.assertEqual("istio-no-destination-rule" in codes(report), reported)
 
 
 class WithoutFlagTest(unittest.TestCase):

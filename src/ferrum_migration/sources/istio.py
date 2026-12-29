@@ -131,6 +131,18 @@ def _service_visibility(service: dict | None) -> str:
     return {"": "public", "*": "public", "~": "none"}.get("" if value is None else str(value).strip(), "restricted")
 
 
+def _is_headless(spec: dict) -> bool:
+    """Whether a Kubernetes Service has no cluster IP, so that its DNS name leads to the pods."""
+    return "None" in (spec.get("clusterIP"), *seq(spec.get("clusterIPs")))
+
+
+def _tcp_ports(spec: dict, port: int | None) -> list[dict]:
+    """The TCP entries of a Kubernetes Service for ``port``; the same number can be listed for UDP too."""
+    return [item for item in map(mapping, seq(spec.get("ports")))
+            if port is not None and util.parse_port(item.get("port")) == port
+            and str(item.get("protocol") or "TCP").upper() == "TCP"]
+
+
 class _Istio:
     def __init__(self, objects: list[dict], ctx: SourceContext) -> None:
         self.ctx = ctx
@@ -179,9 +191,11 @@ class _Istio:
                                      "order)")
                 self.services[(namespace, name)] = obj  # selects the EndpointSlice port
                 return
-            self.services[(namespace, name)] = {} if duplicate else obj  # which of several objects counts is unknown
-            self.report.info("istio-object-ignored", ref, "Kubernetes Service read only to check a destination that "
-                             "is headless or that a ServiceEntry declares too.")
+            if duplicate and self.services[(namespace, name)] != obj:
+                obj = {}  # which of several different objects counts is unknown
+            self.services[(namespace, name)] = obj
+            self.report.info("istio-object-ignored", ref, "Kubernetes Service read only to check the destinations that "
+                             "name it.")
             return
         if not api.startswith(ISTIO_GROUPS):
             self.report.info("istio-object-ignored", ref, "Non-Istio object ignored.")
@@ -196,6 +210,10 @@ class _Istio:
             self.destination_rules.append(obj)
         elif kind == "ServiceEntry":
             self.service_entries.append(obj)
+            if not str_list(mapping(obj.get("spec")).get("hosts")):
+                self.report.error("istio-serviceentry-hosts", ref, "ServiceEntry spec.hosts is missing, empty or not a "
+                                  "list of strings (Istio rejects that), so the ServiceEntry was ignored.",
+                                  "Correct spec.hosts in a copy of the input and convert again.")
         elif kind in POLICY_KINDS:
             self.policies.append(obj)
         elif kind == "PeerAuthentication":
@@ -1324,15 +1342,15 @@ class _Istio:
                 spec.refuse("subset routing needs pod labels; use Ferrum's native Istio support in Kubernetes")
                 return
             fqdn = _fqdn(host.lower(), namespace)
-            if fqdn.count(".") == 1 and not _is_ip(fqdn) and not self._has_service_entry(fqdn):
+            if fqdn.count(".") == 1 and not fqdn.endswith(".") and not _is_ip(fqdn) \
+                    and not self._has_service_entry(fqdn):
                 self.report.warning("istio-destination-host", spec.ref,
                                     f"Destination host {safe_label(fqdn)} contains a dot, so Istio does not expand it "
                                     "as a short name, and no ServiceEntry in the input declares it; it is used as "
                                     "written. If it names a Kubernetes Service in another namespace, write the full "
                                     "<service>.<namespace>.svc.cluster.local name.")
-            raw_port = mapping(destination.get("port")).get("number")
-            port = util.parse_port(raw_port)
-            if raw_port is not None and port is None:
+            port = util.parse_port(mapping(destination.get("port")).get("number"))
+            if destination.get("port") is not None and port is None:
                 spec.refuse("destination port is not a valid port number")
                 return
             weight = util.as_int(raw.get("weight"))
@@ -1412,15 +1430,18 @@ class _Istio:
 
     def _backend(self, fqdn: str, port: int | None, gw_ns: str, ref: str, allow_discovery: bool = True,
                  serves_traffic: bool = True) -> dict:
+        if fqdn.endswith("."):
+            return {"problem": "the destination host ends with a dot, and Istio finds no service of that name; remove "
+                               "the dot"}
         service = self._service(fqdn)
         has_service = service is not None and _service_visibility(service) != "none"
         entry, problem = self._service_entry_for(fqdn, report=serves_traffic, wildcards=not has_service)
+        problem = problem or self._service_choice_problem(service, entry)
         if problem:
             return {"problem": problem}
         decorator = None
         if has_service and self._has_service_entry(fqdn):
             port, problem = self._decorated_service_port(service, entry, port)
-            problem = problem or self._service_port_protocol_problem(fqdn, port)
             if problem:
                 return {"problem": problem}
             # The destination resolves as without the ServiceEntry, which only adds its subjectAltNames.
@@ -1438,17 +1459,16 @@ class _Istio:
             se_sans = _se_sans(decorator)
         discovery = None
         # A destination that receives no traffic (zero weight in a split) is neither checked nor discovered.
-        if serves_traffic and entry is None and not (self.ctx.kubernetes_service_discovery and allow_discovery):
-            problem = self._headless_port_problem(fqdn, port)
+        if serves_traffic and entry is None:
+            # A known Service port that is not TCP is never served over HTTP, whether the destination then uses
+            # discovery or keeps its DNS name (and for every destination of a weighted split that gets traffic).
+            problem = self._service_port_protocol_problem(fqdn, port)
+            if not problem and not (self.ctx.kubernetes_service_discovery and allow_discovery):
+                problem = self._headless_port_problem(fqdn, port, allow_discovery)
             if problem:
                 return {"problem": problem}
         if serves_traffic and self.ctx.kubernetes_service_discovery and fqdn.endswith(".svc.cluster.local") \
                 and entry is None:
-            # A known Service port that is not TCP is never served over HTTP, whether the destination then uses
-            # discovery or keeps its DNS name (and for every destination of a weighted split that gets traffic).
-            problem = self._service_port_protocol_problem(fqdn, port)
-            if problem:
-                return {"problem": problem}
             if allow_discovery:
                 discovery, port, problem = self._kubernetes_discovery(fqdn, port, ref)
                 if problem:
@@ -1488,7 +1508,8 @@ class _Istio:
         if rule is not None and self._effective_policy(rule, port).get("retryBudget") is not None:
             self.retry_budgets.add(f"istio:{fqdn}:{port}")
         # An empty tls block means mode DISABLE, as in Istio.
-        if not self.no_dr_warned and (rule is None or self._effective_policy(rule, port).get("tls") is None):
+        if serves_traffic and not self.no_dr_warned \
+                and (rule is None or self._effective_policy(rule, port).get("tls") is None):
             self.no_dr_warned = True
             self.report.warning("istio-no-destination-rule", ref, "Destinations without a DestinationRule, or whose "
                                 "DestinationRule has no tls settings for the port, are reached over plaintext HTTP. "
@@ -1520,6 +1541,26 @@ class _Istio:
         return self.services.get((labels[1], labels[0]))
 
     @staticmethod
+    def _service_choice_problem(service: dict | None, entry: dict | None) -> str | None:
+        """The refusal for a destination host whose Kubernetes ``service`` in the input is ambiguous, or may be out of
+        the gateway's reach. ``entry`` is the ServiceEntry selected for the host."""
+        if service is None:
+            return None
+        if not service:
+            return ("the input holds different Kubernetes Service objects of the destination host; keep the one that "
+                    "the cluster uses")
+        visibility = _service_visibility(service)
+        if visibility == "none" and entry is None:
+            return ("the Kubernetes Service of the destination host is exported to no namespace (networking.istio.io/"
+                    "exportTo), so no Istio gateway reaches it; change the annotation in a copy of the input if Ferrum "
+                    "should")
+        if visibility == "restricted":
+            return ("the Kubernetes Service of the destination host has a restricted networking.istio.io/exportTo, and "
+                    "the gateway pods' namespace is not in the input; set it to '*' in a copy of the input if the "
+                    "gateway sees the Service, or to '~' if not")
+        return None
+
+    @staticmethod
     def _decorated_service_port(service: dict, entry: dict | None,
                                 port: int | None) -> tuple[int | None, str | None]:
         """The destination's port as ``(port, problem)``, for a host that a Kubernetes Service in the input and a
@@ -1529,14 +1570,7 @@ class _Istio:
         (``SidecarScope.appendSidecarServices``); a wildcard host is another service. So a ServiceEntry never stands in
         for a Service that cannot be translated.
         """
-        if not service:
-            return port, ("the input holds several Kubernetes Service objects of the destination host; keep the one "
-                          "that the cluster uses")
         spec = mapping(service.get("spec"))
-        if _service_visibility(service) == "restricted":
-            return port, ("the Kubernetes Service of the destination host has a restricted networking.istio.io/"
-                          "exportTo, and the gateway pods' namespace is not in the input; if the gateway sees the "
-                          "Service, remove the annotation in a copy of the input, otherwise remove the Service")
         if str(spec.get("type", "ClusterIP")) == "ExternalName":
             return port, ("the Kubernetes Service of the destination host is an ExternalName, and Istio uses it "
                           "instead of the ServiceEntry; route to the external name")
@@ -1555,22 +1589,25 @@ class _Istio:
                           "Istio uses it instead of the ServiceEntry; set a port that the Service declares")
         return port, None
 
-    def _headless_port_problem(self, fqdn: str, port: int | None) -> str | None:
+    def _headless_port_problem(self, fqdn: str, port: int | None, allow_discovery: bool) -> str | None:
         """The refusal for a headless Service in the input that would be reached by its DNS name, unless its pods listen
-        on ``port``: the name leads to the pods, and Istio sends to their own port."""
+        on ``port``: the name leads to the pods, and Istio sends to their own port. ``allow_discovery`` is whether
+        --kubernetes-service-discovery could serve this route."""
         spec = mapping(mapping(self._service(fqdn)).get("spec"))
-        if "None" not in (spec.get("clusterIP"), *seq(spec.get("clusterIPs"))):
+        if not _is_headless(spec):
             return None
-        for item in map(mapping, seq(spec.get("ports"))):
-            if port is not None and util.parse_port(item.get("port")) == port and spec.get("selector") \
-                    and util.parse_port(item.get("targetPort") or port) == port \
-                    and str(item.get("protocol") or "TCP").upper() == "TCP":
+        declared = _tcp_ports(spec, port)
+        for target in (item.get("targetPort") for item in declared):
+            # Without a selector the endpoints are maintained by hand, with ports of their own.
+            if mapping(spec.get("selector")) and (target is None or type(target) is int and target in (0, port)):
                 return None
+        discoverable = allow_discovery and declared and spec.get("publishNotReadyAddresses") is not True \
+            and spec.get("internalTrafficPolicy") != "Local"
         return ("the destination is a headless Kubernetes Service, and the input does not show that its pods listen on "
-                "the destination port; " + (
-                    "Ferrum's Kubernetes service discovery cannot read that port for this route"
-                    if self.ctx.kubernetes_service_discovery else
-                    "convert with --kubernetes-service-discovery, which reads their port"))
+                "the destination port; " + ("convert with --kubernetes-service-discovery, which reads their port"
+                                            if discoverable else
+                                            "Ferrum's Kubernetes service discovery cannot read their port for this "
+                                            "route"))
 
     def _service_port_protocol_problem(self, fqdn: str, port: int | None) -> str | None:
         """The refusal for a destination whose port in the input's Service object only exists as UDP or SCTP.
@@ -1687,13 +1724,15 @@ class _Istio:
         reported = (fqdn, str(port))
 
         def keep_dns(message: str) -> tuple[None, int | None, str | None]:
-            problem = self._headless_port_problem(fqdn, port)
+            problem = self._headless_port_problem(fqdn, port, False)
             if problem:
                 return None, port, problem
             if reported not in self.discovery_reported:
                 self.discovery_reported.add(reported)
+                headless = _is_headless(mapping(mapping(self._service(fqdn)).get("spec")))
+                leads_to = "its pods" if headless else "the Service's cluster IP"
                 self.report.warning("istio-k8s-sd-port", ref, message + f" {safe_label(fqdn)} keeps its Service DNS "
-                                    "name (the Service's cluster IP).")
+                                    f"name ({leads_to}).")
             return None, port, None
 
         if not (_DNS_LABEL.fullmatch(name) and _DNS_LABEL.fullmatch(namespace)):
@@ -1714,13 +1753,9 @@ class _Istio:
         ports = [mapping(p) for p in seq(spec.get("ports"))]
         if port is None and len(ports) == 1:
             port = util.parse_port(ports[0].get("port"))
-        matched = [p for p in ports if util.parse_port(p.get("port")) == port]
-        if port is None or len(matched) != 1:
-            return keep_dns("The destination port is not exactly one of the Service's ports.")
-        protocol = str(matched[0].get("protocol") or "TCP").upper()
-        if protocol != "TCP":
-            # Istio builds no outbound cluster for UDP Service ports; HTTP to a non-TCP port is never served.
-            return None, port, f"destination Service port {port} uses {safe_label(protocol, 8)}, not TCP"
+        matched = _tcp_ports(spec, port)
+        if len(matched) != 1:
+            return keep_dns("The destination port is not exactly one of the Service's TCP ports.")
         port_name = matched[0].get("name")
         if port_name is None or port_name == "":
             if len(ports) != 1:
