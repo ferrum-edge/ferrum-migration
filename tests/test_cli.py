@@ -690,6 +690,31 @@ class CliTest(unittest.TestCase):
                     self.assertTrue(any("--env-file ferrum.env" in step and "FERRUM_MODE=database" in step
                                         for step in steps), steps)
 
+    def test_next_steps_put_what_validation_needs_before_it(self):
+        validate = {"file": "ferrum-edge validate --mode file", "database": "ferrum-edge validate -m file",
+                    "cp": "ferrum-edge validate -m file", "dp": "ferrum-edge validate -m file"}
+        for platform, name in (("tyk", "tyk.json"), ("nginx", "nginx.conf")):
+            for mode, command in validate.items():
+                with self.subTest(platform=platform, mode=mode):
+                    out = self.out_dir(f"{platform}-{mode}")
+                    run_cli("convert", fixture_path(platform, name), "--from", platform, "--out", out,
+                            "--run-mode", mode)
+                    steps = json.loads(self.read(out, "migration-report.json"))["next_steps"]
+                    before = steps[:next(index for index, step in enumerate(steps) if command in step)]
+                    after = steps[len(before):]
+                    self.assertTrue(any("Put every certificate, key and CA file" in step for step in before))
+                    basic_auth = platform == "tyk"
+                    self.assertEqual(any(step.startswith("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE")
+                                         for step in before), basic_auth)
+                    self.assertEqual(any(step.startswith("Create Basic-auth credentials") for step in after),
+                                     basic_auth)
+                    self.assertEqual(any(step.startswith("Provide the frontend certificate and key paths")
+                                         for step in before), platform == "nginx" and mode != "cp")
+                    # The Markdown report lists the same steps in the same order.
+                    markdown = self.read(out, "migration-report.md")
+                    self.assertLess(markdown.index("Put every certificate, key and CA file"),
+                                    markdown.index(command))
+
     def test_disabled_listener_warns_that_environment_overrides_the_profile(self):
         out = self.out_dir()
         code, _stdout, _stderr = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out)

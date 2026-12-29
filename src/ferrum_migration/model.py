@@ -104,6 +104,18 @@ class PluginSpec:
     trigger: dict | None = None
 
 
+@dataclass(frozen=True)
+class AnswerHeaders:
+    """Response headers the source adds to an answer that the emitter generates.
+
+    ``lost`` holds the report entries (severity, code, ref, message, action) for those Ferrum cannot send. The emitter
+    adds them to the report when it generates such an answer.
+    """
+
+    headers: dict[str, str] = field(default_factory=dict)
+    lost: tuple[tuple[str, str, str, str, str | None], ...] = ()
+
+
 @dataclass
 class RouteSpec:
     """One Ferrum proxy candidate.
@@ -197,6 +209,9 @@ class RouteSpec:
     #: True when the source automatically redirects the bare path of a trailing-slash prefix to ``path + "/"``
     #: (NGINX prefix location ending in ``/`` with ``proxy_pass``/``grpc_pass`` and no bare-path location).
     bare_path_redirect: bool = False
+    #: What the source adds to that redirect, and to its own 404 for a path this route's scope does not serve.
+    bare_path_headers: AnswerHeaders = AnswerHeaders()
+    not_found_headers: AnswerHeaders = AnswerHeaders()
     # Maintained by the emitter.
     path_ok: bool = True
     trailing_slash: bool = False
@@ -236,6 +251,8 @@ class HostScope:
     hosts: list[str]
     listen_port: int | None = None
     protocols: frozenset[str] | None = None
+    #: What the source adds to its own 404 for a path that no route of the scope matches.
+    not_found_headers: AnswerHeaders = AnswerHeaders()
 
 
 @dataclass
@@ -372,6 +389,8 @@ class Plan:
     global_plugins: list[PluginSpec] = field(default_factory=list)
     global_refusals: list[str] = field(default_factory=list)
     host_scopes: list[HostScope] = field(default_factory=list)
+    #: The scope without host names that answers what no other scope takes, when its own 404 has response headers.
+    default_scope: HostScope | None = None
     collapsed_protocols: dict[str, list[str]] = field(default_factory=dict)
     owned_hosts_by_proto: dict[str, HostOwnershipIndex] = field(default_factory=dict)
     #: Exact/identical host entries already claimed by an earlier server whose listener was dropped (e.g. ssl_conf_command),

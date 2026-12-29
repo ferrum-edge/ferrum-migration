@@ -17,13 +17,14 @@ from .. import matching, util
 from ..envprofile import writable_setting
 from ..errors import InputError
 from ..limits import Limits
-from ..model import BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import (AnswerHeaders, BackendRef, HostOwnershipIndex, HostScope, Plan, PluginSpec, RouteSpec, Target,
+                     TlsSpec, UpstreamSpec)
 from ..redact import safe_label
 from . import BARE_ADDRESSES_ASSERTION_FLAG
 from .common import (FERRUM_DEFAULT_REQUEST_BUFFER_TOTAL_BYTES, RATE_LIMIT_CAPPED_ACTION, SourceContext,
                      check_route_budget, choose_main_port,
-                     compression_config, correlation_id_header_ok, header_name_ok, header_value_ok,
-                     is_edge_sensitive_template_header, rate_limit_capped_message, rate_limit_quantity,
+                     compression_config, correlation_id_header_ok, fixed_response_headers, header_name_ok,
+                     header_value_ok, is_edge_sensitive_template_header, rate_limit_capped_message, rate_limit_quantity,
                      replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, request_id_plugin, response_header_rule, retry_buffering_message)
 from .listener_tls import record_listener_tls
@@ -180,6 +181,8 @@ SAFE_IGNORED = {
     "ssl_certificate_cache", "ssl_certificate_compression", "ssl_key_log", "ssl_ocsp_cache", "ssl_ocsp_responder",
     "ssl_session_ticket_key", "ssl_stapling_file", "ssl_stapling_responder", "ssl_object_cache_inheritable",
     "ssl_engine", "gzip_static",
+    # Only acts with limit_rate, which is reported.
+    "limit_rate_after",
     # main-context directives that may appear in a bare snippet file
     "events", "worker_processes", "pid", "user", "worker_rlimit_nofile", "daemon", "master_process",
     "worker_cpu_affinity", "worker_priority", "pcre_jit", "timer_resolution", "lock_file", "working_directory",
@@ -188,8 +191,7 @@ SAFE_IGNORED = {
 COSMETIC_IGNORED = {"error_page", "proxy_cache", "proxy_cache_valid", "proxy_cache_key", "proxy_cache_bypass",
                     "proxy_no_cache", "proxy_cache_use_stale", "proxy_cache_lock", "proxy_cache_methods",
                     "proxy_cookie_domain", "proxy_cookie_path", "sub_filter", "sub_filter_once", "sub_filter_types",
-                    "expires", "etag", "proxy_intercept_errors", "limit_rate",
-                    "limit_rate_after", "proxy_pass_header", "proxy_ignore_headers", "proxy_redirect",
+                    "expires", "etag", "proxy_intercept_errors", "proxy_pass_header", "proxy_ignore_headers",
                     "add_trailer"}
 DEFINITIONS = {"map", "geo", "split_clients", "limit_conn_zone", "proxy_cache_path", "upstream", "limit_req_zone",
                "log_not_found", "underscores_in_headers", "ignore_invalid_headers"}
@@ -234,6 +236,21 @@ NEXT_UPSTREAM_CONDITIONS = {"error", "timeout", "invalid_header", "http_500", "h
 NGINX_IDEMPOTENT_METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"]
 #: NGINX's default client_max_body_size (1m).
 NGINX_DEFAULT_BODY_SIZE = 1024 * 1024
+#: Statuses that carry an ``add_header`` without ``always`` (ngx_http_headers_module).
+ADD_HEADER_STATUSES = frozenset({200, 201, 204, 206, 301, 302, 303, 304, 307, 308})
+#: Response headers that restrict what a client may do with the response, and the directives that make them do so
+#: (none listed: any value). Without one the migrated route is less strict than the source.
+RESTRICTING_RESPONSE_HEADERS: dict[str, frozenset[str]] = {
+    **dict.fromkeys((
+        "clear-site-data", "content-security-policy", "cross-origin-embedder-policy", "cross-origin-opener-policy",
+        "cross-origin-resource-policy", "document-policy", "feature-policy", "permissions-policy", "referrer-policy",
+        "strict-transport-security", "x-content-type-options", "x-frame-options",
+        "x-permitted-cross-domain-policies", "x-xss-protection"), frozenset()),
+    "cache-control": frozenset({"no-store", "private"}),
+    "origin-agent-cluster": frozenset({"?1"}),
+}
+#: How many names one ``nginx-add-header`` entry lists.
+MAX_LISTED_HEADERS = 10
 HTTP_REF = "nginx http"
 #: What the operator checks before giving the ``BARE_ADDRESSES_ASSERTION_FLAG`` statement
 #: (shared by the error actions and the warning).
@@ -247,8 +264,42 @@ PROXY_PARAMS = [("Host", "$http_host"), ("X-Real-IP", "$remote_addr"),
 
 
 @dataclass
+class _AddHeaders:
+    """The ``add_header`` lines of one level. Every level below without lines of its own shares the object.
+
+    ``migrated`` keeps what Ferrum can send of them, so that the lines are read and reported once and not for every
+    location.
+    """
+
+    ref: str
+    lines: list[list[str]] = field(default_factory=list)
+    migrated: dict[tuple, AnswerHeaders] = field(default_factory=dict)
+    #: One of the headers for the backend's responses had no ``always``.
+    widened: bool = False
+
+    def on_backend_responses(self) -> AnswerHeaders:
+        if () not in self.migrated:
+            added = self.migrated[()] = _fixed_add_headers(self.ref, self.lines)
+            self.widened = any(line[0].lower() in added.headers and line[1] and "always" not in line[2:]
+                               for line in self.lines if len(line) > 1)
+        return self.migrated[()]
+
+    def on_answer(self, status: int, *, redirect: bool = False) -> AnswerHeaders:
+        """For an answer of the gateway itself. ``redirect``: it already has a ``Location`` header."""
+        key = (status in ADD_HEADER_STATUSES, redirect)
+        if key not in self.migrated:
+            lines = [line for line in self.lines if key[0] or "always" in line[2:]]
+            self.migrated[key] = _fixed_add_headers(self.ref, lines, local=True,
+                                                    present=("location",) if redirect else ())
+        return self.migrated[key]
+
+
+@dataclass
 class _Scope:
     arrays: dict[str, list[list[str]]] = field(default_factory=dict)
+    add_headers: _AddHeaders = field(default_factory=lambda: _AddHeaders(HTTP_REF))
+    #: The effective ``limit_rate`` (None: unlimited) and the block that sets it.
+    limit_rate_ref: str | None = None
     body_size: int | None = None
     timeouts: dict[str, int] = field(default_factory=dict)
     next_upstream: dict[str, list[str]] = field(default_factory=dict)
@@ -326,6 +377,8 @@ class _Nginx:
         self.https_routes_by_server: dict[int, list[RouteSpec]] = {}
         self.https_server_coverage: dict[int, tuple[bool, tuple[str, ...]]] = {}
         self.https_scope_hosts_by_server: dict[int, list[str]] = {}
+        #: The ``add_header`` lines that apply to a server's own answers.
+        self.server_add_headers: dict[int, _AddHeaders] = {}
         self.effective_bind_family: str = "v4"
         self.effective_listener_keys: set[tuple[int, bool]] = set()
         #: Routes whose migrated plugins act on the client address (ip_restriction, limit_by ip), with the scope's
@@ -346,7 +399,8 @@ class _Nginx:
     # --------------------------------------------------------- scope merge
 
     def apply(self, parent: _Scope, directives: list[Directive], ref: str) -> _Scope:
-        child = _Scope(arrays=dict(parent.arrays), body_size=parent.body_size, timeouts=dict(parent.timeouts),
+        child = _Scope(arrays=dict(parent.arrays), add_headers=parent.add_headers,
+                       limit_rate_ref=parent.limit_rate_ref, body_size=parent.body_size, timeouts=dict(parent.timeouts),
                        next_upstream=dict(parent.next_upstream),
                        next_upstream_tries=dict(parent.next_upstream_tries),
                        next_upstream_timeout=dict(parent.next_upstream_timeout),
@@ -498,6 +552,8 @@ class _Nginx:
                                         "merge_slashes off is not migrated: Ferrum Edge rejects consecutive slashes "
                                         "(//) with HTTP 400 regardless of NGINX's merge_slashes setting; review routes "
                                         "that rely on raw consecutive slashes.")
+            elif name == "limit_rate":
+                child.limit_rate_ref = None if args and util.parse_nginx_size(args[0]) == 0 else ref
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
                 self.skipped_directives.update({name} & SAFE_IGNORED)
                 if name in CLIENT_LIMITS:
@@ -512,6 +568,8 @@ class _Nginx:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
             child.arrays[name] = entries
+        if "add_header" in level:
+            child.add_headers = _AddHeaders(ref, level["add_header"])
         if level_types is not None:
             child.types_map, child.types_unread = level_types, level_types_unread
         if real_ip_from:
@@ -614,6 +672,7 @@ class _Nginx:
         # plaintext-only server's routes off Ferrum's HTTPS listener (and vice versa) for every host name.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         self._finish_body_sizes()
+        self._note_default_scope()
         # Counted once the emitter has applied its own refusals (extra listeners, route conflicts).
         self.plan.final_route_reports.append(self._report_final_routes)
         return self.plan
@@ -789,13 +848,16 @@ class _Nginx:
                 if not behind:
                     return  # every route behind the proxies was refused: the settings stay suggestions
                 settings.client_ip_required = True
+                required = ("FERRUM_TRUSTED_PROXIES and FERRUM_REAL_IP_HEADER: active settings in a file, database or "
+                            "dp profile; in a cp profile FERRUM_REAL_IP_HEADER is active (every CP and DP must agree "
+                            "on it) and FERRUM_TRUSTED_PROXIES is listed for the data planes. They are"
+                            if settings.real_ip_header else
+                            "FERRUM_TRUSTED_PROXIES: an active setting in a file, database or dp profile, and listed "
+                            "for the data planes in a cp profile. It is")
                 self.report.warning("nginx-real-ip", HTTP_REF,
                                     "Migrated ip_restriction or IP rate limits depend on the client address reported "
-                                    "by trusted proxies, so the profile requires FERRUM_TRUSTED_PROXIES (and "
-                                    "FERRUM_REAL_IP_HEADER): active settings in a file, database or dp profile; in a "
-                                    "cp profile FERRUM_REAL_IP_HEADER is active (every CP and DP must agree on it) and "
-                                    "FERRUM_TRUSTED_PROXIES is listed for the data planes. They are global in Ferrum: "
-                                    "every route resolves the client address from these proxies.")
+                                    f"by trusted proxies, so the profile requires {required} global in Ferrum: every "
+                                    "route resolves the client address from these proxies.")
                 return
         else:
             reason = ("routes with client-IP based controls resolve the client address differently in the source "
@@ -1760,6 +1822,7 @@ class _Nginx:
         if host_problem:
             self.report.error("nginx-server-name", ref, f"server_name not representable ({host_problem}).")
         scope = self.apply(self.http_scope, [d for d in server.block or [] if d.name != "location"], ref)
+        self.server_add_headers[info["index"]] = scope.add_headers
         family_widened_reason: str | None = None
         if family_widened:
             self.report.error("nginx-bind-address", ref,
@@ -2332,7 +2395,9 @@ class _Nginx:
     def _add_host_scope(self, server_index: int, ref: str, hosts: list[str],
                         listen_port: int | None, protocols: frozenset[str] | None) -> None:
         """Append a HostScope and register every effective HTTPS HostScope for HTTP/3 parity checks."""
-        self.plan.host_scopes.append(HostScope(ref, list(hosts), listen_port, protocols=protocols))
+        added = self.server_add_headers.get(server_index)
+        self.plan.host_scopes.append(HostScope(ref, list(hosts), listen_port, protocols=protocols,
+                                               not_found_headers=added.on_answer(404) if added else AnswerHeaders()))
         if listen_port is None and (protocols is None or "https" in protocols):
             self.https_scope_hosts_by_server.setdefault(server_index, []).extend(hosts)
 
@@ -2359,6 +2424,15 @@ class _Nginx:
         """Remember port-agnostic catch-all routes per server (checked for conflicting defaults in run())."""
         if base["hosts"] == [] and base["listen_port"] is None and routes:
             self.catch_all_routes.setdefault(info["index"], []).extend(routes)
+
+    def _note_default_scope(self) -> None:
+        """Keep the ``add_header`` values of the default servers' own 404 (one route answers for all of them)."""
+        added = list({id(headers): headers for headers in map(self.server_add_headers.get, self.catch_all_routes)
+                      if headers is not None}.values())
+        if len(added) > 1:
+            added = [_AddHeaders(added[0].ref, [line for headers in added for line in headers.lines])]
+        if added and added[0].lines:
+            self.plan.default_scope = HostScope(added[0].ref, [], not_found_headers=added[0].on_answer(404))
 
     def _resolve_https_redirects(self) -> None:
         """Fold plaintext HTTP-to-HTTPS redirect servers away only when live HTTPS exists and no other plain routes do.
@@ -2731,6 +2805,8 @@ class _Nginx:
             and path[:-1] not in (static_loc_paths or ())
         ):
             route.bare_path_redirect = True
+            route.bare_path_headers = scope.add_headers.on_answer(301, redirect=True)
+        route.not_found_headers = server_scope.add_headers.on_answer(404)
         access_config, deny_all, notes, access_problem = _access_policy(scope.arrays.get("access", []))
         for note in notes:
             self.report.warning("nginx-access-rules", ref, note)
@@ -2746,11 +2822,18 @@ class _Nginx:
             return route
         if deny_all:
             route.termination = {"status_code": 403, "content_type": "application/json", "message": "Forbidden"}
+            self._add_answer_headers(route, scope)
             return route
         if proxy is None:
             route.refuse("serves local content (no proxy_pass/grpc_pass/return)")
             return route
         self._apply_proxy(route, proxy, scope, ref)
+        if scope.limit_rate_ref is not None and not route.refusals:
+            self.report.error("nginx-limit-rate", scope.limit_rate_ref,
+                              "limit_rate is not migrated: Ferrum does not limit the speed of a response, so clients "
+                              "can receive data faster than from NGINX.",
+                              "Limit the bandwidth in front of Ferrum or at the backend if clients rely on it being "
+                              "bounded.")
         if access_config:
             route.plugins.insert(0, PluginSpec("ip_restriction", access_config, ref))
             self._ip_control(route, scope)
@@ -2766,8 +2849,10 @@ class _Nginx:
             code = util.as_int(args[0]) or 0
             value = args[1] if len(args) > 1 else None
         if code == 444:
-            code = 403
+            # NGINX sends no response here, so there are no headers to keep.
+            route.termination = {"status_code": 403, "content_type": "text/plain", "body": ""}
             self.report.warning("nginx-return-444", route.ref, "return 444 (close connection) becomes HTTP 403.")
+            return
         if not 200 <= code <= 599:
             route.refuse("return status outside 200-599")
             return
@@ -2793,6 +2878,19 @@ class _Nginx:
                 route.refuse("the effective default_type is not a representable Content-Type value")
                 return
             route.termination = {"status_code": code, "content_type": content_type, "body": value}
+        self._add_answer_headers(route, scope)
+
+    def _add_answer_headers(self, route: RouteSpec, scope: _Scope) -> None:
+        """Put the scope's ``add_header`` values on an answer NGINX sends itself (``return``, ``deny all``)."""
+        own = route.termination.get("headers", {})
+        added = scope.add_headers.on_answer(route.termination["status_code"], redirect=bool(own))
+        if added.headers:
+            route.termination["headers"] = {**own, **added.headers}
+        self._report_lost_headers(added)
+
+    def _report_lost_headers(self, headers: AnswerHeaders) -> None:
+        for entry in headers.lost:
+            self.report.add(*entry)
 
     def _return_content_type(self, route: RouteSpec, scope: _Scope) -> str:
         """The Content-Type NGINX gives a ``return`` text response (ngx_http_set_content_type).
@@ -3023,6 +3121,18 @@ class _Nginx:
                     self.report.warning("nginx-upstream-backup", ref, "Backup/down servers are not migrated (Ferrum "
                                         "has no standby targets).")
                     continue
+                if "drain" in flags:
+                    self.report.warning("nginx-upstream-drain", ref, "Servers marked drain are not migrated: NGINX "
+                                        "sends them only requests already bound to them, and a Ferrum target would "
+                                        "receive new ones.")
+                    continue
+                if any(flag.startswith("service=") for flag in flags):
+                    self.report.error("nginx-upstream-service", ref, "service= is not migrated: NGINX sends the "
+                                      "requests to the hosts and ports of the server's DNS SRV records, not to the "
+                                      "address of the server line.",
+                                      "List the hosts and ports in a copy of the input, or configure Ferrum's DNS-SRV "
+                                      "service discovery for the upstream.")
+                    return None
                 if directive.args[0].startswith("unix:"):
                     self.report.error("nginx-upstream-unix", ref, "unix: socket upstream servers are not supported.")
                     return None
@@ -3041,6 +3151,16 @@ class _Nginx:
                             max_fails_val = parsed_fails
                     elif flag.startswith("fail_timeout="):
                         fail_timeout_raw = flag[13:]
+                    elif flag.startswith("max_conns="):
+                        if util.as_int(flag[10:]) != 0:
+                            self.report.error("nginx-upstream-max-conns", ref,
+                                              "max_conns is not migrated: Ferrum does not limit the connections to an "
+                                              "upstream target, so a server can receive more than from NGINX.",
+                                              "Limit the connections at the servers themselves, or bound the requests "
+                                              "in flight per target with Ferrum's adaptive_concurrency plugin.")
+                    elif flag != "resolve":  # Ferrum resolves target names again when their DNS records expire
+                        self.report.warning("nginx-upstream-server-parameter", ref, "Upstream server parameter "
+                                            f"{safe_label(flag.split('=', 1)[0], 40)} is not migrated.")
                 if max_fails_val is not None or fail_timeout_raw is not None:
                     any_explicit_passive = True
                 # NGINX defaults max_fails=1 and fail_timeout=10s per peer; max_fails=0 disables passive checks.
@@ -3180,23 +3300,19 @@ class _Nginx:
             self._report_redirects(route, scope, host_value in (None, "$proxy_host")
                                    or host_value.lower() in self._proxy_pass_hosts(route), ref)
         response_rules: list[dict] = []
-        for entry in scope.arrays.get("add_header", []):
-            if len(entry) < 2 or "$" in entry[1]:
-                self.report.warning("nginx-add-header", ref, "An add_header with variables was not migrated.")
-                continue
-            rule, problem = response_header_rule("update", entry[0], entry[1])
-            if rule:
-                response_rules.append(rule)
-                if len(entry) < 3 or entry[2] != "always":
-                    self.report.warning("nginx-add-header-always", ref, "add_header applied only to 2xx/3xx in NGINX; "
-                                        "Ferrum sets it on every response.")
-            else:
-                self.report.warning("nginx-add-header", ref, f"add_header not migrated ({problem}).")
+        # NGINX hides a header of the backend's response and then adds its own.
         for entry in scope.arrays.get("proxy_hide_header", []):
             if entry:
                 rule, _problem = response_header_rule("remove", entry[0])
                 if rule:
                     response_rules.append(rule)
+        added = scope.add_headers.on_backend_responses()
+        self._report_lost_headers(added)
+        response_rules += [{"operation": "update", "target": "header", "key": name, "value": value}
+                           for name, value in added.headers.items()]
+        if scope.add_headers.widened:
+            self.report.warning("nginx-add-header-always", ref, "add_header applied only to 2xx/3xx in NGINX; Ferrum "
+                                "sets it on every response.")
         # $(request_id) has no value without a correlation_id plugin, which writes the id into a header itself.
         for name in [rule["key"] for rule in request_rules if rule.get("value") == "$(request_id)"][:1]:
             if correlation_id_header_ok(name):
@@ -3844,6 +3960,47 @@ def _access_entry_label(network: ipaddress.IPv4Network | ipaddress.IPv6Network) 
 MAPPED_DENY_PROBLEM = ("a deny entry is an IPv6 network holding IPv4-mapped addresses at a level without IPv4 rules: "
                        "NGINX applies it to IPv4-mapped clients whereas Ferrum compares them as IPv4 addresses, which "
                        "cannot be reproduced; state what IPv4 clients get with an IPv4 rule in that block")
+
+
+def _fixed_add_headers(ref: str, lines: list[list[str]], *, local: bool = False,
+                       present: tuple[str, ...] = ()) -> AnswerHeaders:
+    """What Ferrum can send of these ``add_header`` lines, with one report entry for each reason it cannot."""
+    fixed: list[tuple[str, str]] = []
+    lost: list[tuple[str, str, str]] = []
+    for line in lines:
+        name, value = (line + ["", ""])[:2]
+        if len(line) < 2:
+            lost.append((name, value, "it has no value"))
+        elif "$" in value:
+            lost.append((name, value, "the value depends on variables"))
+        elif value:  # NGINX sends no header for an empty value
+            fixed.append((name, value))
+    headers, rejected = fixed_response_headers(fixed, local=local, present=present)
+    reasons: dict[tuple[bool, str], dict[str, None]] = {}
+    for name, value, problem in lost + rejected:
+        reasons.setdefault((_restricts_clients(name, value), problem), {})[safe_label(name, 40)] = None
+    entries = []
+    for (restricts, problem), names in reasons.items():
+        listed = ", ".join(list(names)[:MAX_LISTED_HEADERS])
+        if len(names) > MAX_LISTED_HEADERS:
+            listed += f" and {len(names) - MAX_LISTED_HEADERS} more"
+        message = f"add_header is not migrated for {listed}: {problem}."
+        if restricts:
+            entries.append(("error", "nginx-add-header", ref, f"{message} Without it a response is less strict than "
+                            "from NGINX.", "Give the header one fixed value in a copy of the input and convert again, "
+                            "or add it to the migrated routes."))
+        else:
+            entries.append(("warning", "nginx-add-header", ref, message, None))
+    return AnswerHeaders(headers, tuple(entries))
+
+
+def _restricts_clients(name: str, value: str) -> bool:
+    """Whether a response header restricts what a client may do with the response (assumed for unknown values)."""
+    directives = RESTRICTING_RESPONSE_HEADERS.get(name.lower())
+    if directives is None:
+        return False
+    given = {part.split("=")[0].strip().lower() for part in value.split(",")}
+    return not directives or "$" in value or not directives.isdisjoint(given)
 
 
 def _access_policy(entries: list[list[str]]) -> tuple[dict | None, bool, list[str], str | None]:

@@ -48,14 +48,15 @@ class MessageFields:
         """Set fields that no group lists. ``null``, ``""`` and ``[]`` leave a protobuf field unset; ``{}`` does not."""
         known = self.read | self.inert | self.omitted
         return sorted(str(key) for key, value in message.items()
-                      if key not in known and not str(key).startswith("@") and _present(value))
+                      if key not in known and not str(key).startswith("@") and present(value))
 
     def dropped(self, message: dict) -> list[str]:
         """``omitted`` fields the message sets to something other than their protobuf default."""
         return sorted(key for key in self.omitted if message.get(key) not in (None, "", [], {}, False, 0))
 
 
-def _present(value: Any) -> bool:
+def present(value: Any) -> bool:
+    """Whether a field is set. ``{}`` and ``false`` are values; ``null``, ``""`` and ``[]`` are not."""
     return value is not None and value != "" and value != []
 
 
@@ -211,7 +212,7 @@ CLUSTER = MessageFields(
     read=_names(
         "name type cluster_type connect_timeout lb_policy load_balancing_policy load_assignment hosts health_checks",
         "circuit_breakers outlier_detection common_lb_config transport_socket transport_socket_matches",
-        "typed_extension_protocol_options"),
+        "typed_extension_protocol_options upstream_http_protocol_options"),
     inert=_names(
         "alt_stat_name stats_matcher metadata per_connection_buffer_limit_bytes",
         "per_connection_buffer_high_watermark_timeout max_requests_per_connection dns_refresh_rate dns_jitter",
@@ -221,7 +222,7 @@ CLUSTER = MessageFields(
         "lrs_report_endpoint_metrics eds_cluster_config original_dst_lb_config"),
     omitted=_names(
         "dns_lookup_family dns_resolvers use_tcp_for_dns_lookups dns_resolution_config typed_dns_resolver_config",
-        "upstream_bind_config upstream_http_protocol_options common_http_protocol_options http_protocol_options",
+        "upstream_bind_config common_http_protocol_options http_protocol_options",
         "http2_protocol_options protocol_selection ring_hash_lb_config maglev_lb_config least_request_lb_config",
         "round_robin_lb_config"),
 )
@@ -277,8 +278,41 @@ ENDPOINT = MessageFields("endpoint", read=_names("address health_check_config"),
 #: ``envoy.extensions.upstreams.http.v3.HttpProtocolOptions`` in a cluster's typed_extension_protocol_options.
 UPSTREAM_HTTP_OPTIONS = MessageFields(
     "upstream HttpProtocolOptions",
-    read=_names("http_filters"),
+    read=_names("http_filters upstream_http_protocol_options"),
     inert=_names("outlier_detection"),
-    omitted=_names("common_http_protocol_options upstream_http_protocol_options explicit_http_config",
-                   "use_downstream_protocol_config auto_config"),
+    omitted=_names("common_http_protocol_options explicit_http_config use_downstream_protocol_config auto_config"),
 )
+#: ``upstream_http_protocol_options`` of a cluster or of its HttpProtocolOptions.
+UPSTREAM_AUTO_SNI = MessageFields("upstream_http_protocol_options", read=_names("auto_san_validation"),
+                                  omitted=_names("auto_sni override_auto_sni_header"))
+#: ``api/envoy/extensions/transport_sockets/tls/v3`` messages of a cluster's transport socket.
+UPSTREAM_TLS = MessageFields(
+    "UpstreamTlsContext",
+    read=_names("common_tls_context sni enforce_rsa_key_usage auto_sni_san_validation max_session_keys"),
+    omitted=_names("allow_renegotiation auto_host_sni"),
+)
+# custom_handshaker, custom_tls_certificate_selector and the certificate provider fields are left out on purpose: they
+# decide which certificate Envoy presents or accepts.
+UPSTREAM_COMMON_TLS = MessageFields(
+    "upstream common_tls_context",
+    read=_names(
+        "tls_params tls_certificates tls_certificate_sds_secret_configs validation_context",
+        "validation_context_sds_secret_config combined_validation_context alpn_protocols"),
+    omitted=_names("key_log max_send_fragment certificate_compression"),
+)
+TLS_PARAMS = MessageFields("tls_params", read=_names("tls_minimum_protocol_version tls_maximum_protocol_version",
+                                                     "cipher_suites ecdh_curves"))
+# Known fields of the validation context that are not listed narrow what Envoy accepts; their defaults do not.
+UPSTREAM_VALIDATION = MessageFields(
+    "upstream validation_context",
+    read=_names("trusted_ca match_subject_alt_names match_typed_subject_alt_names"))
+UPSTREAM_VALIDATION_DEFAULTS = {
+    "allow_expired_certificate": (False,), "only_verify_leaf_cert_crl": (False,),
+    "require_signed_certificate_timestamp": (False, {"value": False}),
+    "trust_chain_verification": ("VERIFY_TRUST_CHAIN", 0),
+}
+# ocsp_staple and signed_certificate_timestamp only matter to a TLS server.
+UPSTREAM_CERTIFICATE = MessageFields("upstream tls_certificates entry", read=_names("certificate_chain private_key"),
+                                     inert=_names("watched_directory ocsp_staple signed_certificate_timestamp"))
+DATA_SOURCE = MessageFields("DataSource", read=_names("filename inline_bytes inline_string environment_variable"),
+                            inert=_names("watched_directory"))

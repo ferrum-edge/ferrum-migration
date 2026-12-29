@@ -423,6 +423,14 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                      f"variables to the Ferrum process, for example `docker run --env-file {ENV_FILE_NAME}`, Compose "
                      "`env_file`, or a Kubernetes ConfigMap from it with envFrom, and make sure nothing else sets "
                      f"them. {keep_secrets}")
+    if tls_only and run_mode != "cp":
+        steps.append(f"Provide the frontend certificate and key paths in ferrum.conf and {ENV_FILE_NAME} (HTTPS only).")
+    steps.append(f"Put every certificate, key and CA file that ferrum.conf or {resources_name} names in place: "
+                 "`ferrum-edge validate` reads them and fails when one is missing.")
+    if basic_auth_used:
+        steps.append("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE, the path of a UTF-8 file with a unique random secret of "
+                     "at least 32 bytes (whitespace at the end does not count), or FERRUM_BASIC_AUTH_HMAC_SECRET, the "
+                     "secret itself: `ferrum-edge validate` and the Ferrum process both need one of them.")
     if run_mode == "file":
         steps.append(f"Validate offline: `ferrum-edge validate --mode file --settings ferrum.conf --spec {resources_name}`.")
         steps.append(f"Try it: `ferrum-edge run --mode file --settings ferrum.conf --spec {resources_name}` in a shell "
@@ -448,11 +456,9 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                      "docs/admin_batch_api.md and docs/admin_backup_restore.md.")
         steps.append("This tool performs no network I/O, never connects to a live database, and has not "
                      "runtime-tested either import path.")
-    if tls_only and run_mode != "cp":
-        steps.append(f"Provide the frontend certificate and key paths in ferrum.conf and {ENV_FILE_NAME} (HTTPS only).")
     if basic_auth_used:
-        steps.append("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE and create Basic-auth credentials in Ferrum's "
-                     "hmac_sha256 format; source password hashes cannot be converted.")
+        steps.append("Create Basic-auth credentials in Ferrum's hmac_sha256 format with the secret of "
+                     "FERRUM_BASIC_AUTH_HMAC_SECRET_FILE; source password hashes cannot be converted.")
     if secrets_emitted:
         steps.append(f"{resources_name} contains {secrets_emitted} plaintext credential(s): keep it private "
                      "(mode 0600) and never commit it.")
