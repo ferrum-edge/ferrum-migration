@@ -180,6 +180,8 @@ SAFE_IGNORED = {
     "ssl_certificate_cache", "ssl_certificate_compression", "ssl_key_log", "ssl_ocsp_cache", "ssl_ocsp_responder",
     "ssl_session_ticket_key", "ssl_stapling_file", "ssl_stapling_responder", "ssl_object_cache_inheritable",
     "ssl_engine", "gzip_static",
+    # Only acts with limit_rate, which is reported.
+    "limit_rate_after",
     # main-context directives that may appear in a bare snippet file
     "events", "worker_processes", "pid", "user", "worker_rlimit_nofile", "daemon", "master_process",
     "worker_cpu_affinity", "worker_priority", "pcre_jit", "timer_resolution", "lock_file", "working_directory",
@@ -188,9 +190,8 @@ SAFE_IGNORED = {
 COSMETIC_IGNORED = {"error_page", "proxy_cache", "proxy_cache_valid", "proxy_cache_key", "proxy_cache_bypass",
                     "proxy_no_cache", "proxy_cache_use_stale", "proxy_cache_lock", "proxy_cache_methods",
                     "proxy_cookie_domain", "proxy_cookie_path", "sub_filter", "sub_filter_once", "sub_filter_types",
-                    "expires", "etag", "proxy_intercept_errors", "limit_rate",
-                    "limit_rate_after", "proxy_pass_header", "proxy_ignore_headers", "proxy_redirect",
-                    "add_trailer"}
+                    "expires", "etag", "proxy_intercept_errors", "proxy_pass_header", "proxy_ignore_headers",
+                    "proxy_redirect", "add_trailer"}
 DEFINITIONS = {"map", "geo", "split_clients", "limit_conn_zone", "proxy_cache_path", "upstream", "limit_req_zone",
                "log_not_found", "underscores_in_headers", "ignore_invalid_headers"}
 STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc_pass", "return", "if",
@@ -484,6 +485,13 @@ class _Nginx:
                                         "merge_slashes off is not migrated: Ferrum Edge rejects consecutive slashes "
                                         "(//) with HTTP 400 regardless of NGINX's merge_slashes setting; review routes "
                                         "that rely on raw consecutive slashes.")
+            elif name == "limit_rate":
+                if not args or util.parse_nginx_size(args[0]) != 0:
+                    self.report.error("nginx-limit-rate", ref,
+                                      "limit_rate is not migrated: Ferrum does not limit the speed of a response, so "
+                                      "clients can receive data faster than from NGINX.",
+                                      "Limit the bandwidth in front of Ferrum or at the backend if clients rely on "
+                                      "it being bounded.")
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
                 continue
             elif name in COSMETIC_IGNORED:
@@ -3018,6 +3026,11 @@ class _Nginx:
                     self.report.warning("nginx-upstream-backup", ref, "Backup/down servers are not migrated (Ferrum "
                                         "has no standby targets).")
                     continue
+                if "drain" in flags:
+                    self.report.warning("nginx-upstream-drain", ref, "Servers marked drain are not migrated: NGINX "
+                                        "sends them only requests already bound to them, and a Ferrum target would "
+                                        "receive new ones.")
+                    continue
                 if directive.args[0].startswith("unix:"):
                     self.report.error("nginx-upstream-unix", ref, "unix: socket upstream servers are not supported.")
                     return None
@@ -3036,6 +3049,16 @@ class _Nginx:
                             max_fails_val = parsed_fails
                     elif flag.startswith("fail_timeout="):
                         fail_timeout_raw = flag[13:]
+                    elif flag.startswith("max_conns="):
+                        if util.as_int(flag[10:]) != 0:
+                            self.report.error("nginx-upstream-max-conns", ref,
+                                              "max_conns is not migrated: Ferrum does not limit the connections to an "
+                                              "upstream target, so a server can receive more than from NGINX.",
+                                              "Limit the connections at the servers themselves, or bound the requests "
+                                              "in flight per target with Ferrum's adaptive_concurrency plugin.")
+                    elif flag != "resolve":  # Ferrum resolves target names again when their DNS records expire
+                        self.report.warning("nginx-upstream-server-parameter", ref, "Upstream server parameter "
+                                            f"{safe_label(flag.split('=', 1)[0], 40)} is not migrated.")
                 if max_fails_val is not None or fail_timeout_raw is not None:
                     any_explicit_passive = True
                 # NGINX defaults max_fails=1 and fail_timeout=10s per peer; max_fails=0 disables passive checks.

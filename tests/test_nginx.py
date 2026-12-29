@@ -4829,6 +4829,81 @@ class NginxReturnContentTypeTest(unittest.TestCase):
         self.assertNotIn("nginx-return-content-type", codes(report))
 
 
+class NginxBackendAndBandwidthLimitTest(unittest.TestCase):
+    """Limits NGINX applies to upstream servers and responses that Ferrum has no setting for."""
+
+    @staticmethod
+    def _convert(servers: str, location_extra: str = "", server_extra: str = ""):
+        return nginx("""\
+            events {}
+            http {
+              upstream pool { %s }
+              server {
+                listen 80;
+                server_name a.example.test;
+                %s
+                location /x/ { %s proxy_pass http://pool; }
+              }
+            }
+            """ % (servers, server_extra, location_extra))
+
+    def _hosts(self, result):
+        assert_structurally_valid(self, result.config)
+        return [t["host"] for t in upstream_of(result.config, one_proxy(self, result.config, "/x"))["targets"]]
+
+    def test_max_conns_is_an_error(self):
+        result, report, _ = self._convert("server a.internal:8080 max_conns=1; server b.internal:8080;")
+        self.assertEqual(self._hosts(result), ["a.internal", "b.internal"])
+        self.assertIn("nginx-upstream-max-conns", codes(report, "error"))
+
+    def test_max_conns_without_effect_is_not_reported(self):
+        for servers in ("server a.internal:8080 max_conns=0; server b.internal:8080;",
+                        "server a.internal:8080; server b.internal:8080; server c.internal:8080 max_conns=5 down;"):
+            with self.subTest(servers=servers):
+                result, report, _ = self._convert(servers)
+                self.assertEqual(self._hosts(result), ["a.internal", "b.internal"])
+                self.assertNotIn("nginx-upstream-max-conns", codes(report))
+                self.assertFalse(report.has_errors)
+
+    def test_draining_server_gets_no_target(self):
+        result, report, _ = self._convert("server a.internal:8080; server b.internal:8080; "
+                                          "server c.internal:8080 drain;")
+        self.assertEqual(self._hosts(result), ["a.internal", "b.internal"])
+        self.assertIn("nginx-upstream-drain", codes(report, "warning"))
+
+    def test_only_draining_servers_leave_no_live_route(self):
+        result, report, _ = self._convert("server c.internal:8080 drain;")
+        self.assertEqual(live_routes(result.config), [])
+        self.assertTrue(report.has_errors)
+
+    def test_other_server_parameters_are_named(self):
+        result, report, _ = self._convert("server a.internal:8080 weight=2 slow_start=30s resolve; "
+                                          "server b.internal:8080 route=test-only-route;")
+        self.assertEqual(self._hosts(result), ["a.internal", "b.internal"])
+        messages = [c.message for c in report.caveats if c.code == "nginx-upstream-server-parameter"]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("slow_start", messages[0])
+        self.assertIn("route", messages[1])
+        self.assertNotIn("test-only-route", " ".join(messages))
+
+    def test_limit_rate_is_an_error(self):
+        for extra in ({"location_extra": "limit_rate 100k;"}, {"server_extra": "limit_rate 1m;"},
+                      {"location_extra": "limit_rate $rate;"}):
+            with self.subTest(**extra):
+                result, report, _ = self._convert("server a.internal:8080;", **extra)
+                self.assertEqual([path for path, _hosts in live_routes(result.config)], ["/x"])
+                self.assertIn("nginx-limit-rate", codes(report, "error"))
+                self.assertNotIn("nginx-directive-omitted", codes(report))
+
+    def test_limit_rate_without_effect_is_not_reported(self):
+        for extra in ("limit_rate 0;", "limit_rate_after 500k;"):
+            with self.subTest(extra=extra):
+                _, report, _ = self._convert("server a.internal:8080;", extra)
+                self.assertNotIn("nginx-limit-rate", codes(report))
+                self.assertNotIn("nginx-directive-omitted", codes(report))
+                self.assertFalse(report.has_errors)
+
+
 class NginxLocalAnswerHeaderTest(unittest.TestCase):
     """``add_header`` on a response NGINX sends itself: ``return`` and ``deny all``."""
 
