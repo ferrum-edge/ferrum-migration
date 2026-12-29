@@ -2495,8 +2495,8 @@ class _Envoy:
                               "or accept HTTP/2 to it.")
         elif listed != {"h2", "http/1.1"}:
             self.report.warning("envoy-upstream-tls", ref,
-                                "alpn_protocols is not migrated. Ferrum offers h2 and http/1.1, and the backend selects "
-                                "the version.")
+                                "alpn_protocols is not migrated. Ferrum offers h2 and http/1.1, and the backend "
+                                "selects the version.")
 
     def _health(self, raw: dict, ref: str) -> dict | None:
         """The first active check that is an HTTP check Ferrum can run. The others are reported."""

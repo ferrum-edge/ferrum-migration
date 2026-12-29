@@ -394,8 +394,8 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                     "over env_file), Kubernetes `env` entries and later envFrom sources, and FERRUM_*_SOURCE aliases "
                     "(for example FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE, which wins over the *_PATH setting). "
                     f"Make later changes to active settings in {ENV_FILE_NAME} as well as ferrum.conf. Keep secret "
-                    "variables (for example FERRUM_BASIC_AUTH_HMAC_SECRET or FERRUM_BASIC_AUTH_HMAC_SECRET_FILE) in the "
-                    "environment: Ferrum reads *_FILE variables only from there.")
+                    "variables (for example FERRUM_BASIC_AUTH_HMAC_SECRET or FERRUM_BASIC_AUTH_HMAC_SECRET_FILE) in "
+                    "the environment: Ferrum reads *_FILE variables only from there.")
     if run_mode == "cp":
         steps.append(f"Environment variables override ferrum.conf: Ferrum Edge reads it only for settings the "
                      f"environment does not set, and the official Ferrum Edge container image sets "
