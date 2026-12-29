@@ -151,6 +151,9 @@ output.
   in Istio, and no longer to what a ServiceEntry says (its `targetPort`, or a refusal with `resolution: NONE`). When
   the DestinationRule uses TLS without `subjectAltNames`, those of a ServiceEntry that names the host exactly are
   still required.
+- **Istio:** The warning about plaintext to the backend (`istio-no-destination-rule`) also covers a DestinationRule
+  without `tls` settings. It says that workloads that accept both get plaintext where Istio's automatic mTLS
+  encrypted the traffic.
 - **Client addresses:** The warning about client addresses names `FERRUM_REAL_IP_HEADER` only when the profile sets
   it. Reports and documentation say that a `cp` profile leaves out the optional suggestions.
 - **Documentation:** The mapping tables list the features that are dropped with only a warning (Kong `acme`, Traefik

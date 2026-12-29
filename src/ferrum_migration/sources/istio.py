@@ -1487,10 +1487,16 @@ class _Istio:
                                                   discovered=discovery is not None)
         if rule is not None and self._effective_policy(rule, port).get("retryBudget") is not None:
             self.retry_budgets.add(f"istio:{fqdn}:{port}")
-        if rule is None and not self.no_dr_warned:
+        # An empty tls block means mode DISABLE, as in Istio.
+        if not self.no_dr_warned and (rule is None or self._effective_policy(rule, port).get("tls") is None):
             self.no_dr_warned = True
-            self.report.warning("istio-no-destination-rule", ref, "Destinations without a DestinationRule are reached "
-                                "over plaintext HTTP; workloads requiring mesh mTLS reject these requests (fail closed).")
+            self.report.warning("istio-no-destination-rule", ref, "Destinations without a DestinationRule, or whose "
+                                "DestinationRule has no tls settings for the port, are reached over plaintext HTTP. "
+                                "Istio's automatic mTLS encrypts this traffic to workloads with a sidecar. Workloads "
+                                "that require mTLS reject these requests (fail closed); workloads that accept both "
+                                "get plaintext.",
+                                "Use Ferrum mesh mode or DestinationRule TLS with file paths where the traffic must "
+                                "stay encrypted.")
         key = upstream_key(fqdn, port, scheme, tls.key(), algorithm, hash_on, cookie_config, passive, pool_settings,
                            discovery)
         if key not in self.plan.upstreams:

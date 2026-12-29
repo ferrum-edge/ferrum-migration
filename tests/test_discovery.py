@@ -415,6 +415,21 @@ class HeadlessServiceTest(ServiceTargetTest):
                     self.assertIn((self.HOST, 8080), targets)
 
 
+class PlaintextNoticeTest(ServiceTargetTest):
+    def test_destination_without_tls_settings_is_reported(self):
+        port_level = ("{tls: {mode: SIMPLE}, portLevelSettings: "
+                      "[{port: {number: 8080}, loadBalancer: {simple: RANDOM}}]}")
+        for policy, reported in ((None, True), ("{}", True), ("{loadBalancer: {simple: RANDOM}}", True),
+                                 ("{tls: null}", True), (port_level, True), ("{tls: {mode: DISABLE}}", False),
+                                 ("{tls: {}}", False), ("{tls: {mode: SIMPLE}}", False)):
+            for documents in ((self.SERVICE,), ()):
+                with self.subTest(policy=policy, documents=len(documents)):
+                    rules = () if policy is None else (destination_rule(policy),)
+                    _targets, _upstream, report = self.targets(*documents, *rules)
+                    self.assertEqual("istio-no-destination-rule" in codes(report, "warning"), reported)
+                    self.assertEqual("get plaintext" in messages(report, "istio-no-destination-rule"), reported)
+
+
 class WithoutFlagTest(unittest.TestCase):
     def test_default_keeps_service_dns_names(self):
         result, report, _plan = migrate("istio", read_fixture("discovery", "istio.yaml"))
