@@ -12,7 +12,7 @@
   <a href="https://github.com/ferrum-edge/ferrum-migration/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue" alt="License" /></a>
   <img src="https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue?logo=python&logoColor=white" alt="Python 3.11, 3.12, 3.13" />
   <img src="https://img.shields.io/badge/migrates%20from-Kong%20%7C%20NGINX%20%7C%20Traefik%20%7C%20Envoy%20%7C%20Istio%20%7C%20Tyk-orange" alt="Migrates from Kong, NGINX, Traefik, Envoy, Istio, Tyk" />
-  <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/Ferrum%20Edge-v1.4.0-brightgreen" alt="Mappings verified against Ferrum Edge v1.4.0" /></a>
+  <a href="https://github.com/ferrum-edge/ferrum-edge/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/Ferrum%20Edge-v1.5.0-brightgreen" alt="Mappings verified against Ferrum Edge v1.5.0" /></a>
 </p>
 
 Offline, best-effort, **fail-closed** migration of existing gateway, reverse-proxy and
@@ -28,7 +28,7 @@ cannot reproduce is refused or reported.
 | Traefik OSS | Dynamic configuration for the file provider (`http` section), YAML, TOML or JSON. The static configuration (entryPoints) and other providers are not read, so forwarding routes are refused unless you pass `--assert-traefik-input-includes-effective-controls` (see Options). |
 | Envoy | v3 static bootstrap (`static_resources`) with HTTP connection managers and inline `route_config`. |
 | Istio | Networking CRDs (`Gateway`, `VirtualService`, `DestinationRule`, `ServiceEntry`) as multi-document YAML or a `kind: List`. This is an **ingress projection**: only Gateway-bound routes become Ferrum edge proxies. Mesh routing, sidecars and workload mTLS are reported, not migrated. |
-| Tyk Gateway | API definitions, classic or Tyk OAS, together with `tyk.conf` and the policies in one JSON or YAML file (see [Use](#use)). `tyk.conf` decides how paths match; without it, APIs with endpoint settings are refused. API keys and users are in Redis and never part of the input. APIs with IP lists are refused unless you pass `--assert-tyk-clients-connect-directly` (see Options). |
+| Tyk Gateway | Since `ferrum-migration` 1.5.0. API definitions, classic or Tyk OAS, together with `tyk.conf` and the policies in one JSON or YAML file (see [Use](#use)). `tyk.conf` decides how paths match; without it, APIs with endpoint settings are refused. API keys and users are in Redis and never part of the input. APIs with IP lists are refused unless you pass `--assert-tyk-clients-connect-directly` (see Options). |
 
 It writes, into a private output directory:
 
@@ -57,8 +57,8 @@ It writes, into a private output directory:
 * `migration-report.md` and `migration-report.json`: every caveat, refusal and safe omission,
   plus next steps. These never contain credential values.
 
-Mappings were verified against Ferrum Edge `v1.4.0` at
-`51db83be5d135b3d0351914a5555d52622a98865` (config structs, plugin validators, and the settings
+Mappings were verified against Ferrum Edge `v1.5.0` at
+`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366` (config structs, plugin validators, and the settings
 inventory). See [docs/mappings.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/docs/mappings.md).
 
 ## Install
@@ -151,7 +151,8 @@ ferrum-migrate convert envoy.yaml --from envoy --out ./ferrum-envoy
 # Istio
 ferrum-migrate convert istio.yaml --from istio --out ./ferrum-istio
 
-# Tyk; first put tyk.conf, the policies and the API definitions into one file that only you can read
+# Tyk (ferrum-migration 1.5.0 or newer); first put tyk.conf, the policies and the API definitions
+# into one file that only you can read
 (umask 077; jq -s '{tyk_conf: .[0], policies: .[1], apis: .[2:]}' tyk.conf policies/policies.json apps/*.json > tyk.json)
 ferrum-migrate convert tyk.json --from tyk --out ./ferrum-tyk
 ```
@@ -195,7 +196,7 @@ privately readable by the user the container actually runs as:
 
 ```bash
 docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \
-    -v "$PWD/ferrum-out":/cfg:ro docker.io/ferrumedge/ferrum-edge:v1.4.0 \
+    -v "$PWD/ferrum-out":/cfg:ro docker.io/ferrumedge/ferrum-edge:v1.5.0 \
     run --mode file --settings /cfg/ferrum.conf --spec /cfg/resources.yaml
 ```
 
@@ -493,9 +494,11 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
 * This is a starting point for trying Ferrum, not a production-readiness check. **Review every
   error in the report** before serving real traffic.
 * Behavior has been checked only with original synthetic fixtures: unit tests, `ferrum-edge
-  validate` admission, and loopback runtime acceptance against Ferrum Edge v1.4.0. It has not
+  validate` admission, and loopback runtime acceptance against Ferrum Edge v1.5.0. It has not
   been validated against real deployments, so equivalence with your source configuration is not
   established.
+* The Tyk mappings are written from the source of Tyk Gateway 5.8 and 5.17. They were not compared with
+  a running Tyk gateway.
 * Only HTTP(S) reverse proxying is migrated. TCP/UDP/TLS-passthrough, mail, static file serving,
   dynamic xDS and Istio subsets (which need pod labels) are reported, not translated. Kubernetes service
   discovery is used only with `--kubernetes-service-discovery` (Istio).
@@ -534,13 +537,13 @@ python -m unittest discover -s acceptance/tests -v      # runtime harness self-t
 # optional, against Ferrum itself:
 FERRUM_EDGE_SRC=../refs/ferrum-edge python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
 FERRUM_EDGE_BIN=/path/to/ferrum-edge python -m unittest discover -s tests -p 'test_ferrum_reference.py' -v
-# runtime acceptance on loopback against a checksum-verified ferrum-edge v1.4.0:
+# runtime acceptance on loopback against a checksum-verified ferrum-edge v1.5.0:
 python acceptance/run.py --ferrum-bin /path/to/ferrum-edge --converter-env PYTHONPATH="$PWD/src"
 ```
 
 The binary admission test generates a throwaway synthetic CA with `openssl` for fixtures that
 name operator-supplied backend CA files. See [acceptance/README.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/acceptance/README.md) for
-the runtime harness. CI runs it on Linux against the pinned published v1.4.0 binary.
+the runtime harness. CI runs it on Linux against the pinned published v1.5.0 binary.
 
 Test fixtures under `tests/fixtures/` are original synthetic configurations; every credential
 in them is a fake test string. See [CONTRIBUTING.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/CONTRIBUTING.md).
@@ -561,7 +564,7 @@ Limitations).
   [changelog](https://github.com/ferrum-edge/ferrum-migration/blob/main/CHANGELOG.md). Fail-closed
   safety fixes are never considered breaking changes.
 * **One target Edge release per version.** The output of this version targets Ferrum Edge
-  **v1.4.0** (`51db83be5d135b3d0351914a5555d52622a98865`). CI validates it against that
+  **v1.5.0** (`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`). CI validates it against that
   exact release binary, verified against the release's checksum and a digest pinned in CI:
   every fixture's output must pass `ferrum-edge validate`, and the loopback runtime acceptance
   suite serves it with that binary. Other Edge versions are not validated; output may use
