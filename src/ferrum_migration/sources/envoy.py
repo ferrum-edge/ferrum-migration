@@ -30,7 +30,7 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
                      check_route_budget, choose_main_port, compression_config, cookie_attributes,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
                      envoy_sanitized_headers,
-                     fault_injection_config, hash_on_value,
+                     fault_injection_config, hash_cookie_attributes, hash_on_value,
                      header_name_ok, header_value_ok, is_gateway_owned_request_header, lost_cookie_attributes, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, request_id_plugin, retry_adds_buffering, retry_buffering_message,
@@ -1514,8 +1514,8 @@ class _Envoy:
                 and self.plan.upstreams[spec.backend.upstream_key].algorithm == "consistent_hashing":
             if hash_on in self._hash_policies:
                 self._cookie_routes.append((spec, hash_on))
-            spec.caveats += lost_cookie_attributes(mapping(mapping(hash_policies[hash_entry - 1]).get("cookie")),
-                                                   "envoy-hash", ref)
+            cookie = mapping(mapping(hash_policies[hash_entry - 1]).get("cookie"))
+            spec.caveats += lost_cookie_attributes(hash_cookie_attributes(cookie)[1], "envoy-hash", ref)
             if len(hash_policies) > 1:
                 self.report.warning("envoy-hash", ref,
                                     f"The route has {len(hash_policies)} hash_policy entries; Envoy combines them, or "
@@ -2024,7 +2024,8 @@ class _Envoy:
                                     "cookie hashing was not migrated; without another usable key, round robin is used "
                                     "(stickiness lost).")
             elif cookie.get("name"):
-                cookie_hash, cookie_config = envoy_cookie_hash(cookie, self.report, "envoy-hash", ref)
+                cookie_hash, cookie_config = envoy_cookie_hash(cookie, hash_cookie_attributes(cookie)[0], self.report,
+                                                               "envoy-hash", ref)
                 if cookie_hash is not None:
                     hash_on = json.dumps([cookie_hash, cookie_config], sort_keys=True)
                     self._hash_policies[hash_on] = (cookie_hash, cookie_config)
@@ -2731,13 +2732,14 @@ class _Envoy:
         key = "weighted:" + json.dumps([sorted([t.host, t.port, t.weight] for t in targets), base.tls.key(),
                                         sorted(destinations)])
         if key not in self.plan.upstreams:
+            # A split can name a cluster more than once.
+            caveats = list(dict.fromkeys(entry for member in members for entry in member.caveats))
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
                                                     targets=targets, tls=base.tls, algorithm="weighted_round_robin",
                                                     source_destinations=destinations,
                                                     health_checks={"active": dict(shared_check)}
                                                     if shared_check else None,
-                                                    cycle_distorts=False,
-                                                    caveats=[entry for member in members for entry in member.caveats])
+                                                    cycle_distorts=False, caveats=caveats)
         # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
         self.plan.upstreams[key].cycle_distorts |= cycle_distorts
         return {"problems": [], "backend": BackendRef(scheme=first["backend"].scheme, upstream_key=key),

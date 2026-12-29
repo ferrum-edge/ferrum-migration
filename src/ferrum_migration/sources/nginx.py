@@ -3185,7 +3185,7 @@ class _Nginx:
         name = block.args[0]  # the spelling the upstream block declares, for ids and diagnostics
         ref = f"nginx upstream '{safe_label(name)}' (line {block.line})"
         spec = UpstreamSpec(key=key, name=name, ref=ref, tls=tls)
-        any_explicit_passive = False
+        any_explicit_passive = limits_connections = False
         peer_passive_policies: list[tuple[int, int] | None] = []
         for directive in block.block or []:
             if directive.name == "server" and directive.args:
@@ -3225,13 +3225,7 @@ class _Nginx:
                     elif flag.startswith("fail_timeout="):
                         fail_timeout_raw = flag[13:]
                     elif flag.startswith("max_conns="):
-                        if util.as_int(flag[10:]) != 0:
-                            spec.caveats.append((
-                                "error", "nginx-upstream-max-conns", ref,
-                                "max_conns is not migrated: Ferrum does not limit the connections to an upstream "
-                                "target, so a server can receive more than from NGINX.",
-                                "Limit the connections at the servers themselves, or bound the requests in flight per "
-                                "target with Ferrum's adaptive_concurrency plugin."))
+                        limits_connections = limits_connections or util.as_int(flag[10:]) != 0
                     elif flag != "resolve":  # Ferrum resolves target names again when their DNS records expire
                         self.report.warning("nginx-upstream-server-parameter", ref, "Upstream server parameter "
                                             f"{safe_label(flag.split('=', 1)[0], 40)} is not migrated.")
@@ -3274,6 +3268,13 @@ class _Nginx:
             else:
                 self.report.warning("nginx-upstream-directive", ref,
                                     f"Upstream directive {safe_label(directive.name, 40)} is not migrated.")
+        if limits_connections:
+            spec.caveats.append((
+                "error", "nginx-upstream-max-conns", ref,
+                "max_conns is not migrated: Ferrum does not limit the connections to an upstream target, so a server "
+                "can receive more than from NGINX.",
+                "Limit the connections at the servers themselves, or bound the requests in flight per target with "
+                "Ferrum's adaptive_concurrency plugin."))
         if not any_explicit_passive and len(spec.targets) > 1:
             # Reported after all routes are built (_finish_passive_health_defaults): its severity depends on the
             # routes' connect timeouts.

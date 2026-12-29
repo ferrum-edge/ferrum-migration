@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,6 +48,7 @@ class Report:
         self.input_label = safe_label(input_label, 120)
         self._items: list[Caveat] = []
         self._seen: set[tuple[str, str, str, str]] = set()
+        self._added: dict[int, Sequence[tuple[str, str, str, str, str | None]]] = {}
 
     def add(self, severity: str, code: str, ref: str, message: str, action: str | None = None) -> None:
         if severity not in _RANK:
@@ -57,6 +59,13 @@ class Report:
             return
         self._seen.add(key)
         self._items.append(item)
+
+    def add_all(self, entries: Sequence[tuple[str, str, str, str, str | None]]) -> None:
+        """Add a finished list of entries. Many routes can share one list, so each list is read once."""
+        if entries and id(entries) not in self._added:
+            self._added[id(entries)] = entries  # keeps the list, and with it its id
+            for entry in entries:
+                self.add(*entry)
 
     def error(self, code: str, ref: str, message: str, action: str | None = None) -> None:
         self.add("error", code, ref, message, action)

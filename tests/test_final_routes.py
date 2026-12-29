@@ -1,11 +1,15 @@
 """Report entries and upstream settings come only from routes that reach the output, and never miss one that does."""
 
+import contextlib
 import copy
 import unittest
+from unittest import mock
 
 import yaml
 
 from helpers import assert_structurally_valid, codes, live_routes, migrate, one_proxy, upstream_of
+from ferrum_migration.report import Report
+from ferrum_migration.sources.common import hash_cookie_attributes
 
 TYPE = "type.googleapis.com/envoy.extensions."
 
@@ -13,6 +17,19 @@ TYPE = "type.googleapis.com/envoy.extensions."
 def named(report, code, fragment=""):
     """Whether an error with ``code`` holds ``fragment``."""
     return any(item.severity == "error" and item.code == code and fragment in item.message for item in report.caveats)
+
+
+@contextlib.contextmanager
+def added_entries():
+    """The code of every entry handed to the report, in a list that also counts repeated ones."""
+    found, add = [], Report.add
+
+    def record(report, severity, code, *rest):
+        found.append(code)
+        add(report, severity, code, *rest)
+
+    with mock.patch.object(Report, "add", record):
+        yield found
 
 
 class EnvoyFinalRoutesTest(unittest.TestCase):
@@ -85,6 +102,17 @@ class EnvoyFinalRoutesTest(unittest.TestCase):
                     self.assertEqual(len(live_routes(config)), 1)
                     if routes[0][0] is everything:
                         self.assertEqual(codes(report, "error"), set())
+
+    def test_entries_of_a_shared_upstream_are_added_once(self):
+        action, clusters = next((action, clusters) for _code, fragment, action, clusters in self.cases()
+                                if fragment == "max_session_keys")
+        split = {"weighted_clusters": {"clusters": [{"name": "c", "weight": 1} for _number in range(30)]}}
+        for shared in (action, split):
+            with self.subTest(action=next(iter(shared))), added_entries() as found:
+                config, _report = self.convert(self.listener([(f"/r{number}", shared) for number in range(20)]),
+                                               clusters=clusters)
+                self.assertEqual(len(live_routes(config)), 20)
+                self.assertEqual(found.count("envoy-upstream-tls"), 1)
 
     def test_entries_follow_the_listeners_that_ferrum_opens(self):
         for code, fragment, action, clusters in self.cases():
@@ -183,6 +211,20 @@ class IstioFinalRoutesTest(unittest.TestCase):
                 self.assertEqual(named(report, "istio-hash", "Partitioned"), reported)
                 self.assertEqual(any("hash_on_cookie_config" in item for item in config["upstreams"]), reported)
 
+    def test_cookie_attributes_of_a_shared_destination(self):
+        policy = copy.deepcopy(self.PARTITIONED)
+        policy["loadBalancer"]["consistentHash"]["httpCookie"]["attributes"] = [
+            {"name": name} for name in ("Secure", *(f"extra-{number:02}" for number in range(40)))]
+        target = "ferrum_migration.sources.istio.hash_cookie_attributes"
+        with mock.patch(target, side_effect=hash_cookie_attributes) as read:
+            config, report = self.convert([(f"/{number:02}", {"b": 100}, {}) for number in range(20)], {"b": policy})
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual([item["hash_on_cookie_config"]["secure"] for item in config["upstreams"]], [True])
+        messages = [item.message for item in report.caveats if item.code == "istio-hash"]
+        self.assertEqual(len(messages), 20)
+        for message in messages:
+            self.assertIn("extra-00, extra-01, extra-02, extra-03, extra-04, extra-05 and 34 more", message)
+
     def test_retry_limits_need_a_live_route(self):
         limited = {"retries": {"attempts": 3, "retryOn": "connect-failure", "perTryTimeout": "2s"}}
         refused = {**limited, "corsPolicy": {"allowCredentials": "yes"}}
@@ -229,6 +271,17 @@ class NginxFinalRoutesTest(unittest.TestCase):
                     self.assertEqual(found, ["/z" if secure is other else "/x"])
                     self.assertEqual(named(report, code), reported)
 
+    def test_entries_of_shared_blocks_are_added_once(self):
+        locations = "".join(f"location /r{number}/ {{ proxy_pass http://pool; }} " for number in range(20))
+        with added_entries() as found:
+            paths, _report = self.convert(
+                "server { listen 80; add_header Content-Security-Policy $policy always; add_header X-A $a always; "
+                f"{locations} }}", f"server a.internal:8080 {'max_conns=5 ' * 30}; server b.internal:8080 max_conns=5;")
+        self.assertEqual(len(paths), 20)
+        self.assertEqual(found.count("nginx-upstream-max-conns"), 1)
+        # Each route holds the two entries of its scope. The redirects and the 404 share the entries of the server.
+        self.assertLessEqual(found.count("nginx-add-header"), 20 * 2 + 3 * 2)
+
     def test_connection_limit_needs_a_migrated_upstream(self):
         for server in ("b.internal service=http resolve", "unix:/run/app.sock", "b.internal:99999"):
             with self.subTest(server=server):
@@ -274,6 +327,13 @@ class KongFinalRoutesTest(unittest.TestCase):
             with self.subTest(routes=routes, plugins=plugins):
                 report = self.convert(routes, plugins)
                 self.assertEqual(named(report, "kong-basic-auth-brute-force"), reported)
+
+    def test_entries_of_shared_plugins_and_upstreams_are_added_once(self):
+        limited = [{"name": "basic-auth", "config": {"brute_force_protection": {"strategy": "memory"}}}]
+        with added_entries() as found:
+            self.convert([(self.LIVE, ())] * 20, limited, {"healthchecks": {"threshold": 20}})
+        self.assertEqual(found.count("kong-basic-auth-brute-force"), 1)
+        self.assertEqual(found.count("kong-health-threshold"), 1)
 
     def test_health_threshold_needs_a_live_route(self):
         for routes, reported in (((self.LIVE,), True), ((self.REFUSED,), False), ((self.REFUSED, self.LIVE), True),

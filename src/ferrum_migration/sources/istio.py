@@ -29,7 +29,7 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      apply_termination_response_headers,
                      check_route_budget, choose_main_port, cookie_attributes, cors_config,
                      cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
-                     fault_injection_config, hash_on_value,
+                     fault_injection_config, hash_cookie_attributes, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
                      lost_cookie_attributes, mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
@@ -131,6 +131,7 @@ class _Istio:
         # Workload selector of the Gateway currently being bound (for DestinationRule workloadSelector checks).
         self.current_gw_selector: dict = {}
         self.resilience_cache: dict[tuple, tuple[dict | None, dict]] = {}
+        self.hash_cookies: dict[int, tuple[dict, list[str]]] = {}
         # Destinations (as in UpstreamSpec.source_destinations) whose policy sets a retryBudget.
         self.retry_budgets: set[str] = set()
         # --kubernetes-service-discovery: Kubernetes Service objects from the input, by (namespace, name).
@@ -2004,11 +2005,14 @@ class _Istio:
                 else:
                     algorithm, hash_on = "consistent_hashing", header_key
             elif mapping(consistent.get("httpCookie")).get("name"):
-                cookie_hash, cookie_config = envoy_cookie_hash(mapping(consistent["httpCookie"]), self.report,
-                                                               "istio-hash", ref)
+                cookie = consistent["httpCookie"]
+                if id(cookie) not in self.hash_cookies:  # read once, however many routes use the destination
+                    self.hash_cookies[id(cookie)] = hash_cookie_attributes(cookie)
+                attributes, lost_names = self.hash_cookies[id(cookie)]
+                cookie_hash, cookie_config = envoy_cookie_hash(cookie, attributes, self.report, "istio-hash", ref)
                 if cookie_hash is not None:
                     # Ferrum issues this cookie only if the destination is not merged into a weighted split.
-                    lost = lost_cookie_attributes(mapping(consistent["httpCookie"]), "istio-hash", ref)
+                    lost = lost_cookie_attributes(lost_names, "istio-hash", ref)
                     algorithm, hash_on = "consistent_hashing", (cookie_hash, cookie_config, lost)
             elif consistent.get("useSourceIp"):
                 algorithm, hash_on = "consistent_hashing", "ip"

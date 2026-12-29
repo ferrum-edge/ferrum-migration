@@ -2490,13 +2490,8 @@ class _PortHostIndex:
 
 def _not_found_termination(headers: AnswerHeaders, report: Report) -> dict[str, Any]:
     """The 404 the emitter answers with where the source answers 404 itself, with the source's response headers."""
-    _report_lost_headers(headers, report)
+    report.add_all(headers.lost)
     return {**NOT_FOUND_TERMINATION, "headers": dict(headers.headers)} if headers.headers else NOT_FOUND_TERMINATION
-
-
-def _report_lost_headers(headers: AnswerHeaders, report: Report) -> None:
-    for entry in headers.lost:
-        report.add(*entry)
 
 
 def _add_regex_closure(scope, hosts: list[str], candidates: list[_Cand], regex_idx: _PortHostIndex,
@@ -2960,7 +2955,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: 
             redirect_term = {"status_code": 301, "headers": {"location": target}, "body": ""}
             if validate_termination_config(redirect_term) is None:
                 redirect_term["headers"].update(route.bare_path_headers.headers)
-                _report_lost_headers(route.bare_path_headers, report)
+                report.add_all(route.bare_path_headers.lost)
                 guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                               termination=redirect_term, kind_label="exact-guard")
                 candidates.append(guard)
@@ -3949,17 +3944,22 @@ def _report_routes(routes: list[RouteSpec], report: Report, mode: str) -> None:
 
 def _report_route_caveats(plan: Plan, routes: list[RouteSpec], report: Report) -> None:
     """Report the entries that wait for the routes that reach the output (``ReportEntry``)."""
+    waiting: dict[str, list[PluginSpec]] = {}  # global plugins that no route has used so far
+    for plugin in plan.global_plugins:
+        if plugin.caveats:
+            waiting.setdefault(plugin.name, []).append(plugin)
     for route in routes:
         if route.skip or route.refusals:
             continue
-        holders: list[RouteSpec | PluginSpec | UpstreamSpec] = [route, *route.plugins]
-        own = {plugin.name for plugin in route.plugins}
-        holders += (plugin for plugin in plan.global_plugins if plugin.name not in own)
+        report.add_all(route.caveats)
+        for plugin in route.plugins:
+            report.add_all(plugin.caveats)
+        own = {plugin.name for plugin in route.plugins} if waiting else set()
+        for name in [name for name in waiting if name not in own]:
+            for plugin in waiting.pop(name):
+                report.add_all(plugin.caveats)
         if route.backend is not None and route.backend.upstream_key and route.termination is None:
-            holders.append(plan.upstreams[route.backend.upstream_key])
-        for holder in holders:
-            for entry in holder.caveats:
-                report.add(*entry)
+            report.add_all(plan.upstreams[route.backend.upstream_key].caveats)
 
 
 # What each source's projected read timeout meant there (only values the translators actually copy).
