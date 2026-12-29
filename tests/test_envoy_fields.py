@@ -100,9 +100,11 @@ def upstream_ca(doc):
     return upstream_validation(doc)["trusted_ca"]
 
 
+CLIENT_CERTIFICATE = {"certificate_chain": {"filename": "/etc/c.pem"}, "private_key": {"filename": "/etc/c.key"}}
+
+
 def upstream_certificate(doc):
-    return upstream_common_tls(doc).setdefault("tls_certificates", [
-        {"certificate_chain": {"filename": "/etc/c.pem"}, "private_key": {"filename": "/etc/c.key"}}])[0]
+    return upstream_common_tls(doc).setdefault("tls_certificates", [dict(CLIENT_CERTIFICATE)])[0]
 
 
 def http_protocol_options(doc):
@@ -318,6 +320,16 @@ class EnvoyFieldsTest(unittest.TestCase):
             (((upstream_common_tls, {"tls_params": False}),), "tls_params"),
             (((upstream_common_tls, {"tls_certificates": {}}),), "tls_certificates"),
             (((upstream_certificate, {"password": {"filename": "/etc/p"}}),), "password"),
+            (((upstream_common_tls, {"tls_certificates": [CLIENT_CERTIFICATE, CLIENT_CERTIFICATE]}),),
+             "tls_certificates"),
+            (((upstream_common_tls, {"tls_certificates": [CLIENT_CERTIFICATE,
+                                                          {**CLIENT_CERTIFICATE, "future_field": False}]}),),
+             "future_field"),
+            (((upstream_validation, {"match_typed_subject_alt_names": [
+                {"san_type": "DNS", "matcher": {"exact": "c.internal"}, "future_field": False}]}),), "future_field"),
+            (((upstream_common_tls, {"tls_params": {"tls_maximum_protocol_version": "TLSv1_2"}}),), "tls_params"),
+            (((upstream_common_tls, {"tls_params": {"tls_maximum_protocol_version": 3}}),), "tls_params"),
+            (((upstream_common_tls, {"tls_params": {"tls_minimum_protocol_version": "TLSv1_3"}}),), "tls_params"),
             (((upstream_tls, {"common_tls_context": "x"}),), "common_tls_context"),
             (((upstream_tls, {"common_tls_context": False}),), "common_tls_context"),
             (((upstream_tls, {"sni": {"x": 1}}),), "sni"),
@@ -337,6 +349,11 @@ class EnvoyFieldsTest(unittest.TestCase):
             # Ferrum checks the certificate against the server name it sends.
             (upstream_tls, {"auto_sni_san_validation": True}),
             (upstream_common_tls, {"alpn_protocols": ["h2", "http/1.1"]}),
+            (upstream_common_tls, {"tls_params": {"tls_maximum_protocol_version": "TLSv1_3"}}),
+            (upstream_common_tls, {"tls_params": {"tls_minimum_protocol_version": "TLSv1_2",
+                                                  "tls_maximum_protocol_version": "TLS_AUTO"}}),
+            (upstream_validation, {"match_typed_subject_alt_names": [
+                {"san_type": "DNS", "matcher": {"exact": "c.internal"}}]}),
             (upstream_validation, {"allow_expired_certificate": False, "only_verify_leaf_cert_crl": False,
                                    "require_signed_certificate_timestamp": {"value": False},
                                    "trust_chain_verification": "VERIFY_TRUST_CHAIN"}),
@@ -357,6 +374,13 @@ class EnvoyFieldsTest(unittest.TestCase):
                 {"endpoint": {"address": {"socket_address": {"address": host, "port_value": 443}}}}
                 for host in hosts]}]})
 
+        def with_other_name(locality, **fields):
+            """``c.internal``, and ``b.internal`` in a second locality."""
+            used, other = ({"endpoint": {"address": {"socket_address": {"address": host, "port_value": 443}}}}
+                           for host in ("c.internal", "b.internal"))
+            return (load_assignment, {"endpoints": [{"lb_endpoints": [used]},
+                                                    {"lb_endpoints": [{**other, **fields}], **locality}]})
+
         validate = (upstream_tls, {"auto_sni_san_validation": True})
         by_host = (upstream_tls, {"auto_sni_san_validation": True, "auto_host_sni": True})
         no_sni = (upstream_tls, {"sni": ""})
@@ -369,6 +393,9 @@ class EnvoyFieldsTest(unittest.TestCase):
             ("the same hostname", (by_host, (endpoint, {"hostname": "C.internal"})), True),
             ("auto_sni off", (validate, (auto_sni_options, {"auto_sni": False, "auto_san_validation": False})), True),
             ("no name at all", (validate, no_sni), False),
+            ("standby of another name", (by_host, with_other_name({"priority": 1})), True),
+            ("no standby", (by_host, with_other_name({"priority": 0})), False),
+            ("draining endpoint of another name", (by_host, with_other_name({}, health_status="DRAINING")), True),
             ("sni of another host", (by_host, endpoints("b.internal")), False),
             ("another hostname", (by_host, (endpoint, {"hostname": "other.internal"})), False),
             ("another hostname, no sni", (by_host, no_sni, (endpoint, {"hostname": "other.internal"})), False),
