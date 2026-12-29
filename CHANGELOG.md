@@ -15,8 +15,9 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 - Istio routes whose DestinationRule sets `proxyProtocol`, and routes to a ServiceEntry with a `workloadSelector` or
   with `resolution: STATIC` and no endpoints.
 - Envoy routes and clusters with an unknown field in `hash_policy`, `common_lb_config`, `circuit_breakers`, or the
-  `policy` or `locality` of a `load_assignment`, also in their nested messages, and clusters with a
-  `healthy_panic_threshold` that is not a percentage (`route-refused`).
+  `policy` or `locality` of a `load_assignment`, and clusters with a `healthy_panic_threshold` that is not a
+  percentage (`route-refused`). The same applies to the messages inside them, except inside a message that the report
+  names as not migrated, such as `consistent_hashing_lb_config`.
 - Traefik routes whose `serversTransport.disableHTTP2` is not a boolean, or differs between weighted services that get
   HTTPS requests.
 - Kong HTTPS services with `tls_verify: true` and a `tls_verify_depth` below 6: Ferrum accepts chains with up to 6
@@ -51,7 +52,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   `trafficPolicy.retryBudget` of a route that retries (`istio-retry`).
 - **NGINX:** A `limit_rate` other than `0` that applies to a migrated `proxy_pass` or `grpc_pass` location is reported
   as an error (`nginx-limit-rate`, exit 4), because Ferrum does not limit the speed of a response. It was a warning.
-  `limit_rate_after` alone is no longer reported.
+  `limit_rate_after` alone gets no warning any more, only its name in the info entry `nginx-directives-skipped`.
 - **NGINX:** `max_conns` other than `0` on an upstream server that gets a target is reported as an error
   (`nginx-upstream-max-conns`, exit 4), because Ferrum does not limit the connections to an upstream target. Other
   server parameters that are not migrated, except `resolve`, are named in a warning
@@ -85,14 +86,17 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   report entry `envoy-health` names the fields that Ferrum's probe has no setting for.
 - **Certificates:** If the source has a certificate that the tool cannot read (an inline or ACME certificate, or an
   NGINX path with a variable), `ferrum.conf` no longer selects the only file pair (NGINX, Envoy, Istio, Traefik, Tyk).
+  NGINX certificates that a server inherits from `http` count too, and several certificates of one server are paired
+  with their keys by position.
 - **Hash cookies:** `Secure`, `SameSite` and `Domain` of an Envoy or Istio hash cookie are carried over. An Envoy
   cookie that another `hash_policy` entry reads without a `ttl` belongs to the application and is no longer issued.
 - **Envoy hash policies:** With several `hash_policy` entries, the first one that Ferrum can use counts, and a warning
   says so. Before, only the first entry was tried.
 - **Traefik services:** `strategy` (`p2c`, `hrw`, `leasttime`), `passiveHealthCheck` and `disableHTTP2` are migrated.
   A mirror to a service with `passiveHealthCheck` is dropped. Timeouts of weighted services with weight 0 no longer
-  refuse the route.
-- **Next steps:** The report's next steps say to put the certificate, key and CA files in place and to set the Basic
+  refuse the route, and their `h2c` servers, `sticky` and `strategy` are no longer reported.
+- **Next steps:** The report's next steps say that an error can also mark a route that works but is less strict than
+  in the source. They say to put the certificate, key and CA files in place and to set the Basic
   authentication secret before the commands that need them. Creating Basic authentication credentials is a step of its
   own after them. All steps accept `FERRUM_BASIC_AUTH_HMAC_SECRET` as well as `FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`.
 
@@ -121,6 +125,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
   The values of several `Cache-Control` or `Content-Security-Policy` lines are joined. `Access-Control-Allow-Origin`
   or `Access-Control-Allow-Credentials` set more than once is not sent, because browsers refuse several values
   (warning).
+- **NGINX:** In `proxy_set_header` and `grpc_set_header`, a value `${name}` means the same as `$name`.
 - **NGINX:** The escapes `\t`, `\r`, `\n`, `\"`, `\'` and `\\` are decoded, with and without quotes, as NGINX does.
 - **NGINX:** An upstream server marked `drain` gets no Ferrum target (`nginx-upstream-drain`, warning).
 - **Envoy:** The active HTTP health check of a cluster with TLS uses TLS (`use_tls: true`).
