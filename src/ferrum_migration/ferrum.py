@@ -199,7 +199,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _add_scope_closures(plan, candidates, staged_report)
     _add_trailing_slash_placeholders(plan, candidates, mode, staged_report)
     _add_divergence_guards(plan, candidates, staged_report)
-    _add_default_closure(plan, candidates, staged_report)
+    _add_default_closure(plan, candidates, mode, staged_report)
     candidates = _finalize_https_redirects(plan, routes, candidates, mode, options, report, staged_report,
                                            pre_closure_state)
     _assert_frontend_protocols(candidates, mode)
@@ -277,7 +277,7 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
     _add_scope_closures(plan, rebuilt, report)
     _add_trailing_slash_placeholders(plan, rebuilt, mode, report)
     _add_divergence_guards(plan, rebuilt, report)
-    _add_default_closure(plan, rebuilt, report)
+    _add_default_closure(plan, rebuilt, mode, report)
     return rebuilt
 
 
@@ -2657,22 +2657,25 @@ def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> 
                     "source never falls through to other hosts' routes but Ferrum does.")
 
 
-def _add_default_closure(plan: Plan, candidates: list[_Cand], report: Report) -> None:
+def _add_default_closure(plan: Plan, candidates: list[_Cand], mode: str, report: Report) -> None:
     """Answer a request that no route matches with the default scope's 404 when that has response headers.
 
     Ferrum's own 404 has none. As a catch-any regex route that comes last it only takes requests Ferrum answers with
     404 anyway.
     """
-    scope = plan.default_scope
-    if scope is None or any(cand.listen_path == DEFAULT_CLOSURE_PATH
-                            or not cand.hosts and cand.listen_path in ("/", REGEX_CLOSURE_PATH) for cand in candidates):
+    scope = plan.default_scopes.get(FRONTEND_MODES[mode])
+    if scope is None or any(not cand.hosts and cand.listen_path in ("/", REGEX_CLOSURE_PATH, DEFAULT_CLOSURE_PATH)
+                            for cand in candidates):
         return
     termination = _not_found_termination(scope.not_found_headers, report)
     if "headers" not in termination:
         return
-    synthetic = RouteSpec(ref=scope.ref, name=f"{scope.ref}-default", kind="regex", path=DEFAULT_CLOSURE_PATH[1:])
-    candidates.append(_Cand(synthetic, True, [], DEFAULT_CLOSURE_PATH, None, termination=termination,
-                            kind_label="scope-default"))
+    used = {cand.listen_path for cand in candidates}
+    path = DEFAULT_CLOSURE_PATH
+    while path in used:  # by a route with host names
+        path = f"~/(?:{path[2:]})"
+    synthetic = RouteSpec(ref=scope.ref, name=f"{scope.ref}-default", kind="regex", path=path[1:])
+    candidates.append(_Cand(synthetic, True, [], path, None, termination=termination, kind_label="scope-default"))
     report.info("scope-closure", scope.ref, "Added a last route for every host and path that answers 404 with the "
                 "response headers of the default server.")
 

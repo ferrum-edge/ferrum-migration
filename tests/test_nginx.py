@@ -5162,6 +5162,57 @@ class NginxLocalAnswerHeaderTest(unittest.TestCase):
                 result, _, _ = self._convert(location, header)
                 self.assertNotIn("~/(?:.*)", [proxy.get("listen_path") for proxy in result.config["proxies"]])
 
+    def test_default_answer_keeps_its_path_apart_from_a_named_regex(self):
+        result, report, _ = nginx("""\
+            server { listen 80 default_server; add_header X-Frame-Options DENY always; location = /z { return 200 ok; } }
+            server { listen 80; server_name a.example.test; location ~ ^/(?:.*)$ { return 200 a; } }
+            """)
+        assert_structurally_valid(self, result.config)
+        last = result.config["proxies"][-1]
+        self.assertEqual((last["listen_path"], last.get("hosts")), ("~/(?:(?:.*))", None))
+        self.assertEqual(self._config(result, last["listen_path"])["headers"], {"x-frame-options": "DENY"})
+        self.assertFalse(report.has_errors)
+
+    def test_default_server_without_locations_answers_with_its_headers(self):
+        result, report, _ = nginx("""\
+            server { listen 80 default_server; add_header X-Frame-Options DENY always; root /srv; }
+            server { listen 80; server_name a.example.test; location / { proxy_pass http://app.internal:8080; } }
+            """)
+        self.assertEqual(self._config(result, "~/(?:.*)")["headers"], {"x-frame-options": "DENY"})
+        self.assertFalse(report.has_errors)
+
+    def _two_defaults(self, plain: str, tls: str, named: str = "listen 80; listen 443 ssl;"):
+        """Convert different default servers for the two main listeners; returns the headers of the shared 404."""
+        certificate = "ssl_certificate /etc/tls/a.crt; ssl_certificate_key /etc/tls/a.key;"
+        result, report, _ = nginx(f"""\
+            server {{ listen 80 default_server; {plain} }}
+            server {{ listen 443 ssl default_server; {certificate} {tls} }}
+            server {{ {named} {certificate} server_name a.example.test; location / {{ return 200 ok; }} }}
+            """)
+        assert_structurally_valid(self, result.config)
+        entries = [(c.severity, c.message) for c in report.caveats if c.code == "nginx-add-header"]
+        if not any(proxy.get("listen_path") == "~/(?:.*)" for proxy in result.config["proxies"]):
+            return None, entries
+        return self._config(result, "~/(?:.*)")["headers"], entries
+
+    def test_two_default_servers_share_one_answer(self):
+        shared, own = "add_header X-Env a always; ", "add_header %s always;"
+        for location in ("", "location = /z { return 200 ok; }"):
+            for header, severity in (("Clear-Site-Data '\"cookies\"'", "error"), ("X-Own a", "warning")):
+                with self.subTest(location=location, header=header):
+                    plain, tls = f"{shared} {own % header} {location}", f"{shared} {location}"
+                    for servers in ((plain, tls), (tls, plain)):
+                        headers, ((reported, message),) = self._two_defaults(*servers)
+                        self.assertEqual(headers, {"x-env": "a"})
+                        self.assertEqual(reported, severity)
+                        self.assertIn(header.split()[0].lower(), message)
+        headers, entries = self._two_defaults(own % "X-Env a", own % "X-Env b")
+        self.assertIsNone(headers)
+        self.assertEqual([severity for severity, _message in entries], ["warning"])
+        # Ferrum does not open the plaintext listener here, so its default server does not count.
+        headers, entries = self._two_defaults(own % "X-Env a", own % "X-Frame-Options DENY", "listen 443 ssl;")
+        self.assertEqual((headers, entries), ({"x-frame-options": "DENY"}, []))
+
     def test_header_lost_on_a_generated_answer(self):
         server = "add_header Content-Security-Policy $csp always;"
         own = "add_header X-Own 1; proxy_pass http://app.internal;"

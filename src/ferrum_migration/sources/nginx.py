@@ -366,6 +366,8 @@ class _Nginx:
         self.replaced_headers: list[tuple[RouteSpec, list[str]]] = []
         self.widened_permissions: list[tuple[RouteSpec, list[str]]] = []
         self.catch_all_routes: dict[int, list[RouteSpec]] = {}
+        #: The main listeners ("http", "https") whose default server a server is.
+        self.default_servers: dict[int, set[str]] = {}
         self.dropped_tls_servers: set[int] = set()
         self.redirect_servers: list[tuple[str, dict, dict, list[RouteSpec]]] = []
         self.listener_server_counts: dict[tuple[int, bool], int] = {}
@@ -657,7 +659,7 @@ class _Nginx:
         # plaintext-only server's routes off Ferrum's HTTPS listener (and vice versa) for every host name.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         self._finish_body_sizes()
-        self._note_default_scope()
+        self._note_default_scopes()
         # Counted once the emitter has applied its own refusals (extra listeners, route conflicts).
         self.plan.final_route_reports.append(self._report_final_routes)
         return self.plan
@@ -2130,11 +2132,13 @@ class _Nginx:
             return
         locations = [d for d in server.block or [] if d.name == "location"]
         if not locations:
+            self._note_catch_all(info, base, [])
             if base["hosts"]:
                 self._add_host_scope(info["index"], ref, base["hosts"], listen_port, self._base_scope_protocols(base))
             if secondary_projection is not None:
                 sec_overrides, _sec_tls = secondary_projection
                 sec_base = dict(base, **sec_overrides)
+                self._note_catch_all(info, sec_base, [])
                 if sec_base["hosts"]:
                     self._add_host_scope(info["index"], ref, sec_base["hosts"], listen_port,
                                          self._base_scope_protocols(sec_base))
@@ -2426,18 +2430,31 @@ class _Nginx:
         self._add_host_scope(server_index, ref + " (https)", exact_hosts, None, frozenset({"https"}))
 
     def _note_catch_all(self, info: dict, base: dict, routes: list[RouteSpec]) -> None:
-        """Remember port-agnostic catch-all routes per server (checked for conflicting defaults in run())."""
-        if base["hosts"] == [] and base["listen_port"] is None and routes:
-            self.catch_all_routes.setdefault(info["index"], []).extend(routes)
+        """Remember the default servers, and their port-agnostic catch-all routes (checked for conflicts in run())."""
+        if base["hosts"] == [] and base["listen_port"] is None:
+            self.default_servers.setdefault(info["index"], set()).update(self._base_scope_protocols(base))
+            if routes:
+                self.catch_all_routes.setdefault(info["index"], []).extend(routes)
 
-    def _note_default_scope(self) -> None:
-        """Keep the ``add_header`` values of the default servers' own 404 (one route answers for all of them)."""
-        added = list({id(headers): headers for headers in map(self.server_add_headers.get, self.catch_all_routes)
-                      if headers is not None}.values())
-        if len(added) > 1:
-            added = [_AddHeaders(added[0].ref, [line for headers in added for line in headers.lines])]
-        if added and added[0].lines:
-            self.plan.default_scope = HostScope(added[0].ref, [], not_found_headers=added[0].on_answer(404))
+    def _note_default_scopes(self) -> None:
+        """Keep the ``add_header`` values of the default servers' own 404, for each set of listeners Ferrum may open.
+
+        One route answers for all of these listeners, so it gets only what every default server sends.
+        """
+        for opened in map(frozenset, (("http",), ("https",), ("http", "https"))):
+            added = [self.server_add_headers[index] for index, listeners in self.default_servers.items()
+                     if listeners & opened]
+            if not added:
+                continue
+            answers = [headers.on_answer(404) for headers in added]
+            shared = {name: value for name, value in answers[0].headers.items()
+                      if all(answer.headers.get(name) == value for answer in answers)}
+            other = [(name, value, "the default servers of the two main listeners do not both send this value, and "
+                      "Ferrum has one 404 for both")
+                     for answer in answers for name, value in answer.headers.items() if name not in shared]
+            lost = [entry for answer in answers for entry in answer.lost]
+            self.plan.default_scopes[opened] = HostScope(added[0].ref, [], not_found_headers=AnswerHeaders(
+                shared, (*lost, *_lost_header_entries("nginx default servers", other))))
 
     def _resolve_https_redirects(self) -> None:
         """Fold plaintext HTTP-to-HTTPS redirect servers away only when live HTTPS exists and no other plain routes do.
