@@ -811,13 +811,16 @@ class _Nginx:
                 if not behind:
                     return  # every route behind the proxies was refused: the settings stay suggestions
                 settings.client_ip_required = True
+                required = ("FERRUM_TRUSTED_PROXIES and FERRUM_REAL_IP_HEADER: active settings in a file, database or "
+                            "dp profile; in a cp profile FERRUM_REAL_IP_HEADER is active (every CP and DP must agree "
+                            "on it) and FERRUM_TRUSTED_PROXIES is listed for the data planes. They are"
+                            if settings.real_ip_header else
+                            "FERRUM_TRUSTED_PROXIES: an active setting in a file, database or dp profile, and listed "
+                            "for the data planes in a cp profile. It is")
                 self.report.warning("nginx-real-ip", HTTP_REF,
                                     "Migrated ip_restriction or IP rate limits depend on the client address reported "
-                                    "by trusted proxies, so the profile requires FERRUM_TRUSTED_PROXIES (and "
-                                    "FERRUM_REAL_IP_HEADER): active settings in a file, database or dp profile; in a "
-                                    "cp profile FERRUM_REAL_IP_HEADER is active (every CP and DP must agree on it) and "
-                                    "FERRUM_TRUSTED_PROXIES is listed for the data planes. They are global in Ferrum: "
-                                    "every route resolves the client address from these proxies.")
+                                    f"by trusted proxies, so the profile requires {required} global in Ferrum: every "
+                                    "route resolves the client address from these proxies.")
                 return
         else:
             reason = ("routes with client-IP based controls resolve the client address differently in the source "

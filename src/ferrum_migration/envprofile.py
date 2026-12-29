@@ -427,8 +427,9 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
     steps.append(f"Put every certificate, key and CA file that ferrum.conf or {resources_name} names in place: "
                  "`ferrum-edge validate` reads them and fails when one is missing.")
     if basic_auth_used:
-        steps.append("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE, the path of a file with a unique random secret of at "
-                     "least 32 bytes: `ferrum-edge validate` and the Ferrum process both need it.")
+        steps.append("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE, the path of a UTF-8 file with a unique random secret of "
+                     "at least 32 bytes (whitespace at the end does not count), or FERRUM_BASIC_AUTH_HMAC_SECRET, the "
+                     "secret itself: `ferrum-edge validate` and the Ferrum process both need one of them.")
     if run_mode == "file":
         steps.append(f"Validate offline: `ferrum-edge validate --mode file --settings ferrum.conf --spec {resources_name}`.")
         steps.append(f"Try it: `ferrum-edge run --mode file --settings ferrum.conf --spec {resources_name}` in a shell "

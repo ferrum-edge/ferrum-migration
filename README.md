@@ -162,20 +162,25 @@ and `GET /tyk/apis/oas`) and the policies (`GET /tyk/policies`), and build the s
 of `tyk.conf`: keep it private and delete it after the conversion. The tool copies none of them.
 
 A conversion that fails leaves the files of an earlier run in place, so validate only what the conversion you just ran
-wrote. With a `ferrum-edge` binary:
+wrote:
 
 ```bash
 out=./ferrum-out        # a directory that does not exist yet
 ferrum-migrate convert envoy.yaml --from envoy --out "$out"
 code=$?
+```
+
+The report's next steps list what the output needs first. Put the certificate, key and CA files that it names in place.
+For Basic authentication, set `FERRUM_BASIC_AUTH_HMAC_SECRET` to a unique random secret of at least 32 bytes, or
+`FERRUM_BASIC_AUTH_HMAC_SECRET_FILE` to the path of a UTF-8 file that holds it (whitespace at the end does not count).
+Then, with a `ferrum-edge` binary:
+
+```bash
 case $code in
   0|4) (cd "$out" && ferrum-edge validate --mode file --settings ferrum.conf --spec resources.yaml) ;;
   *)   echo "conversion failed with exit code $code; do not use $out" >&2 ;;
 esac
 ```
-
-Validation reads the certificate, key and CA files that the output names, and output with Basic authentication also
-needs `FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`. The report's next steps list what to provide before you validate.
 
 Exit code 4 means that the output needs review: read `migration-report.md` and resolve its errors before you deploy,
 even when validation passes. The sections below call the output directory `ferrum-out`.

@@ -44,6 +44,13 @@ class TraefikRuleTest(unittest.TestCase):
         term = rule_to_dnf("Host(`a.example.com`) && Host(`b.example.com`)", 32)[0]
         self.assertIsNone(evaluate_term(term))
 
+    def test_only_combined_matchers_count_as_alternatives(self):
+        hosts = ", ".join(f"`h{number}.example.com`" for number in range(33))
+        self.assertEqual(len(rule_to_dnf(f"Host({hosts})", 32)), 33)
+        for rule in (f"Host({hosts}) && Path(`/x`)", f"Host({hosts}) || Path(`/x`)"):
+            with self.assertRaises(RuleError):
+                rule_to_dnf(rule, 32)
+
     def test_bad_rules_raise(self):
         for rule in ("Host(`a`", "Host(a)", "&& Host(`a`)", "(" * 40 + "Host(`a`)" + ")" * 40):
             with self.assertRaises(RuleError):

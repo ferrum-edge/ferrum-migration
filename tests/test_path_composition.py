@@ -458,9 +458,17 @@ class RealIpScopeTest(unittest.TestCase):
         env = render_env(conf, "file")
         self.assertIn(f"FERRUM_TRUSTED_PROXIES={proxies}", env.splitlines())
 
+    def assert_reported(self, report, header):
+        """The report names the header setting only when the profile sets it."""
+        text = [item.message for item in report.caveats if item.code == "nginx-real-ip" and "requires" in item.message]
+        self.assertEqual(len(text), 1)
+        self.assertIn("FERRUM_TRUSTED_PROXIES", text[0])
+        self.assertEqual("FERRUM_REAL_IP_HEADER" in text[0], header)
+
     def test_server_scope_real_ip_with_access_rules_gets_active_settings(self):
         report, conf, result = self.convert(server_extra=self.XFF)
         self.assert_active(conf, "10.99.0.0/24")
+        self.assert_reported(report, header=False)
         self.assertEqual(self.refused(report), [])
         self.assertIn("nginx-real-ip-scope", codes(report, "warning"))
         status, names = self.admin_restricted(result)
@@ -478,6 +486,7 @@ class RealIpScopeTest(unittest.TestCase):
             }
         """)
         self.assert_active(conf, "10.99.0.0/24", "X-Real-IP")
+        self.assert_reported(report, header=True)
         self.assertIn("nginx-real-ip-scope", codes(report, "warning"))
 
     def test_http_scope_real_ip_with_access_rules_gets_active_settings(self):
