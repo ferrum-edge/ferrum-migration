@@ -129,9 +129,9 @@ output.
 - **NGINX:** `proxy_hide_header` no longer removes a header of the same name that `add_header` sets, and no longer
   applies to `grpc_pass`, where `grpc_hide_header` is now migrated.
 - **NGINX:** An `add_header` with an empty value sends no header, and removes the backend's `ETag` or `Last-Modified`.
-  The values of several `Cache-Control` or `Content-Security-Policy` lines are joined. `Access-Control-Allow-Origin`
-  or `Access-Control-Allow-Credentials` set more than once is not sent, because browsers refuse several values
-  (warning).
+  Of several lines for one of these two headers, the last one counts. The values of several `Cache-Control` or
+  `Content-Security-Policy` lines are joined. `Access-Control-Allow-Origin` or `Access-Control-Allow-Credentials` set
+  more than once is not sent, because browsers refuse several values (warning).
 - **NGINX:** In `proxy_set_header` and `grpc_set_header`, a value `${name}` means the same as `$name`.
 - **NGINX:** The escapes `\t`, `\r`, `\n`, `\"`, `\'` and `\\` are decoded, with and without quotes, as NGINX does.
 - **NGINX:** An upstream server marked `drain` gets no Ferrum target (`nginx-upstream-drain`, warning).

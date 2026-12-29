@@ -5317,6 +5317,34 @@ class NginxLocalAnswerHeaderTest(unittest.TestCase):
         self.assertEqual(rules, [("remove", "etag", None), ("remove", "last-modified", None)])
         self.assertFalse(report.has_errors)
 
+    def test_last_line_for_a_validator_counts(self):
+        remove, update = [("remove", "etag", None)], [("update", "etag", "b")]
+        for lines, rules, always, other in (
+                ("add_header ETag a always; add_header etag '' always;", remove, {}, {}),
+                ("add_header ETag a; add_header ETag '' always;", remove, {}, {}),
+                ("add_header ETag a always; add_header ETag '';", remove, {}, {"etag": "a"}),
+                *((f"add_header ETag {first} always; add_header ETag b always;", update, {"etag": "b"}, {"etag": "b"})
+                  for first in ("''", "a", "$a"))):
+            with self.subTest(lines=lines):
+                found, report = self._rules(lines)
+                self.assertEqual(found, rules)
+                self.assertNotIn("nginx-add-header", codes(report))
+                for status, headers in ((200, always), (500, other)):
+                    result, _report, _ = self._convert(f"location = /x {{ {lines} return {status} text; }}")
+                    config = plugin(self, result.config, one_proxy(self, result.config, "=/x"), "request_termination")
+                    self.assertEqual(config["config"].get("headers", {}), headers)
+
+    def test_cleared_validator_without_always_is_reported(self):
+        for lines, reported in (("add_header ETag '';", True), ("add_header Last-Modified '';", True),
+                                ("add_header ETag '' always;", False),
+                                ("add_header X-Env ''; add_header X-A a always;", False),
+                                ("add_header ETag a; add_header ETag '' always;", False),
+                                ("add_header ETag ''; proxy_hide_header ETag;", False),
+                                ("add_header ETag a; proxy_hide_header ETag;", True)):
+            with self.subTest(lines=lines):
+                _rules, report = self._rules(lines)
+                self.assertEqual("nginx-add-header-always" in codes(report, "warning"), reported)
+
     def test_hidden_headers_follow_the_proxy_module(self):
         for directive, target, removed in (("proxy_hide_header", "proxy_pass http", True),
                                            ("grpc_hide_header", "proxy_pass http", False),

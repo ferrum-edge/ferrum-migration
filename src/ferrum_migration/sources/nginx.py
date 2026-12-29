@@ -261,7 +261,8 @@ STRICTEST_HEADER_VALUES = {"cache-control": "no-store", "referrer-policy": "no-r
 #: Response headers that let another origin read a response, but not when a response has them twice (Fetch standard,
 #: "CORS check").
 SINGLE_PERMISSION_HEADERS = frozenset({"access-control-allow-credentials", "access-control-allow-origin"})
-#: Response headers for which an empty ``add_header`` value clears the backend's header (ngx_http_headers_module).
+#: Response headers with one value in NGINX (ngx_http_headers_module): ``add_header`` replaces the value of the backend
+#: or of an earlier line, and an empty value clears it.
 CLEARED_BY_EMPTY_VALUE = frozenset({"etag", "last-modified"})
 #: How many names one ``nginx-add-header`` entry lists.
 MAX_LISTED_HEADERS = 10
@@ -288,7 +289,8 @@ class _AddHeaders:
     ref: str
     lines: list[list[str]] = field(default_factory=list)
     migrated: dict[tuple, AnswerHeaders] = field(default_factory=dict)
-    #: Headers added to the backend's responses: those without ``always``, and those that may replace a stricter value.
+    #: Headers of the backend's responses that are set or cleared without ``always``, and those whose new value may
+    #: replace a stricter one.
     widened: tuple[str, ...] = ()
     replacing: tuple[str, ...] = ()
     #: Headers of the backend's responses that no client gets, or can use, because of these lines.
@@ -296,11 +298,12 @@ class _AddHeaders:
 
     def on_backend_responses(self) -> AnswerHeaders:
         if () not in self.migrated:
-            added = self.migrated[()] = _fixed_add_headers(self.ref, self.lines)
-            self.widened = tuple(line[0].lower() for line in self.lines if len(line) > 1 and line[1]
-                                 and line[0].lower() in added.headers and "always" not in line[2:])
+            lines = _effective_lines(self.lines)
+            added = self.migrated[()] = _fixed_add_headers(self.ref, lines)
+            cleared = {line[0].lower() for line in lines if line[1:2] == [""]} & CLEARED_BY_EMPTY_VALUE
+            self.widened = tuple(line[0].lower() for line in lines if len(line) > 1 and "always" not in line[2:]
+                                 and line[0].lower() in (added.headers if line[1] else cleared))
             self.replacing = tuple(name for name, value in added.headers.items() if _may_replace_stricter(name, value))
-            cleared = {line[0].lower() for line in self.lines if line[1:2] == [""]} & CLEARED_BY_EMPTY_VALUE
             self.removed = tuple(sorted(_repeated_permissions(self.lines) | cleared))
         return self.migrated[()]
 
@@ -308,7 +311,7 @@ class _AddHeaders:
         """For an answer of the gateway itself. ``redirect``: it already has a ``Location`` header."""
         key = (status in ADD_HEADER_STATUSES, redirect)
         if key not in self.migrated:
-            lines = [line for line in self.lines if key[0] or "always" in line[2:]]
+            lines = _effective_lines([line for line in self.lines if key[0] or "always" in line[2:]])
             self.migrated[key] = _fixed_add_headers(self.ref, lines, local=True,
                                                     present=("location",) if redirect else ())
         return self.migrated[key]
@@ -3387,15 +3390,17 @@ class _Nginx:
         route.caveats += added.lost
         response_rules += [{"operation": "update", "target": "header", "key": name, "value": value}
                            for name, value in added.headers.items()]
-        replaced = sorted(set(scope.add_headers.replacing) - {name.lower() for name in hidden})
+        hidden_names = {name.lower() for name in hidden}
+        replaced = sorted(set(scope.add_headers.replacing) - hidden_names)
         if replaced:
             self.replaced_headers.append((route, replaced))
-        permissions = [name for name in scope.add_headers.widened if name.startswith("access-control-allow-")]
+        widened = [name for name in scope.add_headers.widened if name in added.headers or name not in hidden_names]
+        permissions = [name for name in widened if name.startswith("access-control-allow-")]
         if permissions:
             self.widened_permissions.append((route, permissions))
-        if len(permissions) < len(scope.add_headers.widened):
+        if len(permissions) < len(widened):
             self.report.warning("nginx-add-header-always", ref, "add_header applied only to 2xx/3xx in NGINX; Ferrum "
-                                "sets it on every response.")
+                                "applies it to every response.")
         # $(request_id) has no value without a correlation_id plugin, which writes the id into a header itself.
         for name in [rule["key"] for rule in request_rules if rule.get("value") == "$(request_id)"][:1]:
             if correlation_id_header_ok(name):
@@ -4045,6 +4050,13 @@ def _access_entry_label(network: ipaddress.IPv4Network | ipaddress.IPv6Network) 
 MAPPED_DENY_PROBLEM = ("a deny entry is an IPv6 network holding IPv4-mapped addresses at a level without IPv4 rules: "
                        "NGINX applies it to IPv4-mapped clients whereas Ferrum compares them as IPv4 addresses, which "
                        "cannot be reproduced; state what IPv4 clients get with an IPv4 rule in that block")
+
+
+def _effective_lines(lines: list[list[str]]) -> list[list[str]]:
+    """The ``add_header`` lines without those that a later line for a ``CLEARED_BY_EMPTY_VALUE`` header replaces."""
+    last = {line[0].lower(): line for line in lines if len(line) > 1}
+    return [line for line in lines
+            if len(line) < 2 or line[0].lower() not in CLEARED_BY_EMPTY_VALUE or line is last[line[0].lower()]]
 
 
 def _repeated_permissions(lines: list[list[str]]) -> set[str]:
