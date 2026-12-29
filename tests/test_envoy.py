@@ -1949,7 +1949,7 @@ class EnvoyAuditFixesTest(unittest.TestCase):
         ]
         res, rep, _ = migrate("envoy", yaml.safe_dump(doc))
         assert_structurally_valid(self, res.config)
-        self.assertFalse(rep.has_errors)
+        self.assertEqual(codes(rep, "error"), {"envoy-health"})  # the split loses the health checks of c2
 
         split_p = one_proxy(self, res.config, "/split")
         self.assertEqual(split_p["retry"]["max_retries"], 4)
@@ -1986,7 +1986,7 @@ class EnvoyAuditFixesTest(unittest.TestCase):
             "http_health_check": {"path": "/healthz"},
         }]
         bad_hc_res, bad_hc_rep, _ = migrate("envoy", yaml.safe_dump(bad_hc))
-        self.assertIn("envoy-health", codes(bad_hc_rep, "warning"))
+        self.assertIn("envoy-health", codes(bad_hc_rep, "error"))
         self.assertNotIn("health_checks", bad_hc_res.config["upstreams"][0])
 
     def test_local_response_headers_on_direct_response_and_redirect(self):

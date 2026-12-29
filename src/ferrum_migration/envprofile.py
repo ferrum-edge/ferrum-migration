@@ -179,13 +179,14 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
                                               or bool(settings.main_https_port))
         pairs = sorted(set(settings.frontend_cert_pairs))
         if needs_cert:
-            if len(pairs) == 1:
+            if len(pairs) == 1 and not settings.frontend_certs_unread:
                 out.put("FERRUM_FRONTEND_TLS_CERT_PATH", pairs[0][0], "Certificate path referenced by the source.")
                 out.put("FERRUM_FRONTEND_TLS_KEY_PATH", pairs[0][1], "Private key path referenced by the source "
                         "(the tool never reads key files).")
             else:
-                if len(pairs) > 1:
-                    out.comment(f"The source used {len(pairs)} certificates; Ferrum file mode serves one default "
+                if pairs:
+                    count = f"{len(pairs)} certificates" if not settings.frontend_certs_unread else "several certificates"
+                    out.comment(f"The source used {count}; Ferrum file mode serves one default "
                                 "frontend certificate. Choose one (or a SAN certificate covering all hosts).")
                 out.comment("REQUIRED for HTTPS: write the certificate and key to files and set:")
                 out.lines.append("# FERRUM_FRONTEND_TLS_CERT_PATH=/etc/ferrum/tls/fullchain.pem")

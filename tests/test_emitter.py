@@ -179,6 +179,27 @@ class EmitterTest(unittest.TestCase):
         _result, report = run([route("n", "/n")])
         self.assertNotIn("timeout-approximate", codes(report))
 
+    def test_many_refusal_reasons_keep_their_order(self):
+        class Reason(str):
+            compared = 0
+
+            def __eq__(self, other):
+                Reason.compared += 1
+                return str.__eq__(self, other)
+
+            __hash__ = str.__hash__
+
+        spec = route("a", "/a")
+        reasons = [f"reason {number}" for number in range(500)]
+        for reason in [*reasons, *reasons]:
+            spec.refuse(Reason(reason))
+        self.assertEqual(spec.refusals, reasons)
+        self.assertLess(Reason.compared, 5000)
+        spec.refusals = ["reason 1"]  # the emitter can go back to an earlier list
+        for reason in ("reason 2", "reason 1"):
+            spec.refuse(reason)
+        self.assertEqual(spec.refusals, ["reason 1", "reason 2"])
+
     def test_rejected_request_paths_are_reported_once(self):
         _result, report = run([route("a", "/a"), route("b", "/b")])
         found = [c for c in report.caveats if c.code == "request-paths-rejected"]

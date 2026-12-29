@@ -1084,6 +1084,11 @@ class TraefikCanonicalSchemaTest(unittest.TestCase):
                 self.assertEqual(typed_field_problems(doc), [])
                 _result, _report, plan = asserted(yaml.safe_dump(doc))
                 self.assertEqual(plan.settings.frontend_cert_pairs, expected)
+        # Next to a certificate that cannot be read, the only file pair is not the source's only certificate.
+        doc["tls"] = {"certificates": [pair, {key: "-----BEGIN SYNTHETIC-----" for key in pair}]}
+        _result, _report, plan = asserted(yaml.safe_dump(doc))
+        self.assertEqual(len(plan.settings.frontend_cert_pairs), 1)
+        self.assertTrue(plan.settings.frontend_certs_unread)
 
 
 class TraefikParentRefsTest(unittest.TestCase):

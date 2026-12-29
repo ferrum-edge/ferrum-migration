@@ -201,9 +201,13 @@ class RouteSpec:
     path_ok: bool = True
     trailing_slash: bool = False
     placeholder_emitted: bool = False
+    _known_refusals: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
 
     def refuse(self, reason: str) -> None:
-        if reason not in self.refusals:
+        if len(self._known_refusals) != len(self.refusals):  # the list was set or restored from outside
+            self._known_refusals = set(self.refusals)
+        if reason not in self._known_refusals:
+            self._known_refusals.add(reason)
             self.refusals.append(reason)
 
 
@@ -240,6 +244,8 @@ class SettingsHints:
     main_https_port: int | None = None
     bind_address: str | None = None
     frontend_cert_pairs: list[tuple[str, str]] = field(default_factory=list)
+    #: The source also has certificates that are not in readable files, so a single pair above is not its only one.
+    frontend_certs_unread: bool = False
     #: Set by the emitter only: at most one bundle, and only when it preserves every route's trust scope.
     client_ca_paths: list[str] = field(default_factory=list)
     #: Set by the emitter when per-scope client CA trust could not be established on one shared listener.

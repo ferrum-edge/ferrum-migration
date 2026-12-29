@@ -241,6 +241,7 @@ class GatewayTest(TykCase):
         pair = {"domain_name": "a.example.com", "cert_file": "/etc/tyk/a.pem", "key_file": "/etc/tyk/a.key"}
         self.convert(api(), conf=tyk_conf({"use_ssl": True, "certificates": [pair], "ssl_certificates": ["id"]}))
         self.assertEqual(self.plan.settings.frontend_cert_pairs, [("/etc/tyk/a.pem", "/etc/tyk/a.key")])
+        self.assertTrue(self.plan.settings.frontend_certs_unread)
         self.assertEqual(self.plan.settings.tls_settings, {})
         self.assertNotIn("listener-tls-max-version", codes(self.report))
 

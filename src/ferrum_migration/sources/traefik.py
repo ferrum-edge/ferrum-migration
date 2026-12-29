@@ -869,6 +869,7 @@ class _Traefik:
         for cert in seq(tls.get("certificates")):
             if isinstance(cert, dict) and isinstance(cert.get("certFile"), str) and isinstance(cert.get("keyFile"), str):
                 if "BEGIN" in cert["certFile"] or "BEGIN" in cert["keyFile"]:
+                    self.plan.settings.frontend_certs_unread = True
                     self.report.error("traefik-inline-cert", "traefik tls", "Inline certificate material is never "
                                       "migrated or echoed; write it to files instead.")
                     continue

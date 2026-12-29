@@ -16,6 +16,7 @@ from ..limits import Limits
 from ..model import PluginSpec, RouteSpec, Target, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..report import Report
+from .envoy_fields import field_names
 
 
 @dataclass
@@ -414,13 +415,42 @@ def replaced_prefix_keeps_double_slash(kind: str, source_path: str | None, rewri
     return path != "/" and not path.endswith("/") and rewrite.endswith("/")
 
 
+def _hash_cookie_attributes(cookie: dict) -> tuple[dict[str, Any], list[str]]:
+    """The Ferrum settings for a hash cookie's ``attributes``, and the names of those that Ferrum cannot set."""
+    config: dict[str, Any] = {}
+    lost: set[str] = set()
+    raw = cookie.get("attributes")
+    for attribute in map(mapping, raw if isinstance(raw, list) else [raw] if raw else []):
+        name, value = str(attribute.get("name") or "unnamed"), attribute.get("value")
+        kind, same_site = name.lower(), value.capitalize() if isinstance(value, str) else ""
+        if kind == "secure":
+            config["secure"] = True
+        elif kind == "samesite" and same_site in ("Strict", "Lax", "None"):
+            config["same_site"] = same_site
+        elif kind == "domain" and cookie_domain_ok(value):
+            config["domain"] = value
+        elif kind != "httponly":  # the source always sets it, and so does Ferrum
+            lost.add(name)
+    return config, sorted(lost)
+
+
+def report_lost_cookie_attributes(cookie: dict, report: Report, code: str, ref: str) -> None:
+    """For a hash cookie that Ferrum issues, name the ``attributes`` it is sent without."""
+    lost = _hash_cookie_attributes(cookie)[1]
+    if lost:
+        report.error(code, ref, f"The hash cookie attribute(s) {field_names(lost)} are not migrated: Ferrum sends its "
+                                "cookie without them, so a restriction they set is lost.",
+                     "Check that the cookie may be sent without them.")
+
+
 def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tuple[str | None, dict | None]:
     """Envoy ``hash_policy.cookie`` / Istio ``consistentHash.httpCookie`` into Ferrum cookie hashing.
 
     Returns ``(hash_on, hash_on_cookie_config)``, or ``(None, None)`` (the caller falls back to round
     robin; this function reports why). Envoy (``source/common/http/hash_policy.cc``) generates the
     cookie only when ``ttl`` is set: ``Max-Age`` is the ttl's whole seconds, and a ttl under one second
-    (zero included) gives a session cookie; the cookie is ``HttpOnly`` with the configured ``path``.
+    (zero included) gives a session cookie; the cookie is ``HttpOnly`` with the configured ``path`` and ``attributes``
+    (see ``report_lost_cookie_attributes``).
 
     Without ``ttl`` the source only reads a cookie the application owns and hashes its value. Ferrum
     cannot do that: its cookie hashing resolves a gateway-issued binding, and a value it did not issue
@@ -449,8 +479,7 @@ def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tupl
     else:
         report.warning(code, ref, "The hash cookie has no path, so the source's cookie takes the browser's default "
                                   "path; Ferrum's sticky cookie uses Path=/.")
-    if cookie.get("attributes"):
-        report.warning(code, ref, "Extra hash cookie attributes are not migrated.")
+    config.update(_hash_cookie_attributes(cookie)[0])
     ttl_ms = util.proto_duration_ms(cookie.get("ttl"))
     if ttl_ms is None:
         config["session_cookie"] = True

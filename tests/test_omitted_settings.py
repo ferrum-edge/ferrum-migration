@@ -417,6 +417,19 @@ class IstioOmittedSettingsTest(unittest.TestCase):
                 _proxy, config, _report = self._convert({"loadBalancer": {"consistentHash": key}})
                 self.assertEqual(config["upstreams"][0]["algorithm"], algorithm)
 
+    def test_cookie_attributes_are_kept_or_reported(self):
+        for attributes, kept, lost in (
+                ([{"name": "Secure"}, {"name": "SameSite", "value": "Strict"}],
+                 {"secure": True, "same_site": "Strict"}, False),
+                ([{"name": "Partitioned"}, {"name": "Secure"}], {"secure": True}, True)):
+            with self.subTest(attributes=attributes):
+                _proxy, config, report = self._convert({"loadBalancer": {"consistentHash": {"httpCookie": {
+                    "name": "s", "ttl": "0s", "path": "/", "attributes": attributes}}}})
+                self.assertEqual(config["upstreams"][0]["hash_on_cookie_config"],
+                                 {"path": "/", "http_only": True, "session_cookie": True, **kept})
+                self.assertEqual("istio-hash" in codes(report, "error"), lost)
+                self.assertEqual("Partitioned" in messages(report, "istio-hash"), lost)
+
     def test_stickiness_lost_in_a_split_is_reported(self):
         for policy, reported in (({"loadBalancer": {"consistentHash": {"useSourceIp": True}}}, True), (None, False)):
             with self.subTest(policy=policy):

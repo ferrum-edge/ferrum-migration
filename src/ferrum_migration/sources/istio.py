@@ -34,6 +34,7 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
                      replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering, retry_applies,
+                     report_lost_cookie_attributes,
                      retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
 from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_LOAD_BALANCER, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY,
@@ -268,6 +269,7 @@ class _Istio:
         if isinstance(cert, str) and isinstance(key, str):
             self.plan.settings.frontend_cert_pairs.append((cert, key))
         elif tls.get("credentialName"):
+            self.plan.settings.frontend_certs_unread = True
             self.report.warning("istio-credential-name", server["ref"], "credentialName refers to a Kubernetes Secret, "
                                 "which is never read.", "Export the certificate/key to files and set "
                                 "FERRUM_FRONTEND_TLS_CERT_PATH/KEY_PATH.")
@@ -1997,6 +1999,7 @@ class _Istio:
                                                                "istio-hash", ref)
                 if cookie_hash is not None:
                     algorithm, hash_on = "consistent_hashing", (cookie_hash, cookie_config)
+                    report_lost_cookie_attributes(mapping(consistent["httpCookie"]), self.report, "istio-hash", ref)
             elif consistent.get("useSourceIp"):
                 algorithm, hash_on = "consistent_hashing", "ip"
             else:
