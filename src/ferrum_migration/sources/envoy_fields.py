@@ -220,6 +220,24 @@ CLUSTER = MessageFields(
         "http2_protocol_options protocol_selection ring_hash_lb_config maglev_lb_config least_request_lb_config",
         "round_robin_lb_config"),
 )
+# A health check only decides which endpoints stay in rotation, so no field refuses the cluster. ``omitted`` fields
+# change how or when a probe is sent (a warning names them). A field that no group lists can decide what counts as
+# healthy, such as another port or an expected reply, and is an error.
+HEALTH_CHECK = MessageFields(
+    "health_checks",
+    read=_names("timeout interval healthy_threshold unhealthy_threshold reuse_connection http_health_check"),
+    inert=_names("event_log_path event_logger event_service always_log_health_check_failures",
+                 "always_log_health_check_success"),
+    omitted=_names("initial_jitter interval_jitter interval_jitter_percent no_traffic_interval",
+                   "no_traffic_healthy_interval unhealthy_interval unhealthy_edge_interval healthy_edge_interval",
+                   "tls_options"),
+)
+HEALTH_CHECK_HTTP = MessageFields(
+    "http_health_check", read=_names("path expected_statuses"), inert=_names("response_buffer_size"),
+    omitted=_names("host method send request_headers_to_add request_headers_to_remove retriable_statuses",
+                   "codec_client_type"))
+HEALTH_CHECK_CONFIG = MessageFields("endpoint health_check_config",
+                                    omitted=_names("hostname disable_active_health_check"))
 # named_endpoints, endpoint_name, load_balancer_endpoints and leds_cluster_locality_config supply endpoints the
 # translator does not read.
 LOAD_ASSIGNMENT = MessageFields("load_assignment", read=_names("cluster_name endpoints policy"))
@@ -230,8 +248,8 @@ LOCALITY_ENDPOINTS = MessageFields(
 )
 LB_ENDPOINT = MessageFields("lb_endpoints entry", read=_names("endpoint health_status load_balancing_weight"),
                             inert=_names("metadata"))
-ENDPOINT = MessageFields("endpoint", read=_names("address"),
-                         inert=_names("health_check_config observability_name"),
+ENDPOINT = MessageFields("endpoint", read=_names("address health_check_config"),
+                         inert=_names("observability_name"),
                          omitted=_names("hostname additional_addresses"))
 #: ``envoy.extensions.upstreams.http.v3.HttpProtocolOptions`` in a cluster's typed_extension_protocol_options.
 UPSTREAM_HTTP_OPTIONS = MessageFields(

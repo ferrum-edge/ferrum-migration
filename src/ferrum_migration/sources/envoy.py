@@ -37,7 +37,8 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
                      split_csv, str_list,
                      streaming_body_limit_message)
 from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
-                           ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
+                           ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HEALTH_CHECK, HEALTH_CHECK_CONFIG,
+                           HEALTH_CHECK_HTTP, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
                            LISTENER_FILTER, LOAD_ASSIGNMENT, LOCALITY_ENDPOINTS, REDIRECT, ROUTE, ROUTE_ACTION,
                            ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, UPGRADE, UPSTREAM_COMMON_TLS,
                            UPSTREAM_HTTP_OPTIONS, UPSTREAM_TLS, VIRTUAL_HOST, WEIGHTED_CLUSTERS, MessageFields,
@@ -1940,11 +1941,10 @@ class _Envoy:
         cluster_type = str(raw.get("type", "STATIC")).upper()
         if raw.get("cluster_type") or cluster_type not in ("STATIC", "STRICT_DNS", "LOGICAL_DNS"):
             return {"problems": [f"cluster {safe_label(name, 48)} uses dynamic or custom discovery"]}
-        targets, problems, left_out, health_refused, locality_dropped = self._endpoints(raw, ref)
-        tls, scheme, setting_problems = self._upstream_tls(raw, ref)
-        setting_problems += self._cluster_problems(raw, ref)
-        problems += setting_problems
-        result: dict[str, Any] = {"problems": problems, "health_refused": health_refused and not setting_problems}
+        targets, problems, left_out, locality_dropped = self._endpoints(raw, ref)
+        tls, scheme, tls_problems = self._upstream_tls(raw, ref)
+        problems += tls_problems + self._cluster_problems(raw, ref)
+        result: dict[str, Any] = {"problems": problems}
         connect = util.proto_duration_ms(raw.get("connect_timeout")) if raw.get("connect_timeout") else 5_000
         result["connect"] = connect
         if problems:
@@ -2067,9 +2067,8 @@ class _Envoy:
                                 " are not migrated: Ferrum file mode has no per-upstream connection, pending-request, "
                                 "active-request or retry concurrency limits.")
 
-    def _endpoints(self, raw: dict, ref: str) -> tuple[list[Target], list[str], int, bool, bool]:
-        """Priority-0 targets, problems, how many priority-0 endpoints were left out for their health status,
-        whether the only problem is that Envoy would not send all of the load to the healthy priority-0 ones, and
+    def _endpoints(self, raw: dict, ref: str) -> tuple[list[Target], list[str], int, bool]:
+        """Priority-0 targets, problems, how many priority-0 endpoints were left out for their health status, and
         whether locality weighting left endpoints out."""
         targets: list[Target] = []
         problems: list[str] = []
@@ -2142,7 +2141,7 @@ class _Envoy:
         if not targets and not problems:
             problems.append("cluster has no endpoints")
         if problems:
-            return targets, problems, 0, False, False
+            return targets, problems, 0, False
         eligible, eligible_localities, left_out = targets, target_localities, 0
         if tiers or any(status != "healthy" for status in statuses):
             # Envoy's per-priority health (weighted_priority_health included) counts host weights, not the
@@ -2151,7 +2150,7 @@ class _Envoy:
             tier_list += [tiers[priority] for priority in sorted(tiers)]
             problem = self._priority_zero_takes_all(raw, tier_list)
             if problem:
-                return targets, [problem], 0, True, False
+                return targets, [problem], 0, False
             keep = [status == "healthy" for status in statuses]
             eligible = [target for target, healthy in zip(targets, keep) if healthy]
             if locality_weighted:
@@ -2169,19 +2168,18 @@ class _Envoy:
                                     "take healthy endpoints out; Ferrum has no standby tier, so they were left out and "
                                     "that fallback is not migrated.")
         if not locality_weighted:
-            return eligible, [], left_out, False, False
+            return eligible, [], left_out, False
         policy = _envoy_lb_policy(raw)
         if not any(locality_weights.get(key) for key in eligible_localities):
             if policy in ("RING_HASH", "MAGLEV"):
                 # Hash-table balancers normalize host weights by locality weight (thread_aware_lb_impl.cc) and
-                # build an empty table when no locality has a weight: Envoy routes nothing. This is not a health
-                # refusal, so it is not reported as one.
+                # build an empty table when no locality has a weight: Envoy routes nothing.
                 return targets, ["locality-weighted hash balancing with no locality load_balancing_weight sends "
-                                 "this cluster no traffic in Envoy"], 0, False, False
+                                 "this cluster no traffic in Envoy"], 0, False
             # Other policies build no locality scheduler and pick among all hosts as usual (RANDOM uniformly).
             if policy == "RANDOM":
-                return [Target(t.host, t.port, 1) for t in eligible], [], left_out, False, False
-            return eligible, [], left_out, False, False
+                return [Target(t.host, t.port, 1) for t in eligible], [], left_out, False
+            return eligible, [], left_out, False
         folded = _locality_weighted_targets(eligible, eligible_localities, locality_weights, policy == "RANDOM")
         dropped = len(folded) < len(eligible)
         dns = str(raw.get("type", "STATIC")).upper() in ("STRICT_DNS", "LOGICAL_DNS")
@@ -2192,7 +2190,7 @@ class _Envoy:
                                 "keeps the static target weights computed from the locality weights (unweighted "
                                 "localities left out), so the split differs while hosts fail health checks, are "
                                 "ejected or resolve to no address.")
-        return folded, [], left_out, False, dropped
+        return folded, [], left_out, dropped
 
     def _priority_zero_takes_all(self, raw: dict, tiers: list[list[tuple[str, int]]]) -> str | None:
         """Check that Envoy sends all of a cluster's load to its healthy priority-0 endpoints (``None``), or return
@@ -2415,33 +2413,27 @@ class _Envoy:
         return tls, "https", problems
 
     def _health(self, raw: dict, ref: str) -> dict | None:
-        for check in seq(raw.get("health_checks")):
-            check = mapping(check)
-            http = mapping(check.get("http_health_check"))
-            path = http.get("path")
-            if not isinstance(path, str):
+        """The first active check that is an HTTP check Ferrum can run. The others are reported."""
+        active = None
+        for check in map(mapping, seq(raw.get("health_checks"))):
+            entry, problem = _http_probe(check)
+            if active is not None or problem:
+                self.report.error("envoy-health", ref, "An active health check is not migrated: "
+                                  + (problem or "a Ferrum upstream has one, and an earlier check is used")
+                                  + ". Endpoints that fail it keep getting requests.",
+                                  "Add health_checks.active to the upstream in Ferrum, which also has tcp and grpc "
+                                  "probes, or check the backends separately.")
                 continue
-            if not path.startswith("/") or len(path.encode("utf-8")) > util.MAX_BACKEND_PATH_LENGTH \
-                    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
-                self.report.warning("envoy-health", ref, "Active health check path is not representable; omitted.")
-                continue
-            raw_healthy = check.get("healthy_threshold")
-            raw_unhealthy = check.get("unhealthy_threshold")
-            healthy_thr = 1 if raw_healthy is None else _proto_uint32(raw_healthy)
-            unhealthy_thr = 1 if raw_unhealthy is None else _proto_uint32(raw_unhealthy)
-            if not healthy_thr or not unhealthy_thr:
-                self.report.warning("envoy-health", ref,
-                                    "Active health check healthy_threshold/unhealthy_threshold is zero or invalid; "
-                                    "omitted.")
-                continue
-            entry = {"http_path": path,
-                     "interval_seconds": max(1, min((util.proto_duration_ms(check.get("interval")) or 10_000) // 1000, 3600)),
-                     "timeout_ms": max(1, min(util.proto_duration_ms(check.get("timeout")) or 5_000, util.MAX_TIMEOUT_MS)),
-                     "healthy_threshold": max(1, min(healthy_thr, 10_000)),
-                     "unhealthy_threshold": max(1, min(unhealthy_thr, 10_000))}
-            self.report.warning("envoy-health", ref, "Active health checks mapped approximately.")
-            return {"active": entry}
-        return None
+            active = entry
+            criteria, transport = _unmapped_health_fields(check, raw)
+            if criteria:
+                self.report.error("envoy-health", ref, f"The migrated health check leaves out {criteria}, so an "
+                                  "endpoint that fails the source's check can keep getting requests.",
+                                  "Check that Ferrum's probe fails when the backend must not get requests.")
+            self.report.warning("envoy-health", ref, "Active health checks mapped approximately."
+                                + (f" Ferrum's probe has no setting for {transport}." if transport else ""),
+                                "Check that the backends pass Ferrum's probe.")
+        return None if active is None else {"active": active}
 
     def _weighted(self, weighted: dict, spec: RouteSpec, hash_on: str | None) -> dict:
         parts: list[tuple[int, list[Target]]] = []
@@ -2458,30 +2450,25 @@ class _Envoy:
             child_problem = self._fields_problem(CLUSTER_WEIGHT, child, spec.ref)
             if child_problem:
                 problems.append(child_problem)
+            raw_weight = child.get("weight")
+            weight = 0 if raw_weight is None else _proto_uint32(raw_weight)
+            if weight == 0 and not weighted.get("runtime_key_prefix"):
+                # Envoy never sends this cluster a request, so what it would do with one does not matter.
+                continue
             if any(child.get(k) for k in ("request_headers_to_add", "request_headers_to_remove",
                                           "response_headers_to_add", "response_headers_to_remove",
                                           "typed_per_filter_config", "per_filter_config", "host_rewrite_literal")):
                 problems.append("per-cluster header, host-rewrite or filter overrides in weighted clusters")
             result = self._cluster(str(child.get("name")), hash_on)
-            if result.get("health_refused") and not weighted.get("runtime_key_prefix") \
-                    and (child.get("weight") is None or _proto_uint32(child["weight"]) == 0):
-                # Envoy sends a zero-weight cluster no requests, so how it would spread them does not matter.
-                continue
             problems += result["problems"]
             if result.get("backend") is None:
                 continue
             first = first or result
             keys.add(result["tls_key"])
             connects.add(result.get("connect"))
-            raw_weight = child.get("weight")
-            if raw_weight is None:
-                weight = 0
-            else:
-                parsed_weight = _proto_uint32(raw_weight)
-                if parsed_weight is None:
-                    problems.append("weighted cluster has an invalid weight")
-                    continue
-                weight = parsed_weight
+            if weight is None:
+                problems.append("weighted cluster has an invalid weight")
+                continue
             parts.append((weight, selection_targets(self.plan.upstreams[result["backend"].upstream_key])))
             if weight > 0:
                 live.append(result)
@@ -2490,7 +2477,7 @@ class _Envoy:
         if len(connects) > 1:
             problems.append("weighted clusters differ in connect_timeout")
         if problems or first is None:
-            return {"problems": problems or ["weighted clusters are empty"]}
+            return {"problems": problems or ["weighted clusters send no traffic anywhere"]}
         if len(live) == 1:
             # Only one cluster receives traffic: route to it as it is, with its own upstream policy.
             return {"problems": [], "backend": live[0]["backend"], "connect": live[0].get("connect")}
@@ -2501,6 +2488,14 @@ class _Envoy:
             self.report.warning("envoy-outlier-weighted", spec.ref,
                                 "The weighted clusters' outlier detection applies to each cluster's own hosts; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
+        checks = [(self.plan.upstreams[r["backend"].upstream_key].health_checks or {}).get("active") for r in live]
+        same_check = all(check == checks[0] for check in checks)
+        if not same_check:
+            self.report.error("envoy-health", spec.ref,
+                              "The weighted clusters have different active health checks. Ferrum serves the split from "
+                              "one merged upstream with one check, so none was migrated for this route and endpoints "
+                              "that fail their check keep getting requests.",
+                              "Add health_checks.active to the merged upstream if one check fits all its targets.")
         targets, approximate, cycle_distorts = merged
         if approximate:
             self.report.warning("envoy-weights", spec.ref, *WEIGHTS_ROUNDED)
@@ -2515,6 +2510,8 @@ class _Envoy:
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
                                                     targets=targets, tls=base.tls, algorithm="weighted_round_robin",
                                                     source_destinations=destinations,
+                                                    health_checks={"active": dict(checks[0])}
+                                                    if same_check and checks[0] else None,
                                                     cycle_distorts=False)
         # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
         self.plan.upstreams[key].cycle_distorts |= cycle_distorts
@@ -2532,6 +2529,77 @@ _DENOMINATOR_ENUM = {0: 100, 1: 10_000, 2: 1_000_000}
 
 _ENVOY_LB_POLICY_NUMBERS = {0: "ROUND_ROBIN", 1: "LEAST_REQUEST", 2: "RING_HASH", 3: "RANDOM", 5: "MAGLEV",
                             6: "CLUSTER_PROVIDED", 7: "LOAD_BALANCING_POLICY_CONFIG"}
+
+
+def _http_probe(check: dict) -> tuple[dict, str | None]:
+    """Ferrum's active check for an Envoy one, or why there is none."""
+    http = mapping(check.get("http_health_check"))
+    path = http.get("path")
+    if not isinstance(path, str):
+        return {}, "it is not an HTTP check"
+    if not path.startswith("/") or len(path.encode("utf-8")) > util.MAX_BACKEND_PATH_LENGTH \
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return {}, "its path is not representable"
+    raw_healthy = check.get("healthy_threshold")
+    raw_unhealthy = check.get("unhealthy_threshold")
+    healthy = 1 if raw_healthy is None else _proto_uint32(raw_healthy)
+    unhealthy = 1 if raw_unhealthy is None else _proto_uint32(raw_unhealthy)
+    if not healthy or not unhealthy:
+        return {}, "its healthy_threshold or unhealthy_threshold is zero or invalid"
+    statuses = _expected_statuses(http.get("expected_statuses"))
+    if statuses is None:
+        return {}, "its expected_statuses are invalid"
+    return {"http_path": path,
+            "healthy_status_codes": statuses,
+            "interval_seconds": max(1, min((util.proto_duration_ms(check.get("interval")) or 10_000) // 1000, 3600)),
+            "timeout_ms": max(1, min(util.proto_duration_ms(check.get("timeout")) or 5_000, util.MAX_TIMEOUT_MS)),
+            "healthy_threshold": max(1, min(healthy, 10_000)),
+            "unhealthy_threshold": max(1, min(unhealthy, 10_000))}, None
+
+
+def _expected_statuses(raw: Any) -> list[int] | None:
+    """The codes of Envoy's half-open ``expected_statuses`` ranges, 200 alone when there are none; None if invalid."""
+    if raw is not None and not isinstance(raw, list):
+        return None
+    codes: set[int] = set()
+    for item in seq(raw):
+        start, end = (util.as_int(mapping(item).get(key)) for key in ("start", "end"))
+        if start is None or end is None or not 100 <= start < end <= 600:
+            return None
+        codes.update(range(start, end))
+    return sorted(codes) or [200]
+
+
+#: Values that ask for what Ferrum's HTTP probe does anyway (enum names and numbers).
+_ENVOY_PROBE_DEFAULTS = {"method": ("METHOD_UNSPECIFIED", "GET", 0, 1), "codec_client_type": ("HTTP1", 0)}
+
+
+def _unmapped_health_fields(check: dict, raw: dict) -> tuple[str, str]:
+    """The set fields of an HTTP check and its endpoints that Ferrum's probe has no setting for, named by message:
+    those that can decide what counts as healthy, and those that change how or when the probe is sent."""
+    http = {key: value for key, value in mapping(check.get("http_health_check")).items()
+            if value not in _ENVOY_PROBE_DEFAULTS.get(key, ())}
+    messages = [(HEALTH_CHECK, check), (HEALTH_CHECK_HTTP, http)]
+    for locality in map(mapping, seq(mapping(raw.get("load_assignment")).get("endpoints"))):
+        if util.as_int(locality.get("priority", 0)):
+            continue  # Failover endpoints are not migrated.
+        for lb_endpoint in map(mapping, seq(locality.get("lb_endpoints"))):
+            endpoint = mapping(lb_endpoint.get("endpoint"))
+            config = dict(mapping(endpoint.get("health_check_config")))
+            socket = mapping(mapping(endpoint.get("address")).get("socket_address"))
+            if config.get("port_value") in (0, socket.get("port_value")):
+                config.pop("port_value", None)
+            messages.append((HEALTH_CHECK_CONFIG, config))
+    criteria: dict[str, set[str]] = {}
+    transport: dict[str, set[str]] = {}
+    for fields, message in messages:
+        criteria.setdefault(fields.label, set()).update(fields.unsupported(message))
+        transport.setdefault(fields.label, set()).update(fields.dropped(message))
+    if _proto_bool(check.get("reuse_connection")) is False:
+        transport[HEALTH_CHECK.label].add("reuse_connection")
+    first, second = ("; ".join(f"{label} field(s) {field_names(sorted(found))}" for label, found in names.items()
+                               if found) for names in (criteria, transport))
+    return first, second
 
 
 def _envoy_lb_policy(raw: dict) -> str:
