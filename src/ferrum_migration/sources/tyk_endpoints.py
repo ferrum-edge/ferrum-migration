@@ -34,6 +34,7 @@ MAX_LITERAL_BYTES = 1024
 MAX_REGEX_BYTES = 512
 MAX_REGEX_SIZE = 64 * 1024
 #: Half the size of each named class in a compiled trigger expression, measured with Ferrum Edge 1.4.0 and rounded up.
+#: Ferrum Edge v1.5.0 has the same regex crates and compiles triggers the same way.
 _NAMED_CLASS_SIZE = {"w": 24_500, "d": 2_650, "D": 6_300, "s": 1_152, "p": 30_000}
 
 _PARAMETER = re.compile(r"\{([^}]+)\}")
