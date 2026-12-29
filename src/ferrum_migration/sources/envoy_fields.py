@@ -188,6 +188,10 @@ ROUTE_ACTION = MessageFields(
         "idle_timeout max_stream_duration max_grpc_timeout grpc_timeout_offset internal_redirect_policy",
         "internal_redirect_action max_internal_redirects hedge_policy retry_policy_typed_config"),
 )
+HASH_POLICY = MessageFields(
+    "hash_policy", read=_names("header cookie connection_properties query_parameter filter_state terminal"))
+HASH_POLICY_HEADER = MessageFields("hash_policy header", read=_names("header_name"), omitted=_names("regex_rewrite"))
+HASH_POLICY_COOKIE = MessageFields("hash_policy cookie", read=_names("name ttl path attributes"))
 WEIGHTED_CLUSTERS = MessageFields(
     "weighted_clusters",
     read=_names("clusters runtime_key_prefix"),
@@ -220,6 +224,33 @@ CLUSTER = MessageFields(
         "http2_protocol_options protocol_selection ring_hash_lb_config maglev_lb_config least_request_lb_config",
         "round_robin_lb_config"),
 )
+# A health check only decides which endpoints stay in rotation, so a field without an equivalent, known or not, is
+# named in the report instead of refusing the cluster.
+HEALTH_CHECK = MessageFields(
+    "health_checks",
+    read=_names("timeout interval healthy_threshold unhealthy_threshold http_health_check tcp_health_check",
+                "grpc_health_check"),
+    inert=_names("initial_jitter interval_jitter interval_jitter_percent reuse_connection event_log_path event_logger",
+                 "event_service always_log_health_check_failures always_log_health_check_success"),
+)
+HEALTH_CHECK_HTTP = MessageFields("http_health_check", read=_names("path expected_statuses"),
+                                  inert=_names("response_buffer_size"))
+HEALTH_CHECK_TCP = MessageFields("tcp_health_check")
+HEALTH_CHECK_GRPC = MessageFields("grpc_health_check", read=_names("service_name"))
+HEALTH_CHECK_CONFIG = MessageFields("endpoint health_check_config",
+                                    omitted=_names("port_value hostname address disable_active_health_check"))
+COMMON_LB_CONFIG = MessageFields(
+    "common_lb_config",
+    read=_names("healthy_panic_threshold locality_weighted_lb_config zone_aware_lb_config"),
+    # override_host_status only matters to filters that pick the host, and those are refused.
+    inert=_names("update_merge_window close_connections_on_host_set_change override_host_status"),
+    omitted=_names("consistent_hashing_lb_config ignore_new_hosts_until_first_hc"),
+)
+COMMON_LB_ZONE_AWARE = MessageFields(
+    "common_lb_config zone_aware_lb_config",
+    read=_names("fail_traffic_on_panic"),
+    omitted=_names("routing_enabled min_cluster_size force_locality_direct_routing"),
+)
 # named_endpoints, endpoint_name, load_balancer_endpoints and leds_cluster_locality_config supply endpoints the
 # translator does not read.
 LOAD_ASSIGNMENT = MessageFields("load_assignment", read=_names("cluster_name endpoints policy"))
@@ -230,8 +261,8 @@ LOCALITY_ENDPOINTS = MessageFields(
 )
 LB_ENDPOINT = MessageFields("lb_endpoints entry", read=_names("endpoint health_status load_balancing_weight"),
                             inert=_names("metadata"))
-ENDPOINT = MessageFields("endpoint", read=_names("address"),
-                         inert=_names("health_check_config observability_name"),
+ENDPOINT = MessageFields("endpoint", read=_names("address health_check_config"),
+                         inert=_names("observability_name"),
                          omitted=_names("hostname additional_addresses"))
 #: ``envoy.extensions.upstreams.http.v3.HttpProtocolOptions`` in a cluster's typed_extension_protocol_options.
 UPSTREAM_HTTP_OPTIONS = MessageFields(

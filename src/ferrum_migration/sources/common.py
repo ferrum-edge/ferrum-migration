@@ -429,14 +429,14 @@ def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tupl
     """
     hash_on = hash_on_value("cookie", cookie.get("name"))
     if hash_on is None:
-        report.warning(code, ref, "The hash cookie name is not an HTTP token Ferrum accepts; round robin is used "
-                                  "(stickiness lost).")
+        report.warning(code, ref, "The hash cookie name is not an HTTP token Ferrum accepts; without another usable "
+                                  "key, round robin is used (stickiness lost).")
         return None, None
     if cookie.get("ttl") is None:
         report.warning(code, ref, "The source hashes on a cookie the application sets and never issues one. Ferrum "
                                   "would replace that cookie with its own binding (overwriting, for example, an "
-                                  "application session), so cookie hashing was not migrated: round robin is used "
-                                  "(stickiness lost).")
+                                  "application session), so cookie hashing was not migrated; without another "
+                                  "usable key, round robin is used (stickiness lost).")
         return None, None
     config: dict[str, Any] = {"path": "/", "http_only": True}
     path = cookie.get("path")
