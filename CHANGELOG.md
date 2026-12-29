@@ -154,6 +154,8 @@ output.
 - **Istio:** The warning about plaintext to the backend (`istio-no-destination-rule`) also covers a DestinationRule
   without `tls` settings. It says that workloads that accept both get plaintext where Istio's automatic mTLS
   encrypted the traffic.
+- **Istio service discovery:** The report no longer asks you to add the cluster CA to Ferrum's trust store, because
+  Ferrum Edge verifies the API server against the mounted service-account CA.
 - **Client addresses:** The warning about client addresses names `FERRUM_REAL_IP_HEADER` only when the profile sets
   it. Reports and documentation say that a `cp` profile leaves out the optional suggestions.
 - **Documentation:** The mapping tables list the features that are dropped with only a warning (Kong `acme`, Traefik

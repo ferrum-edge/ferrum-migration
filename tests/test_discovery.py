@@ -91,9 +91,11 @@ class KubernetesDiscoveryTest(unittest.TestCase):
 
     def test_deployment_requirement_is_reported(self):  # F1
         text = " ".join(c.message for c in self.report.caveats if c.code == "kubernetes-service-discovery")
-        for needle in ("EndpointSlices", "shop", "KUBERNETES_SERVICE_HOST", "ca.crt", "FERRUM_TLS_CA_BUNDLE_PATH",
+        for needle in ("EndpointSlices", "shop", "KUBERNETES_SERVICE_HOST", "FERRUM_TLS_CA_BUNDLE_PATH",
+                       "against the mounted service-account CA (/var/run/secrets/kubernetes.io/serviceaccount/ca.crt)",
                        "FERRUM_BACKEND_ALLOW_IPS"):
             self.assertIn(needle, text)
+        self.assertNotIn("system trust store", text)
 
 
 class ExactOrReportedTest(unittest.TestCase):
