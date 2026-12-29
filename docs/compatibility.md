@@ -33,7 +33,8 @@ meanings; minor releases may add new flags:
   `--kubernetes-service-discovery`,
   `--assert-traefik-input-includes-effective-controls`, `--assert-kong-trusted-ips-empty`,
   `--assert-nginx-trusted-proxies-write-bare-addresses`, `--assert-tyk-clients-connect-directly`, `--strict`,
-  `--max-input-bytes`
+  `--max-input-bytes`. `tyk` and `--assert-tyk-clients-connect-directly` are not in release 1.4.0: they need an
+  installation from a checkout. `ferrum-migrate platforms` lists the sources your installation has.
 * `convert` only: `--out`, `--force`, `--include-secrets`,
   `--resources-format` (`yaml`, `json`)
 * `check` only: `--json`
