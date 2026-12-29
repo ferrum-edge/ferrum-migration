@@ -173,6 +173,9 @@ case $code in
 esac
 ```
 
+Validation reads the certificate, key and CA files that the output names, and output with Basic authentication also
+needs `FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`. The report's next steps list what to provide before you validate.
+
 Exit code 4 means that the output needs review: read `migration-report.md` and resolve its errors before you deploy,
 even when validation passes. The sections below call the output directory `ferrum-out`.
 
