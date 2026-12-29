@@ -93,8 +93,8 @@ output.
   with their keys by position.
 - **Hash cookies:** `Secure`, `SameSite` and `Domain` of an Envoy or Istio hash cookie are carried over. An Envoy
   cookie that another `hash_policy` entry reads without a `ttl` belongs to the application and is no longer issued.
-  Envoy routes that share a cookie get the settings of the first of them that is migrated; a refused or unreachable
-  route no longer decides them.
+  Envoy routes that hash the same cookie into one cluster get the settings of the first of them that is migrated; a
+  refused or unreachable route no longer decides them.
 - **Envoy hash policies:** With several `hash_policy` entries, the first one that Ferrum can use counts, and a warning
   says so. Before, only the first entry was tried.
 - **Traefik services:** `strategy` (`p2c`, `hrw`, `leasttime`), `passiveHealthCheck` and `disableHTTP2` are migrated.
