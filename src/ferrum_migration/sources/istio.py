@@ -1653,7 +1653,8 @@ class _Istio:
                                                   "WorkloadEntry objects or pods, which are not read")
             endpoints = [mapping(e) for e in seq(spec.get("endpoints"))]
             if not endpoints and resolution == "STATIC":
-                return [], port, se_sans, se_ns, "ServiceEntry with resolution STATIC has no endpoints"
+                return [], port, se_sans, se_ns, ("ServiceEntry with resolution STATIC has no endpoints (if its host "
+                                                  "is a Kubernetes Service, Istio uses the endpoints of that Service)")
             if not endpoints:
                 return [Target(fqdn, util.parse_port(port_entry.get("targetPort")) or port, 1)], port, se_sans, se_ns, None
             targets = []

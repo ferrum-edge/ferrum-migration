@@ -443,7 +443,7 @@ class NginxOmittedSettingsTest(unittest.TestCase):
                     self.assertEqual("nginx-proxy-redirect" in codes(report, "warning"), lost and not redirect)
 
     def test_lost_redirect_rewriting_is_reported(self):
-        default, explicit = "proxy_pass address", "proxy_redirect rules are not migrated"
+        default, explicit = "or with / when proxy_pass has no URI", "proxy_redirect rules are not migrated"
         rule = "proxy_redirect http://b.internal:8080/ https://a.example.com/app/;"
         public_host = "proxy_set_header Host $host;"
         for http, location, expected in (
@@ -561,7 +561,9 @@ class IstioOmittedSettingsTest(unittest.TestCase):
         selector = {"endpoints": None, "workloadSelector": {"labels": {"app": "b"}}}
         self.assertIn("workloadSelector", self._refusal(entry=selector))
         self.assertIn("workloadSelector", self._refusal(entry={**selector, "resolution": "DNS"}))
-        self.assertIn("has no endpoints", self._refusal(entry={"endpoints": []}))
+        refusal = self._refusal(entry={"endpoints": []})
+        self.assertIn("has no endpoints", refusal)
+        self.assertIn("if its host is a Kubernetes Service, Istio uses the endpoints of that Service", refusal)
         proxy, config, _report = self._convert(entry={"endpoints": None, "resolution": "DNS"})
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
         self.assertEqual([target["host"] for target in config["upstreams"][0]["targets"]], ["b.example.net"])

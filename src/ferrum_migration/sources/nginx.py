@@ -3506,8 +3506,9 @@ class _Nginx:
                        "headers on unchanged.")
         elif default_host and not route.preserve_host:
             message = ("NGINX replaces the proxy_pass address in the backend's Location and Refresh headers with this "
-                       "location's path (proxy_redirect default). Ferrum passes both on unchanged, so a redirect that "
-                       "the backend builds from the Host header it receives sends clients to the backend's address.")
+                       "location's path, or with / when proxy_pass has no URI (proxy_redirect default). Ferrum passes "
+                       "both on unchanged, so a redirect that the backend builds from the Host header it receives "
+                       "sends clients to the backend's address.")
         else:
             return
         self.report.warning("nginx-proxy-redirect", ref, message,
