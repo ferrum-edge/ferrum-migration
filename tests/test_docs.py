@@ -1,9 +1,14 @@
+import contextlib
 import glob
+import io
+import json
 import os
 import re
 import unittest
 
-from helpers import ROOT
+from helpers import ROOT, fixture_path
+
+from ferrum_migration.cli import main
 
 CELL_BORDER = re.compile(r"(?<!\\)\|")
 
@@ -28,6 +33,42 @@ class MarkdownTableTest(unittest.TestCase):
                 expected = cells if expected is None else expected
                 with self.subTest(file=os.path.relpath(path, ROOT), line=number):
                     self.assertEqual(cells, expected)
+
+
+class ExamplesTest(unittest.TestCase):
+    """The outcomes ``examples/README.md`` describes."""
+
+    ASSERTED = "--assert-traefik-input-includes-effective-controls"
+
+    def _check(self, platform, name, *options):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["check", fixture_path(platform, name), "--from", platform, "--json", *options])
+        report = json.loads(stdout.getvalue())
+        errors = {caveat["code"] for caveat in report["caveats"] if caveat["severity"] == "error"}
+        return code, report["summary"], errors
+
+    def test_examples_that_migrate_every_route(self):
+        for platform, name, options, expected_code, expected_errors in (
+                ("nginx", "nginx.conf", (), 0, set()),
+                ("traefik", "dynamic.toml", (self.ASSERTED,), 4, {"prefix-string-siblings"})):
+            with self.subTest(example=name):
+                code, summary, errors = self._check(platform, name, *options)
+                self.assertEqual((code, errors), (expected_code, expected_errors))
+                self.assertGreater(summary["source_routes"], 0)
+                self.assertEqual(summary["migrated_routes"], summary["source_routes"])
+                self.assertEqual((summary["refused_routes"], summary["fail_closed_placeholders"]), (0, 0))
+
+    def test_examples_with_a_refused_route(self):
+        for platform, name, options in (
+                ("kong", "kong.yaml", ()), ("traefik", "dynamic.yaml", ()),
+                ("traefik", "dynamic.yaml", (self.ASSERTED,)), ("traefik", "dynamic.toml", ()),
+                ("envoy", "envoy.yaml", ()), ("istio", "istio.yaml", ()), ("tyk", "tyk.json", ())):
+            with self.subTest(example=name, options=options):
+                code, summary, _errors = self._check(platform, name, *options)
+                self.assertEqual(code, 4)
+                self.assertGreater(summary["refused_routes"], 0)
+                self.assertGreater(summary["fail_closed_placeholders"], 0)
 
 
 if __name__ == "__main__":
