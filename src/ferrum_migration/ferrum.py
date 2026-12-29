@@ -3492,11 +3492,10 @@ class _Builder:
         """What Ferrum needs at runtime for the Kubernetes service discovery the output actually uses.
 
         Edge's provider (``src/service_discovery/kubernetes.rs``, started in ``src/service_discovery/mod.rs``) calls
-        ``https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`` with the projected service-account token
-        through the gateway's shared outbound HTTP client. That client trusts the platform (OS) roots, or only
-        ``FERRUM_TLS_CA_BUNDLE_PATH`` when it is set (bundled webpki roots when gateway CRLs are configured
-        without a bundle; ``src/plugins/utils/http_client.rs``); it does not read the service account's
-        ``ca.crt``. Its egress policy (``FERRUM_BACKEND_ALLOW_IPS``) screens the API address and the pod targets.
+        ``https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`` with the projected service-account token. It
+        verifies the API server against the mounted service-account ``ca.crt``, together with
+        ``FERRUM_TLS_CA_BUNDLE_PATH`` when that is set; without the file it uses the outbound trust store. The egress
+        policy (``FERRUM_BACKEND_ALLOW_IPS``) screens the API address and the pod targets.
         """
         used = {entry["id"] for entry in upstreams}
         live = {proxy.get("upstream_id") for proxy in proxies if proxy.get("upstream_id")}
@@ -3510,13 +3509,11 @@ class _Builder:
             + ", ".join(safe_label(ns) for ns in namespaces) + "). Run Ferrum inside the cluster: it reads "
             "KUBERNETES_SERVICE_HOST/KUBERNETES_SERVICE_PORT and the projected service-account token, which needs "
             "permission to list discovery.k8s.io EndpointSlices in those namespaces. Ferrum verifies the API server "
-            "with its outbound trust store, not the service account's ca.crt: either add the cluster CA "
-            "(/var/run/secrets/kubernetes.io/serviceaccount/ca.crt) to the container's system trust store, or set "
-            "FERRUM_TLS_CA_BUNDLE_PATH to a bundle that contains it and every other root Ferrum's outbound TLS needs "
-            "(the bundle then replaces the system roots for all outbound connections; with FERRUM_TLS_CRL_FILE_PATH "
-            "set, only the bundle works). FERRUM_BACKEND_ALLOW_IPS must allow the API server and pod addresses (the "
-            "default, both, does).",
-            "Grant the RBAC, install the cluster CA as described, then validate.")
+            "against the mounted service-account CA (/var/run/secrets/kubernetes.io/serviceaccount/ca.crt), together "
+            "with FERRUM_TLS_CA_BUNDLE_PATH when that is set; it needs no other TLS setting for discovery "
+            "(FERRUM_TLS_NO_VERIFY turns this verification off too). "
+            "FERRUM_BACKEND_ALLOW_IPS must allow the API server and pod addresses (the default, both, does).",
+            "Grant the RBAC and keep the service-account token and CA mounted, then validate.")
 
     def _scope_outlier_detection(self, upstreams: list[dict[str, Any]], proxies: list[dict[str, Any]]) -> None:
         """Keep a translated outlier detector only where one proxy uses its upstream.
