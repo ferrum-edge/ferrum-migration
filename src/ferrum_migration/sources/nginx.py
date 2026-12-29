@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
 from .. import matching, util
@@ -158,7 +159,7 @@ def parse(text: str, limits: Limits) -> list[Directive]:
 # ------------------------------------------------------------------ scopes
 
 INHERITED_ARRAYS = {"proxy_set_header", "grpc_set_header", "allow", "deny", "add_header", "proxy_hide_header",
-                    "limit_req"}
+                    "grpc_hide_header", "limit_req"}
 SAFE_IGNORED = {
     "access_log", "error_log", "log_format", "sendfile", "tcp_nopush", "tcp_nodelay", "keepalive_timeout",
     "keepalive_requests", "types_hash_max_size", "types_hash_bucket_size", "server_names_hash_bucket_size",
@@ -241,6 +242,14 @@ RESTRICTING_RESPONSE_HEADERS: dict[str, frozenset[str]] = {
     "cache-control": frozenset({"no-store", "private"}),
     "origin-agent-cluster": frozenset({"?1"}),
 }
+#: The value of such a header that no other value is stricter than (``Cache-Control``: the directive in its list).
+STRICTEST_HEADER_VALUES = {"cache-control": "no-store", "referrer-policy": "no-referrer",
+                           "x-content-type-options": "nosniff", "x-frame-options": "deny"}
+#: Response headers that let another origin read a response, but not when a response has them twice (Fetch standard,
+#: "CORS check").
+SINGLE_PERMISSION_HEADERS = frozenset({"access-control-allow-credentials", "access-control-allow-origin"})
+#: Response headers for which an empty ``add_header`` value clears the backend's header (ngx_http_headers_module).
+CLEARED_BY_EMPTY_VALUE = frozenset({"etag", "last-modified"})
 #: How many names one ``nginx-add-header`` entry lists.
 MAX_LISTED_HEADERS = 10
 HTTP_REF = "nginx http"
@@ -266,14 +275,20 @@ class _AddHeaders:
     ref: str
     lines: list[list[str]] = field(default_factory=list)
     migrated: dict[tuple, AnswerHeaders] = field(default_factory=dict)
-    #: One of the headers for the backend's responses had no ``always``.
-    widened: bool = False
+    #: Headers added to the backend's responses: those without ``always``, and those that may replace a stricter value.
+    widened: tuple[str, ...] = ()
+    replacing: tuple[str, ...] = ()
+    #: Headers of the backend's responses that no client gets, or can use, because of these lines.
+    removed: tuple[str, ...] = ()
 
     def on_backend_responses(self) -> AnswerHeaders:
         if () not in self.migrated:
             added = self.migrated[()] = _fixed_add_headers(self.ref, self.lines)
-            self.widened = any(line[0].lower() in added.headers and line[1] and "always" not in line[2:]
-                               for line in self.lines if len(line) > 1)
+            self.widened = tuple(line[0].lower() for line in self.lines if len(line) > 1 and line[1]
+                                 and line[0].lower() in added.headers and "always" not in line[2:])
+            self.replacing = tuple(name for name, value in added.headers.items() if _may_replace_stricter(name, value))
+            cleared = {line[0].lower() for line in self.lines if line[1:2] == [""]} & CLEARED_BY_EMPTY_VALUE
+            self.removed = tuple(sorted(_repeated_permissions(self.lines) | cleared))
         return self.migrated[()]
 
     def on_answer(self, status: int, *, redirect: bool = False) -> AnswerHeaders:
@@ -346,6 +361,10 @@ class _Nginx:
         self.body_sizes: list[tuple[RouteSpec, int]] = []
         #: Routes under a migrated client_max_body_size, for the nginx-body-size-streaming caveat.
         self.limited_body_routes: list[RouteSpec] = []
+        #: Proxied routes with the headers whose value from the backend Ferrum replaces with one that may be less
+        #: strict, and with the ``Access-Control-Allow-*`` headers that Ferrum also sends with error answers.
+        self.replaced_headers: list[tuple[RouteSpec, list[str]]] = []
+        self.widened_permissions: list[tuple[RouteSpec, list[str]]] = []
         self.catch_all_routes: dict[int, list[RouteSpec]] = {}
         self.dropped_tls_servers: set[int] = set()
         self.redirect_servers: list[tuple[str, dict, dict, list[RouteSpec]]] = []
@@ -646,6 +665,7 @@ class _Nginx:
     def _report_final_routes(self) -> None:
         """Per-conversion body-size, retry and passive-health caveats, for the routes that reach the output."""
         self._report_body_size_streaming()
+        self._report_response_headers()
         self._finish_passive_health_defaults()
         live_retry_routes = [route for route in self.retry_routes if _live(route)]
         if live_retry_routes:
@@ -665,6 +685,26 @@ class _Nginx:
                                 "fail in Ferrum (502/504) instead.",
                                 "Add http_502/http_504 to retryable_status_codes in Ferrum only if the backends may "
                                 "receive such requests twice.")
+
+    def _report_response_headers(self) -> None:
+        """Report where one ``add_header`` value for every response makes a response less strict than NGINX's."""
+        replaced, widened = (
+            _listed_names(name for route, names in entries if _live(route) for name in names)
+            for entries in (self.replaced_headers, self.widened_permissions))
+        if replaced:
+            self.report.error("nginx-add-header-replaced", "nginx add_header",
+                              f"Ferrum replaces the backend's value of {replaced}. NGINX sends the add_header value "
+                              "next to it, so a response can be less strict than from NGINX if the backend sends the "
+                              "header too.",
+                              "If the backend does not send the header, or its value may be replaced, add "
+                              "proxy_hide_header (grpc_hide_header for grpc_pass) with its name in a copy of the input "
+                              "and convert again. To keep the backend's value, remove the add_header line instead.")
+        if widened:
+            self.report.error("nginx-add-header-always", "nginx add_header",
+                              f"Ferrum sends {widened} with every response. Without always, NGINX does not send such "
+                              "a header with error answers, so other origins can now read these.",
+                              "Add always to these add_header lines in a copy of the input and convert again if other "
+                              "origins may read error answers.")
 
     def _client_ip_key(self, scope: _Scope) -> tuple:
         """How NGINX resolves the client address in ``scope``: ``(sources, header, recursive, two_pass)``, sources
@@ -3255,16 +3295,23 @@ class _Nginx:
             self._report_upstream_host(route, ref)
         response_rules: list[dict] = []
         # NGINX hides a header of the backend's response and then adds its own.
-        for entry in scope.arrays.get("proxy_hide_header", []):
-            if entry:
-                rule, _problem = response_header_rule("remove", entry[0])
-                if rule:
-                    response_rules.append(rule)
         added = scope.add_headers.on_backend_responses()
+        hidden = [entry[0] for entry in scope.arrays.get("grpc_hide_header" if grpc else "proxy_hide_header", [])
+                  if entry]
+        for name in (*hidden, *scope.add_headers.removed):
+            rule, _problem = response_header_rule("remove", name)
+            if rule:
+                response_rules.append(rule)
         self._report_lost_headers(added)
         response_rules += [{"operation": "update", "target": "header", "key": name, "value": value}
                            for name, value in added.headers.items()]
-        if scope.add_headers.widened:
+        replaced = sorted(set(scope.add_headers.replacing) - {name.lower() for name in hidden})
+        if replaced:
+            self.replaced_headers.append((route, replaced))
+        permissions = [name for name in scope.add_headers.widened if name.startswith("access-control-allow-")]
+        if permissions:
+            self.widened_permissions.append((route, permissions))
+        if len(permissions) < len(scope.add_headers.widened):
             self.report.warning("nginx-add-header-always", ref, "add_header applied only to 2xx/3xx in NGINX; Ferrum "
                                 "sets it on every response.")
         # $(request_id) has no value without a correlation_id plugin, which writes the id into a header itself.
@@ -3844,36 +3891,54 @@ MAPPED_DENY_PROBLEM = ("a deny entry is an IPv6 network holding IPv4-mapped addr
                        "cannot be reproduced; state what IPv4 clients get with an IPv4 rule in that block")
 
 
+def _repeated_permissions(lines: list[list[str]]) -> set[str]:
+    """The ``SINGLE_PERMISSION_HEADERS`` that these ``add_header`` lines set more than once."""
+    names = [line[0].lower() for line in lines if len(line) > 1 and line[1]]
+    return {name for name in SINGLE_PERMISSION_HEADERS if names.count(name) > 1}
+
+
 def _fixed_add_headers(ref: str, lines: list[list[str]], *, local: bool = False,
                        present: tuple[str, ...] = ()) -> AnswerHeaders:
     """What Ferrum can send of these ``add_header`` lines, with one report entry for each reason it cannot."""
     fixed: list[tuple[str, str]] = []
     lost: list[tuple[str, str, str]] = []
+    repeated = _repeated_permissions(lines)
     for line in lines:
         name, value = (line + ["", ""])[:2]
         if len(line) < 2:
             lost.append((name, value, "it has no value"))
+        elif value and name.lower() in repeated:
+            lost.append((name, value, "it is set more than once, which makes browsers refuse other origins"))
         elif "$" in value:
             lost.append((name, value, "the value depends on variables"))
         elif value:  # NGINX sends no header for an empty value
             fixed.append((name, value))
     headers, rejected = fixed_response_headers(fixed, local=local, present=present)
-    reasons: dict[tuple[bool, str], dict[str, None]] = {}
-    for name, value, problem in lost + rejected:
-        reasons.setdefault((_restricts_clients(name, value), problem), {})[safe_label(name, 40)] = None
+    return AnswerHeaders(headers, _lost_header_entries(ref, lost + rejected))
+
+
+def _listed_names(names: Iterable[str]) -> str:
+    """The distinct header names for a message, at most ``MAX_LISTED_HEADERS`` of them."""
+    labels = list(dict.fromkeys(safe_label(name, 40) for name in names))
+    listed = ", ".join(labels[:MAX_LISTED_HEADERS])
+    return listed if len(labels) <= MAX_LISTED_HEADERS else f"{listed} and {len(labels) - MAX_LISTED_HEADERS} more"
+
+
+def _lost_header_entries(ref: str, lost: list[tuple[str, str, str]]) -> tuple[tuple, ...]:
+    """The report entries for ``(name, value, problem)`` headers: one for each problem and severity."""
+    reasons: dict[tuple[bool, str], list[str]] = {}
+    for name, value, problem in lost:
+        reasons.setdefault((_restricts_clients(name, value), problem), []).append(name)
     entries = []
     for (restricts, problem), names in reasons.items():
-        listed = ", ".join(list(names)[:MAX_LISTED_HEADERS])
-        if len(names) > MAX_LISTED_HEADERS:
-            listed += f" and {len(names) - MAX_LISTED_HEADERS} more"
-        message = f"add_header is not migrated for {listed}: {problem}."
+        message = f"add_header is not migrated for {_listed_names(names)}: {problem}."
         if restricts:
             entries.append(("error", "nginx-add-header", ref, f"{message} Without it a response is less strict than "
                             "from NGINX.", "Give the header one fixed value in a copy of the input and convert again, "
                             "or add it to the migrated routes."))
         else:
             entries.append(("warning", "nginx-add-header", ref, message, None))
-    return AnswerHeaders(headers, tuple(entries))
+    return tuple(entries)
 
 
 def _restricts_clients(name: str, value: str) -> bool:
@@ -3883,6 +3948,17 @@ def _restricts_clients(name: str, value: str) -> bool:
         return False
     given = {part.split("=")[0].strip().lower() for part in value.split(",")}
     return not directives or "$" in value or not directives.isdisjoint(given)
+
+
+def _may_replace_stricter(name: str, value: str) -> bool:
+    """Whether a backend's own value of a response header could be stricter than ``value``, which replaces it."""
+    if name in SINGLE_PERMISSION_HEADERS:
+        return True
+    if name not in RESTRICTING_RESPONSE_HEADERS:
+        return False
+    given = {part.strip().lower() for part in value.split(",")}
+    strictest = STRICTEST_HEADER_VALUES.get(name)
+    return strictest not in given if name == "cache-control" else given != {strictest}
 
 
 def _access_policy(entries: list[list[str]]) -> tuple[dict | None, bool, list[str], str | None]:
