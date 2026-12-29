@@ -45,6 +45,8 @@ _UNLISTED_GATEWAY_POD_NS = "<unlisted-gateway-pod-namespace>"
 ISTIO_GROUPS = ("networking.istio.io/", "security.istio.io/", "extensions.istio.io/", "telemetry.istio.io/")
 POLICY_KINDS = ("AuthorizationPolicy", "RequestAuthentication", "EnvoyFilter", "WasmPlugin")
 DEFAULT_RETRY_ON = "connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes"
+# MeshConfig's default connectTimeout (10s), for destinations whose DestinationRule sets none. Ferrum's default is 5s.
+DEFAULT_POOL_SETTINGS = {"backend_connect_timeout_ms": 10_000}
 # ServerTLSSettings fields that restrict which client certificates a MUTUAL/OPTIONAL_MUTUAL server accepts.
 CLIENT_CERT_CONSTRAINTS = ("subjectAltNames", "verifyCertificateSpki", "verifyCertificateHash", "caCrl")
 # Request headers an Istio ingress gateway never forwards from the client, removed before a VirtualService's own header
@@ -997,9 +999,15 @@ class _Istio:
             spec.preserve_host = False
             self.report.warning("istio-authority-rewrite", ref, "authority rewrite: Ferrum sends the selected target's "
                                 "authority instead of the configured value.")
+        # Istio waits for the response without a limit unless the route sets a timeout. Ferrum's default is 30s, so
+        # its maximum is written out.
+        spec.read_timeout_ms = util.MAX_TIMEOUT_MS
         if entry.get("timeout"):
             timeout = util.parse_go_duration_ms(entry["timeout"])
-            spec.read_timeout_ms = util.MAX_TIMEOUT_MS + 1 if timeout == 0 else timeout
+            if timeout is None:
+                self.report.warning("istio-dropped", ref, "timeout is not a valid duration and is not migrated.")
+            else:
+                spec.read_timeout_ms = util.MAX_TIMEOUT_MS + 1 if timeout == 0 else timeout
         retries = entry.get("retries")
         if isinstance(retries, dict):
             config, notes = retry_from_policy(retries.get("retryOn", DEFAULT_RETRY_ON), retries.get("attempts", 0))
@@ -1304,8 +1312,9 @@ class _Istio:
         if any(m.proxy_settings != settings for m in members):
             self.report.warning("istio-resilience-weighted", spec.ref,
                                 "Weighted destinations have different connectionPool settings; Ferrum serves them "
-                                "from one merged upstream, so they were not migrated for this route.")
-            settings = {}
+                                "from one merged upstream, so they were not migrated for this route. It gets Istio's "
+                                "default connect timeout (10 seconds).")
+            settings = dict(DEFAULT_POOL_SETTINGS)
         # Outlier detection applies to each destination's own endpoints (its ejection cap included); one merged
         # upstream would pool them, even when the settings match.
         health = None
@@ -1839,7 +1848,7 @@ class _Istio:
 
         Discovered targets are individual pods, the hosts Istio's outlier detection ejects."""
         if rule is None:
-            return None, {}
+            return None, dict(DEFAULT_POOL_SETTINGS)
         # A wildcard rule serves several destinations, and what it becomes depends on their endpoints.
         cache_key = (id(rule), port, discovered, ref, tuple(target.host for target in targets))
         if cache_key in self.resilience_cache:  # one report per destination, however many routes use it
@@ -1849,9 +1858,9 @@ class _Istio:
         if isinstance(policy.get("outlierDetection"), dict):
             passive = istio_outlier_passive(policy["outlierDetection"], discovered or endpoints_are_hosts(targets),
                                             self.report, ref, None if discovered else len(targets))
-        settings = {}
+        settings = dict(DEFAULT_POOL_SETTINGS)
         if isinstance(policy.get("connectionPool"), dict):
-            settings = istio_connection_pool(policy["connectionPool"], self.report, ref)
+            settings.update(istio_connection_pool(policy["connectionPool"], self.report, ref))
         self.resilience_cache[cache_key] = (passive, settings)
         return passive, settings
 

@@ -69,6 +69,8 @@ from .listener_tls import record_listener_tls, version_range
 
 PLATFORM = "traefik"
 REPRESENTABLE_MATCHERS = {"Host", "HostHeader", "Path", "PathPrefix", "Method"}
+#: Traefik's default ``forwardingTimeouts.dialTimeout``. Its default ``responseHeaderTimeout`` is 0: no limit.
+DEFAULT_DIAL_TIMEOUT_MS = 30_000
 #: Headers Traefik removes from requests of untrusted clients before any middleware runs, and Ferrum passes on
 #: (pkg/middlewares/forwardedheaders; X-Forwarded-Prefix is handled with them, Ferrum owns or strips the others).
 CLIENT_FORWARDED_HEADERS = ("x-forwarded-port", "x-forwarded-server", "x-forwarded-uri", "x-forwarded-method",
@@ -575,6 +577,15 @@ def _pass_host_header(lb: dict) -> bool | None:
     """``loadBalancer.passHostHeader``, which Traefik sets to true when it is absent; ``None`` when unreadable."""
     value = lb.get("passHostHeader")
     return True if value is None else _file_bool(value)
+
+
+def _route_timeouts(timeouts: dict) -> tuple[int, int]:
+    """(connect, read) for a route: what its transport sets, with Traefik's defaults for the rest.
+
+    Ferrum's own defaults (5s to connect, 30s to wait for the response) are shorter, so the source defaults are written
+    out. No limit becomes Ferrum's maximum.
+    """
+    return timeouts.get("connect", DEFAULT_DIAL_TIMEOUT_MS), timeouts.get("read", util.MAX_TIMEOUT_MS)
 
 
 @dataclass
@@ -1978,6 +1989,9 @@ class _Traefik:
                                 "1ms timeout resolution")
             elif dur_ns >= 1_000_000:
                 timeouts[dst_key] = (dur_ns + 500_000) // 1_000_000
+            elif dur_ns == 0 and src_key == "dialTimeout":
+                # Go dials without a timeout for 0, while a responseHeaderTimeout of 0 is the default (no limit).
+                timeouts[dst_key] = util.MAX_TIMEOUT_MS + 1
         return tls, timeouts, problems
 
     def _servers(self, lb: dict, ref: str) -> tuple[str | None, list[Target], list[str]]:
@@ -2029,7 +2043,7 @@ class _Traefik:
         result: dict[str, Any] = {"problems": problems, "preserve_host": pass_host is not False}
         tls, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
         result["problems"].extend(transport_problems)  # same list object as `problems`
-        result.update(timeouts)
+        result["connect"], result["read"] = _route_timeouts(timeouts)
         sticky = mapping(mapping(lb.get("sticky")).get("cookie"))
         problems.extend(f"sticky cookie {key} is not a boolean" for key in ("secure", "httpOnly")
                         if _file_bool(sticky.get(key)) is None)
@@ -2220,7 +2234,7 @@ class _Traefik:
                 problems.append("loadBalancer.passHostHeader is not a boolean")
             preserve.add(pass_host)
             tls_keys.add(tls_value.key())
-            timeout_keys.add((timeouts.get("connect"), timeouts.get("read")))
+            timeout_keys.add(_route_timeouts(timeouts))
             dropped_lb_options = dropped_lb_options or any(lb.get(key) is not None for key in ("healthCheck", "sticky"))
             # Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 keeps the
             # child out of the rotation. Anything that is not a non-negative integer refuses the route.

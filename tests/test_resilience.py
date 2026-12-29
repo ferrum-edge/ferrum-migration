@@ -291,7 +291,7 @@ class IstioResilienceTest(unittest.TestCase):
         self.assertEqual(ported["algorithm"], "least_connections")
         for proxy in self.result.config["proxies"]:
             if proxy.get("upstream_id") == ported["id"]:
-                self.assertNotIn("backend_connect_timeout_ms", proxy)
+                self.assertEqual(proxy["backend_connect_timeout_ms"], 10_000)  # Istio's default
 
     def test_weighted_destinations_never_pool_outlier_detection(self):  # F8
         text = read_fixture("resilience", "istio.yaml").replace(

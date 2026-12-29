@@ -3907,12 +3907,12 @@ _SOURCE_READ_TIMEOUT = {
     "nginx": "proxy_read_timeout/grpc_read_timeout only bound the idle time between two successive reads from the "
              "upstream",
     "kong": "a service read_timeout only bounds the idle time between two successive reads from the upstream",
-    "traefik": "forwardingTimeouts.responseHeaderTimeout only bounds the wait for response headers after the request "
-               "has been written",
+    "traefik": "forwardingTimeouts.responseHeaderTimeout (no limit when unset or 0, written as 24h) only bounds the "
+               "wait for response headers after the request has been written",
     "envoy": "the route timeout (15s when unset) bounds the complete upstream response; Ferrum's value is not a "
              "total deadline, so a response that keeps streaming can outlive it",
-    "istio": "the VirtualService http timeout bounds the complete upstream response; Ferrum's value is not a total "
-             "deadline, so a response that keeps streaming can outlive it",
+    "istio": "the VirtualService http timeout (no limit when unset or 0, written as 24h) bounds the complete upstream "
+             "response; Ferrum's value is not a total deadline, so a response that keeps streaming can outlive it",
 }
 _EDGE_READ_TIMEOUT = ("In Ferrum Edge v1.4.0, backend_read_timeout_ms is one setting applied separately to three "
                       "phases: waiting for response headers (including the time the client takes to send a streamed "
