@@ -524,7 +524,8 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
   Ferrum host, unless `--kubernetes-service-discovery` is given (see Options).
 * Ferrum answers 400 (`INVALID_ARGUMENT` to gRPC and gRPC-Web clients) to some request paths that other gateways
   serve: escaped spaces and other escaped characters that a path cannot hold unescaped (`%20`, `%7B`, non-ASCII text
-  such as `%C3%A9`), encoded slashes (`%2F`), backslashes, `.` or `..` segments, empty segments (`//`) and `;` path parameters. Only `;` can be allowed, with
+  such as `%C3%A9`), encoded slashes (`%2F`), backslashes, `.` or `..` segments, empty segments (`//`) and `;` path
+  parameters. Only `;` can be allowed, with
   `allow_path_parameters: true` on a proxy. Look for such paths in your access logs before the cutover (ferrum-edge
   [docs/request_path_canonicalization.md](https://github.com/ferrum-edge/ferrum-edge/blob/main/docs/request_path_canonicalization.md)).
 * An NGINX regex `server_name` is not analysed; docs/design.md describes which routes are refused

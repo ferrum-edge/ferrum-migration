@@ -205,6 +205,19 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
               "grpc_ssl_trusted_certificate", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_name",
               "grpc_ssl_server_name", "gzip", "gzip_types", "gzip_comp_level", "gzip_min_length",
               "gzip_proxied", "gzip_disable", "gzip_http_version"} | INHERITED_ARRAYS
+#: Limits for clients that NGINX can set lower than Ferrum: what Ferrum does with its default settings, and what to
+#: set (ferrum-edge ``docs/configuration.md``).
+CLIENT_LIMITS = {
+    "client_header_timeout": ("waits 10 s for the request headers", "FERRUM_HTTP_HEADER_READ_TIMEOUT_SECONDS"),
+    "client_body_timeout": ("ends a stalled upload only after the route's backend_read_timeout_ms",
+                            "backend_read_timeout_ms of the routes"),
+    "send_timeout": ("waits 60 s for a client that stops reading", "FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS"),
+    "large_client_header_buffers": ("accepts request header fields of 16 KiB each and 32 KiB in total",
+                                    "FERRUM_MAX_SINGLE_HEADER_SIZE_BYTES, FERRUM_MAX_HEADER_SIZE_BYTES and "
+                                    "FERRUM_MAX_URL_LENGTH_BYTES"),
+    "http2_max_concurrent_streams": ("allows 1000 HTTP/2 streams per connection",
+                                     "FERRUM_SERVER_HTTP2_MAX_CONCURRENT_STREAMS"),
+}
 #: NGINX's types map when no ``types`` block or ``include mime.types`` is configured (ngx_http_core_default_types).
 NGINX_BUILTIN_TYPES = {"html": "text/html", "gif": "image/gif", "jpg": "image/jpeg"}
 # Ferrum Edge verifies frontend client certificates with rustls' WebPkiClientVerifier (src/tls/mod.rs), and
@@ -243,6 +256,8 @@ class _Scope:
     next_upstream_timeout: dict[str, int] = field(default_factory=dict)
     request_buffering_off: bool = False
     limit_req_status: str | None = None
+    #: The effective limits of CLIENT_LIMITS that Ferrum's defaults do not enforce (client_body_timeout: its value).
+    client_limits: dict[str, int] = field(default_factory=dict)
     auth_basic: str | None = None
     auth_basic_file: str | None = None
     default_type: str = "text/plain"
@@ -285,6 +300,8 @@ class _Nginx:
         self.retry_routes: list[RouteSpec] = []
         #: Directives of SAFE_IGNORED in the input, named in one report entry.
         self.skipped_directives: set[str] = set()
+        #: Routes under a limit of CLIENT_LIMITS that is stricter than Ferrum's.
+        self.client_limit_routes: list[tuple[RouteSpec, dict[str, int]]] = []
         #: Routes to an upstream block that carry NGINX's default 60s connect timeout, with the directive that sets it.
         self.default_connect_routes: list[tuple[RouteSpec, str]] = []
         #: Upstream key -> report ref, for multi-server upstreams relying on NGINX's implicit max_fails/fail_timeout.
@@ -334,7 +351,7 @@ class _Nginx:
                        next_upstream_tries=dict(parent.next_upstream_tries),
                        next_upstream_timeout=dict(parent.next_upstream_timeout),
                        request_buffering_off=parent.request_buffering_off,
-                       limit_req_status=parent.limit_req_status,
+                       limit_req_status=parent.limit_req_status, client_limits=dict(parent.client_limits),
                        auth_basic=parent.auth_basic, auth_basic_file=parent.auth_basic_file,
                        default_type=parent.default_type, types_map=parent.types_map,
                        types_unread=parent.types_unread,
@@ -483,6 +500,11 @@ class _Nginx:
                                         "that rely on raw consecutive slashes.")
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
                 self.skipped_directives.update({name} & SAFE_IGNORED)
+                if name in CLIENT_LIMITS:
+                    child.client_limits.pop(name, None)
+                    limit = _stricter_client_limit(name, args)
+                    if limit is not None:
+                        child.client_limits[name] = limit
             elif name in COSMETIC_IGNORED:
                 self.report.warning("nginx-directive-omitted", ref,
                                     f"{safe_label(name, 40)} is not migrated (cosmetic or caching behavior).")
@@ -519,6 +541,7 @@ class _Nginx:
             if any(d.name == "location" for d in top):
                 raise InputError("location blocks must be inside a server block")
             http = top
+        self.skipped_directives.update({directive.name for directive in top} & SAFE_IGNORED)
         self.http_directives = http
         self.http_legacy_ssl = False
         self.http_has_ssl_conf_cmd = False
@@ -580,24 +603,25 @@ class _Nginx:
         self._resolve_https_redirects()
         self._refuse_conflicting_defaults()
         self._finalize_http3_suggestion(infos)
+        if self.skipped_directives:
+            self.report.info("nginx-directives-skipped", HTTP_REF,
+                             "Directives for processes, connections, client timeouts, buffers, logging, TLS "
+                             "performance and the like are skipped, and Ferrum's own settings apply: "
+                             f"{', '.join(sorted(self.skipped_directives))}.",
+                             "If clients depend on one of them, for example a client timeout, set the matching Ferrum "
+                             "setting.")
         # Each route records the main listeners its server was served on (RouteSpec.protocols). The emitter keeps a
         # plaintext-only server's routes off Ferrum's HTTPS listener (and vice versa) for every host name.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         self._finish_body_sizes()
-        if self.skipped_directives:
-            self.report.info("nginx-directives-skipped", HTTP_REF,
-                             "Directives for connections, client timeouts, buffers, logging, TLS performance and the "
-                             "like are skipped, and Ferrum's own settings apply: "
-                             f"{', '.join(sorted(self.skipped_directives))}.",
-                             "If clients depend on one of them, for example a client timeout, set the matching Ferrum "
-                             "setting.")
         # Counted once the emitter has applied its own refusals (extra listeners, route conflicts).
         self.plan.final_route_reports.append(self._report_final_routes)
         return self.plan
 
     def _report_final_routes(self) -> None:
-        """Per-conversion body-size, retry and passive-health caveats, for the routes that reach the output."""
+        """Per-conversion caveats on limits, retries and passive health, for the routes that reach the output."""
         self._report_body_size_streaming()
+        self._report_client_limits()
         self._finish_passive_health_defaults()
         live_retry_routes = [route for route in self.retry_routes if _live(route)]
         if live_retry_routes:
@@ -2693,6 +2717,7 @@ class _Nginx:
         if any(d.name == "if" for d in block):
             route.refuse("an 'if' block is not supported")
         scope = self.apply(server_scope, block, ref)
+        self.client_limit_routes.append((route, scope.client_limits))
         scope.real_ip_post_read = self._client_ip_key(server_scope)[:3]
         for problem in scope.problems:
             route.refuse(problem)
@@ -3051,7 +3076,7 @@ class _Nginx:
                                         "Set algorithm: least_connections in the Ferrum upstream if the load must be "
                                         "compared.")
             elif directive.name in ("keepalive", "keepalive_timeout", "keepalive_requests", "keepalive_time", "zone"):
-                continue
+                self.skipped_directives.add(directive.name)
             else:
                 self.report.warning("nginx-upstream-directive", ref,
                                     f"Upstream directive {safe_label(directive.name, 40)} is not migrated.")
@@ -3152,7 +3177,8 @@ class _Nginx:
         if not grpc and not route.preserve_host and host_value in (None, "$proxy_host"):
             self._report_upstream_host(route, ref)
         if not grpc:
-            self._report_redirects(route, scope, host_value in (None, "$proxy_host"), ref)
+            self._report_redirects(route, scope, host_value in (None, "$proxy_host")
+                                   or host_value.lower() in self._proxy_pass_hosts(route), ref)
         response_rules: list[dict] = []
         for entry in scope.arrays.get("add_header", []):
             if len(entry) < 2 or "$" in entry[1]:
@@ -3246,11 +3272,27 @@ class _Nginx:
                             "client's Host is acceptable (preserve_host_header), or make the backends accept the "
                             "target address.")
 
+    def _proxy_pass_hosts(self, route: RouteSpec) -> set[str]:
+        """The lower-case ways to write the ``proxy_pass`` address as a ``Host`` value."""
+        backend = route.backend
+        if backend is None:
+            return set()
+        host, port = backend.host, backend.port
+        if backend.upstream_key:
+            spec = self.plan.upstreams.get(backend.upstream_key)
+            if spec is None:
+                return set()
+            if not backend.upstream_key.startswith("direct:"):
+                return {spec.name.lower()}
+            host, port = spec.targets[0].host, spec.targets[0].port
+        hosts = {f"{host}:{port}".lower()}
+        return hosts | {str(host).lower()} if port == (443 if backend.scheme == "https" else 80) else hosts
+
     def _report_redirects(self, route: RouteSpec, scope: _Scope, default_host: bool, ref: str) -> None:
         """Report the rewriting of the backend's redirects, which Ferrum does not do (``src/proxy/headers.rs``).
 
-        ``default_host``: NGINX sends the backend ``$proxy_host``. Only a redirect built from that name starts with the
-        ``proxy_pass`` address, which is what ``proxy_redirect default`` replaces.
+        ``default_host``: NGINX sends the backend ``$proxy_host`` or the same name written out. Only a redirect built
+        from that name starts with the ``proxy_pass`` address, which is what ``proxy_redirect default`` replaces.
         """
         rules = [entry[0] if entry else "" for entry in scope.arrays.get("proxy_redirect", [])]
         if route.backend is None or "off" in rules:
@@ -3422,6 +3464,17 @@ class _Nginx:
         # Reported once the emitter has applied its own refusals (_report_final_routes).
         self.limited_body_routes = [route for route, _ in live]
 
+    def _report_client_limits(self) -> None:
+        lost = {name for route, limits in self.client_limit_routes if limits and _live(route)
+                for name, limit in limits.items()
+                if name != "client_body_timeout" or (route.read_timeout_ms or 0) > limit}
+        if lost:
+            names = [name for name in CLIENT_LIMITS if name in lost]
+            self.report.error("nginx-client-limits", HTTP_REF,
+                              "Limits for clients are not migrated and are stricter than Ferrum's: "
+                              + ", ".join(f"{name} (Ferrum {CLIENT_LIMITS[name][0]})" for name in names) + ".",
+                              f"Lower {', '.join(CLIENT_LIMITS[name][1] for name in names)}.")
+
     def _report_body_size_streaming(self) -> None:
         live = [route for route in self.limited_body_routes if _live(route)]
         # With proxy_request_buffering on (the default), NGINX reads the whole body before contacting the upstream
@@ -3447,6 +3500,24 @@ class _Nginx:
 
 
 # ------------------------------------------------------------------ helpers
+
+def _stricter_client_limit(name: str, args: list[str]) -> int | None:
+    """The limit a CLIENT_LIMITS directive sets, or None when Ferrum's defaults are at least as strict."""
+    if name == "large_client_header_buffers":
+        number, size = (util.as_int(args[0]), util.parse_nginx_size(args[1])) if len(args) == 2 else (None, None)
+        if number is None or size is None:
+            return None
+        return size if size < 16_384 or number * size < 32_768 else None
+    if len(args) != 1:
+        return None
+    if name == "http2_max_concurrent_streams":
+        limit, ferrum = util.as_int(args[0]), 1000
+    else:
+        limit = util.parse_nginx_time_ms(args[0])
+        # Whether client_body_timeout is stricter depends on the route's read timeout (_report_client_limits).
+        ferrum = {"client_header_timeout": 10_000, "send_timeout": 60_000}.get(name, util.MAX_TIMEOUT_MS + 1)
+    return limit if limit is not None and limit < ferrum else None
+
 
 def _live(route: RouteSpec) -> bool:
     """Whether a route reaches the output (read after the emitter's own refusals)."""

@@ -8,6 +8,7 @@ from helpers import codes, live_routes, migrate, one_proxy, plugin
 
 from ferrum_migration.errors import InputError
 from ferrum_migration.sources.kong import _PLUGIN_HANDLERS
+from ferrum_migration.sources.nginx import CLIENT_LIMITS
 from ferrum_migration.sources.object_fields import KONG_PLUGIN_CONFIGS
 from ferrum_migration.sources.traefik import _OMITTED_FIELDS, _TYPED_FIELDS
 
@@ -280,8 +281,8 @@ class KongOmittedSettingsTest(unittest.TestCase):
 
 
 class NginxOmittedSettingsTest(unittest.TestCase):
-    def _convert(self, location="", http="", upstream=""):
-        text = f"""http {{ {http}
+    def _convert(self, location="", http="", upstream="", main=""):
+        text = f"""{main} http {{ {http}
           limit_req_zone $binary_remote_addr zone=z:1m rate=5r/s;
           upstream pool {{ {upstream} server 10.0.0.1:80; server 10.0.0.2:80; }}
           server {{ listen 80; server_name a.example.com;
@@ -311,13 +312,56 @@ class NginxOmittedSettingsTest(unittest.TestCase):
 
     def test_skipped_directives_are_named_once(self):
         proxy, _config, report = self._convert(
-            "send_timeout 5s; access_log off;", "client_header_timeout 5s; keepalive_timeout 7s; send_timeout 9s;")
+            "send_timeout 65s; access_log off;", "client_header_timeout 15s; keepalive_timeout 7s; send_timeout 90s;",
+            "keepalive 8; keepalive_requests 10;", "worker_processes 2; error_log /dev/null; events { }")
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
         found = [c for c in report.caveats if c.code == "nginx-directives-skipped"]
         self.assertEqual([c.severity for c in found], ["info"])
         self.assertTrue(found[0].message.endswith(
-            ": access_log, client_header_timeout, keepalive_timeout, send_timeout."), found[0].message)
+            ": access_log, client_header_timeout, error_log, events, keepalive, keepalive_requests, "
+            "keepalive_timeout, send_timeout, worker_processes."), found[0].message)
+        self.assertNotIn("nginx-client-limits", codes(report))
         self.assertNotIn("nginx-directives-skipped", codes(self._convert()[2]))
+
+    def test_client_limits_stricter_than_ferrum_are_an_error(self):
+        for http, location, names in (
+                ("client_header_timeout 5s;", "", ["client_header_timeout"]),
+                ("client_header_timeout 10s;", "", []),
+                ("send_timeout 9s;", "", ["send_timeout"]), ("send_timeout 9s;", "send_timeout 60s;", []),
+                ("client_body_timeout 59s;", "", ["client_body_timeout"]), ("client_body_timeout 60s;", "", []),
+                ("client_body_timeout 30s;", "proxy_read_timeout 20s;", []),
+                ("large_client_header_buffers 4 8k;", "", ["large_client_header_buffers"]),
+                ("large_client_header_buffers 1 16k;", "", ["large_client_header_buffers"]),
+                ("large_client_header_buffers 4 16k;", "", []),
+                ("http2_max_concurrent_streams 128;", "", ["http2_max_concurrent_streams"]),
+                ("http2_max_concurrent_streams 1000;", "", []),
+                ("client_header_timeout 5s; send_timeout 9s;", "", ["client_header_timeout", "send_timeout"])):
+            with self.subTest(http=http, location=location):
+                _proxy, _config, report = self._convert(location, http)
+                self.assertEqual("nginx-client-limits" in codes(report, "error"), bool(names))
+                text = messages(report, "nginx-client-limits")
+                self.assertEqual([name for name in CLIENT_LIMITS if name in text], names)
+
+    def test_client_limits_of_refused_routes_are_not_reported(self):
+        _proxy, _config, report = self._convert("client_body_timeout 5s; limit_conn z 1;")
+        self.assertIn("route-refused", codes(report, "error"))
+        self.assertNotIn("nginx-client-limits", codes(report))
+
+    def test_backend_address_as_host_loses_redirect_rewriting(self):
+        for target, host, lost in (("http://b.internal:8080/", "b.internal:8080", True),
+                                   ("http://b.internal:8080/", "B.internal:8080", True),
+                                   ("http://b.internal:8080/", "b.internal", False),
+                                   ("http://b.internal/", "b.internal", True),
+                                   ("https://b.internal/", "b.internal", True),
+                                   ("http://pool/", "pool", True), ("http://pool/", "other", False)):
+            for redirect in ("", "proxy_redirect off;"):
+                with self.subTest(target=target, host=host, redirect=redirect):
+                    _result, report, _ = migrate("nginx", f"""http {{
+                      upstream pool {{ server 10.0.0.1:80; server 10.0.0.2:80; }}
+                      server {{ listen 80; server_name a.example.com; location /app/ {{ proxy_pass {target};
+                        proxy_ssl_verify on; proxy_ssl_trusted_certificate /etc/ca.pem;
+                        proxy_set_header Host {host}; {redirect} }} }} }}""", "nginx")
+                    self.assertEqual("nginx-proxy-redirect" in codes(report, "warning"), lost and not redirect)
 
     def test_lost_redirect_rewriting_is_reported(self):
         default, explicit = "proxy_pass address", "proxy_redirect rules are not migrated"
@@ -329,6 +373,7 @@ class NginxOmittedSettingsTest(unittest.TestCase):
             ("", rule + public_host, explicit), (rule, "", explicit), (rule, "proxy_redirect default;", default),
             ("", "proxy_redirect off;", None), ("proxy_redirect off;", "", None), (rule, "proxy_redirect off;", None),
             ("", public_host, None), ("", public_host + "proxy_redirect default;", None),
+            ("", "proxy_set_header Host shop.internal;", None),
         ):
             for target in ("http://b.internal:8080/", "http://pool/"):
                 with self.subTest(http=http, location=location, target=target):
