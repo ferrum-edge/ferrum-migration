@@ -194,27 +194,53 @@ class ExactOrReportedTest(unittest.TestCase):
         self.assertIn("outlier-detection-scope", codes(report))
 
 
-class DecoratedServiceTest(unittest.TestCase):
-    """A ServiceEntry for the host of a Kubernetes Service. Istio keeps the Service (``SidecarScope``)."""
+def destination_rule(policy: str) -> str:
+    return ("apiVersion: networking.istio.io/v1\nkind: DestinationRule\nmetadata: {name: d, namespace: shop}\n"
+            f"spec: {{host: orders.shop.svc.cluster.local, trafficPolicy: {policy}}}\n")
 
+
+class ServiceTargetTest(unittest.TestCase):
     HOST = "orders.shop.svc.cluster.local"
     SERVICE = service("orders", "[{name: http, port: 8080, targetPort: 8000}, {name: metrics, port: 9090}]")
-    RESOLUTIONS = ("resolution: STATIC", "resolution: STATIC, endpoints: []", "resolution: NONE",
-                   "location: MESH_INTERNAL", "resolution: DNS")
 
-    def entry(self, spec: str, ports: str = "[{number: 8080, name: http, protocol: HTTP, targetPort: 7000}]",
-              host: str = HOST, namespace: str = "shop") -> str:
-        return ("apiVersion: networking.istio.io/v1\nkind: ServiceEntry\n"
-                f"metadata: {{name: se, namespace: {namespace}}}\n"
-                f"spec: {{hosts: ['{host}'], ports: {ports}, {spec}}}\n")
-
-    def targets(self, *documents: str, port: str = "8080", discovery: bool = False):
+    def targets(self, *documents: str, routes: str | None = None, discovery: bool = False):
         """The targets of the route (``None`` when it is refused), its upstream and the report."""
-        result, report, _plan = convert(route("/a", self.HOST, port), *documents, discovery=discovery)
+        result, report, _plan = convert(routes or route("/a", self.HOST), *documents, discovery=discovery)
         if "route-refused" in codes(report):
             return None, None, report
         upstream = upstream_of_path(result.config, "/a")
         return [(target["host"], target["port"]) for target in upstream["targets"]], upstream, report
+
+    def assert_refused(self, reason: str, *documents: str, modes=(False, True), **options):
+        for discovery in modes:
+            with self.subTest(reason=reason, discovery=discovery):
+                targets, _upstream, report = self.targets(*documents, discovery=discovery, **options)
+                self.assertIsNone(targets)
+                self.assertIn(reason, messages(report, "route-refused"))
+
+
+class DecoratedServiceTest(ServiceTargetTest):
+    """A ServiceEntry for the host of a Kubernetes Service. Istio keeps the Service (``SidecarScope``)."""
+
+    ENDPOINTS = "resolution: STATIC, endpoints: [{address: 10.0.0.1}]"
+    RESOLUTIONS = ("resolution: STATIC", "resolution: STATIC, endpoints: []", "resolution: NONE",
+                   "location: MESH_INTERNAL", "resolution: DNS")
+    WILDCARD = "*.shop.svc.cluster.local"
+
+    def entry(self, spec: str, ports: str = "[{number: 8080, name: http, protocol: HTTP, targetPort: 7000}]",
+              host: str = ServiceTargetTest.HOST, namespace: str = "shop") -> str:
+        return ("apiVersion: networking.istio.io/v1\nkind: ServiceEntry\n"
+                f"metadata: {{name: se, namespace: {namespace}}}\n"
+                f"spec: {{hosts: ['{host}'], ports: {ports}, {spec}}}\n")
+
+    def assert_like_the_service(self, entry: str, *documents: str):
+        """The output and the reported codes are those of the same input without ``entry``."""
+        for discovery in (False, True):
+            plain, plain_report, _plan = convert(route("/a", self.HOST), *documents, discovery=discovery)
+            result, report, _plan = convert(route("/a", self.HOST), entry, *documents, discovery=discovery)
+            self.assertNotIn("route-refused", codes(report))
+            self.assertEqual(result.config, plain.config)
+            self.assertEqual(codes(report), codes(plain_report))
 
     def test_the_service_supplies_the_target(self):
         for spec in self.RESOLUTIONS:
@@ -222,80 +248,95 @@ class DecoratedServiceTest(unittest.TestCase):
                 with self.subTest(spec=spec, namespace=namespace):
                     entry = self.entry(spec, namespace=namespace)
                     self.assertEqual(self.targets(entry, self.SERVICE)[0], [(self.HOST, 8080)])
-                    for discovery in (False, True):
-                        plain, plain_report, _plan = convert(route("/a", self.HOST), self.SERVICE,
-                                                             discovery=discovery)
-                        result, report, _plan = convert(route("/a", self.HOST), entry, self.SERVICE,
-                                                        discovery=discovery)
-                        self.assertEqual(result.config, plain.config)
-                        self.assertEqual(codes(report), codes(plain_report))
+                    self.assert_like_the_service(entry, self.SERVICE)
 
-    def test_without_a_matching_service_the_entry_decides(self):
+    def test_exact_service_wins_over_a_wildcard_entry(self):
+        secure = destination_rule("{tls: {mode: SIMPLE}}")
+        for spec in (*self.RESOLUTIONS, self.ENDPOINTS, "resolution: STATIC, workloadSelector: {labels: {app: a}}",
+                     "resolution: DNS, exportTo: [other]", "resolution: DNS, subjectAltNames: [a.example.test]"):
+            with self.subTest(spec=spec):
+                self.assert_like_the_service(self.entry(spec, host=self.WILDCARD), self.SERVICE, secure)
+        _targets, upstream, _report = self.targets(
+            self.entry("subjectAltNames: [a.example.test]", host=self.WILDCARD), self.SERVICE, secure)
+        self.assertNotIn("backend_tls_san_allow_list", upstream)
+
+    def test_without_the_service_the_entry_decides(self):
+        hidden = self.SERVICE.replace("namespace: shop",
+                                      "namespace: shop, annotations: {networking.istio.io/exportTo: '~'}")
         others = {
             "no Service": (),
             "other namespace": (self.SERVICE.replace("namespace: shop", "namespace: other"),),
             "other name": (service("payments", "[{port: 8080}]"),),
-            "other port": (service("orders", "[{port: 9090}]"),),
-            "no ports": (service("orders", "[]"),),
-            "ExternalName": (self.SERVICE + "  type: ExternalName\n  externalName: x.example.test\n",),
-            "headless with another pod port": (self.SERVICE + "  clusterIP: None\n",),
             "other API": (self.SERVICE.replace("apiVersion: v1", "apiVersion: serving.knative.dev/v1"),),
-            "restricted": (self.SERVICE.replace("namespace: shop",
-                                                "namespace: shop, annotations: {networking.istio.io/exportTo: .}"),),
+            "hidden from every gateway": (hidden,),
         }
         for name, documents in others.items():
-            for discovery in (False, True):
-                for spec, reason in (("resolution: STATIC", "has no endpoints"), ("resolution: NONE", "passthrough")):
-                    with self.subTest(service=name, discovery=discovery, spec=spec):
-                        targets, _upstream, report = self.targets(self.entry(spec), *documents, discovery=discovery)
-                        self.assertIsNone(targets)
-                        self.assertIn(reason, messages(report, "route-refused"))
-                with self.subTest(service=name, discovery=discovery, spec="DNS"):
-                    targets, _upstream, _report = self.targets(self.entry("resolution: DNS"), *documents,
-                                                               discovery=discovery)
-                    self.assertEqual(targets, [(self.HOST, 7000)])
+            with self.subTest(service=name):
+                self.assert_refused("has no endpoints", self.entry("resolution: STATIC"), *documents)
+                self.assert_refused("passthrough", self.entry("resolution: NONE"), *documents)
+                for discovery in (False, True):
+                    for spec, target in (("resolution: DNS", (self.HOST, 7000)), (self.ENDPOINTS, ("10.0.0.1", 7000))):
+                        self.assertEqual(self.targets(self.entry(spec), *documents, discovery=discovery)[0], [target])
 
-    def test_several_service_objects_prove_nothing(self):
-        targets, _upstream, report = self.targets(self.entry("resolution: STATIC"), self.SERVICE, self.SERVICE)
-        self.assertIsNone(targets)
-        self.assertIn("has no endpoints", messages(report, "route-refused"))
+    def test_service_without_a_name_is_no_evidence(self):
+        for metadata in ("generateName: orders-", "name: ''", "name: 5"):
+            unnamed = self.SERVICE.replace("name: orders", metadata, 1)
+            for name in ("unnamed", "5"):
+                host = f"{name}.shop.svc.cluster.local"
+                self.assert_refused("has no endpoints", self.entry("resolution: STATIC", host=host), unnamed,
+                                    routes=route("/a", host))
 
-    def test_wildcard_host_is_another_service(self):
-        targets, _upstream, _report = self.targets(
-            self.entry("resolution: STATIC", host="*.shop.svc.cluster.local"), self.SERVICE)
-        self.assertIsNone(targets)
+    def test_service_that_cannot_be_translated_refuses_the_route(self):
+        def annotated(value):
+            return self.SERVICE.replace("namespace: shop",
+                                        f"namespace: shop, annotations: {{networking.istio.io/exportTo: '{value}'}}")
+        cases = [("does not declare the destination port", service("orders", ports)) for ports in
+                 ("[{port: 9090}]", "[]", "[{port: 0}]")]
+        cases += [("restricted networking.istio.io/exportTo", annotated(value)) for value in
+                  (".", "other", "*,other", "~,other")]
+        cases += [("is an ExternalName", self.SERVICE + "  type: ExternalName\n  externalName: x.example.test\n"),
+                  ("uses UDP, not TCP", service("orders", "[{port: 8080, protocol: UDP}]"))]
+        for spec in (*self.RESOLUTIONS, self.ENDPOINTS):
+            for host in (self.HOST, self.WILDCARD):
+                if (spec, host) == (self.ENDPOINTS, self.HOST):
+                    continue
+                for reason, document in cases:
+                    self.assert_refused(reason, self.entry(spec, host=host), document)
+                # With --kubernetes-service-discovery, several objects reject the whole input.
+                self.assert_refused("several Kubernetes Service objects", self.entry(spec, host=host), self.SERVICE,
+                                    self.SERVICE, modes=(False,))
 
-    def test_ports_are_those_of_the_service(self):
+    def test_entry_with_addresses_of_its_own_refuses_the_route(self):
+        for addresses in ("endpoints: [{address: 10.0.0.1}]", "workloadSelector: {labels: {app: a}}",
+                          "workloadSelector: {}", "endpoints: {}", "endpoints: false", "endpoints: ''"):
+            for resolution in ("STATIC", "DNS", "NONE"):
+                self.assert_refused("has endpoints or a workloadSelector",
+                                    self.entry(f"resolution: {resolution}, {addresses}"), self.SERVICE)
+
+    def test_port_of_the_service_counts(self):
         entry = self.entry("resolution: STATIC")
-        self.assertEqual(self.targets(entry, self.SERVICE, port="9090")[0], [(self.HOST, 9090)])
-        headless = self.SERVICE + "  clusterIP: None\n"
-        self.assertEqual(self.targets(entry, headless, port="9090")[0], [(self.HOST, 9090)])
-        udp = service("orders", "[{port: 8080, protocol: UDP}]")
-        for discovery in (False, True):
-            targets, _upstream, report = self.targets(entry, udp, discovery=discovery)
-            self.assertIsNone(targets)
-            self.assertIn("uses UDP, not TCP", messages(report, "route-refused"))
+        self.assertEqual(self.targets(entry, self.SERVICE, routes=route("/a", self.HOST, "9090"))[0],
+                         [(self.HOST, 9090)])
+        without = route("/a", self.HOST).replace(", port: {number: 8080}", "")
+        self.assertNotIn("8080", without)
+        self.assert_refused("Kubernetes Service of its host has several ports", self.entry("resolution: DNS"),
+                            self.SERVICE, routes=without)
+        for spec in ("resolution: STATIC", "resolution: DNS"):
+            entry = self.entry(spec, ports="[{number: 1, name: a, protocol: HTTP}]")
+            targets, _upstream, _report = self.targets(entry, service("orders", "[{port: 8080}]"), routes=without)
+            self.assertEqual(targets, [(self.HOST, 8080)])
 
-    def test_destination_without_a_port(self):
-        without = ("    - name: a\n      match: [{uri: {prefix: /a}}]\n"
-                   f"      route: [{{destination: {{host: {self.HOST}}}}}]\n")
-        static = self.entry("resolution: STATIC", ports="[{number: 1, name: a, protocol: HTTP}]")
-        result, report, _plan = convert(without, static, service("orders", "[{port: 8080}]"), discovery=False)
-        self.assertNotIn("route-refused", codes(report))
-        self.assertEqual(upstream_of_path(result.config, "/a")["targets"][0]["port"], 8080)
-        # Istio does not choose among several ports of a Service.
-        _result, report, _plan = convert(without, self.entry("resolution: STATIC"), self.SERVICE, discovery=False)
-        self.assertIn("has no endpoints", messages(report, "route-refused"))
-        # The same entry, once without and once with the Service's port: each route keeps its own target.
-        result, _report, _plan = convert(without + route("/b", self.HOST), self.entry("resolution: DNS"), self.SERVICE,
-                                         discovery=False)
-        self.assertEqual([upstream_of_path(result.config, path)["targets"][0]["port"] for path in ("/a", "/b")],
-                         [7000, 8080])
+    def test_destination_rule_of_the_service_namespace_counts(self):
+        rules = [(f"apiVersion: networking.istio.io/v1\nkind: DestinationRule\nmetadata: {{name: d, namespace: {name}}}"
+                  f"\nspec: {{host: {self.HOST}, trafficPolicy: {{tls: {{mode: {mode}}}}}}}\n")
+                 for name, mode in (("other", "DISABLE"), ("istio-system", "ISTIO_MUTUAL"))]
+        for spec in self.RESOLUTIONS:
+            targets, _upstream, _report = self.targets(self.entry(spec, namespace="other"), self.SERVICE, *rules)
+            self.assertIsNone(targets)
 
     def test_names_to_verify_are_kept(self):
         def rule(extra=""):
-            return ("apiVersion: networking.istio.io/v1\nkind: DestinationRule\nmetadata: {name: d, namespace: shop}\n"
-                    f"spec: {{host: {self.HOST}, trafficPolicy: {{tls: {{mode: SIMPLE{extra}}}}}}}\n")
+            return destination_rule(f"{{tls: {{mode: SIMPLE{extra}}}}}")
         for discovery in (False, True):
             for sans, extra, expected in (("[a.example.test]", "", ["a.example.test"]),
                                           ("[a.example.test]", ", subjectAltNames: [b.example.test]",
@@ -307,27 +348,71 @@ class DecoratedServiceTest(unittest.TestCase):
                         discovery=discovery)
                     self.assertEqual(upstream.get("backend_tls_san_allow_list"), expected)
                     self.assertTrue(upstream["backend_tls_verify_server_cert"])
-            targets, _upstream, report = self.targets(self.entry("resolution: STATIC, subjectAltNames: 1"),
-                                                      self.SERVICE, rule(), discovery=discovery)
-            self.assertIsNone(targets)
-            self.assertIn("subjectAltNames", messages(report, "route-refused"))
-
-    def test_entry_with_addresses_keeps_them(self):
-        endpoints = self.entry("resolution: STATIC, endpoints: [{address: 10.0.0.1}]")
-        targets, _upstream, report = self.targets(endpoints, self.SERVICE)
-        self.assertEqual(targets, [("10.0.0.1", 7000)])
-        self.assertIn("istio-serviceentry-service", codes(report, "warning"))
-        self.assertNotIn("istio-serviceentry-service", codes(self.targets(endpoints)[2]))
-        selector = self.entry("resolution: STATIC, workloadSelector: {labels: {app: a}}")
-        targets, _upstream, report = self.targets(selector, self.SERVICE)
-        self.assertIsNone(targets)
-        self.assertIn("workloadSelector", messages(report, "route-refused"))
+        self.assert_refused("subjectAltNames", self.entry("resolution: STATIC, subjectAltNames: 1"), self.SERVICE,
+                            rule())
 
     def test_uncertain_entry_still_refuses(self):
         entry = self.entry("resolution: STATIC")
         for documents in ((self.entry("resolution: STATIC, exportTo: [.]"),),
                           (entry, entry.replace("name: se", "name: se2"))):
             self.assertIsNone(self.targets(*documents, self.SERVICE)[0])
+
+
+class HeadlessServiceTest(ServiceTargetTest):
+    """The DNS name of a headless Service leads to its pods, so the port must be the one they listen on."""
+
+    REASON = "headless Kubernetes Service"
+    ENTRY = ("apiVersion: networking.istio.io/v1\nkind: ServiceEntry\nmetadata: {name: se, namespace: shop}\nspec:\n"
+             f"  hosts: [{ServiceTargetTest.HOST}]\n  ports: [{{number: 8080, name: http, protocol: HTTP}}]\n"
+             "  resolution: DNS\n")
+    SPLIT = (f"    - name: a\n      match: [{{uri: {{prefix: /a}}}}]\n      route:\n"
+             f"        - {{destination: {{host: {ServiceTargetTest.HOST}, port: {{number: 8080}}}}, weight: 50}}\n"
+             "        - {destination: {host: b, port: {number: 8080}}, weight: 50}\n")
+
+    def headless(self, port: str, extra: str = "", cluster_ip: str = "clusterIP: None") -> str:
+        return service("orders", f"[{{name: http, port: 8080{port}}}]", f"  {cluster_ip}\n{extra}")
+
+    def test_dns_name_needs_the_port_of_the_pods(self):
+        for others in ((), (self.ENTRY,)):
+            for cluster_ip in ("clusterIP: None", "clusterIPs: [None]", "clusterIPs: ['None']"):
+                for port in ("", ", targetPort: 8080", ", targetPort: 0"):
+                    with self.subTest(others=len(others), cluster_ip=cluster_ip, port=port):
+                        document = self.headless(port, cluster_ip=cluster_ip)
+                        self.assertEqual(self.targets(document, *others)[0], [(self.HOST, 8080)])
+                for port in (", targetPort: 8000", ", targetPort: web"):
+                    self.assert_refused(self.REASON, self.headless(port, cluster_ip=cluster_ip), *others,
+                                        modes=(False,))
+            selectorless = self.headless("").replace("  selector: {app: orders}\n", "")
+            self.assertNotIn("selector", selectorless)
+            self.assert_refused(self.REASON, selectorless, *others, modes=(False,))
+        self.assert_refused(self.REASON, self.headless(""), routes=route("/a", self.HOST, "9000"), modes=(False,))
+        self.assert_refused(self.REASON, self.headless(", protocol: UDP"), modes=(False,))
+
+    def test_discovery_reads_the_port_of_the_pods(self):
+        for others in ((), (self.ENTRY,)):
+            for port in ("", ", targetPort: 8000", ", targetPort: web"):
+                with self.subTest(others=len(others), port=port):
+                    targets, upstream, _report = self.targets(self.headless(port), *others, discovery=True)
+                    self.assertEqual(targets, [])
+                    self.assertEqual(upstream["service_discovery"]["kubernetes"]["port_name"], "http")
+
+    def test_no_wrong_port_where_discovery_does_not_apply(self):
+        other = service("b", "[{name: http, port: 8080}]")
+        unready = "  publishNotReadyAddresses: true\n"
+        for others in ((), (self.ENTRY,)):
+            for routes, extra in ((self.SPLIT, ""), (None, unready)):
+                with self.subTest(others=len(others), extra=extra):
+                    documents = (other, *others)
+                    self.assert_refused(self.REASON, self.headless(", targetPort: 8000", extra), *documents,
+                                        routes=routes)
+                    _targets, _upstream, report = self.targets(self.headless(", targetPort: 8000", extra), *documents,
+                                                               routes=routes, discovery=True)
+                    # Nothing says that the refused destination keeps its DNS name.
+                    self.assertNotIn(self.HOST, messages(report, "istio-k8s-sd-port"))
+                    self.assertNotIn(self.HOST, messages(report, "istio-k8s-sd-weighted"))
+                    targets, _upstream, _report = self.targets(self.headless("", extra), *documents, routes=routes,
+                                                               discovery=True)
+                    self.assertIn((self.HOST, 8080), targets)
 
 
 class WithoutFlagTest(unittest.TestCase):

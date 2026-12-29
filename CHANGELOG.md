@@ -13,7 +13,14 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 ### Refused now, converted before
 
 - Istio routes whose DestinationRule sets `proxyProtocol`, and routes to a ServiceEntry with a `workloadSelector` or
-  with `resolution: STATIC` and no endpoints, unless it only decorates a Kubernetes Service in the input (see Fixed).
+  with `resolution: STATIC` and no endpoints.
+- Istio routes to a host that has both a ServiceEntry and a Kubernetes `Service` in the input, when the Service cannot
+  be the target: it does not declare the destination port for TCP, has several ports and the route names none, is an
+  ExternalName, has a restricting `networking.istio.io/exportTo` annotation, or is in the input more than once. Also
+  when a ServiceEntry that names the host exactly has endpoints.
+- Istio routes to a headless Kubernetes Service in the input that Ferrum would reach by its DNS name, unless the
+  Service has a `selector` and its pods listen on the Service port. With `--kubernetes-service-discovery`, Ferrum reads
+  the port of the pods.
 - Envoy routes and clusters with an unknown field in `hash_policy`, `common_lb_config`, `circuit_breakers`, or the
   `policy` or `locality` of a `load_assignment`, and clusters with a `healthy_panic_threshold` that is not a
   percentage (`route-refused`). The same applies to the messages inside them, except inside a message that the report
@@ -140,11 +147,10 @@ output.
 - **Envoy:** The active HTTP health check of a cluster with TLS uses TLS (`use_tls: true`).
 - **Envoy:** A weighted split keeps the active health check that all its clusters share. A cluster without weight no
   longer affects the route, unless `runtime_key_prefix` is set.
-- **Istio:** A route to a ServiceEntry that only decorates a Kubernetes Service goes to the Service, as in Istio, and
-  keeps the entry's `subjectAltNames`. This concerns entries without endpoints and `workloadSelector`, when the input
-  also holds the `Service` object of the same host and it declares the destination port. Before, `resolution: NONE`,
-  also as the default, refused the route, and `DNS` took the entry's `targetPort`. An entry with endpoints for such a
-  host keeps them and is reported (`istio-serviceentry-service`, warning).
+- **Istio:** When the input holds the Kubernetes `Service` of the destination host, the route goes to that Service, as
+  in Istio, and no longer to what a ServiceEntry says (its `targetPort`, or a refusal with `resolution: NONE`). When
+  the DestinationRule uses TLS without `subjectAltNames`, those of a ServiceEntry that names the host exactly are
+  still required.
 - **Client addresses:** The warning about client addresses names `FERRUM_REAL_IP_HEADER` only when the profile sets
   it. Reports and documentation say that a `cp` profile leaves out the optional suggestions.
 - **Documentation:** The mapping tables list the features that are dropped with only a warning (Kong `acme`, Traefik
