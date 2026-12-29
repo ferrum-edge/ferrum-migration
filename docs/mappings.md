@@ -402,11 +402,13 @@ balancer, set `FERRUM_TRUSTED_PROXIES` and recreate the lists by hand.
 
 ## Run-mode settings
 
-`ferrum.conf` only uses names from Ferrum's public settings inventory: `FERRUM_MODE`,
+`ferrum.conf` only uses names from Ferrum's public settings inventory: `FERRUM_MODE`, `FERRUM_LOG_LEVEL` (always `info`),
 `FERRUM_PROXY_HTTP(S)_PORT`, `FERRUM_PROXY_BIND_ADDRESS`, `FERRUM_FRONTEND_TLS_*`, `FERRUM_TLS_*` limits,
-`FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, `FERRUM_ADMIN_BIND_ADDRESS`, `FERRUM_DB_TYPE` and
-`FERRUM_CP_GRPC_LISTEN_ADDR`. Suggestions (trusted proxies, PROXY protocol, HTTP/3) are
-written as comments. Secrets appear only as comments asking for `*_FILE` environment variables.
+`FERRUM_MAX_REQUEST_BODY_SIZE_BYTES`, `FERRUM_ADMIN_BIND_ADDRESS`, `FERRUM_TRUSTED_PROXIES`,
+`FERRUM_REAL_IP_HEADER`, `FERRUM_DB_TYPE` and `FERRUM_CP_GRPC_LISTEN_ADDR`. Trusted proxies and the header that
+carries the client address are active settings when migrated IP rules depend on them (in a `cp` profile only the header;
+see `real_ip_header` under "Resolved from Ferrum Edge source"). Otherwise they are suggestions. Suggestions (also
+PROXY protocol, HTTP/3) are written as comments. Secrets appear only as comments asking for `*_FILE` environment variables.
 
 Values follow Ferrum's `ferrum.conf` grammar (`src/config/conf_file.rs`): one `KEY=value` per line,
 values trimmed, a value starting with `"` or `'` is literal up to the next identical quote (no

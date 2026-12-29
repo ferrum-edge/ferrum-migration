@@ -190,7 +190,8 @@ cd ferrum-out && ferrum-edge run --mode file --settings ferrum.conf --spec resou
 ```
 
 In a container, apply `ferrum.env` so its values replace the image's built-in `FERRUM_MODE` and
-`FERRUM_LOG_LEVEL` environment. The output directory and files are private to you (modes 0700 and
+`FERRUM_LOG_LEVEL` environment (the log level becomes `info`, the image sets `warn`).
+The output directory and files are private to you (modes 0700 and
 0600) and the image runs as UID 65532 by default, so run the container as your user. This assumes
 the container sees the files with their host owner, as with rootful Docker and an unmapped bind
 mount; with rootless Docker or `userns-remap`, IDs are translated, so make the mounted files
