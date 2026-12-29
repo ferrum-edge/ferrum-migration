@@ -2446,8 +2446,8 @@ class _Envoy:
         return tls, "https", problems
 
     def _report_weaker_health(self) -> None:
-        """Only for clusters that serve a route: a weighted split has its own report, and a cluster without weight
-        gets no requests."""
+        """Only for upstreams that serve a route: a split that loses its checks has its own report, and a cluster
+        without weight gets no requests."""
         for spec in self.plan.routes:
             upstream = None if spec.skip or spec.refusals or spec.backend is None else \
                 self.plan.upstreams.get(spec.backend.upstream_key or "")
@@ -2587,12 +2587,14 @@ class _Envoy:
             self.report.warning("envoy-outlier-weighted", spec.ref,
                                 "The weighted clusters' outlier detection applies to each cluster's own hosts; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
-        if any(seq(self.clusters[self.plan.upstreams[r["backend"].upstream_key].name].get("health_checks"))
-               for r in live):
+        members = [self.plan.upstreams[r["backend"].upstream_key] for r in live]
+        checks = [(member.health_checks or {}).get("active") for member in members]
+        shared_check = checks[0] if all(check == checks[0] for check in checks) else None
+        if shared_check is None and any(seq(self.clusters[member.name].get("health_checks")) for member in members):
             self.report.error("envoy-health", spec.ref,
                               "The weighted clusters' active health checks are not migrated for this route: Ferrum "
-                              "serves the split from one merged upstream, and each check belongs to one cluster. "
-                              "Endpoints that fail their check keep getting requests.",
+                              "serves the split from one merged upstream with one check, and the clusters do not have "
+                              "the same one. Endpoints that fail their check keep getting requests.",
                               "Add health_checks.active to the merged upstream if one check fits all its targets.")
         if any(self.plan.upstreams[r["backend"].upstream_key].algorithm == "consistent_hashing" for r in live):
             self.report.warning("envoy-hash", spec.ref,
@@ -2612,7 +2614,12 @@ class _Envoy:
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
                                                     targets=targets, tls=base.tls, algorithm="weighted_round_robin",
                                                     source_destinations=destinations,
+                                                    health_checks={"active": dict(shared_check)}
+                                                    if shared_check else None,
                                                     cycle_distorts=False)
+            if shared_check:
+                self._weaker_health[spec.ref] = {
+                    message: None for member in members for message in self._weaker_health.get(member.ref, ())}
         # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
         self.plan.upstreams[key].cycle_distorts |= cycle_distorts
         return {"problems": [], "backend": BackendRef(scheme=first["backend"].scheme, upstream_key=key),

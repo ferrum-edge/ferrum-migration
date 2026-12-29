@@ -328,14 +328,38 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
                 self.assertNotIn("health_checks", self.upstream(result))
                 self.assertIn("is not an HTTP, TCP or gRPC check", messages(report, "envoy-health", "error"))
 
+    def split(self, first, second):
+        """Two weighted clusters with these health checks each."""
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        resources = doc["static_resources"]
+        cluster = resources["clusters"][0]
+        for name, checks in (("d", second), ("c", first)):
+            resources["clusters"].append({**copy.deepcopy(cluster), "name": name,
+                                          "health_checks": [{**self.BASE, **check} for check in checks]})
+        del resources["clusters"][0]
+        hcm = resources["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["route_config"]["virtual_hosts"][0]["routes"][0]["route"] = {"weighted_clusters": {"clusters": [
+            {"name": "c", "weight": 50}, {"name": "d", "weight": 50}]}}
+        result, report, _plan = migrate("envoy", yaml.safe_dump(doc))
+        return self.upstream(result), report
+
     def test_checks_lost_in_a_split_are_reported(self):
-        for check in ({"tcp_health_check": {}}, {"custom_health_check": {"name": "envoy.health_checkers.redis"}}):
-            with self.subTest(check=check):
-                result, report = self.checked(check, clusters=("c", "d"))
-                self.assertNotIn("health_checks", self.upstream(result))
+        tcp, custom = {"tcp_health_check": {}}, {"custom_health_check": {"name": "envoy.health_checkers.redis"}}
+        for first, second in (([tcp], []), ([tcp], [{**tcp, "interval": "9s"}]), ([custom], [custom]), ([custom], [])):
+            with self.subTest(first=first, second=second):
+                upstream, report = self.split(first, second)
+                self.assertNotIn("health_checks", upstream)
                 self.assertIn("are not migrated for this route", messages(report, "envoy-health", "error"))
-        _result, report = self.convert(clusters=("c", "d"))
-        self.assertNotIn("envoy-health", codes(report))
+        self.assertNotIn("envoy-health", codes(self.split([], [])[1]))
+
+    def test_split_keeps_a_check_that_its_clusters_share(self):
+        upstream, report = self.split([{"tcp_health_check": {}}], [{"tcp_health_check": {}}])
+        self.assertEqual(upstream["health_checks"]["active"]["probe_type"], "tcp")
+        self.assertNotIn("envoy-health", codes(report, "error"))
+        weaker = {"tcp_health_check": {"send": {"text": "50"}, "receive": [{"text": "4F"}]}}
+        upstream, report = self.split([weaker], [{"tcp_health_check": {}}])
+        self.assertIn("active", upstream["health_checks"])
+        self.assertIn("receive", messages(report, "envoy-health", "error"))
 
     def test_check_of_a_cluster_without_weight_is_no_error(self):
         weights = {"weighted_clusters": {"clusters": [{"name": "c", "weight": 0}, {"name": "d", "weight": 100}]}}
