@@ -21,8 +21,10 @@ from typing import Any
 
 from .. import matching, util
 from ..errors import InputError
-from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec, upstream_key
+from ..model import (BackendRef, HostScope, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec,
+                     upstream_key)
 from ..redact import safe_label
+from ..report import Caveat, Report
 from ..safe_load import load_structured
 from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE, EnvoyHeaderRules,
                      STREAMED_GRPC_RETRY_NOTE, WEIGHTS_ROUNDED, SourceContext, apply_first_match_order,
@@ -131,7 +133,7 @@ class _Istio:
         # Workload selector of the Gateway currently being bound (for DestinationRule workloadSelector checks).
         self.current_gw_selector: dict = {}
         self.resilience_cache: dict[tuple, tuple[dict | None, dict]] = {}
-        self.hash_cookies: dict[int, tuple[dict, list[str]]] = {}
+        self.hash_cookies: dict[int, tuple[dict, list[ReportEntry], list[Caveat]]] = {}
         # Destinations (as in UpstreamSpec.source_destinations) whose policy sets a retryBudget.
         self.retry_budgets: set[str] = set()
         # --kubernetes-service-discovery: Kubernetes Service objects from the input, by (namespace, name).
@@ -1921,8 +1923,8 @@ class _Istio:
         self._report_fields(ISTIO_CONSISTENT_HASH, consistent, ref)
         hash_cookie = mapping(consistent.get("httpCookie"))
         self._report_fields(ISTIO_HASH_COOKIE, hash_cookie, ref)
-        for attribute in cookie_attributes(hash_cookie):
-            self._report_fields(ISTIO_HASH_COOKIE_ATTRIBUTE, attribute, ref)
+        for item in self._hash_cookie(hash_cookie)[2] if hash_cookie else ():
+            self.report.add(item.severity, item.code, ref, item.message, item.action)
         passive = None
         if isinstance(policy.get("outlierDetection"), dict):
             passive = istio_outlier_passive(policy["outlierDetection"], discovered or endpoints_are_hosts(targets),
@@ -1932,6 +1934,20 @@ class _Istio:
             settings.update(istio_connection_pool(policy["connectionPool"], self.report, ref))
         self.resilience_cache[cache_key] = (passive, settings)
         return passive, settings
+
+    def _hash_cookie(self, cookie: dict) -> tuple[dict, list[ReportEntry], list[Caveat]]:
+        """The Ferrum settings for a hash cookie's ``attributes``, and what to report about them, with an empty ref: the
+        attributes that Ferrum does not send, and their fields that are not migrated.
+
+        Read once per cookie: a wildcard rule can serve many destinations, and each of them many routes."""
+        if id(cookie) not in self.hash_cookies:
+            settings, lost = hash_cookie_attributes(cookie)
+            fields = Report(PLATFORM, "")
+            for attribute in cookie_attributes(cookie):
+                report_omitted_fields(fields, PLATFORM, "", ISTIO_HASH_COOKIE_ATTRIBUTE.label,
+                                      ISTIO_HASH_COOKIE_ATTRIBUTE.omitted(attribute))
+            self.hash_cookies[id(cookie)] = (settings, lost_cookie_attributes(lost, "istio-hash", ""), fields.caveats)
+        return self.hash_cookies[id(cookie)]
 
     def _traffic_policy(self, rule: dict | None, port: int | None, ref: str, se_sans: list[str] | None = None):
         """(tls, scheme, algorithm, hash policy, refusal reason). No algorithm means that the source names none."""
@@ -2006,13 +2022,11 @@ class _Istio:
                     algorithm, hash_on = "consistent_hashing", header_key
             elif mapping(consistent.get("httpCookie")).get("name"):
                 cookie = consistent["httpCookie"]
-                if id(cookie) not in self.hash_cookies:  # read once, however many routes use the destination
-                    self.hash_cookies[id(cookie)] = hash_cookie_attributes(cookie)
-                attributes, lost_names = self.hash_cookies[id(cookie)]
+                attributes, entries, _fields = self._hash_cookie(cookie)
                 cookie_hash, cookie_config = envoy_cookie_hash(cookie, attributes, self.report, "istio-hash", ref)
                 if cookie_hash is not None:
                     # Ferrum issues this cookie only if the destination is not merged into a weighted split.
-                    lost = lost_cookie_attributes(lost_names, "istio-hash", ref)
+                    lost = [(severity, code, ref, *text) for severity, code, _ref, *text in entries]
                     algorithm, hash_on = "consistent_hashing", (cookie_hash, cookie_config, lost)
             elif consistent.get("useSourceIp"):
                 algorithm, hash_on = "consistent_hashing", "ip"

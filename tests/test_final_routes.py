@@ -9,7 +9,7 @@ import yaml
 
 from helpers import assert_structurally_valid, codes, live_routes, migrate, one_proxy, upstream_of
 from ferrum_migration.report import Report
-from ferrum_migration.sources.common import hash_cookie_attributes
+from ferrum_migration.sources.common import cookie_attributes, hash_cookie_attributes
 
 TYPE = "type.googleapis.com/envoy.extensions."
 
@@ -214,16 +214,26 @@ class IstioFinalRoutesTest(unittest.TestCase):
     def test_cookie_attributes_of_a_shared_destination(self):
         policy = copy.deepcopy(self.PARTITIONED)
         policy["loadBalancer"]["consistentHash"]["httpCookie"]["attributes"] = [
-            {"name": name} for name in ("Secure", *(f"extra-{number:02}" for number in range(40)))]
-        target = "ferrum_migration.sources.istio.hash_cookie_attributes"
-        with mock.patch(target, side_effect=hash_cookie_attributes) as read:
-            config, report = self.convert([(f"/{number:02}", {"b": 100}, {}) for number in range(20)], {"b": policy})
-        self.assertEqual(read.call_count, 1)
-        self.assertEqual([item["hash_on_cookie_config"]["secure"] for item in config["upstreams"]], [True])
-        messages = [item.message for item in report.caveats if item.code == "istio-hash"]
-        self.assertEqual(len(messages), 20)
-        for message in messages:
-            self.assertIn("extra-00, extra-01, extra-02, extra-03, extra-04, extra-05 and 34 more", message)
+            {"name": "Secure", "zone": "a"}, {"name": "HttpOnly", "zone": "b"}, {"name": "HttpOnly", "area": "c"},
+            *({"name": f"extra-{number:02}"} for number in range(40))]
+        source = "ferrum_migration.sources.istio."
+        for host, services in (("b", ["b"] * 20), ("*", [f"s{number:02}" for number in range(20)])):
+            with self.subTest(host=host), \
+                    mock.patch(source + "hash_cookie_attributes", side_effect=hash_cookie_attributes) as settings, \
+                    mock.patch(source + "cookie_attributes", side_effect=cookie_attributes) as fields:
+                config, report = self.convert([(f"/{number:02}", {service: 100}, {})
+                                               for number, service in enumerate(services)], {host: policy})
+                self.assertEqual((settings.call_count, fields.call_count), (1, 1))
+                destinations = len(set(services))
+                self.assertEqual([item["hash_on_cookie_config"]["secure"] for item in config["upstreams"]],
+                                 [True] * destinations)
+                lost = {item.ref: item.message for item in report.caveats if item.code == "istio-hash"}
+                self.assertEqual(len(lost), 20)
+                for message in lost.values():
+                    self.assertIn("extra-00, extra-01, extra-02, extra-03, extra-04, extra-05 and 34 more", message)
+                # One entry for each set of fields and destination, in the order of the attributes.
+                self.assertEqual([item.message.partition(" are not")[0].rpartition(" ")[2] for item in report.caveats
+                                  if "httpCookie.attributes field(s)" in item.message], ["zone", "area"] * destinations)
 
     def test_retry_limits_need_a_live_route(self):
         limited = {"retries": {"attempts": 3, "retryOn": "connect-failure", "perTryTimeout": "2s"}}
