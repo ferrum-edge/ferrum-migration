@@ -52,7 +52,7 @@ from typing import Any
 
 from .. import matching, util
 from ..errors import InputError
-from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import BackendRef, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec, upstream_key
 from ..redact import safe_label
 from ..safe_load import load_structured
 from . import CONTROLS_ASSERTION_FLAG
@@ -66,9 +66,19 @@ from .common import (MAX_COOKIE_TTL_SECONDS, RATE_LIMIT_CAPPED_ACTION, RATE_LIMI
                      request_mirror_config, response_header_rule, retry_adds_buffering, retry_buffering_message, seq,
                      str_list, streaming_body_limit_message)
 from .listener_tls import record_listener_tls, version_range
+from .object_fields import ObjectFields, report_omitted_fields
 
 PLATFORM = "traefik"
 REPRESENTABLE_MATCHERS = {"Host", "HostHeader", "Path", "PathPrefix", "Method"}
+#: Traefik's default ``forwardingTimeouts.dialTimeout``. Its default ``responseHeaderTimeout`` is 0: no limit.
+DEFAULT_DIAL_TIMEOUT_MS = 30_000
+#: Ferrum's nearest algorithm for a ``loadBalancer.strategy`` other than weighted round robin, and how the two differ
+#: (pkg/server/service/loadbalancer).
+_STRATEGIES = {
+    "p2c": ("least_connections", "Ferrum compares all servers, Traefik two random ones"),
+    "hrw": ("consistent_hashing", "a client address keeps its server, but it can be another one than in Traefik"),
+    "leasttime": ("least_latency", "Ferrum goes by the latency alone, Traefik also by open connections and weights"),
+}
 #: Headers Traefik removes from requests of untrusted clients before any middleware runs, and Ferrum passes on
 #: (pkg/middlewares/forwardedheaders; X-Forwarded-Prefix is handled with them, Ferrum owns or strips the others).
 CLIENT_FORWARDED_HEADERS = ("x-forwarded-port", "x-forwarded-server", "x-forwarded-uri", "x-forwarded-method",
@@ -131,7 +141,7 @@ _TYPED_FIELDS: dict[str, dict[str, Any]] = {
     "service": {"loadBalancer": "loadBalancer", "weighted": "weighted", "mirroring": "mirroring", "failover": None,
                 "highestRandomWeight": None, "middlewares": None},
     "loadBalancer": {"sticky": "sticky", "servers": ("list", "server"), "strategy": None, "healthCheck": "healthCheck",
-                     "passiveHealthCheck": None, "passHostHeader": None, "responseForwarding": None,
+                     "passiveHealthCheck": "passiveHealthCheck", "passHostHeader": None, "responseForwarding": None,
                      "serversTransport": None},
     "server": {"url": None, "weight": None, "preservePath": None},
     "sticky": {"cookie": "cookie"},
@@ -140,6 +150,7 @@ _TYPED_FIELDS: dict[str, dict[str, Any]] = {
     "healthCheck": {"scheme": None, "mode": None, "path": None, "method": None, "status": None, "port": None,
                     "interval": None, "unhealthyInterval": None, "timeout": None, "hostname": None,
                     "followRedirects": None, "headers": None},
+    "passiveHealthCheck": {"failureWindow": None, "maxFailedAttempts": None},
     "weighted": {"services": ("list", "weightedService"), "sticky": "sticky", "healthCheck": None},
     "weightedService": {"name": None, "weight": None},
     "mirroring": {"service": None, "mirrorBody": None, "maxBodySize": None, "mirrors": ("list", "mirror"),
@@ -191,6 +202,21 @@ _TYPED_FIELDS: dict[str, dict[str, Any]] = {
     "retry": {"attempts": None, "initialInterval": None, "timeout": None, "maxRequestBodyBytes": None,
               "status": None, "disableRetryOnNetworkError": None, "retryNonIdempotentMethod": None},
 }
+#: Fields of ``_TYPED_FIELDS`` that this translator does not carry over, with Traefik's default. The report names those
+#: that are set to something else, and fields the table does not know. Not listed because nothing depends on them after
+#: the migration: ``ruleSyntax`` (the matchers that convert mean the same in both syntaxes), ``observability``, the
+#: ``domains`` of an ACME certificate, and settings of features that are refused or reported as a whole.
+_OMITTED_FIELDS: dict[str, dict[str, Any]] = {
+    "loadBalancer": {"responseForwarding": {"flushInterval": "100ms"}},
+    "healthCheck": {"unhealthyInterval": None},
+    "serversTransport": {"maxIdleConnsPerHost": 0},
+    "forwardingTimeouts": {"idleConnTimeout": "90s", "readIdleTimeout": "0s", "pingTimeout": "15s"},
+    "ipAllowList": {"rejectStatusCode": 403},
+    "headers": {"publicKey": "", "isDevelopment": False, "featurePolicy": ""},
+    "basicAuth": {"realm": "traefik"},
+}
+_OBJECT_FIELDS = {struct: ObjectFields(struct, frozenset(fields) - _OMITTED_FIELDS.get(struct, {}).keys(),
+                                       _OMITTED_FIELDS.get(struct, {})) for struct, fields in _TYPED_FIELDS.items()}
 # Case-folded field name -> canonical field name, per typed struct. str.casefold() folds at least every pair Go's
 # strings.EqualFold treats as equal for these ASCII names (including the Kelvin sign and the long s), so every
 # spelling Traefik would accept is caught; anything it folds beyond that is refused too (stricter).
@@ -577,6 +603,20 @@ def _pass_host_header(lb: dict) -> bool | None:
     return True if value is None else _file_bool(value)
 
 
+def _route_transport(settings: dict) -> tuple[int, int, bool]:
+    """(connect, read, http2) for a route: what its transport sets, with Traefik's defaults for the rest.
+
+    Ferrum's own defaults (5s to connect, 30s to wait for the response) are shorter, so the source defaults are written
+    out. No limit becomes Ferrum's maximum.
+    """
+    return (settings.get("connect", DEFAULT_DIAL_TIMEOUT_MS), settings.get("read", util.MAX_TIMEOUT_MS),
+            settings.get("http2", True))
+
+
+def _reaches_backend(spec: RouteSpec) -> bool:
+    return not spec.skip and not spec.refusals and spec.termination is None and spec.backend is not None
+
+
 @dataclass
 class _Acc:
     plugins: list[PluginSpec] = field(default_factory=list)
@@ -662,7 +702,17 @@ class _Traefik:
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         # Counted once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
+        self.plan.final_route_reports.append(self._report_grpc_http2)
         return self.plan
+
+    def _report_grpc_http2(self) -> None:
+        for spec in self.plan.routes:
+            if _reaches_backend(spec) and spec.backend.scheme == "https" and not spec.backend_http2:
+                self.report.error("traefik-disable-http2", spec.ref,
+                                  "disableHTTP2 is migrated for ordinary requests only: Ferrum always sends native gRPC "
+                                  "requests to the backend over HTTP/2.",
+                                  "Block native gRPC requests in front of Ferrum if the backend must not receive "
+                                  "HTTP/2.")
 
     def _report_retry_buffering(self) -> None:
         count = sum(1 for spec in self.plan.routes if retry_adds_buffering(spec))
@@ -677,6 +727,15 @@ class _Traefik:
                                 "Remove retry from upload and streaming routes in the generated config, or remove the "
                                 "retry middleware from those routers in the source, or raise "
                                 "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
+
+    def _report_fields(self, struct: str, item: dict, ref: str) -> None:
+        fields = _OBJECT_FIELDS[struct]
+        report_omitted_fields(self.report, PLATFORM, ref, fields.label, fields.omitted(item))
+
+    def _report_sticky(self, service: dict, ref: str) -> None:
+        sticky = mapping(service.get("sticky"))
+        self._report_fields("sticky", sticky, ref)
+        self._report_fields("cookie", mapping(sticky.get("cookie")), ref)
 
     # ------------------------------------------------- canonical typed fields
 
@@ -827,18 +886,17 @@ class _Traefik:
 
     def _tls_section(self) -> None:
         tls = mapping(self.root.get("tls"))
-        for cert in seq(tls.get("certificates")):
+        store = mapping(mapping(tls.get("stores")).get("default"))
+        for cert in [*seq(tls.get("certificates")), store.get("defaultCertificate")]:
             if isinstance(cert, dict) and isinstance(cert.get("certFile"), str) and isinstance(cert.get("keyFile"), str):
                 if "BEGIN" in cert["certFile"] or "BEGIN" in cert["keyFile"]:
+                    self.plan.settings.frontend_certs_unread = True
                     self.report.error("traefik-inline-cert", "traefik tls", "Inline certificate material is never "
                                       "migrated or echoed; write it to files instead.")
                     continue
                 self.plan.settings.frontend_cert_pairs.append((cert["certFile"], cert["keyFile"]))
-        stores = mapping(tls.get("stores"))
-        default = mapping(mapping(stores.get("default")).get("defaultCertificate"))
-        if isinstance(default.get("certFile"), str) and isinstance(default.get("keyFile"), str) \
-                and "BEGIN" not in default["certFile"] + default["keyFile"]:
-            self.plan.settings.frontend_cert_pairs.append((default["certFile"], default["keyFile"]))
+        if store.get("defaultGeneratedCert"):
+            self.plan.settings.frontend_certs_unread = True  # an ACME certificate
         if tls.get("options"):
             # The settings that decide which handshakes succeed are not part of this note: they belong to the one global
             # handshake policy (see _https_handshake_policy), carried over or refusing every HTTPS route, never dropped.
@@ -866,6 +924,7 @@ class _Traefik:
         # in the static configuration, which is not part of the input: without the operator's statement these
         # routes are refused in _outside_controls, with it the frontend below is taken as stated.
         frontends = frozenset({"https" if requires_tls else "http"})
+        self._report_fields("router", router, ref)
         listed = str_list(router.get("entryPoints"))
         entrypoints_problem = None
         if listed is None or any(not item.strip() for item in listed):
@@ -874,7 +933,9 @@ class _Traefik:
             entrypoints: tuple[str, ...] | None = None
         else:
             entrypoints = tuple(sorted(set(listed))) or None
+        self._report_fields("routerTls", mapping(router.get("tls")), ref)
         if requires_tls and mapping(router.get("tls")).get("certResolver"):
+            self.plan.settings.frontend_certs_unread = True
             self.report.warning("traefik-cert-resolver", ref, "ACME certResolver is not migrated; provide a "
                                 "certificate or configure Ferrum's ACME settings.")
         # The router's tls.options reference is not resolved here: the handshake policy is decided once for every
@@ -960,9 +1021,11 @@ class _Traefik:
                 for problem in backend_info["problems"]:
                     spec.refuse(problem)
             spec.backend = backend_info.get("backend")
+            spec.caveats += backend_info.get("caveats", [])
             spec.preserve_host = backend_info.get("preserve_host", True)
             spec.connect_timeout_ms = backend_info.get("connect")
             spec.read_timeout_ms = backend_info.get("read")
+            spec.backend_http2 = backend_info.get("http2", True)
             spec.retry = acc.retry
             spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in acc.plugins]
             for extra_plugin in backend_info.get("plugins", []):
@@ -1275,6 +1338,7 @@ class _Traefik:
                 if not isinstance(config, dict):
                     acc.refusals.append(f"middleware chain {safe_label(base, 48)} config is malformed")
                     continue
+                self._report_fields("chain", config, f"traefik middleware '{safe_label(base)}'")
                 children = str_list(config.get("middlewares"))
                 if children is None:
                     acc.refusals.append(f"middleware chain {safe_label(base, 48)} middlewares list has unexpected types")
@@ -1286,6 +1350,9 @@ class _Traefik:
 
     def _apply_middleware(self, name: str, mw_type: str, config: dict, acc: _Acc, router_ref: str) -> None:
         ref = f"traefik middleware '{safe_label(name)}'"
+        struct = _TYPED_FIELDS["middleware"].get(mw_type)
+        if struct:
+            self._report_fields(struct, config, ref)
         if mw_type == "stripPrefix":
             prefixes = str_list(config.get("prefixes"))
             if not prefixes:
@@ -1733,6 +1800,7 @@ class _Traefik:
 
     def _rate_limit(self, config: dict, acc: _Acc, ref: str) -> None:
         criterion = mapping(config.get("sourceCriterion"))
+        self._report_fields("sourceCriterion", criterion, ref)
         if criterion.get("ipStrategy") or criterion.get("requestHeaderName") or criterion.get("requestHost"):
             acc.refusals.append("rateLimit sourceCriterion has no Ferrum equivalent")
             return
@@ -1862,9 +1930,10 @@ class _Traefik:
                 # passHostHeader is explicitly false so the virtual-host boundary matches.
                 dropped += 1
                 continue
-            if lb.get("healthCheck") is not None:
+            check = next((key for key in ("healthCheck", "passiveHealthCheck") if lb.get(key) is not None), None)
+            if check is not None:
                 self.report.warning("traefik-mirroring", ref,
-                                    "Mirror target configures loadBalancer.healthCheck, which Ferrum static "
+                                    f"Mirror target configures loadBalancer.{check}, which Ferrum static "
                                     "request_mirror endpoints do not evaluate; mirror dropped.")
                 continue
             if any(isinstance(srv, dict) and isinstance(srv.get("url"), str)
@@ -1910,11 +1979,12 @@ class _Traefik:
             plugins.append(PluginSpec("request_mirror", built, ref))
         return plugins, dropped, None
 
-    def _transport(self, name: Any, ref: str) -> tuple[TlsSpec, dict, list[str]]:
-        """Backend TLS, forwarding timeouts and refusal reasons for one ``serversTransport`` reference.
+    def _transport(self, name: Any, ref: str, gets_requests: bool = True) -> tuple[TlsSpec, dict, list[str]]:
+        """Backend TLS, connection settings and refusal reasons for one ``serversTransport`` reference.
 
         Used for direct load balancers and for every weighted child alike. A transport that cannot be
         found, or whose identity controls cannot be reproduced, is a refusal reason, never a silent default.
+        The timeouts of a child without weight have no effect and are not read.
         """
         tls = TlsSpec(verify=True)
         timeouts: dict = {}
@@ -1961,7 +2031,16 @@ class _Traefik:
                 problems.append(f"serversTransport {label} has no Ferrum equivalent")
         if isinstance(transport.get("serverName"), str):
             tls.sni = transport["serverName"]
+        http1_only = _file_bool(transport.get("disableHTTP2"))
+        if http1_only is None:
+            problems.append("serversTransport disableHTTP2 is not a boolean")
+        elif http1_only:
+            timeouts["http2"] = False
         forwarding = mapping(transport.get("forwardingTimeouts"))
+        if not gets_requests:
+            return tls, timeouts, problems
+        self._report_fields("serversTransport", transport, f"traefik serversTransport '{safe_label(base)}'")
+        self._report_fields("forwardingTimeouts", forwarding, f"traefik serversTransport '{safe_label(base)}'")
         for rw_key in ("readTimeout", "writeTimeout"):
             if util.classify_go_duration(forwarding.get(rw_key), allow_unitless_float=False) != "zero":
                 problems.append(f"serversTransport forwardingTimeouts.{rw_key} (Traefik v3.8+ per-socket deadline) "
@@ -1978,15 +2057,20 @@ class _Traefik:
                                 "1ms timeout resolution")
             elif dur_ns >= 1_000_000:
                 timeouts[dst_key] = (dur_ns + 500_000) // 1_000_000
+            elif dur_ns == 0 and src_key == "dialTimeout":
+                # Go dials without a timeout for 0, while a responseHeaderTimeout of 0 is the default (no limit).
+                timeouts[dst_key] = util.MAX_TIMEOUT_MS + 1
         return tls, timeouts, problems
 
-    def _servers(self, lb: dict, ref: str) -> tuple[str | None, list[Target], list[str]]:
+    def _servers(self, lb: dict, ref: str, gets_requests: bool = True) -> tuple[str | None, list[Target], list[str]]:
         problems: list[str] = []
         scheme = None
         targets: list[Target] = []
         h2c = False
         for server in seq(lb.get("servers")):
             url = server.get("url") if isinstance(server, dict) else None
+            if gets_requests:
+                self._report_fields("server", mapping(server), ref)
             try:
                 server_scheme, host, port, path = util.split_url(url, {"http": 80, "https": 443, "h2c": 80})
             except util.UrlProblem as exc:
@@ -2008,7 +2092,7 @@ class _Traefik:
                 targets.append(Target(host, port, weight))
         if not targets and not problems:
             problems.append("load balancer has no servers")
-        if h2c and not problems:
+        if h2c and gets_requests and not problems:
             # Ferrum has no h2c backend scheme: a plaintext backend gets HTTP/2 prior knowledge only for native gRPC
             # requests (gRPC is a per-request flavor), and every other request is sent over HTTP/1.1.
             # Reported as an error with the route kept: gRPC over h2c works unchanged, but an ordinary request to an
@@ -2029,24 +2113,53 @@ class _Traefik:
         result: dict[str, Any] = {"problems": problems, "preserve_host": pass_host is not False}
         tls, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
         result["problems"].extend(transport_problems)  # same list object as `problems`
-        result.update(timeouts)
+        result["connect"], result["read"], result["http2"] = _route_transport(timeouts)
+        self._report_sticky(lb, ref)
         sticky = mapping(mapping(lb.get("sticky")).get("cookie"))
         problems.extend(f"sticky cookie {key} is not a boolean" for key in ("secure", "httpOnly")
                         if _file_bool(sticky.get(key)) is None)
         if problems or scheme is None:
             return result
         health = self._health(lb.get("healthCheck"), scheme, ref)
+        self._report_fields("loadBalancer", lb, ref)
+        result["caveats"] = []
+        passive = self._passive_health(lb.get("passiveHealthCheck"), len(targets), ref, result["caveats"])
+        if passive:
+            health = {**(health or {}), "passive": passive}
         if len(targets) == 1 and not health and not sticky and not (scheme == "https" and (tls.sni or tls.san_allow_list)):
             result["backend"] = BackendRef(scheme=scheme, host=targets[0].host, port=targets[0].port, tls=tls)
             return result
-        key = f"{name}|{scheme}|{tls.key()}"
+        key = upstream_key(name, scheme, tls.key())
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls, health_checks=health)
+            strategy = lb.get("strategy")
+            if strategy not in (None, "", "wrr"):
+                self._strategy(spec, strategy, lb.get("sticky") is not None, ref)
             if lb.get("sticky") is not None:
                 self._sticky_cookie(spec, name, sticky, ref)
             self.plan.upstreams[key] = spec
         result["backend"] = BackendRef(scheme=scheme, upstream_key=key)
         return result
+
+    def _strategy(self, spec: UpstreamSpec, strategy: Any, sticky: bool, ref: str) -> None:
+        if sticky:
+            self.report.warning("traefik-lb-strategy", ref,
+                                "The loadBalancer strategy is not migrated: Traefik uses it to choose the server of a "
+                                "client without the sticky cookie, for which Ferrum hashes the client address.")
+            return
+        mapped = _STRATEGIES.get(strategy) if isinstance(strategy, str) else None
+        if mapped is None:
+            self.report.warning("traefik-lb-strategy", ref,
+                                "The loadBalancer strategy is not one of wrr, p2c, hrw and leasttime; Ferrum uses "
+                                "round robin.")
+            return
+        spec.algorithm, difference = mapped
+        if strategy == "hrw":
+            spec.hash_on = "ip"
+        elif strategy == "p2c":
+            spec.source_ignores_weights = True  # Traefik only leaves servers with weight 0 out
+        self.report.warning("traefik-lb-strategy", ref,
+                            f"The loadBalancer strategy {strategy} maps to Ferrum's {spec.algorithm}: {difference}.")
 
     def _sticky_cookie(self, spec: UpstreamSpec, name: str, sticky: dict, ref: str) -> None:
         """Traefik ``sticky.cookie`` into cookie consistent hashing with Ferrum's own sticky cookie.
@@ -2181,17 +2294,55 @@ class _Traefik:
                                 "active probes do not follow redirects.")
         if health.get("port") or health.get("hostname") or health.get("headers"):
             self.report.warning("traefik-health", ref, "Health-check port/hostname/headers are not migrated.")
+        self._report_fields("healthCheck", health, ref)
         return {"active": entry}
+
+    def _passive_health(self, raw: Any, servers: int, ref: str, caveats: list[ReportEntry]) -> dict | None:
+        """``passiveHealthCheck``: a server that fails too often rests for as long as the failures were counted.
+
+        Traefik counts connection errors and every 5xx response, and starts over after any other response
+        (pkg/healthcheck/healthcheck.go).
+        """
+        if raw is None:
+            return None
+        self._report_fields("passiveHealthCheck", mapping(raw), ref)
+        attempts = util.as_int(raw.get("maxFailedAttempts", 1)) if isinstance(raw, dict) else None
+        window = (util.parse_go_duration_ms(raw.get("failureWindow", "10s"), allow_unitless_float=False)
+                  if isinstance(raw, dict) else None)
+        if attempts is None or not window:
+            caveats.append(("error", "traefik-health", ref, "passiveHealthCheck has no usable failureWindow or "
+                            "maxFailedAttempts; it was omitted, so servers that fail keep getting requests.", None))
+            return None
+        if servers < 2:
+            caveats.append(("error", "traefik-health", ref,
+                            "passiveHealthCheck is not migrated for a single server: Traefik answers 503 while the "
+                            "server is marked as failed, whereas Ferrum always sends to it.",
+                            "Check that the server can take requests while it is failing."))
+            return None
+        seconds = max(1, min((window + 999) // 1000, 86_400))
+        self.report.warning("traefik-health", ref,
+                            "passiveHealthCheck mapped approximately to passive health checks: Ferrum counts all "
+                            "failures within the window, whereas Traefik starts over after a successful response.")
+        caveats.append(("error", "traefik-health", ref,
+                        "When passiveHealthCheck has marked every server as failed, Traefik answers 503, whereas "
+                        "Ferrum sends requests to all of them again.",
+                        "Check that the servers can take requests while all of them are failing."))
+        return {"unhealthy_status_codes": list(range(500, 600)), "unhealthy_threshold": max(1, min(attempts, 1000)),
+                "unhealthy_window_seconds": seconds, "healthy_after_seconds": seconds}
 
     def _weighted(self, name: str, weighted: dict, ref: str) -> dict:
         parts: list[tuple[int, list[Target]]] = []
         schemes = set()
         preserve = set()
         tls_keys = set()
-        timeout_keys: set[tuple] = set()
+        timeout_keys: set[tuple] = set()  # of the services that get requests
+        http2_values = set()  # disableHTTP2 only acts on HTTPS servers that get requests
         tls_value = TlsSpec()
         problems: list[str] = []
-        dropped_lb_options = any(weighted.get(key) is not None for key in ("healthCheck", "sticky"))
+        checks = ("healthCheck", "passiveHealthCheck")
+        dropped_checks = weighted.get("healthCheck") is not None
+        dropped_lb_options = weighted.get("sticky") is not None
+        self._report_sticky(weighted, ref)
         for child in seq(weighted.get("services")):
             if not isinstance(child, dict) or not isinstance(child.get("name"), str):
                 problems.append("weighted child without a name")
@@ -2208,11 +2359,16 @@ class _Traefik:
             if not lb:
                 problems.append("weighted children must be load balancers")
                 continue
-            scheme, targets, child_problems = self._servers(lb, ref)
+            # Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 keeps the
+            # child out of the rotation. Anything that is not a non-negative integer refuses the route.
+            raw_weight = child.get("weight")
+            weight = 1 if raw_weight is None else util.as_int(raw_weight)
+            child_ref = f"traefik service '{safe_label(base)}'"
+            scheme, targets, child_problems = self._servers(lb, child_ref, weight != 0)
             problems.extend(child_problems)
             # Each child's serversTransport is resolved exactly like a direct load balancer's: an undefined
             # transport or unmigratable identity control refuses the route instead of falling back to defaults.
-            tls_value, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
+            tls_value, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref, weight != 0)
             problems.extend(transport_problems)
             schemes.add(scheme)
             pass_host = _pass_host_header(lb)
@@ -2220,28 +2376,42 @@ class _Traefik:
                 problems.append("loadBalancer.passHostHeader is not a boolean")
             preserve.add(pass_host)
             tls_keys.add(tls_value.key())
-            timeout_keys.add((timeouts.get("connect"), timeouts.get("read")))
-            dropped_lb_options = dropped_lb_options or any(lb.get(key) is not None for key in ("healthCheck", "sticky"))
-            # Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 keeps the
-            # child out of the rotation. Anything that is not a non-negative integer refuses the route.
-            raw_weight = child.get("weight")
-            weight = 1 if raw_weight is None else util.as_int(raw_weight)
+            connect, read, http2 = _route_transport(timeouts)
             if weight is None or weight < 0:
                 problems.append("weighted child weight is not a non-negative integer")
                 continue
             parts.append((weight, targets))
+            if weight > 0:
+                timeout_keys.add((connect, read))
+                self._report_sticky(lb, child_ref)
+                for struct, item in (("loadBalancer", lb), *((key, mapping(lb.get(key))) for key in checks)):
+                    self._report_fields(struct, item, child_ref)
+                dropped_lb_options = (dropped_lb_options or lb.get("sticky") is not None
+                                      or lb.get("strategy") not in (None, "", "wrr"))
+                dropped_checks = dropped_checks or any(lb.get(key) is not None for key in checks)
+                if scheme == "https":
+                    http2_values.add(http2)
         if len(schemes) > 1 or len(preserve) > 1 or len(tls_keys) > 1:
             problems.append("weighted children differ in scheme, passHostHeader or transport")
         if len(timeout_keys) > 1:
             problems.append("weighted children differ in serversTransport forwardingTimeouts (dialTimeout/"
                             "responseHeaderTimeout), and Ferrum applies one timeout per route")
+        if len(http2_values) > 1:
+            problems.append("weighted children differ in serversTransport disableHTTP2, and Ferrum applies one "
+                            "setting per route")
         if problems:
             return {"problems": problems}
+        caveats: list[ReportEntry] = []
+        if dropped_checks:
+            caveats.append(("error", "traefik-weighted-lb-options", ref, "healthCheck/passiveHealthCheck settings of a "
+                            "weighted service or its child load balancers are not migrated: the merged upstream has "
+                            "no health checks, so servers that fail keep getting requests.",
+                            "Configure Ferrum upstream health_checks manually."))
         if dropped_lb_options:
-            self.report.warning("traefik-weighted-lb-options", ref, "healthCheck/sticky settings of a weighted service "
-                                "or its child load balancers are not migrated: the merged upstream uses weighted "
-                                "round robin without health checks or session stickiness.",
-                                "Configure Ferrum upstream health_checks or hash_on manually if needed.")
+            self.report.warning("traefik-weighted-lb-options", ref, "sticky/strategy settings of a weighted service "
+                                "or its child load balancers are not migrated: the merged upstream uses weighted round "
+                                "robin without session stickiness.",
+                                "Configure Ferrum upstream hash_on manually if needed.")
         merged = merge_weighted_targets(parts)
         if merged is None:
             return {"problems": ["weighted service sends no traffic anywhere"]}
@@ -2253,7 +2423,8 @@ class _Traefik:
                                                 algorithm="weighted_round_robin", cycle_distorts=cycle_distorts)
         connect, read = next(iter(timeout_keys))
         return {"problems": [], "backend": BackendRef(scheme=next(iter(schemes)), upstream_key=key),
-                "preserve_host": next(iter(preserve)), "connect": connect, "read": read}
+                "preserve_host": next(iter(preserve)), "connect": connect, "read": read,
+                "http2": next(iter(http2_values), True), "caveats": caveats}
 
     # ------------------------------------------------------------- priorities
 

@@ -20,27 +20,38 @@ from typing import Any
 
 from .. import util
 from ..errors import InputError
-from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import (BackendRef, HostScope, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec,
+                     upstream_key)
 from ..redact import safe_label
 from ..safe_load import load_structured
 from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE,
                      STREAMED_GRPC_RETRY_NOTE, STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, EnvoyHeaderRules,
                      PanicRule, SourceContext, apply_first_match_order, apply_termination_response_headers,
-                     check_route_budget, choose_main_port, compression_config,
+                     check_route_budget, choose_main_port, compression_config, cookie_attributes,
                      cors_config, cors_origin_star_probe, envoy_cookie_hash, envoy_level_problem, envoy_outlier_passive,
                      envoy_sanitized_headers,
-                     fault_injection_config, hash_on_value,
-                     header_name_ok, header_value_ok, is_gateway_owned_request_header, mapping,
+                     fault_injection_config, hash_cookie_attributes, hash_on_value,
+                     header_name_ok, header_value_ok, is_gateway_owned_request_header, lost_cookie_attributes, mapping,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, request_id_plugin, retry_adds_buffering, retry_buffering_message,
                      retry_from_policy, selection_targets, seq,
                      split_csv, str_list,
                      streaming_body_limit_message)
-from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
-                           ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
-                           LISTENER_FILTER, LOAD_ASSIGNMENT, LOCALITY_ENDPOINTS, REDIRECT, ROUTE, ROUTE_ACTION,
-                           ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, UPGRADE, UPSTREAM_HTTP_OPTIONS,
-                           VIRTUAL_HOST, WEIGHTED_CLUSTERS, MessageFields, field_names)
+from .envoy_fields import (CIRCUIT_BREAKER_THRESHOLDS, CIRCUIT_BREAKERS, CLUSTER, CLUSTER_WEIGHT,
+                           COMMON_HTTP_OPTIONS, COMMON_LB_CONFIG,
+                           COMMON_LB_LOCALITY_WEIGHTED, COMMON_LB_PANIC_THRESHOLD, COMMON_LB_ZONE_AWARE, DATA_SOURCE,
+                           DIRECT_RESPONSE, DIRECT_RESPONSE_BODY, ENDPOINT, EXTENSION, FILTER_CHAIN, HASH_POLICY,
+                           HASH_POLICY_CONNECTION, HASH_POLICY_COOKIE, HASH_POLICY_COOKIE_ATTRIBUTE,
+                           HASH_POLICY_FILTER_STATE, HASH_POLICY_HEADER, HASH_POLICY_QUERY_PARAMETER, HCM,
+                           HEALTH_CHECK, HEALTH_CHECK_CONFIG,
+                           HEALTH_CHECK_GRPC, HEALTH_CHECK_HTTP, HEALTH_CHECK_STATUSES, HEALTH_CHECK_TCP,
+                           HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
+                           LISTENER_FILTER, LOAD_ASSIGNMENT, LOAD_ASSIGNMENT_POLICY, LOCALITY, LOCALITY_ENDPOINTS,
+                           MAX_REFUSED_NAMES, REDIRECT, ROUTE, ROUTE_ACTION,
+                           ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, TLS_PARAMS, UPGRADE,
+                           UPSTREAM_AUTO_SNI, UPSTREAM_CERTIFICATE, UPSTREAM_COMMON_TLS, UPSTREAM_HTTP_OPTIONS,
+                           UPSTREAM_SAN, UPSTREAM_TLS, UPSTREAM_VALIDATION, UPSTREAM_VALIDATION_DEFAULTS,
+                           VIRTUAL_HOST, WEIGHTED_CLUSTERS, MessageFields, field_names, present)
 from .listener_tls import record_listener_tls, restricts_ferrum, version_range
 
 PLATFORM = "envoy"
@@ -140,6 +151,19 @@ def _proto_bool(value: Any) -> bool | None:
     return None
 
 
+def _may_be_true(value: Any) -> bool:
+    """Whether a boolean field is set to anything but ``false``; a value that cannot be read counts as true."""
+    return value is not None and _proto_bool(value) is not False
+
+
+def _message(parent: dict, key: str, problems: list[str]) -> dict:
+    """The nested message ``key``, empty when it is unset. A value that is not a message is added to ``problems``."""
+    value = parent.get(key)
+    if present(value) and not isinstance(value, dict):
+        problems.append(f"{key} cannot be read")
+    return mapping(value)
+
+
 #: Known fields of the TLS messages (``api/envoy/extensions/transport_sockets/tls/v3``). The ones the translator does
 #: not read select certificates or tune sessions; they do not decide which handshakes succeed.
 DOWNSTREAM_TLS_FIELDS = frozenset("""
@@ -153,8 +177,6 @@ COMMON_TLS_FIELDS = frozenset("""
     validation_context_sds_secret_config combined_validation_context alpn_protocols key_log max_send_fragment
     certificate_compression
 """.split())
-TLS_PARAMS_FIELDS = frozenset(("tls_minimum_protocol_version", "tls_maximum_protocol_version", "cipher_suites",
-                               "ecdh_curves"))
 _TLS_PROTOCOLS = ("TLS_AUTO", "TLSv1_0", "TLSv1_1", "TLSv1_2", "TLSv1_3")
 
 
@@ -334,6 +356,35 @@ def _upgrade_enabled(entry: dict) -> bool:
     return entry.get("enabled") is None or _proto_bool(entry["enabled"]) is True
 
 
+def _http_option_holders(raw: dict) -> list[dict]:
+    """The messages of a cluster that set ``upstream_http_protocol_options``: itself or its typed protocol options."""
+    return [holder for holder in (raw, *map(mapping, mapping(raw.get("typed_extension_protocol_options")).values()))
+            if present(holder.get("upstream_http_protocol_options"))]
+
+
+def _same_server_names(raw: dict, targets: list[Target], sni: str | None, auto_host_sni: bool) -> bool:
+    """Whether Envoy and Ferrum send every endpoint of a cluster that has a target the same DNS name as TLS server name.
+
+    Envoy sends ``sni``. With ``auto_host_sni`` the endpoint's ``hostname`` comes first, which is its address when a DNS
+    cluster does not set it. Ferrum sends ``sni``, or the address when there is none.
+    """
+    dns_cluster = str(raw.get("type", "STATIC")).upper() in ("STRICT_DNS", "LOGICAL_DNS")
+    addresses = {(target.host, target.port) for target in targets}
+    endpoints = [mapping(mapping(item).get("endpoint"))
+                 for locality in seq(mapping(raw.get("load_assignment")).get("endpoints"))
+                 for item in seq(mapping(locality).get("lb_endpoints"))]
+    for endpoint in endpoints:
+        socket = mapping(mapping(endpoint.get("address")).get("socket_address"))
+        address = socket.get("address")
+        if not isinstance(address, str) or (address, util.parse_port(socket.get("port_value"))) not in addresses:
+            continue  # it gets no requests from Ferrum
+        hostname = (endpoint.get("hostname") or (address if dns_cluster else None)) if auto_host_sni else None
+        sent = hostname or sni
+        if util.backend_tls_san_kind(sent) != "DNS" or sent.lower() != str(sni or address).lower():
+            return False
+    return bool(addresses)
+
+
 def _only_upstream_codec(filters: Any) -> bool:
     """Whether an upstream HTTP filter chain is empty or holds nothing but Envoy's own terminal codec filter."""
     return all(_kind(item) == "upstream_codec" for item in seq(filters))
@@ -353,6 +404,8 @@ class _Envoy:
         self._cors_config_cache: dict[tuple, tuple[Any, dict | None, str | None]] = {}
         # Hash policy key (as passed to _cluster and part of the upstream key) -> (hash_on, cookie config).
         self._hash_policies: dict[str, tuple[str, dict | None]] = {}
+        # The routes that hash a cookie into a consistent-hashing upstream, with their hash policy key.
+        self._cookie_routes: list[tuple[RouteSpec, str]] = []
 
     def run(self) -> Plan:
         if self.root.get("dynamic_resources"):
@@ -378,8 +431,9 @@ class _Envoy:
         # listener's routes off Ferrum's HTTPS listener (and vice versa) for every host, which also covers TLS
         # listeners that were skipped (RDS, filter_chain_match) after their port and certificate were recorded.
         check_route_budget(len(self.plan.routes), self.ctx.limits)
-        # Counted once the emitter has applied its own refusals.
+        # Run once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
+        self.plan.final_route_reports.append(self._settle_shared_cookies)
         return self.plan
 
     def _report_retry_buffering(self) -> None:
@@ -409,8 +463,8 @@ class _Envoy:
         unsupported = fields.unsupported(message)
         if not unsupported:
             return None
-        return (f"{fields.label} field(s) {field_names(unsupported)} are not supported and can change which requests "
-                "are served or what the backend receives")
+        return (f"{fields.label} field(s) {field_names(unsupported, MAX_REFUSED_NAMES)} are not supported and can "
+                "change which requests are served or what the backend receives")
 
     # -------------------------------------------------------------- listeners
 
@@ -488,7 +542,8 @@ class _Envoy:
                                 "suggested.")
         else:
             version = "v2" if "V1" in disallowed else "v1" if "V2" in disallowed else "auto"
-            self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol is only suggested in ferrum.conf.")
+            self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol is only suggested in ferrum.conf, and "
+                                "not in a cp profile.")
         if config.get("rules") or config.get("pass_through_tlvs"):
             self.report.warning("envoy-proxy-protocol", ref, "PROXY protocol TLV rules are not migrated.")
         if settings.proxy_protocol and settings.proxy_protocol_version != version:
@@ -521,8 +576,8 @@ class _Envoy:
             unsupported = LISTENER_FILTER.unsupported(listener_filter)
             if unsupported:
                 self.report.error("envoy-listener-filter-unsupported", ref,
-                                  f"Listener filter field(s) {field_names(unsupported)} are not migrated; listener "
-                                  "skipped (fail closed).")
+                                  f"Listener filter field(s) {field_names(unsupported, MAX_REFUSED_NAMES)} are not "
+                                  "migrated; listener skipped (fail closed).")
                 return
             kind = _kind(listener_filter)
             if kind == "proxy_protocol":
@@ -604,18 +659,20 @@ class _Envoy:
 
         A field that is set and not known here can decide which handshakes the listener accepts, so it refuses too.
         """
-        common = mapping(config.get("common_tls_context"))
-        params = mapping(common.get("tls_params"))
+        unreadable: list[str] = []
+        common = _message(config, "common_tls_context", unreadable)
+        params = _message(common, "tls_params", unreadable)
+        _message(common, "validation_context", unreadable)
         problem = None
         if config.get("require_sni") is not None and _proto_bool(config["require_sni"]) is not False:
             problem = "require_sni rejects handshakes without a server name, which Ferrum accepts"
-        elif (config.get("common_tls_context") and not common) or (common.get("tls_params") and not params):
-            problem = "common_tls_context or its tls_params cannot be read"
+        elif unreadable:
+            problem = "; ".join(unreadable)
         else:
             unknown = [str(key) for message, known in ((config, DOWNSTREAM_TLS_FIELDS), (common, COMMON_TLS_FIELDS),
-                                                       (params, TLS_PARAMS_FIELDS))
+                                                       (params, TLS_PARAMS.read))
                        for key, value in message.items()
-                       if key not in known and not str(key).startswith("@") and value not in (None, "", [])]
+                       if key not in known and not str(key).startswith("@") and present(value)]
             if unknown:
                 problem = f"{', '.join(safe_label(name, 60) for name in unknown[:4])} is not supported"
         if problem:
@@ -631,15 +688,22 @@ class _Envoy:
         """Record frontend cert paths; return this listener's client CA scope or a refusal reason."""
         common = mapping(config.get("common_tls_context"))
         certs = seq(common.get("tls_certificates"))
-        if certs:
-            cert = mapping(mapping(certs[0]).get("certificate_chain"))
-            key = mapping(mapping(certs[0]).get("private_key"))
+        if len(certs) > 1:
+            self.report.warning("envoy-certificates", ref,
+                                f"The listener has {len(certs)} certificates, and Envoy selects one by server name and "
+                                "key type. Ferrum file mode serves one certificate to every client.",
+                                "Set FERRUM_FRONTEND_TLS_CERT_PATH/KEY_PATH to a certificate that covers all hosts.")
+        for item in certs:
+            cert = mapping(mapping(item).get("certificate_chain"))
+            key = mapping(mapping(item).get("private_key"))
             if isinstance(cert.get("filename"), str) and isinstance(key.get("filename"), str):
                 self.plan.settings.frontend_cert_pairs.append((cert["filename"], key["filename"]))
             else:
+                self.plan.settings.frontend_certs_unread = True
                 self.report.error("envoy-inline-tls", ref, "Inline or SDS certificate material is never migrated or "
                                   "echoed; write it to files and set FERRUM_FRONTEND_TLS_CERT_PATH/KEY_PATH.")
-        elif common.get("tls_certificate_sds_secret_configs"):
+        if not certs and common.get("tls_certificate_sds_secret_configs"):
+            self.plan.settings.frontend_certs_unread = True
             self.report.error("envoy-sds", ref, "SDS certificates are not migrated.")
         self.plan.settings.frontend_tls_expected = True
         validation = mapping(common.get("validation_context"))
@@ -653,8 +717,8 @@ class _Envoy:
                               "convert again.")
             return [], "require_client_certificate has an invalid non-boolean value"
         required = parsed_required is True
-        has_sds_or_combined = bool(common.get("validation_context_sds_secret_config")
-                                   or common.get("combined_validation_context"))
+        has_sds_or_combined = (present(common.get("validation_context_sds_secret_config"))
+                               or present(common.get("combined_validation_context")))
         has_validation = bool(validation) or has_sds_or_combined
         if not required and not has_validation:
             return [], None
@@ -1433,22 +1497,8 @@ class _Envoy:
         if action_problem:
             spec.refuse(action_problem)
         spec.websocket = self._websocket_allowed(action, shared, ref)
-        hash_on = None
-        for policy in seq(action.get("hash_policy")):
-            policy = mapping(policy)
-            if mapping(policy.get("header")).get("header_name"):
-                hash_on = hash_on_value("header", policy["header"]["header_name"])
-                if hash_on is None:
-                    self.report.warning("envoy-hash", ref, "The hash header name is not an HTTP token Ferrum accepts; "
-                                        "round robin is used (stickiness lost).")
-            elif mapping(policy.get("cookie")).get("name"):
-                cookie_hash, cookie_config = envoy_cookie_hash(mapping(policy["cookie"]), self.report, "envoy-hash", ref)
-                if cookie_hash is not None:
-                    hash_on = json.dumps([cookie_hash, cookie_config], sort_keys=True)
-                    self._hash_policies[hash_on] = (cookie_hash, cookie_config)
-            elif mapping(policy.get("connection_properties")).get("source_ip"):
-                hash_on = "ip"
-            break
+        hash_policies = seq(action.get("hash_policy"))
+        hash_on, hash_entry = self._hash_on(spec, hash_policies, ref)
         if isinstance(action.get("cluster"), str):
             backend = self._cluster(action["cluster"], hash_on)
         elif action.get("weighted_clusters"):
@@ -1460,6 +1510,18 @@ class _Envoy:
             spec.refuse(problem)
         spec.backend = backend.get("backend")
         spec.connect_timeout_ms = backend.get("connect")
+        if hash_policies and spec.backend is not None \
+                and self.plan.upstreams[spec.backend.upstream_key].algorithm == "consistent_hashing":
+            if hash_on in self._hash_policies:
+                self._cookie_routes.append((spec, hash_on))
+            cookie = mapping(mapping(hash_policies[hash_entry - 1]).get("cookie"))
+            spec.caveats += lost_cookie_attributes(hash_cookie_attributes(cookie)[1], "envoy-hash", ref)
+            if len(hash_policies) > 1:
+                self.report.warning("envoy-hash", ref,
+                                    f"The route has {len(hash_policies)} hash_policy entries; Envoy combines them, or "
+                                    "uses the later ones when one yields nothing. Ferrum hashes on one key: only entry "
+                                    f"{hash_entry} is used.",
+                                    "Check that this key alone keeps clients on their backend.")
         rewrite = action.get("prefix_rewrite")
         # Envoy treats an empty prefix_rewrite as unset (router config_impl.cc): the path is forwarded unchanged.
         if isinstance(rewrite, str) and rewrite:
@@ -1929,6 +1991,69 @@ class _Envoy:
         spec.refuse(f"active CORS policy cannot be admitted by Ferrum ({problem})")
         return False
 
+    def _hash_on(self, spec: RouteSpec, policies: list, ref: str) -> tuple[str | None, int]:
+        """The key and the number of the first ``hash_policy`` entry that Ferrum can hash on."""
+        hash_on, used = None, 0
+        # A cookie that one entry reads without a ttl belongs to the application, whatever the other entries say.
+        application_cookies = {cookie["name"] for cookie in (mapping(mapping(policy).get("cookie"))
+                                                             for policy in policies)
+                               if cookie.get("ttl") is None and isinstance(cookie.get("name"), str)}
+        for number, policy in enumerate(map(mapping, policies), start=1):
+            header, cookie = mapping(policy.get("header")), mapping(policy.get("cookie"))
+            connection = mapping(policy.get("connection_properties"))
+            for fields, message in ((HASH_POLICY, policy), (HASH_POLICY_HEADER, header), (HASH_POLICY_COOKIE, cookie),
+                                    (HASH_POLICY_CONNECTION, connection),
+                                    (HASH_POLICY_QUERY_PARAMETER, mapping(policy.get("query_parameter"))),
+                                    (HASH_POLICY_FILTER_STATE, mapping(policy.get("filter_state"))),
+                                    *((HASH_POLICY_COOKIE_ATTRIBUTE, item) for item in cookie_attributes(cookie))):
+                problem = self._fields_problem(fields, message, ref)
+                if problem:
+                    spec.refuse(problem)
+            if hash_on is not None:
+                continue
+            used = number
+            if header.get("header_name"):
+                hash_on = hash_on_value("header", header["header_name"])
+                if hash_on is None:
+                    self.report.warning("envoy-hash", ref, "The hash header name is not an HTTP token Ferrum accepts; "
+                                        "without another usable key, round robin is used (stickiness lost).")
+            elif cookie.get("name") and cookie.get("ttl") is not None \
+                    and str(cookie["name"]) in application_cookies:
+                self.report.warning("envoy-hash", ref, "Another hash_policy entry reads the same cookie without a ttl, "
+                                    "so the application sets it. Ferrum would replace it with its own binding, so "
+                                    "cookie hashing was not migrated; without another usable key, round robin is used "
+                                    "(stickiness lost).")
+            elif cookie.get("name"):
+                cookie_hash, cookie_config = envoy_cookie_hash(cookie, hash_cookie_attributes(cookie)[0], self.report,
+                                                               "envoy-hash", ref)
+                if cookie_hash is not None:
+                    hash_on = json.dumps([cookie_hash, cookie_config], sort_keys=True)
+                    self._hash_policies[hash_on] = (cookie_hash, cookie_config)
+            elif connection.get("source_ip"):
+                hash_on = "ip"
+        return hash_on, used
+
+    def _settle_shared_cookies(self) -> None:
+        """Give each upstream the cookie settings of the first route that hashes into it, and report the routes whose
+        settings differ. Only routes that reach the output count: another one must not decide what a live route's
+        clients get. A weighted split also creates the upstreams of its clusters, but does not hash into them."""
+        for spec, hash_on in self._cookie_routes:
+            if spec.skip or spec.refusals or spec.backend is None:
+                continue
+            upstream, wanted = self.plan.upstreams[spec.backend.upstream_key], self._hash_policies[hash_on][1]
+            kept = upstream.hash_on_cookie_config
+            if kept is None:
+                upstream.hash_on_cookie_config = wanted
+            if kept is None or wanted is None or kept == wanted:
+                continue
+            weaker = _cookie_less_restricted(kept, wanted)
+            (self.report.error if weaker else self.report.warning)(
+                "envoy-hash-cookie-conflict", upstream.ref,
+                "Routes hash the same cookie into this cluster with different cookie settings (ttl, path or "
+                "attributes). Ferrum keeps one upstream with the first route's settings so the affinity stays shared"
+                + (", and they restrict the cookie less than this route's" if weaker else "")
+                + "; reconcile the cookie settings manually.")
+
     # ---------------------------------------------------------------- clusters
 
     def _cluster(self, name: str, hash_on: str | None) -> dict:
@@ -1939,27 +2064,19 @@ class _Envoy:
         cluster_type = str(raw.get("type", "STATIC")).upper()
         if raw.get("cluster_type") or cluster_type not in ("STATIC", "STRICT_DNS", "LOGICAL_DNS"):
             return {"problems": [f"cluster {safe_label(name, 48)} uses dynamic or custom discovery"]}
-        targets, problems, left_out, health_refused, locality_dropped = self._endpoints(raw, ref)
-        tls, scheme, setting_problems = self._upstream_tls(raw, ref)
-        setting_problems += self._cluster_problems(raw, ref)
-        problems += setting_problems
-        result: dict[str, Any] = {"problems": problems, "health_refused": health_refused and not setting_problems}
+        targets, problems, left_out, locality_dropped = self._endpoints(raw, ref)
+        tls, scheme, tls_problems = self._upstream_tls(raw, targets, ref)
+        problems += tls_problems + self._cluster_problems(raw, ref)
+        result: dict[str, Any] = {"problems": problems}
         connect = util.proto_duration_ms(raw.get("connect_timeout")) if raw.get("connect_timeout") else 5_000
         result["connect"] = connect
         if problems:
             return result
-        hash_key, cookie_config = self._hash_policies.get(hash_on, (hash_on, None)) if hash_on else (None, None)
+        hash_key = self._hash_policies.get(hash_on, (hash_on, None))[0] if hash_on else None
         # One upstream per cluster and hashing key: routes that hash the same cookie into one cluster share
-        # Envoy's affinity, so they must share one Ferrum upstream (its bindings are per upstream). The first
-        # route's cookie policy is kept and a differing one is reported.
-        key = f"{name}|{hash_key}"
-        existing = self.plan.upstreams.get(key)
-        if existing is not None and existing.hash_on_cookie_config is not None and cookie_config is not None \
-                and existing.hash_on_cookie_config != cookie_config:
-            self.report.warning("envoy-hash-cookie-conflict", ref,
-                                "Routes hash the same cookie into this cluster with different cookie settings (ttl or "
-                                "path). Ferrum keeps one upstream with the first route's settings so the affinity "
-                                "stays shared; reconcile the cookie settings manually.")
+        # Envoy's affinity, so they must share one Ferrum upstream (its bindings are per upstream). Its cookie policy
+        # follows once the routes are final (_settle_shared_cookies).
+        key = upstream_key(name, hash_key)
         if key not in self.plan.upstreams:
             spec = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls,
                                 source_destinations={f"envoy:{name}"})
@@ -1973,12 +2090,22 @@ class _Envoy:
             if policy in ("RING_HASH", "MAGLEV"):
                 if hash_key:
                     spec.algorithm = "consistent_hashing"
-                    spec.hash_on, spec.hash_on_cookie_config = hash_key, cookie_config
+                    spec.hash_on = hash_key
                 else:
-                    self.report.warning("envoy-hash", ref, "Ring-hash without a route hash policy; using round robin.")
+                    self.report.warning("envoy-hash", ref, "Ring-hash without a route hash policy that Ferrum can "
+                                        "use; using round robin.")
             elif policy not in ("ROUND_ROBIN", "LEAST_REQUEST", "RANDOM"):
                 self.report.warning("envoy-lb-policy", ref, "Load-balancing policy has no equivalent; round robin.")
-            spec.health_checks = self._health(raw, ref)
+            weaker: dict[str, None] = {}
+            spec.health_checks = self._health(raw, ref, weaker)
+            spec.caveats += [("error", "envoy-health", ref, message,
+                              "Check that Ferrum's probe fails when the backend must not get requests, or monitor it "
+                              "separately.") for message in weaker]
+            if scheme == "https":
+                spec.caveats += _lost_upstream_sessions(raw, ref)
+            if scheme == "https" and spec.health_checks and spec.health_checks["active"].get("probe_type") != "tcp":
+                # Envoy probes through the cluster's transport socket; a Ferrum probe is plaintext unless told otherwise.
+                spec.health_checks["active"]["use_tls"] = True
             outlier = raw.get("outlier_detection")
             failover = any(util.as_int(mapping(locality).get("priority", 0))
                            for locality in seq(mapping(raw.get("load_assignment")).get("endpoints")))
@@ -2014,12 +2141,26 @@ class _Envoy:
 
     def _cluster_problems(self, raw: dict, ref: str) -> list[str]:
         """Cluster settings that decide which endpoints a request reaches or what is sent to them."""
-        problems = [self._fields_problem(CLUSTER, raw, ref),
+        common_lb = mapping(raw.get("common_lb_config"))
+        panic_threshold = common_lb.get("healthy_panic_threshold")
+        breakers = mapping(raw.get("circuit_breakers"))
+        problems = [self._fields_problem(CLUSTER, raw, ref), self._fields_problem(COMMON_LB_CONFIG, common_lb, ref),
+                    self._fields_problem(COMMON_LB_ZONE_AWARE, mapping(common_lb.get("zone_aware_lb_config")), ref),
+                    self._fields_problem(COMMON_LB_LOCALITY_WEIGHTED,
+                                         mapping(common_lb.get("locality_weighted_lb_config")), ref),
+                    self._fields_problem(COMMON_LB_PANIC_THRESHOLD, mapping(panic_threshold), ref),
+                    self._fields_problem(CIRCUIT_BREAKERS, breakers, ref),
                     self._fields_problem(EXTENSION, mapping(raw.get("transport_socket")), ref)]
+        problems += [self._fields_problem(CIRCUIT_BREAKER_THRESHOLDS, mapping(entry), ref)
+                     for key in ("thresholds", "per_host_thresholds") for entry in seq(breakers.get(key))]
+        if _envoy_panic_threshold(panic_threshold) is None:
+            problems.append("common_lb_config has an invalid healthy_panic_threshold")
         assignment = mapping(raw.get("load_assignment"))
-        problems.append(self._fields_problem(LOAD_ASSIGNMENT, assignment, ref))
+        problems += [self._fields_problem(LOAD_ASSIGNMENT, assignment, ref),
+                     self._fields_problem(LOAD_ASSIGNMENT_POLICY, mapping(assignment.get("policy")), ref)]
         for locality in seq(assignment.get("endpoints")):
-            problems.append(self._fields_problem(LOCALITY_ENDPOINTS, mapping(locality), ref))
+            problems += [self._fields_problem(LOCALITY_ENDPOINTS, mapping(locality), ref),
+                         self._fields_problem(LOCALITY, mapping(mapping(locality).get("locality")), ref)]
             for lb_endpoint in seq(mapping(locality).get("lb_endpoints")):
                 endpoint = mapping(mapping(lb_endpoint).get("endpoint"))
                 socket = mapping(mapping(endpoint.get("address")).get("socket_address"))
@@ -2045,6 +2186,9 @@ class _Envoy:
             problems.append(self._fields_problem(UPSTREAM_HTTP_OPTIONS, options, ref))
             if not _only_upstream_codec(options.get("http_filters")):
                 problems.append("upstream HttpProtocolOptions http_filters change every request sent to the cluster")
+        for holder in _http_option_holders(raw):
+            problems.append(self._fields_problem(
+                UPSTREAM_AUTO_SNI, _message(holder, "upstream_http_protocol_options", problems), ref))
         return list(dict.fromkeys(problem for problem in problems if problem))
 
     def _circuit_breakers(self, raw: Any, ref: str) -> None:
@@ -2063,9 +2207,8 @@ class _Envoy:
                                 " are not migrated: Ferrum file mode has no per-upstream connection, pending-request, "
                                 "active-request or retry concurrency limits.")
 
-    def _endpoints(self, raw: dict, ref: str) -> tuple[list[Target], list[str], int, bool, bool]:
-        """Priority-0 targets, problems, how many priority-0 endpoints were left out for their health status,
-        whether the only problem is that Envoy would not send all of the load to the healthy priority-0 ones, and
+    def _endpoints(self, raw: dict, ref: str) -> tuple[list[Target], list[str], int, bool]:
+        """Priority-0 targets, problems, how many priority-0 endpoints were left out for their health status, and
         whether locality weighting left endpoints out."""
         targets: list[Target] = []
         problems: list[str] = []
@@ -2138,7 +2281,7 @@ class _Envoy:
         if not targets and not problems:
             problems.append("cluster has no endpoints")
         if problems:
-            return targets, problems, 0, False, False
+            return targets, problems, 0, False
         eligible, eligible_localities, left_out = targets, target_localities, 0
         if tiers or any(status != "healthy" for status in statuses):
             # Envoy's per-priority health (weighted_priority_health included) counts host weights, not the
@@ -2147,7 +2290,7 @@ class _Envoy:
             tier_list += [tiers[priority] for priority in sorted(tiers)]
             problem = self._priority_zero_takes_all(raw, tier_list)
             if problem:
-                return targets, [problem], 0, True, False
+                return targets, [problem], 0, False
             keep = [status == "healthy" for status in statuses]
             eligible = [target for target, healthy in zip(targets, keep) if healthy]
             if locality_weighted:
@@ -2165,19 +2308,18 @@ class _Envoy:
                                     "take healthy endpoints out; Ferrum has no standby tier, so they were left out and "
                                     "that fallback is not migrated.")
         if not locality_weighted:
-            return eligible, [], left_out, False, False
+            return eligible, [], left_out, False
         policy = _envoy_lb_policy(raw)
         if not any(locality_weights.get(key) for key in eligible_localities):
             if policy in ("RING_HASH", "MAGLEV"):
                 # Hash-table balancers normalize host weights by locality weight (thread_aware_lb_impl.cc) and
-                # build an empty table when no locality has a weight: Envoy routes nothing. This is not a health
-                # refusal, so it is not reported as one.
+                # build an empty table when no locality has a weight: Envoy routes nothing.
                 return targets, ["locality-weighted hash balancing with no locality load_balancing_weight sends "
-                                 "this cluster no traffic in Envoy"], 0, False, False
+                                 "this cluster no traffic in Envoy"], 0, False
             # Other policies build no locality scheduler and pick among all hosts as usual (RANDOM uniformly).
             if policy == "RANDOM":
-                return [Target(t.host, t.port, 1) for t in eligible], [], left_out, False, False
-            return eligible, [], left_out, False, False
+                return [Target(t.host, t.port, 1) for t in eligible], [], left_out, False
+            return eligible, [], left_out, False
         folded = _locality_weighted_targets(eligible, eligible_localities, locality_weights, policy == "RANDOM")
         dropped = len(folded) < len(eligible)
         dns = str(raw.get("type", "STATIC")).upper() in ("STRICT_DNS", "LOGICAL_DNS")
@@ -2188,7 +2330,7 @@ class _Envoy:
                                 "keeps the static target weights computed from the locality weights (unweighted "
                                 "localities left out), so the split differs while hosts fail health checks, are "
                                 "ejected or resolve to no address.")
-        return folded, [], left_out, False, dropped
+        return folded, [], left_out, dropped
 
     def _priority_zero_takes_all(self, raw: dict, tiers: list[list[tuple[str, int]]]) -> str | None:
         """Check that Envoy sends all of a cluster's load to its healthy priority-0 endpoints (``None``), or return
@@ -2271,12 +2413,12 @@ class _Envoy:
         return ("the healthy endpoints carry only part of the load and Envoy sends the rest to a failover priority, "
                 "which Ferrum does not reproduce")
 
-    def _upstream_tls(self, raw: dict, ref: str) -> tuple[TlsSpec, str, list[str]]:
+    def _upstream_tls(self, raw: dict, targets: list[Target], ref: str) -> tuple[TlsSpec, str, list[str]]:
         if raw.get("transport_socket_matches"):
             return TlsSpec(), "http", ["cluster transport_socket_matches is not migrated"]
-        socket = mapping(raw.get("transport_socket"))
-        if not socket:
+        if not present(raw.get("transport_socket")):
             return TlsSpec(), "http", []
+        socket = mapping(raw["transport_socket"])
         typed_cfg = mapping(socket.get("typed_config"))
         if "@type" in typed_cfg:
             type_url = typed_cfg.get("@type")
@@ -2302,32 +2444,35 @@ class _Envoy:
                 ):
                     return TlsSpec(), "http", []
                 return TlsSpec(), "http", [f"upstream transport_socket {safe_label(kind, 48)} is not supported"]
-        config = mapping(socket.get("typed_config"))
-        common = mapping(config.get("common_tls_context"))
         problems: list[str] = []
-        params = mapping(common.get("tls_params"))
-        if (common.get("tls_params") and not params) \
-                or any(params[key] for key in params if key not in TLS_PARAMS_FIELDS) \
-                or restricts_ferrum(_tls_versions(params), params.get("cipher_suites"), params.get("ecdh_curves")):
-            problems.append("upstream TLS versions, cipher suites, curves or signature algorithms (tls_params) are "
-                            "limited more than Ferrum's, which cannot be set per cluster")
+        config = _message(socket, "typed_config", problems)
+        common = _message(config, "common_tls_context", problems)
+        params = _message(common, "tls_params", problems)
+        validation = _message(common, "validation_context", problems)
+        ca = _message(validation, "trusted_ca", problems)
+        limits = {key: value for key, value in validation.items()
+                  if value not in UPSTREAM_VALIDATION_DEFAULTS.get(key, ())}
+        for fields, message in ((UPSTREAM_TLS, config), (UPSTREAM_COMMON_TLS, common), (TLS_PARAMS, params),
+                                (UPSTREAM_VALIDATION, limits), (DATA_SOURCE, ca)):
+            problem = self._fields_problem(fields, message, ref)
+            if problem:
+                problems.append(problem)
+        if _may_be_true(config.get("enforce_rsa_key_usage")):
+            problems.append("enforce_rsa_key_usage rejects backend certificates by their keyUsage extension, which "
+                            "Ferrum does not check")
+        if restricts_ferrum(_tls_versions(params), params.get("cipher_suites"), params.get("ecdh_curves")):
+            problems.append("upstream TLS versions, cipher suites or curves (tls_params) are limited more than "
+                            "Ferrum's, which cannot be set per cluster")
         tls = TlsSpec(verify=False)
-        validation = mapping(common.get("validation_context"))
-        if common.get("validation_context_sds_secret_config") or common.get("tls_certificate_sds_secret_configs") \
-                or common.get("combined_validation_context"):
+        if any(present(common.get(key)) for key in ("validation_context_sds_secret_config",
+                                                    "tls_certificate_sds_secret_configs",
+                                                    "combined_validation_context")):
             problems.append("SDS or combined TLS validation material is not migrated")
         if validation:
-            extra_validation = [k for k in validation
-                                if k not in ("trusted_ca", "match_subject_alt_names", "match_typed_subject_alt_names")
-                                and validation.get(k)]
-            if extra_validation:
-                problems.append("upstream TLS validation constraints beyond trusted_ca and exact SANs "
-                                f"({', '.join(sorted(extra_validation)[:4])}) are not supported")
-            ca = mapping(validation.get("trusted_ca"))
             if isinstance(ca.get("filename"), str) and ca["filename"].strip():
                 tls.verify = True
                 tls.ca_path = str(ca["filename"])
-            elif ca:
+            elif isinstance(validation.get("trusted_ca"), dict):
                 problems.append("inline or invalid trusted CA material is not migrated")
             sans: list[str] = []
             raw_typed = validation.get("match_typed_subject_alt_names")
@@ -2342,6 +2487,10 @@ class _Envoy:
                 for typed_matcher in typed_sans:
                     if not isinstance(typed_matcher, dict):
                         problems.append("malformed typed SAN matcher")
+                        continue
+                    problem = self._fields_problem(UPSTREAM_SAN, typed_matcher, ref)
+                    if problem:
+                        problems.append(problem)
                         continue
                     san_type = str(typed_matcher.get("san_type", "")).upper()
                     matcher = typed_matcher.get("matcher")
@@ -2384,46 +2533,126 @@ class _Envoy:
             tls.san_allow_list = sans
             if sans:
                 tls.verify = True
-        for cert in seq(common.get("tls_certificates"))[:1]:
-            chain = mapping(mapping(cert).get("certificate_chain"))
-            key = mapping(mapping(cert).get("private_key"))
+        certificates = common.get("tls_certificates")
+        if present(certificates) and not isinstance(certificates, list):
+            problems.append("tls_certificates cannot be read")
+        if len(seq(certificates)) > 1:
+            problems.append("several client certificates (tls_certificates) are not supported")
+        for cert in map(mapping, seq(certificates)):
+            chain = _message(cert, "certificate_chain", problems)
+            key = _message(cert, "private_key", problems)
+            problems += filter(None, [self._fields_problem(UPSTREAM_CERTIFICATE, cert, ref),
+                                      self._fields_problem(DATA_SOURCE, chain, ref),
+                                      self._fields_problem(DATA_SOURCE, key, ref)])
             if isinstance(chain.get("filename"), str) and chain["filename"].strip() \
                     and isinstance(key.get("filename"), str) and key["filename"].strip():
                 tls.client_cert_path, tls.client_key_path = str(chain["filename"]), str(key["filename"])
             else:
                 problems.append("inline client certificate material is never migrated")
-        if isinstance(config.get("sni"), str):
-            tls.sni = config["sni"]
+        if present(config.get("sni")):
+            if isinstance(config["sni"], str):
+                tls.sni = config["sni"]
+            else:
+                problems.append("sni cannot be read")
+        auto = [mapping(holder["upstream_http_protocol_options"]) for holder in _http_option_holders(raw)]
+        if any(_may_be_true(options.get("auto_san_validation")) for options in auto):
+            problems.append("auto_san_validation checks backend certificates against the server name Envoy takes from "
+                            "each request, which Ferrum does not do")
+        if _may_be_true(config.get("auto_sni_san_validation")) and (
+                any(_may_be_true(options.get("auto_sni")) for options in auto)
+                or not _same_server_names(raw, targets, tls.sni, _may_be_true(config.get("auto_host_sni")))):
+            # Ferrum checks the certificate against the server name it sends (src/tls/backend.rs), so it makes the same
+            # check when that name is the one Envoy sends.
+            problems.append("auto_sni_san_validation checks backend certificates against the server name that Envoy "
+                            "sends, which is not known or not the one that Ferrum would send")
         return tls, "https", problems
 
-    def _health(self, raw: dict, ref: str) -> dict | None:
-        for check in seq(raw.get("health_checks")):
-            check = mapping(check)
-            http = mapping(check.get("http_health_check"))
-            path = http.get("path")
-            if not isinstance(path, str):
-                continue
-            if not path.startswith("/") or len(path.encode("utf-8")) > util.MAX_BACKEND_PATH_LENGTH \
-                    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
-                self.report.warning("envoy-health", ref, "Active health check path is not representable; omitted.")
+    def _health(self, raw: dict, ref: str, weaker: dict[str, None]) -> dict | None:
+        """The active health check. ``weaker`` collects how it proves less than the source's."""
+        checks = [mapping(check) for check in seq(raw.get("health_checks"))]
+        if len(checks) > 1:
+            weaker[f"The cluster has {len(checks)} health checks. Ferrum can run one: the first that it "
+                   "supports."] = None
+        for check in checks:
+            probe = self._probe(check, weaker)
+            if probe is None:
                 continue
             raw_healthy = check.get("healthy_threshold")
             raw_unhealthy = check.get("unhealthy_threshold")
             healthy_thr = 1 if raw_healthy is None else _proto_uint32(raw_healthy)
             unhealthy_thr = 1 if raw_unhealthy is None else _proto_uint32(raw_unhealthy)
             if not healthy_thr or not unhealthy_thr:
-                self.report.warning("envoy-health", ref,
-                                    "Active health check healthy_threshold/unhealthy_threshold is zero or invalid; "
-                                    "omitted.")
+                weaker["The active health check's healthy_threshold or unhealthy_threshold is zero or invalid. "
+                       + _CHECK_OMITTED] = None
                 continue
-            entry = {"http_path": path,
+            entry = {**probe,
                      "interval_seconds": max(1, min((util.proto_duration_ms(check.get("interval")) or 10_000) // 1000, 3600)),
                      "timeout_ms": max(1, min(util.proto_duration_ms(check.get("timeout")) or 5_000, util.MAX_TIMEOUT_MS)),
                      "healthy_threshold": max(1, min(healthy_thr, 10_000)),
                      "unhealthy_threshold": max(1, min(unhealthy_thr, 10_000))}
-            self.report.warning("envoy-health", ref, "Active health checks mapped approximately.")
+            criteria, unmapped = _unmapped_health_fields(check, raw)
+            tcp = probe.get("probe_type") == "tcp"
+            if unmapped:
+                asks = "" if tcp else (" It asks the target address" + (" with GET" if "http_path" in probe else "")
+                                       + ", so its result can differ.")
+                self.report.warning("envoy-health", ref, "Active health checks mapped approximately. Ferrum's probe "
+                                    f"has no setting for {unmapped}.{asks}",
+                                    "Check that Ferrum's probe passes and fails when the source's check does.")
+            else:
+                self.report.warning("envoy-health", ref, "Active health checks mapped approximately.")
+            if unhealthy_thr > 1 and not tcp:
+                # HealthCheckerImplBase setUnhealthy counts network failures and retriable statuses only.
+                self.report.warning("envoy-health", ref,
+                                    "unhealthy_threshold is copied, but Ferrum counts every failed probe toward it. "
+                                    "Envoy takes an endpoint out at once when it answers a probe with a failure other "
+                                    "than one of the retriable_statuses.",
+                                    "Lower unhealthy_threshold if such an endpoint must leave the rotation sooner.")
+            lowered = [name for name, value in (("healthy_threshold", healthy_thr),
+                                                ("unhealthy_threshold", unhealthy_thr)) if value > 10_000]
+            if lowered:
+                self.report.warning("envoy-health", ref, f"The active health check's {' and '.join(lowered)} was "
+                                    "lowered to 10000, Ferrum's maximum.")
+            if tcp and _kind(raw.get("transport_socket")) == "tls":
+                criteria = "the TLS handshake" + (f"; {criteria}" if criteria else "")
+            if criteria:
+                weaker[("Ferrum's TCP probe only opens a connection. " if tcp else "")
+                       + f"Ferrum's health check cannot include {criteria}, so an endpoint that fails the source's "
+                         "check can keep getting requests."] = None
+            panic = _envoy_panic_rule(raw)
+            if panic.fails or panic.threshold == 0:
+                weaker["Envoy answers 503 when "
+                       + ("too few endpoints are healthy (fail_traffic_on_panic)" if panic.fails and panic.threshold
+                          else "no endpoint is healthy (healthy_panic_threshold 0)")
+                       + ". Ferrum has no such limit: it uses the healthy endpoints that are left, and all endpoints "
+                         "when none is healthy."] = None
             return {"active": entry}
         return None
+
+    def _probe(self, check: dict, weaker: dict[str, None]) -> dict | None:
+        """What Ferrum probes for this check, or None when it has no such probe (reported)."""
+        if isinstance(check.get("tcp_health_check"), dict):
+            return {"probe_type": "tcp"}
+        if isinstance(check.get("grpc_health_check"), dict):
+            probe: dict[str, Any] = {"probe_type": "grpc"}
+            service = check["grpc_health_check"].get("service_name")
+            if isinstance(service, str) and service:
+                probe["grpc_service_name"] = service
+            return probe
+        http = mapping(check.get("http_health_check"))
+        path = http.get("path")
+        if not isinstance(path, str):
+            weaker["The active health check is not an HTTP, TCP or gRPC check that Ferrum can run. "
+                   + _CHECK_OMITTED] = None
+            return None
+        if not path.startswith("/") or len(path.encode("utf-8")) > util.MAX_BACKEND_PATH_LENGTH \
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+            weaker["The active health check's path is not representable. " + _CHECK_OMITTED] = None
+            return None
+        statuses = _expected_statuses(http.get("expected_statuses"))
+        if statuses is None:
+            weaker["The active health check's expected_statuses is invalid. " + _CHECK_OMITTED] = None
+            return None
+        return {"http_path": path, "healthy_status_codes": statuses}
 
     def _weighted(self, weighted: dict, spec: RouteSpec, hash_on: str | None) -> dict:
         parts: list[tuple[int, list[Target]]] = []
@@ -2440,30 +2669,25 @@ class _Envoy:
             child_problem = self._fields_problem(CLUSTER_WEIGHT, child, spec.ref)
             if child_problem:
                 problems.append(child_problem)
+            raw_weight = child.get("weight")
+            weight = 0 if raw_weight is None else _proto_uint32(raw_weight)
+            if weight == 0 and not weighted.get("runtime_key_prefix"):
+                # Envoy never sends this cluster a request, so what it would do with one does not matter.
+                continue
             if any(child.get(k) for k in ("request_headers_to_add", "request_headers_to_remove",
                                           "response_headers_to_add", "response_headers_to_remove",
                                           "typed_per_filter_config", "per_filter_config", "host_rewrite_literal")):
                 problems.append("per-cluster header, host-rewrite or filter overrides in weighted clusters")
             result = self._cluster(str(child.get("name")), hash_on)
-            if result.get("health_refused") and not weighted.get("runtime_key_prefix") \
-                    and (child.get("weight") is None or _proto_uint32(child["weight"]) == 0):
-                # Envoy sends a zero-weight cluster no requests, so how it would spread them does not matter.
-                continue
             problems += result["problems"]
             if result.get("backend") is None:
                 continue
             first = first or result
             keys.add(result["tls_key"])
             connects.add(result.get("connect"))
-            raw_weight = child.get("weight")
-            if raw_weight is None:
-                weight = 0
-            else:
-                parsed_weight = _proto_uint32(raw_weight)
-                if parsed_weight is None:
-                    problems.append("weighted cluster has an invalid weight")
-                    continue
-                weight = parsed_weight
+            if weight is None:
+                problems.append("weighted cluster has an invalid weight")
+                continue
             parts.append((weight, selection_targets(self.plan.upstreams[result["backend"].upstream_key])))
             if weight > 0:
                 live.append(result)
@@ -2472,7 +2696,7 @@ class _Envoy:
         if len(connects) > 1:
             problems.append("weighted clusters differ in connect_timeout")
         if problems or first is None:
-            return {"problems": problems or ["weighted clusters are empty"]}
+            return {"problems": problems or ["weighted clusters send no traffic anywhere"]}
         if len(live) == 1:
             # Only one cluster receives traffic: route to it as it is, with its own upstream policy.
             return {"problems": [], "backend": live[0]["backend"], "connect": live[0].get("connect")}
@@ -2483,6 +2707,20 @@ class _Envoy:
             self.report.warning("envoy-outlier-weighted", spec.ref,
                                 "The weighted clusters' outlier detection applies to each cluster's own hosts; Ferrum "
                                 "serves the split from one merged upstream, so it was not migrated for this route.")
+        members = [self.plan.upstreams[r["backend"].upstream_key] for r in live]
+        checks = [(member.health_checks or {}).get("active") for member in members]
+        shared_check = checks[0] if all(check == checks[0] for check in checks) else None
+        if shared_check is None and any(seq(self.clusters[member.name].get("health_checks")) for member in members):
+            spec.caveats.append((
+                "error", "envoy-health", spec.ref,
+                "The weighted clusters' active health checks are not migrated for this route: Ferrum serves the split "
+                "from one merged upstream with one check, and the clusters do not have the same one. Endpoints that "
+                "fail their check keep getting requests.",
+                "Add health_checks.active to the merged upstream if one check fits all its targets."))
+        if any(self.plan.upstreams[r["backend"].upstream_key].algorithm == "consistent_hashing" for r in live):
+            self.report.warning("envoy-hash", spec.ref,
+                                "Each weighted cluster hashes over its own hosts; Ferrum serves the split from one "
+                                "merged upstream with weighted round robin, so stickiness is lost for this route.")
         targets, approximate, cycle_distorts = merged
         if approximate:
             self.report.warning("envoy-weights", spec.ref, *WEIGHTS_ROUNDED)
@@ -2494,10 +2732,14 @@ class _Envoy:
         key = "weighted:" + json.dumps([sorted([t.host, t.port, t.weight] for t in targets), base.tls.key(),
                                         sorted(destinations)])
         if key not in self.plan.upstreams:
+            # A split can name a cluster more than once.
+            caveats = list(dict.fromkeys(entry for member in members for entry in member.caveats))
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{spec.name}-weighted", ref=spec.ref,
                                                     targets=targets, tls=base.tls, algorithm="weighted_round_robin",
                                                     source_destinations=destinations,
-                                                    cycle_distorts=False)
+                                                    health_checks={"active": dict(shared_check)}
+                                                    if shared_check else None,
+                                                    cycle_distorts=False, caveats=caveats)
         # Routes with other shares can round to the same weights; one of them outside the tolerance is reported.
         self.plan.upstreams[key].cycle_distorts |= cycle_distorts
         return {"problems": [], "backend": BackendRef(scheme=first["backend"].scheme, upstream_key=key),
@@ -2514,6 +2756,101 @@ _DENOMINATOR_ENUM = {0: 100, 1: 10_000, 2: 1_000_000}
 
 _ENVOY_LB_POLICY_NUMBERS = {0: "ROUND_ROBIN", 1: "LEAST_REQUEST", 2: "RING_HASH", 3: "RANDOM", 5: "MAGLEV",
                             6: "CLUSTER_PROVIDED", 7: "LOAD_BALANCING_POLICY_CONFIG"}
+
+
+def _lost_upstream_sessions(raw: dict, ref: str) -> list[ReportEntry]:
+    """The session and protocol limits of a cluster's UpstreamTlsContext that Ferrum has no setting for."""
+    config = mapping(mapping(raw["transport_socket"]).get("typed_config"))
+    lost: list[ReportEntry] = []
+    if config.get("max_session_keys") is not None and not _proto_uint32(config["max_session_keys"]):
+        lost.append(("error", "envoy-upstream-tls", ref,
+                     "max_session_keys turns TLS session resumption off, so Envoy makes a full handshake for every new "
+                     "connection, with the certificate check that the cluster configures. Ferrum resumes sessions, "
+                     "which skips that, and has no setting for it.",
+                     "Turn session resumption off in the backend, or accept resumed sessions."))
+    protocols = mapping(config.get("common_tls_context")).get("alpn_protocols")
+    listed = {str(name) for name in seq(protocols)}
+    if present(protocols) and "h2" not in listed:
+        lost.append(("error", "envoy-upstream-tls", ref,
+                     "alpn_protocols does not list h2. Ferrum offers h2 and http/1.1, so the backend can select "
+                     "HTTP/2.",
+                     "Set pool_enable_http2 to false on the migrated routes, turn HTTP/2 off in the backend, or accept "
+                     "HTTP/2 to it."))
+    elif present(protocols) and listed != {"h2", "http/1.1"}:
+        lost.append(("warning", "envoy-upstream-tls", ref,
+                     "alpn_protocols is not migrated. Ferrum offers h2 and http/1.1, and the backend selects the "
+                     "version.", None))
+    return lost
+
+
+def _expected_statuses(raw: Any) -> list[int] | None:
+    """The codes of Envoy's half-open ``expected_statuses`` ranges, 200 alone when there are none; None if invalid."""
+    if raw is not None and not isinstance(raw, list):
+        return None
+    codes: set[int] = set()
+    for item in seq(raw):
+        start, end = (util.as_int(mapping(item).get(key)) for key in ("start", "end"))
+        if start is None or end is None or not 100 <= start < end <= 600:
+            return None
+        codes.update(range(start, end))
+    return sorted(codes) or [200]
+
+
+_CHECK_OMITTED = "It is not migrated, so endpoints that fail it keep getting requests."
+#: Values that ask for what Ferrum's HTTP probe does anyway (enum names and numbers).
+_ENVOY_PROBE_DEFAULTS = {"method": ("METHOD_UNSPECIFIED", "GET", 0, 1), "codec_client_type": ("HTTP1", 0)}
+
+
+def _unmapped_health_fields(check: dict, raw: dict) -> tuple[str, str]:
+    """The set fields of a health check and its endpoints that Ferrum's probe has no setting for, named by message:
+    those that can decide what counts as healthy, and those that change how or when the probe is sent."""
+    http = {key: value for key, value in mapping(check.get("http_health_check")).items()
+            if value not in _ENVOY_PROBE_DEFAULTS.get(key, ())}
+    messages = [(HEALTH_CHECK, check), (HEALTH_CHECK_HTTP, http),
+                (HEALTH_CHECK_TCP, mapping(check.get("tcp_health_check"))),
+                (HEALTH_CHECK_GRPC, mapping(check.get("grpc_health_check"))),
+                *((HEALTH_CHECK_STATUSES, mapping(item)) for item in seq(http.get("expected_statuses")))]
+    for locality in map(mapping, seq(mapping(raw.get("load_assignment")).get("endpoints"))):
+        if util.as_int(locality.get("priority", 0)):
+            continue  # Failover endpoints are not migrated.
+        for lb_endpoint in map(mapping, seq(locality.get("lb_endpoints"))):
+            endpoint = mapping(lb_endpoint.get("endpoint"))
+            config = dict(mapping(endpoint.get("health_check_config")))
+            socket = mapping(mapping(endpoint.get("address")).get("socket_address"))
+            if config.get("port_value") in (0, socket.get("port_value")):
+                config.pop("port_value", None)
+            messages.append((HEALTH_CHECK_CONFIG, config))
+    criteria: dict[str, set[str]] = {}
+    transport: dict[str, set[str]] = {}
+    for fields, message in messages:
+        criteria.setdefault(fields.label, set()).update(fields.unsupported(message))
+        transport.setdefault(fields.label, set()).update(fields.dropped(message))
+    if _proto_bool(check.get("reuse_connection")) is False:
+        transport[HEALTH_CHECK.label].add("reuse_connection")
+    first, second = ("; ".join(f"{label} field(s) {field_names(sorted(found))}" for label, found in names.items()
+                               if found) for names in (criteria, transport))
+    return first, second
+
+
+def _cookie_less_restricted(kept: dict, wanted: dict) -> bool:
+    """Whether a browser sends the sticky cookie with the ``kept`` settings where the ``wanted`` ones forbid it.
+
+    RFC 6265: without a domain only the host that set the cookie gets it, a domain covers its subdomains, and a path
+    covers the paths below it. Browsers treat a missing ``SameSite`` as ``Lax`` or as ``None``.
+    """
+    if wanted.get("secure") is True and kept.get("secure") is not True:
+        return True
+    kept_site, wanted_site = ({"None": 0, "Lax": 2, "Strict": 3}.get(config.get("same_site"), 1)
+                              for config in (kept, wanted))
+    if kept_site < wanted_site:
+        return True
+    kept_domain, wanted_domain = (config.get("domain", "").lower().lstrip(".") for config in (kept, wanted))
+    if kept_domain and kept_domain != wanted_domain \
+            and not (wanted_domain and kept_domain.endswith("." + wanted_domain)):
+        return True
+    kept_path, wanted_path = kept["path"], wanted["path"]
+    return kept_path != wanted_path \
+        and not kept_path.startswith(wanted_path if wanted_path.endswith("/") else wanted_path + "/")
 
 
 def _envoy_lb_policy(raw: dict) -> str:
@@ -2589,6 +2926,8 @@ def _envoy_panic_threshold(value: Any) -> int | None:
     if value is None:
         return 50
     raw = value.get("value", 0.0) if isinstance(value, dict) and set(value) <= {"value"} else None
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)?", raw):  # ProtoJSON also accepts numbers as strings
+        raw = float(raw)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not 0.0 <= raw <= 100.0:
         return None
     return int(raw + 0.5)

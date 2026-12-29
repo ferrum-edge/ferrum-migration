@@ -4,17 +4,21 @@ Budgets are deliberately generous for slow CI runners; the point is to catch
 accidental quadratic-or-worse behavior and unbounded resource use.
 """
 
+import json
 import time
 import unittest
 
 import yaml
 
 from helpers import assert_structurally_valid, migrate
+from test_envoy import minimal_bootstrap
 
 from ferrum_migration.errors import InputError
 from ferrum_migration.limits import Limits
 
 BUDGET_SECONDS = 90
+#: For inputs that a linear converter reads in a second or two and a quadratic one in more than half a minute.
+LINEAR_SECONDS = 20
 
 
 class LoadTest(unittest.TestCase):
@@ -50,6 +54,39 @@ class LoadTest(unittest.TestCase):
         text = f"http {{ server {{ listen 80; server_name big.example.com; {locations} }} }}"
         result = self.timed("nginx", text, fmt="nginx")
         self.assertEqual(result.stats["migrated_routes"], 1500)
+
+    def test_large_nginx_inherited_headers(self):
+        # Every location answers itself and inherits the same headers; they are read and reported once.
+        headers = "\n".join(f"add_header X-H-{i:05d} $request_id always;" for i in range(20_000))
+        locations = "\n".join(f"location /p-{i:05d}/ {{ deny all; }}" for i in range(1500))
+        text = f"http {{ server {{ listen 80; server_name big.example.com; {headers} {locations} }} }}"
+        start = time.perf_counter()
+        _result, report, _plan = migrate("nginx", text, fmt="nginx")
+        self.assertLess(time.perf_counter() - start, BUDGET_SECONDS)
+        self.assertEqual(sum(c.code == "nginx-add-header" for c in report.caveats), 1)
+
+    def test_large_nginx_repeated_list_header(self):
+        # On the backend's responses, and on the redirect of the bare path, where a value has a size limit.
+        lines = "\n".join(f"add_header Cache-Control private-{i:06d}-{'x' * 30} always;" for i in range(150_000))
+        text = f"""http {{ server {{ listen 80; server_name big.example.com;
+          location /x/ {{ proxy_pass http://b.internal:8080; {lines} }} }} }}"""
+        start = time.perf_counter()
+        result, _report, _plan = migrate("nginx", text, fmt="nginx")
+        self.assertLess(time.perf_counter() - start, LINEAR_SECONDS)
+        self.assertGreater(result.stats["refused_routes"], 0)  # the joined value is larger than Ferrum accepts
+
+    def test_large_envoy_hash_policy(self):
+        count = 120_000
+        doc = minimal_bootstrap({"prefix": "/"})
+        doc["static_resources"]["clusters"][0]["lb_policy"] = "RING_HASH"
+        hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+        hcm["route_config"]["virtual_hosts"][0]["routes"][0]["route"]["hash_policy"] = [
+            *({"cookie": {"name": f"c{i}"}} for i in range(count)),
+            *({"cookie": {"name": f"c{count - 1 - i % 9}", "ttl": "0s"}} for i in range(count))]
+        start = time.perf_counter()
+        result, _report, _plan = migrate("envoy", json.dumps(doc), fmt="json", limits=Limits(max_nodes=2_000_000))
+        self.assertLess(time.perf_counter() - start, LINEAR_SECONDS)
+        self.assertEqual(result.config["upstreams"][0]["algorithm"], "round_robin")
 
     def test_large_traefik(self):
         routers = {f"r{i}": {"rule": f"Host(`h{i}.example.com`) && PathPrefix(`/p`)", "service": "s"}

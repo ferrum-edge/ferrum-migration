@@ -458,9 +458,17 @@ class RealIpScopeTest(unittest.TestCase):
         env = render_env(conf, "file")
         self.assertIn(f"FERRUM_TRUSTED_PROXIES={proxies}", env.splitlines())
 
+    def assert_reported(self, report, header):
+        """The report names the header setting only when the profile sets it."""
+        text = [item.message for item in report.caveats if item.code == "nginx-real-ip" and "requires" in item.message]
+        self.assertEqual(len(text), 1)
+        self.assertIn("FERRUM_TRUSTED_PROXIES", text[0])
+        self.assertEqual("FERRUM_REAL_IP_HEADER" in text[0], header)
+
     def test_server_scope_real_ip_with_access_rules_gets_active_settings(self):
         report, conf, result = self.convert(server_extra=self.XFF)
         self.assert_active(conf, "10.99.0.0/24")
+        self.assert_reported(report, header=False)
         self.assertEqual(self.refused(report), [])
         self.assertIn("nginx-real-ip-scope", codes(report, "warning"))
         status, names = self.admin_restricted(result)
@@ -478,6 +486,7 @@ class RealIpScopeTest(unittest.TestCase):
             }
         """)
         self.assert_active(conf, "10.99.0.0/24", "X-Real-IP")
+        self.assert_reported(report, header=True)
         self.assertIn("nginx-real-ip-scope", codes(report, "warning"))
 
     def test_http_scope_real_ip_with_access_rules_gets_active_settings(self):
@@ -498,6 +507,15 @@ class RealIpScopeTest(unittest.TestCase):
         self.assertIn("REQUIRED on every data plane", conf)
         _report, conf, _result = self.convert(http_extra=self.XFF, mode="dp")
         self.assertIn("FERRUM_TRUSTED_PROXIES=10.99.0.0/24", conf.splitlines())
+
+    def test_suggestions_are_not_written_for_a_control_plane(self):
+        plain = "server { listen 80; server_name b.example.test; location / { proxy_pass http://b.internal; } }"
+        for mode, written in (("file", True), ("dp", True), ("cp", False)):
+            with self.subTest(mode=mode):
+                report, conf, _result = self.convert(http_extra=self.XFF, servers=plain, mode=mode)
+                self.assertEqual("FERRUM_TRUSTED_PROXIES" in conf, written)
+                messages = [item.message for item in report.caveats if item.code == "nginx-real-ip"]
+                self.assertEqual(["not in a cp profile" in message for message in messages], [True])
 
     def test_scopes_that_disagree_refuse_the_routes_behind_proxies(self):
         report, conf, result = self.convert(servers=f"""

@@ -325,6 +325,7 @@ class _Tyk:
             if isinstance(cert, str) and isinstance(key, str) and cert and key:
                 settings.frontend_cert_pairs.append((cert, key))
         if fields.is_set(options.get("ssl_certificates")):
+            settings.frontend_certs_unread = True
             self.report.warning("tyk-certificates", "tyk.conf",
                                 "The gateway takes server certificates from Tyk's certificate store "
                                 "(ssl_certificates). They were not migrated.",

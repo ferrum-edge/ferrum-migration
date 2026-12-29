@@ -13,9 +13,10 @@ from typing import Any, NamedTuple
 from .. import matching, util
 from ..errors import InputError
 from ..limits import Limits
-from ..model import PluginSpec, RouteSpec, Target, UpstreamSpec
+from ..model import PluginSpec, ReportEntry, RouteSpec, Target, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..report import Report
+from .envoy_fields import MAX_REFUSED_NAMES, field_names
 
 
 @dataclass
@@ -414,13 +415,48 @@ def replaced_prefix_keeps_double_slash(kind: str, source_path: str | None, rewri
     return path != "/" and not path.endswith("/") and rewrite.endswith("/")
 
 
-def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tuple[str | None, dict | None]:
+def cookie_attributes(cookie: dict) -> list[dict]:
+    """The ``attributes`` entries of a hash cookie."""
+    raw = cookie.get("attributes")
+    return [mapping(item) for item in (raw if isinstance(raw, list) else [raw] if raw else [])]
+
+
+def hash_cookie_attributes(cookie: dict) -> tuple[dict[str, Any], list[str]]:
+    """The Ferrum settings for a hash cookie's ``attributes``, and the names of those that Ferrum cannot set."""
+    config: dict[str, Any] = {}
+    lost: set[str] = set()
+    for attribute in cookie_attributes(cookie):
+        name, value = str(attribute.get("name") or "unnamed"), attribute.get("value")
+        kind, same_site = name.lower(), value.capitalize() if isinstance(value, str) else ""
+        if kind == "secure":
+            config["secure"] = True
+        elif kind == "samesite" and same_site in ("Strict", "Lax", "None"):
+            config["same_site"] = same_site
+        elif kind == "domain" and cookie_domain_ok(value):
+            config["domain"] = value
+        elif kind != "httponly":  # the source always sets it, and so does Ferrum
+            lost.add(name)
+    return config, sorted(lost)
+
+
+def lost_cookie_attributes(lost: list[str], code: str, ref: str) -> list[ReportEntry]:
+    """For a route whose hash cookie Ferrum issues, name the ``attributes`` it is sent without."""
+    if not lost:
+        return []
+    return [("error", code, ref, f"The hash cookie attribute(s) {field_names(lost, MAX_REFUSED_NAMES)} are not "
+             "migrated: Ferrum sends its cookie without them, so a restriction they set is lost.",
+             "Check that the cookie may be sent without them.")]
+
+
+def envoy_cookie_hash(cookie: dict, attributes: dict[str, Any], report: Report, code: str,
+                      ref: str) -> tuple[str | None, dict | None]:
     """Envoy ``hash_policy.cookie`` / Istio ``consistentHash.httpCookie`` into Ferrum cookie hashing.
 
-    Returns ``(hash_on, hash_on_cookie_config)``, or ``(None, None)`` (the caller falls back to round
-    robin; this function reports why). Envoy (``source/common/http/hash_policy.cc``) generates the
-    cookie only when ``ttl`` is set: ``Max-Age`` is the ttl's whole seconds, and a ttl under one second
-    (zero included) gives a session cookie; the cookie is ``HttpOnly`` with the configured ``path``.
+    Returns ``(hash_on, hash_on_cookie_config)``, or ``(None, None)`` (this function reports why; the caller
+    uses another key if the source has one, and round robin otherwise). Envoy
+    (``source/common/http/hash_policy.cc``) generates the cookie only when ``ttl`` is set: ``Max-Age`` is the ttl's
+    whole seconds, and a ttl under one second (zero included) gives a session cookie; the cookie is ``HttpOnly`` with
+    the configured ``path`` and ``attributes`` (their Ferrum settings, see ``hash_cookie_attributes``).
 
     Without ``ttl`` the source only reads a cookie the application owns and hashes its value. Ferrum
     cannot do that: its cookie hashing resolves a gateway-issued binding, and a value it did not issue
@@ -429,14 +465,14 @@ def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tupl
     """
     hash_on = hash_on_value("cookie", cookie.get("name"))
     if hash_on is None:
-        report.warning(code, ref, "The hash cookie name is not an HTTP token Ferrum accepts; round robin is used "
-                                  "(stickiness lost).")
+        report.warning(code, ref, "The hash cookie name is not an HTTP token Ferrum accepts; without another usable "
+                                  "key, round robin is used (stickiness lost).")
         return None, None
     if cookie.get("ttl") is None:
         report.warning(code, ref, "The source hashes on a cookie the application sets and never issues one. Ferrum "
                                   "would replace that cookie with its own binding (overwriting, for example, an "
-                                  "application session), so cookie hashing was not migrated: round robin is used "
-                                  "(stickiness lost).")
+                                  "application session), so cookie hashing was not migrated; without another "
+                                  "usable key, round robin is used (stickiness lost).")
         return None, None
     config: dict[str, Any] = {"path": "/", "http_only": True}
     path = cookie.get("path")
@@ -449,8 +485,7 @@ def envoy_cookie_hash(cookie: dict, report: Report, code: str, ref: str) -> tupl
     else:
         report.warning(code, ref, "The hash cookie has no path, so the source's cookie takes the browser's default "
                                   "path; Ferrum's sticky cookie uses Path=/.")
-    if cookie.get("attributes"):
-        report.warning(code, ref, "Extra hash cookie attributes are not migrated.")
+    config.update(attributes)
     ttl_ms = util.proto_duration_ms(cookie.get("ttl"))
     if ttl_ms is None:
         config["session_cookie"] = True
@@ -602,8 +637,8 @@ def static_credential_problem(kind: str, name: str, value: Any) -> str | None:
         return None
     if isinstance(value, str) and _TEMPLATE_ONLY.fullmatch(value):
         return None
-    return (f"{kind} {name.lower()} sets a static credential-like value, which is never copied into the output "
-            "(fail closed; configure it in Ferrum from a secret source)")
+    return (f"{kind} {safe_label(name.lower(), 40)} sets a static credential-like value, which is never copied into "
+            "the output (fail closed; configure it in Ferrum from a secret source)")
 
 
 def request_header_rule(op: str, key: Any, value: Any = None, new_key: Any = None) -> tuple[dict | None, str | None]:
@@ -614,9 +649,9 @@ def request_header_rule(op: str, key: Any, value: Any = None, new_key: Any = Non
         return None, "x-ferrum-hops is Ferrum's loop guard and cannot be changed"
     if op in ("add", "update"):
         if is_gateway_owned_request_header(name):
-            return None, f"header {name} is owned by Ferrum and cannot be set"
+            return None, f"header {safe_label(name, 40)} is owned by Ferrum and cannot be set"
         if not header_value_ok(value):
-            return None, f"header {name} has a value Ferrum cannot represent"
+            return None, f"header {safe_label(name, 40)} has a value Ferrum cannot represent"
         problem = static_credential_problem("request header", key, value)
         if problem:
             return None, problem
@@ -628,7 +663,7 @@ def request_header_rule(op: str, key: Any, value: Any = None, new_key: Any = Non
             return None, "invalid rename destination"
         destination = new_key.lower()
         if is_gateway_owned_request_header(destination):
-            return None, f"header {destination} is owned by Ferrum and cannot be a rename destination"
+            return None, f"header {safe_label(destination, 40)} is owned by Ferrum and cannot be a rename destination"
         return {"operation": "rename", "target": "header", "key": name, "new_key": destination}, None
     return None, f"unsupported header operation {op}"
 
@@ -682,19 +717,29 @@ def query_rule(op: str, key: Any, value: Any = None, new_key: Any = None) -> tup
     return None, f"unsupported query operation {op}"
 
 
+def _response_header_problem(key: Any, value: Any) -> str | None:
+    """Why Ferrum cannot give a response header this value, or None. The text does not contain the name."""
+    if not header_name_ok(key):
+        return "the header name is invalid"
+    name = key.lower()
+    if name in PROTOCOL_MANAGED_RESPONSE_HEADERS or fold(name).startswith("x-ferrum-") \
+            or name in ("x-gateway-error", "x-gateway-upstream-status"):
+        return "Ferrum manages the header itself"
+    if not header_value_ok(value):
+        return "the value has characters Ferrum does not accept"
+    if static_credential_problem("response header", key, value):
+        return "the value looks like a credential, which is never copied into the output"
+    return None
+
+
 def response_header_rule(op: str, key: Any, value: Any = None, new_key: Any = None) -> tuple[dict | None, str | None]:
     if not header_name_ok(key):
         return None, "invalid header name"
     name = key.lower()
     if op in ("add", "update"):
-        if name in PROTOCOL_MANAGED_RESPONSE_HEADERS or fold(name).startswith("x-ferrum-") \
-                or name in ("x-gateway-error", "x-gateway-upstream-status"):
-            return None, f"response header {name} is managed by Ferrum"
-        if not header_value_ok(value):
-            return None, f"response header {name} has a value Ferrum cannot represent"
-        problem = static_credential_problem("response header", key, value)
+        problem = _response_header_problem(key, value)
         if problem:
-            return None, problem
+            return None, f"response header {safe_label(name, 40)}: {problem}"
         return {"operation": op, "target": "header", "key": name, "value": value}, None
     if op == "remove":
         return {"operation": "remove", "target": "header", "key": name}, None
@@ -903,8 +948,8 @@ def apply_termination_response_headers(
                 ct_removed = True
                 continue
             if lower in _TERMINATION_UNREMOVABLE_HEADERS or lower.startswith(("x-ferrum-", "grpc-")):
-                spec.refuse(f"removing response header {lower} on local response cannot be reproduced by "
-                            "Ferrum request_termination")
+                spec.refuse(f"removing response header {safe_label(lower, 40)} on local response cannot be reproduced "
+                            "by Ferrum request_termination")
                 return
             headers.pop(lower, None)
             continue
@@ -945,12 +990,12 @@ def apply_termination_response_headers(
             ct_removed = False
             continue
         if lower in _TERMINATION_RESERVED_HEADERS or lower.startswith(("x-ferrum-", "grpc-")):
-            spec.refuse(f"response header {lower} cannot be set on Ferrum request_termination")
+            spec.refuse(f"response header {safe_label(lower, 40)} cannot be set on Ferrum request_termination")
             return
         if not header_value_ok(decoded, strict_ws=True) \
                 or len(decoded.encode("utf-8")) > _TERMINATION_MAX_HEADER_VALUE_BYTES:
-            spec.refuse(f"response header {lower} value on local response cannot be represented by Ferrum "
-                        "request_termination")
+            spec.refuse(f"response header {safe_label(lower, 40)} value on local response cannot be represented by "
+                        "Ferrum request_termination")
             return
         if action == "overwrite_or_add":
             headers[lower] = decoded
@@ -962,8 +1007,8 @@ def apply_termination_response_headers(
                 headers[lower] = decoded
         elif action == "append_or_add":
             if lower in headers:
-                spec.refuse(f"appending to existing response header {lower} on local response cannot be "
-                            "represented as a single Ferrum request_termination header")
+                spec.refuse(f"appending to existing response header {safe_label(lower, 40)} on local response cannot "
+                            "be represented as a single Ferrum request_termination header")
                 return
             headers[lower] = decoded
         else:
@@ -988,6 +1033,48 @@ def apply_termination_response_headers(
     else:
         term.pop("headers", None)
     spec.termination = term
+
+
+#: Response headers whose values are a list, so that several of them mean the same as one with a comma between them.
+_LIST_RESPONSE_HEADERS = frozenset({"cache-control", "content-security-policy"})
+
+
+def fixed_response_headers(headers: Iterable[tuple[str, str]], *, local: bool = False, present: Collection[str] = (),
+                           ) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+    """The headers with fixed values that Ferrum can add to a response, by lower-case name.
+
+    ``local``: Ferrum sends the response itself (``request_termination``) and it already has the headers ``present``;
+    otherwise a ``response_transformer`` adds them to the backend's response. Ferrum sends one value for each name, so
+    the values of a list header are joined.
+    Also returns ``(name, value, problem)`` for every header that cannot be added. The problem does not contain the
+    name, so that a caller can list the headers that share it.
+    """
+    kept: dict[str, list[str]] = {}  # the values of each header, joined at the end
+    sizes: dict[str, int] = {}  # their length once joined
+    lost: list[tuple[str, str, str]] = []
+    for name, value in headers:
+        problem = _response_header_problem(name, value)
+        key = name.lower()
+        added = key not in kept or sizes[key] != len(value) or ", ".join(kept[key]) != value
+        joined = added and key in kept and key in _LIST_RESPONSE_HEADERS
+        size = sizes[key] + 2 + len(value) if joined else len(value)
+        if problem is None and local:
+            if key in _TERMINATION_RESERVED_HEADERS or key.startswith(("x-ferrum-", "grpc-")):
+                problem = "Ferrum does not accept the header on an answer it sends itself"
+            elif not header_value_ok("," + value if joined else value, strict_ws=True) \
+                    or size > _TERMINATION_MAX_HEADER_VALUE_BYTES:
+                problem = "Ferrum does not accept the value on an answer it sends itself"
+        if problem is None:
+            if key in present or added and key in kept and not joined:
+                problem = "it is set more than once, and Ferrum sends one value for each header"
+            elif local and key not in kept and len(kept) + len(present) >= _TERMINATION_MAX_HEADERS:
+                problem = f"Ferrum adds at most {_TERMINATION_MAX_HEADERS} headers to an answer it sends itself"
+        if problem is not None:
+            lost.append((name, value, problem))
+        elif added:
+            kept.setdefault(key, []).append(value)
+            sizes[key] = size
+    return {key: ", ".join(values) for key, values in kept.items()}, lost
 
 
 # ----------------------------------------------------------------- CORS
@@ -1909,13 +1996,14 @@ def fault_injection_config(
             folded = fold(lower)
             if lower in _GATEWAY_ASSERTION_HEADERS or folded in _GATEWAY_ASSERTION_HEADERS \
                     or folded.startswith(("x-consumer-", "x-ferrum-", "x-path-param-")):
-                return None, f"match.headers cannot name gateway-asserted header {lower}"
+                return None, f"match.headers cannot name gateway-asserted header {safe_label(lower, 40)}"
             if is_sensitive_header(raw_name):
-                return None, f"match.headers cannot copy credential-like header {lower} into output"
+                return None, f"match.headers cannot copy credential-like header {safe_label(lower, 40)} into output"
             if lower in clean_headers:
-                return None, f"match.headers repeats header {lower}"
+                return None, f"match.headers repeats header {safe_label(lower, 40)}"
             if not header_value_ok(raw_value) or contains_secret_reference(raw_value):
-                return None, f"match.headers value for {lower} is invalid or contains a secret reference"
+                return None, (f"match.headers value for {safe_label(lower, 40)} is invalid or contains a secret "
+                              "reference")
             clean_headers[lower] = raw_value
         config["match"] = {"headers": clean_headers}
     return config, None

@@ -83,8 +83,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import matching, util
-from .model import (DEFAULT_KEY_EXCHANGE_GROUPS, KEY_EXCHANGE_GROUPS, TLS12_SUITES, TLS13_SUITES, BackendRef, Plan,
-                    PluginSpec, RouteSpec, TlsSpec, UpstreamSpec)
+from .model import (DEFAULT_KEY_EXCHANGE_GROUPS, KEY_EXCHANGE_GROUPS, TLS12_SUITES, TLS13_SUITES, AnswerHeaders,
+                    BackendRef, Plan, PluginSpec, RouteSpec, TlsSpec, UpstreamSpec)
 from .redact import safe_label
 from .report import Report
 from .sources.common import MAX_COOKIE_TTL_SECONDS, cookie_domain_ok, cookie_path_ok, fold, hash_on_value
@@ -199,9 +199,12 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _add_scope_closures(plan, candidates, staged_report)
     _add_trailing_slash_placeholders(plan, candidates, mode, staged_report)
     _add_divergence_guards(plan, candidates, staged_report)
+    _add_default_closure(plan, candidates, mode, staged_report)
     candidates = _finalize_https_redirects(plan, routes, candidates, mode, options, report, staged_report,
                                            pre_closure_state)
     _assert_frontend_protocols(candidates, mode)
+    for final_route_report in plan.final_route_reports:
+        final_route_report()
     builder = _Builder(plan, options, report)
     config = builder.build(candidates)
     _assert_backend_tls_verified(config)
@@ -210,8 +213,8 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _report_routes(routes, report, mode)
     _report_deferred_listener_defaults(plan, candidates, mode, report)
     _report_timeout_semantics(plan, routes, report)
-    for final_route_report in plan.final_route_reports:
-        final_route_report()
+    _report_rejected_request_paths(routes, report)
+    _report_route_caveats(plan, routes, report)
     stats = builder.stats(routes, candidates)
     stats["tls_only"] = tls_only
     stats["frontend_protocols"] = mode
@@ -276,6 +279,7 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
     _add_scope_closures(plan, rebuilt, report)
     _add_trailing_slash_placeholders(plan, rebuilt, mode, report)
     _add_divergence_guards(plan, rebuilt, report)
+    _add_default_closure(plan, rebuilt, mode, report)
     return rebuilt
 
 
@@ -487,12 +491,12 @@ def validate_termination_config(termination: object) -> str | None:
                 return "a termination header name is invalid"
             lower = key.lower()
             if lower in _RESERVED_TERM_HEADERS or lower.startswith(("x-ferrum-", "grpc-")):
-                return f"termination header {lower} is reserved by Ferrum"
+                return f"termination header {safe_label(lower, 40)} is reserved by Ferrum"
             if lower in seen_names:
-                return f"duplicate termination header {lower}"
+                return f"duplicate termination header {safe_label(lower, 40)}"
             seen_names.add(lower)
             if not _term_header_value_ok(value):
-                return f"termination header {lower} has an unrepresentable value"
+                return f"termination header {safe_label(lower, 40)} has an unrepresentable value"
     try:
         encoded_size = len(json.dumps(termination, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     except (TypeError, ValueError):
@@ -2177,6 +2181,8 @@ def _components(members: list[_Cand], *, host_only: bool = True) -> list[list[_C
 
 
 REGEX_CLOSURE_PATH = "~/.*"
+#: The same for all hosts. A route without hosts may not share its path with any other route, so it is written differently.
+DEFAULT_CLOSURE_PATH = "~/(?:.*)"
 
 
 def _fail_close(cand: _Cand, reason: str) -> None:
@@ -2482,6 +2488,12 @@ class _PortHostIndex:
         return found
 
 
+def _not_found_termination(headers: AnswerHeaders, report: Report) -> dict[str, Any]:
+    """The 404 the emitter answers with where the source answers 404 itself, with the source's response headers."""
+    report.add_all(headers.lost)
+    return {**NOT_FOUND_TERMINATION, "headers": dict(headers.headers)} if headers.headers else NOT_FOUND_TERMINATION
+
+
 def _add_regex_closure(scope, hosts: list[str], candidates: list[_Cand], regex_idx: _PortHostIndex,
                        report: Report) -> bool:
     """Close a scope whose host-only closure would overlap another host-only route with a catch-any regex 404.
@@ -2496,12 +2508,13 @@ def _add_regex_closure(scope, hosts: list[str], candidates: list[_Cand], regex_i
         return False
     if regex_idx.has_conflict(scope.listen_port, hosts, path_slot=True):
         return False
+    termination = _not_found_termination(scope.not_found_headers, report)
     for index, chunk in enumerate(chunks):
         suffix = f"-default-{index + 1}" if len(chunks) > 1 else "-default"
         synthetic = RouteSpec(ref=scope.ref, name=f"{scope.ref}{suffix}", hosts=chunk, kind="regex",
                               path=REGEX_CLOSURE_PATH[1:])
         closure = _Cand(synthetic, True, chunk, REGEX_CLOSURE_PATH, scope.listen_port,
-                        termination=NOT_FOUND_TERMINATION, kind_label="scope-default")
+                        termination=termination, kind_label="scope-default")
         candidates.append(closure)
         regex_idx.add(closure)
     report.info("scope-closure-regex", scope.ref,
@@ -2628,16 +2641,40 @@ def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> 
                          "Add explicit routes in the source for paths these hosts must answer, or serve the "
                          "overlapping host scopes from separate Ferrum frontends, then convert again.")
             continue
+        termination = _not_found_termination(scope.not_found_headers, report)
         for index, chunk in enumerate(chunks):
             suffix = f"-default-{index + 1}" if len(chunks) > 1 else "-default"
             synthetic = RouteSpec(ref=scope.ref, name=f"{scope.ref}{suffix}", hosts=chunk, kind="hostonly", path=None)
             closure = _Cand(synthetic, True, chunk, None, scope.listen_port,
-                            termination=NOT_FOUND_TERMINATION, kind_label="scope-default")
+                            termination=termination, kind_label="scope-default")
             candidates.append(closure)
             host_only_idx.add(closure)
         report.info("scope-closure", scope.ref,
                     "Added a host-only route answering 404 for paths this scope does not route, because the "
                     "source never falls through to other hosts' routes but Ferrum does.")
+
+
+def _add_default_closure(plan: Plan, candidates: list[_Cand], mode: str, report: Report) -> None:
+    """Answer a request that no route matches with the default scope's 404 when that has response headers.
+
+    Ferrum's own 404 has none. As a catch-any regex route that comes last it only takes requests Ferrum answers with
+    404 anyway.
+    """
+    scope = plan.default_scopes.get(FRONTEND_MODES[mode])
+    if scope is None or any(not cand.hosts and cand.listen_path in ("/", REGEX_CLOSURE_PATH, DEFAULT_CLOSURE_PATH)
+                            for cand in candidates):
+        return
+    termination = _not_found_termination(scope.not_found_headers, report)
+    if "headers" not in termination:
+        return
+    used = {cand.listen_path for cand in candidates}
+    path = DEFAULT_CLOSURE_PATH
+    while path in used:  # by a route with host names
+        path = f"~/(?:{path[2:]})"
+    synthetic = RouteSpec(ref=scope.ref, name=f"{scope.ref}-default", kind="regex", path=path[1:])
+    candidates.append(_Cand(synthetic, True, [], path, None, termination=termination, kind_label="scope-default"))
+    report.info("scope-closure", scope.ref, "Added a last route for every host and path that answers 404 with the "
+                "response headers of the default server.")
 
 
 def _bare_path_index_key(route: RouteSpec) -> str:
@@ -2917,6 +2954,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: 
             target = f"{bare}/"
             redirect_term = {"status_code": 301, "headers": {"location": target}, "body": ""}
             if validate_termination_config(redirect_term) is None:
+                redirect_term["headers"].update(route.bare_path_headers.headers)
+                report.add_all(route.bare_path_headers.lost)
                 guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                               termination=redirect_term, kind_label="exact-guard")
                 candidates.append(guard)
@@ -2924,11 +2963,11 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: 
                 report.warning("nginx-bare-path-redirect", route.ref,
                                f"The source prefix ends with '/', so NGINX redirects bare {bare} to {target} "
                                f"(HTTP 301). Added an exact 301 route for {bare} with a relative Location header; "
-                               "query strings and location-level response headers or error_page rules are not "
-                               "carried onto the redirect.")
+                               "query strings and error_page rules are not carried onto the redirect.")
                 continue
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
-                          termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
+                          termination=_not_found_termination(route.not_found_headers, report),
+                          kind_label="exact-guard")
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             report.error("trailing-slash-bare-path", route.ref,
@@ -2938,7 +2977,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: 
                          f"Add an explicit bare-path route for {bare} or adjust the path before converting again.")
             continue
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
-                      termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
+                      termination=_not_found_termination(route.not_found_headers, report), kind_label="exact-guard")
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
         if bare_index is None:
@@ -2971,6 +3010,7 @@ def _fingerprint(cand: _Cand) -> str:
         "termination": cand.termination, "methods": route.methods, "retry": route.retry,
         "websocket": route.websocket,
         "timeouts": [route.connect_timeout_ms, route.read_timeout_ms, route.write_timeout_ms],
+        "http1_only": backend is not None and backend.scheme == "https" and not route.backend_http2,
     }
     return json.dumps(data, sort_keys=True, default=str)
 
@@ -3067,7 +3107,8 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-sibling-guard",
                               hosts=list(cand.hosts), kind="regex", path=guard_pattern)
         guard_cand = _Cand(synthetic, True, list(cand.hosts), guard_listen, cand.listen_port,
-                           termination=NOT_FOUND_TERMINATION, kind_label="prefix-guard")
+                           termination=_not_found_termination(route.not_found_headers, report),
+                           kind_label="prefix-guard")
         slot.append(guard_cand)
         new_guard_cands.append(guard_cand)
         report.info("prefix-divergence-guard", route.ref,
@@ -3631,6 +3672,8 @@ class _Builder:
             proxy["backend_read_timeout_ms"] = route.read_timeout_ms
         if route.write_timeout_ms:
             proxy["backend_write_timeout_ms"] = route.write_timeout_ms
+        if backend.scheme == "https" and not route.backend_http2:
+            proxy["pool_enable_http2"] = False
         if backend.scheme == "https" and not backend.upstream_key:
             proxy["backend_tls_verify_server_cert"] = True
             if backend.tls.ca_path:
@@ -3899,6 +3942,26 @@ def _report_routes(routes: list[RouteSpec], report: Report, mode: str) -> None:
                          "Recreate this route manually in Ferrum after reviewing the reasons.")
 
 
+def _report_route_caveats(plan: Plan, routes: list[RouteSpec], report: Report) -> None:
+    """Report the entries that wait for the routes that reach the output (``ReportEntry``)."""
+    waiting: dict[str, list[PluginSpec]] = {}  # global plugins that no route has used so far
+    for plugin in plan.global_plugins:
+        if plugin.caveats:
+            waiting.setdefault(plugin.name, []).append(plugin)
+    for route in routes:
+        if route.skip or route.refusals:
+            continue
+        report.add_all(route.caveats)
+        for plugin in route.plugins:
+            report.add_all(plugin.caveats)
+        own = {plugin.name for plugin in route.plugins} if waiting else set()
+        for name in [name for name in waiting if name not in own]:
+            for plugin in waiting.pop(name):
+                report.add_all(plugin.caveats)
+        if route.backend is not None and route.backend.upstream_key and route.termination is None:
+            report.add_all(plan.upstreams[route.backend.upstream_key].caveats)
+
+
 # What each source's projected read timeout meant there (only values the translators actually copy).
 _SOURCE_READ_TIMEOUT = {
     "tyk": "the gateway's proxy_default_timeout (30s when unset) only bounds the wait for response headers, and an "
@@ -3907,12 +3970,12 @@ _SOURCE_READ_TIMEOUT = {
     "nginx": "proxy_read_timeout/grpc_read_timeout only bound the idle time between two successive reads from the "
              "upstream",
     "kong": "a service read_timeout only bounds the idle time between two successive reads from the upstream",
-    "traefik": "forwardingTimeouts.responseHeaderTimeout only bounds the wait for response headers after the request "
-               "has been written",
+    "traefik": "forwardingTimeouts.responseHeaderTimeout (no limit when unset or 0, written as 24h) only bounds the "
+               "wait for response headers after the request has been written",
     "envoy": "the route timeout (15s when unset) bounds the complete upstream response; Ferrum's value is not a "
              "total deadline, so a response that keeps streaming can outlive it",
-    "istio": "the VirtualService http timeout bounds the complete upstream response; Ferrum's value is not a total "
-             "deadline, so a response that keeps streaming can outlive it",
+    "istio": "the VirtualService http timeout (no limit when unset or 0, written as 24h) bounds the complete upstream "
+             "response; Ferrum's value is not a total deadline, so a response that keeps streaming can outlive it",
 }
 _EDGE_READ_TIMEOUT = ("In Ferrum Edge v1.5.0, backend_read_timeout_ms is one setting applied separately to three "
                       "phases: waiting for response headers (including the time the client takes to send a streamed "
@@ -3926,19 +3989,37 @@ def _report_timeout_semantics(plan: Plan, routes: list[RouteSpec], report: Repor
     """Label projected backend timeouts as approximations: equal units do not mean equal semantics."""
     live = [r for r in routes if not r.skip and not r.refusals and r.termination is None and r.backend is not None]
     has_read = any(r.read_timeout_ms for r in live)
-    has_other = any(r.connect_timeout_ms or r.write_timeout_ms for r in live)
-    if not (has_read or has_other):
+    others = [kind for kind, present in (
+        ("connect", any(r.connect_timeout_ms or (r.backend.upstream_key and plan.upstreams[
+            r.backend.upstream_key].proxy_settings.get("backend_connect_timeout_ms")) for r in live)),
+        ("write", any(r.write_timeout_ms for r in live))) if present]
+    if not (has_read or others):
         return
     parts: list[str] = []
     if has_read:
         source = _SOURCE_READ_TIMEOUT.get(plan.platform, "the source's read timeout has its own semantics")
         parts.append(f"Source read timeouts were copied into backend_read_timeout_ms, but {source}. "
                      f"{_EDGE_READ_TIMEOUT}")
-    if has_other:
-        parts.append("Source connect and write timeouts were copied by name into backend_connect_timeout_ms and "
-                     "backend_write_timeout_ms; their exact timing points in Ferrum were not runtime-verified.")
+    if others:
+        parts.append(f"Source {' and '.join(others)} timeouts were copied by name into "
+                     f"{' and '.join(f'backend_{kind}_timeout_ms' for kind in others)}; their exact timing points in "
+                     "Ferrum were not runtime-verified.")
     parts.append("The numbers carry over, but the timing behavior is only an approximation: long pauses in "
                  "streamed responses, slow uploads or long-running responses can time out differently than in the "
                  "source.")
     report.warning("timeout-approximate", "backend timeouts", " ".join(parts),
                    "Review backend_*_timeout_ms on routes with streaming, long-polling or large uploads.")
+
+
+def _report_rejected_request_paths(routes: list[RouteSpec], report: Report) -> None:
+    """Report the request paths Ferrum refuses on every route (Edge ``docs/request_path_canonicalization.md``)."""
+    if not any(not route.skip and not route.refusals for route in routes):
+        return
+    report.warning("request-paths-rejected", "request paths",
+                   "Ferrum answers 400, or the gRPC status INVALID_ARGUMENT to a gRPC or gRPC-Web client, to a request "
+                   "path that contains an escaped space or another escaped character a path cannot hold unescaped (%20, "
+                   "%7B, non-ASCII text such as %C3%A9), an encoded slash (%2F), a backslash, a '.' or '..' segment, an "
+                   "empty segment (//) or a ';' path parameter. The source gateway may have served such requests; the "
+                   "migrated routes do not.",
+                   "Look for these paths in the source gateway's access logs. Only ';' can be allowed, with "
+                   "allow_path_parameters: true on the proxy; clients that send one of the others must change.")

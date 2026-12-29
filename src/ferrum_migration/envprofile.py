@@ -179,13 +179,14 @@ def render(run_mode: str, platform: str, settings: SettingsHints, tls_only: bool
                                               or bool(settings.main_https_port))
         pairs = sorted(set(settings.frontend_cert_pairs))
         if needs_cert:
-            if len(pairs) == 1:
+            if len(pairs) == 1 and not settings.frontend_certs_unread:
                 out.put("FERRUM_FRONTEND_TLS_CERT_PATH", pairs[0][0], "Certificate path referenced by the source.")
                 out.put("FERRUM_FRONTEND_TLS_KEY_PATH", pairs[0][1], "Private key path referenced by the source "
                         "(the tool never reads key files).")
             else:
-                if len(pairs) > 1:
-                    out.comment(f"The source used {len(pairs)} certificates; Ferrum file mode serves one default "
+                if pairs:
+                    count = f"{len(pairs)} certificates" if not settings.frontend_certs_unread else "several certificates"
+                    out.comment(f"The source used {count}; Ferrum file mode serves one default "
                                 "frontend certificate. Choose one (or a SAN certificate covering all hosts).")
                 out.comment("REQUIRED for HTTPS: write the certificate and key to files and set:")
                 out.lines.append("# FERRUM_FRONTEND_TLS_CERT_PATH=/etc/ferrum/tls/fullchain.pem")
@@ -389,13 +390,15 @@ def assert_listener_invariant(profile: str, protocols: str, run_mode: str) -> No
 
 def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_used: bool,
                secrets_emitted: int, frontend_protocols: str = "both") -> list[str]:
-    steps = ["Read every error and warning in this report; errors mark refused or fail-closed items."]
+    steps = ["Read every error and warning in this report. An error marks an item that was refused, one that is "
+             "fail-closed until you complete it, or one that works but is less strict than in the source. The summary "
+             "counts the refused routes and the fail-closed placeholders."]
     keep_secrets = ("Nothing else may set these variables: remove or reconcile Compose `environment:` entries (they win "
                     "over env_file), Kubernetes `env` entries and later envFrom sources, and FERRUM_*_SOURCE aliases "
                     "(for example FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE, which wins over the *_PATH setting). "
                     f"Make later changes to active settings in {ENV_FILE_NAME} as well as ferrum.conf. Keep secret "
-                    "*_FILE variables (for example FERRUM_BASIC_AUTH_HMAC_SECRET_FILE) in the environment: Ferrum reads "
-                    "them only from there.")
+                    "variables (for example FERRUM_BASIC_AUTH_HMAC_SECRET or FERRUM_BASIC_AUTH_HMAC_SECRET_FILE) in "
+                    "the environment: Ferrum reads *_FILE variables only from there.")
     if run_mode == "cp":
         steps.append(f"Environment variables override ferrum.conf: Ferrum Edge reads it only for settings the "
                      f"environment does not set, and the official Ferrum Edge container image sets "
@@ -422,16 +425,25 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                      f"variables to the Ferrum process, for example `docker run --env-file {ENV_FILE_NAME}`, Compose "
                      "`env_file`, or a Kubernetes ConfigMap from it with envFrom, and make sure nothing else sets "
                      f"them. {keep_secrets}")
+    if tls_only and run_mode != "cp":
+        steps.append(f"Provide the frontend certificate and key paths in ferrum.conf and {ENV_FILE_NAME} (HTTPS only).")
+    steps.append(f"Put every certificate, key and CA file that ferrum.conf or {resources_name} names in place: "
+                 "`ferrum-edge validate` reads them and fails when one is missing.")
+    if basic_auth_used:
+        steps.append("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE, the path of a UTF-8 file with a unique random secret of "
+                     "at least 32 bytes (whitespace at the end does not count), or FERRUM_BASIC_AUTH_HMAC_SECRET, the "
+                     "secret itself: `ferrum-edge validate` and the Ferrum process both need one of them.")
     if run_mode == "file":
         steps.append(f"Validate offline: `ferrum-edge validate --mode file --settings ferrum.conf --spec {resources_name}`.")
         steps.append(f"Try it: `ferrum-edge run --mode file --settings ferrum.conf --spec {resources_name}` in a shell "
-                     "where no FERRUM_* variable other than secret *_FILE settings is set, or in a container: "
+                     "where no FERRUM_* variable is set except secrets (for example FERRUM_BASIC_AUTH_HMAC_SECRET or a "
+                     "*_FILE variable), or in a container: "
                      f"`docker run --user \"$(id -u):$(id -g)\" --env-file {ENV_FILE_NAME} -v \"$PWD\":/cfg:ro "
                      f"docker.io/ferrumedge/ferrum-edge:v1.5.0 run --mode file --settings /cfg/ferrum.conf --spec /cfg/{resources_name}`. "
                      "The output files are private to you (mode 0600), so the container runs as your user to read "
                      "them; also mount the certificate files at the paths the profile names (readable by that user), "
-                     "pass secret *_FILE variables with -e and mount their files, and publish the ports the profile "
-                     "sets.")
+                     "pass secret variables with -e and mount the files that *_FILE variables name, and publish the "
+                     "ports the profile sets.")
     else:
         steps.append(f"Validate the resources in file mode first: `ferrum-edge validate -m file -c {resources_name}`.")
         steps.append("Import them through Ferrum's Admin API yourself. First convert them to JSON and drop the "
@@ -447,11 +459,9 @@ def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_us
                      "docs/admin_batch_api.md and docs/admin_backup_restore.md.")
         steps.append("This tool performs no network I/O, never connects to a live database, and has not "
                      "runtime-tested either import path.")
-    if tls_only and run_mode != "cp":
-        steps.append(f"Provide the frontend certificate and key paths in ferrum.conf and {ENV_FILE_NAME} (HTTPS only).")
     if basic_auth_used:
-        steps.append("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE and create Basic-auth credentials in Ferrum's "
-                     "hmac_sha256 format; source password hashes cannot be converted.")
+        steps.append("Create Basic-auth credentials in Ferrum's hmac_sha256 format with that Basic-auth HMAC secret; "
+                     "source password hashes cannot be converted.")
     if secrets_emitted:
         steps.append(f"{resources_name} contains {secrets_emitted} plaintext credential(s): keep it private "
                      "(mode 0600) and never commit it.")

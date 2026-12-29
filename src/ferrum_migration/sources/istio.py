@@ -21,21 +21,26 @@ from typing import Any
 
 from .. import matching, util
 from ..errors import InputError
-from ..model import BackendRef, HostScope, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import (BackendRef, HostScope, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec,
+                     upstream_key)
 from ..redact import safe_label
+from ..report import Caveat, Report
 from ..safe_load import load_structured
 from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVERWRITE, EnvoyHeaderRules,
                      STREAMED_GRPC_RETRY_NOTE, WEIGHTS_ROUNDED, SourceContext, apply_first_match_order,
                      apply_termination_response_headers,
-                     check_route_budget, choose_main_port, cors_config,
+                     check_route_budget, choose_main_port, cookie_attributes, cors_config,
                      cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
-                     fault_injection_config, hash_on_value,
+                     fault_injection_config, hash_cookie_attributes, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
-                     mapping,
+                     lost_cookie_attributes, mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
-                     replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering,
+                     replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering, retry_applies,
                      retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
+from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_HASH_COOKIE, ISTIO_HASH_COOKIE_ATTRIBUTE,
+                            ISTIO_LOAD_BALANCER, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY, ObjectFields,
+                            report_omitted_fields)
 
 PLATFORM = "istio"
 ROOT_NAMESPACE = "istio-system"
@@ -45,6 +50,8 @@ _UNLISTED_GATEWAY_POD_NS = "<unlisted-gateway-pod-namespace>"
 ISTIO_GROUPS = ("networking.istio.io/", "security.istio.io/", "extensions.istio.io/", "telemetry.istio.io/")
 POLICY_KINDS = ("AuthorizationPolicy", "RequestAuthentication", "EnvoyFilter", "WasmPlugin")
 DEFAULT_RETRY_ON = "connect-failure,refused-stream,unavailable,cancelled,retriable-status-codes"
+# MeshConfig's default connectTimeout (10s), for destinations whose DestinationRule sets none. Ferrum's default is 5s.
+DEFAULT_POOL_SETTINGS = {"backend_connect_timeout_ms": 10_000}
 # ServerTLSSettings fields that restrict which client certificates a MUTUAL/OPTIONAL_MUTUAL server accepts.
 CLIENT_CERT_CONSTRAINTS = ("subjectAltNames", "verifyCertificateSpki", "verifyCertificateHash", "caCrl")
 # Request headers an Istio ingress gateway never forwards from the client, removed before a VirtualService's own header
@@ -126,6 +133,9 @@ class _Istio:
         # Workload selector of the Gateway currently being bound (for DestinationRule workloadSelector checks).
         self.current_gw_selector: dict = {}
         self.resilience_cache: dict[tuple, tuple[dict | None, dict]] = {}
+        self.hash_cookies: dict[int, tuple[dict, list[ReportEntry], list[Caveat]]] = {}
+        # Destinations (as in UpstreamSpec.source_destinations) whose policy sets a retryBudget.
+        self.retry_budgets: set[str] = set()
         # --kubernetes-service-discovery: Kubernetes Service objects from the input, by (namespace, name).
         self.services: dict[tuple[str, str], dict] = {}
         self.discovery_namespaces: set[str] = set()
@@ -183,6 +193,7 @@ class _Istio:
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         # Counted once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
+        self.plan.final_route_reports.append(self._report_retry_budgets)
         return self.plan
 
     def _report_retry_buffering(self) -> None:
@@ -197,6 +208,17 @@ class _Istio:
                                 "Remove retry from upload and streaming routes in the generated config, or "
                                 "set retries.attempts: 0 on those routes in the source, or raise "
                                 "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
+
+    def _report_retry_budgets(self) -> None:
+        for spec in self.plan.routes:
+            if spec.skip or spec.refusals or spec.backend is None or not retry_applies(spec):
+                continue
+            upstream = self.plan.upstreams.get(spec.backend.upstream_key or "")
+            if upstream is not None and upstream.source_destinations & self.retry_budgets:
+                self.report.error("istio-retry", spec.ref, "trafficPolicy.retryBudget is not migrated: Ferrum does not "
+                                  "limit how many requests may be retries at the same time, so this route's retries "
+                                  "can put more load on a failing backend.",
+                                  "Lower the route's retry.max_retries if the backend needs that protection.")
 
     # ---------------------------------------------------------------- gateways
 
@@ -250,6 +272,7 @@ class _Istio:
         if isinstance(cert, str) and isinstance(key, str):
             self.plan.settings.frontend_cert_pairs.append((cert, key))
         elif tls.get("credentialName"):
+            self.plan.settings.frontend_certs_unread = True
             self.report.warning("istio-credential-name", server["ref"], "credentialName refers to a Kubernetes Secret, "
                                 "which is never read.", "Export the certificate/key to files and set "
                                 "FERRUM_FRONTEND_TLS_CERT_PATH/KEY_PATH.")
@@ -997,15 +1020,25 @@ class _Istio:
             spec.preserve_host = False
             self.report.warning("istio-authority-rewrite", ref, "authority rewrite: Ferrum sends the selected target's "
                                 "authority instead of the configured value.")
+        # Istio waits for the response without a limit unless the route sets a timeout. Ferrum's default is 30s, so
+        # its maximum is written out.
+        spec.read_timeout_ms = util.MAX_TIMEOUT_MS
+        deadline = 0  # Istio's own limit for the request in ms; 0: none
         if entry.get("timeout"):
             timeout = util.parse_go_duration_ms(entry["timeout"])
-            spec.read_timeout_ms = util.MAX_TIMEOUT_MS + 1 if timeout == 0 else timeout
+            if timeout is None:
+                self.report.warning("istio-dropped", ref, "timeout is not a valid duration and is not migrated.")
+            else:
+                deadline = timeout
+                spec.read_timeout_ms = util.MAX_TIMEOUT_MS + 1 if timeout == 0 else timeout
         retries = entry.get("retries")
         if isinstance(retries, dict):
             config, notes = retry_from_policy(retries.get("retryOn", DEFAULT_RETRY_ON), retries.get("attempts", 0))
             spec.retry = config
             for note in notes:
                 self.report.warning("istio-retry", ref, note)
+            if util.as_int(retries.get("attempts", 0)) != 0:
+                self._retry_unmapped(spec, retries, deadline, ref)
         else:
             self.report.info("istio-default-retries", ref, "Istio's implicit default retry policy is not reproduced.")
         if entry.get("fault"):
@@ -1024,6 +1057,24 @@ class _Istio:
         if raw_headers is not None and not isinstance(raw_headers, dict):
             spec.refuse("route headers section is not a mapping")
         self._headers(spec, mapping(raw_headers))
+
+    def _retry_unmapped(self, spec: RouteSpec, retries: dict, deadline: int, ref: str) -> None:
+        """Report each ``retries`` setting the Ferrum retry config cannot carry."""
+        per_try = retries.get("perTryTimeout")
+        limit = util.parse_go_duration_ms(per_try) if per_try is not None else 0
+        # Zero means no limit, and Envoy ignores one that is not shorter than the route's timeout.
+        if limit is None or (limit > 0 and (deadline == 0 or limit < deadline)):
+            spec.caveats.append(("error", "istio-retry", ref, "retries.perTryTimeout is not migrated: Ferrum has no "
+                                 "deadline for a single attempt, so a slow attempt that Istio would end can keep "
+                                 "running.",
+                                 "Lower the route's backend_read_timeout_ms if slow attempts must end sooner."))
+        if retries.get("backoff") is not None:
+            self.report.warning("istio-retry", ref, "retries.backoff is not carried over; Ferrum waits a fixed 100 ms "
+                                "between attempts.")
+        self._report_fields(ISTIO_RETRIES, retries, ref)
+
+    def _report_fields(self, fields: ObjectFields, item: dict, ref: str) -> None:
+        report_omitted_fields(self.report, PLATFORM, ref, fields.label, fields.omitted(item))
 
     def _mirrors(self, spec: RouteSpec, entry: dict, namespace: str, gw_ns: str, ref: str) -> None:
         # Istio mirrors rewrite :authority with '-shadow' and apply mesh Auto mTLS / DestinationRule namespace
@@ -1282,7 +1333,9 @@ class _Istio:
         live = [item for item in resolved if item[0] > 0]
         if len(resolved) == 1 or len(live) == 1:
             # One destination receives all the traffic: route to it as it is, with its own policy.
-            spec.backend = (live or resolved)[0][1]["backend"]
+            only = (live or resolved)[0][1]
+            spec.backend = only["backend"]
+            spec.caveats += only["caveats"]
             return
         # Only the destinations that receive traffic form the merged pool and its TLS settings.
         keys = {item[1]["tls_key"] for item in live}
@@ -1303,9 +1356,14 @@ class _Istio:
         settings = members[0].proxy_settings
         if any(m.proxy_settings != settings for m in members):
             self.report.warning("istio-resilience-weighted", spec.ref,
-                                "Weighted destinations have different connectionPool settings; Ferrum serves them "
-                                "from one merged upstream, so they were not migrated for this route.")
-            settings = {}
+                                "Weighted destinations have different connect timeouts; Ferrum serves them from one "
+                                "merged upstream, so the shortest one applies to all of them.")
+            settings = min((m.proxy_settings for m in members), key=lambda item: item["backend_connect_timeout_ms"])
+        if any(m.algorithm == "consistent_hashing" for m in members):
+            self.report.warning("istio-hash", spec.ref,
+                                "Each weighted destination's consistentHash applies to its own endpoints; Ferrum "
+                                "serves the split from one merged upstream with weighted round robin, so stickiness is "
+                                "lost for this route.")
         # Outlier detection applies to each destination's own endpoints (its ejection cap included); one merged
         # upstream would pool them, even when the settings match.
         health = None
@@ -1381,15 +1439,23 @@ class _Istio:
                 # Discovered targets are pod addresses: keep verifying the backend certificate against the Service
                 # name, as the DNS target did.
                 tls.sni = fqdn
-        hash_on, cookie_config = hash_policy if hash_policy else (None, None)
+        if algorithm is None:
+            # Istio's default is least requests. Ferrum's least_connections ignores weights, so endpoints with
+            # different ones keep their shares instead.
+            several = discovery is not None or len(targets) > 1
+            algorithm = ("least_connections" if several and len({target.weight for target in targets}) <= 1
+                         else "round_robin")
+        hash_on, cookie_config, caveats = hash_policy if hash_policy else (None, None, [])
         passive, pool_settings = self._resilience(rule, port, f"istio destination {safe_label(fqdn)}:{port}", targets,
                                                   discovered=discovery is not None)
+        if rule is not None and self._effective_policy(rule, port).get("retryBudget") is not None:
+            self.retry_budgets.add(f"istio:{fqdn}:{port}")
         if rule is None and not self.no_dr_warned:
             self.no_dr_warned = True
             self.report.warning("istio-no-destination-rule", ref, "Destinations without a DestinationRule are reached "
                                 "over plaintext HTTP; workloads requiring mesh mTLS reject these requests (fail closed).")
-        key = (f"{fqdn}:{port}|{scheme}|{tls.key()}|{algorithm}|{hash_on}|"
-               f"{json.dumps([cookie_config, passive, pool_settings, discovery], sort_keys=True)}")
+        key = upstream_key(fqdn, port, scheme, tls.key(), algorithm, hash_on, cookie_config, passive, pool_settings,
+                           discovery)
         if key not in self.plan.upstreams:
             self.plan.upstreams[key] = UpstreamSpec(key=key, name=f"{fqdn}-{port}", ref=f"istio destination {fqdn}:{port}",
                                                     targets=targets, tls=tls, algorithm=algorithm, hash_on=hash_on,
@@ -1401,7 +1467,7 @@ class _Istio:
                                                     service_discovery=discovery,
                                                     source_destinations={f"istio:{fqdn}:{port}"})
         return {"backend": BackendRef(scheme=scheme, upstream_key=key), "targets": targets,
-                "tls_key": scheme + tls.key()}
+                "tls_key": scheme + tls.key(), "caveats": caveats}
 
     def _service_port_protocol_problem(self, fqdn: str, port: int | None) -> str | None:
         """The refusal for a destination whose port in the input's Service object only exists as UDP or SCTP.
@@ -1582,7 +1648,13 @@ class _Istio:
             resolution = str(spec.get("resolution", "NONE")).upper()
             if resolution == "NONE":
                 return [], port, se_sans, se_ns, "ServiceEntry with resolution NONE (passthrough) is not migrated"
+            if spec.get("workloadSelector") is not None:
+                return [], port, se_sans, se_ns, ("ServiceEntry workloadSelector takes the addresses from "
+                                                  "WorkloadEntry objects or pods, which are not read")
             endpoints = [mapping(e) for e in seq(spec.get("endpoints"))]
+            if not endpoints and resolution == "STATIC":
+                return [], port, se_sans, se_ns, ("ServiceEntry with resolution STATIC has no endpoints (if its host "
+                                                  "is a Kubernetes Service, Istio uses the endpoints of that Service)")
             if not endpoints:
                 return [Target(fqdn, util.parse_port(port_entry.get("targetPort")) or port, 1)], port, se_sans, se_ns, None
             targets = []
@@ -1839,27 +1911,55 @@ class _Istio:
 
         Discovered targets are individual pods, the hosts Istio's outlier detection ejects."""
         if rule is None:
-            return None, {}
+            return None, dict(DEFAULT_POOL_SETTINGS)
         # A wildcard rule serves several destinations, and what it becomes depends on their endpoints.
         cache_key = (id(rule), port, discovered, ref, tuple(target.host for target in targets))
         if cache_key in self.resilience_cache:  # one report per destination, however many routes use it
             return self.resilience_cache[cache_key]
         policy = self._effective_policy(rule, port)
+        self._report_fields(ISTIO_TRAFFIC_POLICY, policy, ref)
+        balancer = mapping(policy.get("loadBalancer"))
+        self._report_fields(ISTIO_LOAD_BALANCER, balancer, ref)
+        consistent = mapping(balancer.get("consistentHash"))
+        self._report_fields(ISTIO_CONSISTENT_HASH, consistent, ref)
+        hash_cookie = mapping(consistent.get("httpCookie"))
+        self._report_fields(ISTIO_HASH_COOKIE, hash_cookie, ref)
+        for item in self._hash_cookie(hash_cookie)[2] if hash_cookie else ():
+            self.report.add(item.severity, item.code, ref, item.message, item.action)
         passive = None
         if isinstance(policy.get("outlierDetection"), dict):
             passive = istio_outlier_passive(policy["outlierDetection"], discovered or endpoints_are_hosts(targets),
                                             self.report, ref, None if discovered else len(targets))
-        settings = {}
+        settings = dict(DEFAULT_POOL_SETTINGS)
         if isinstance(policy.get("connectionPool"), dict):
-            settings = istio_connection_pool(policy["connectionPool"], self.report, ref)
+            settings.update(istio_connection_pool(policy["connectionPool"], self.report, ref))
         self.resilience_cache[cache_key] = (passive, settings)
         return passive, settings
 
+    def _hash_cookie(self, cookie: dict) -> tuple[dict, list[ReportEntry], list[Caveat]]:
+        """The Ferrum settings for a hash cookie's ``attributes``, and what to report about them, with an empty ref: the
+        attributes that Ferrum does not send, and their fields that are not migrated.
+
+        Read once per cookie: a wildcard rule can serve many destinations, and each of them many routes."""
+        if id(cookie) not in self.hash_cookies:
+            settings, lost = hash_cookie_attributes(cookie)
+            fields = Report(PLATFORM, "")
+            for attribute in cookie_attributes(cookie):
+                report_omitted_fields(fields, PLATFORM, "", ISTIO_HASH_COOKIE_ATTRIBUTE.label,
+                                      ISTIO_HASH_COOKIE_ATTRIBUTE.omitted(attribute))
+            self.hash_cookies[id(cookie)] = (settings, lost_cookie_attributes(lost, "istio-hash", ""), fields.caveats)
+        return self.hash_cookies[id(cookie)]
+
     def _traffic_policy(self, rule: dict | None, port: int | None, ref: str, se_sans: list[str] | None = None):
+        """(tls, scheme, algorithm, hash policy, refusal reason). No algorithm means that the source names none."""
         tls = TlsSpec()
         if rule is None:
-            return tls, "http", "round_robin", None, None
+            return tls, "http", None, None, None
         policy = self._effective_policy(rule, port)
+        if policy.get("proxyProtocol") is not None:
+            return tls, "http", "round_robin", None, (
+                "DestinationRule proxyProtocol makes Istio send a PROXY protocol header to the backend, which Ferrum "
+                "does only on TCP proxies")
         tls_policy = mapping(policy.get("tls"))
         mode = str(tls_policy.get("mode", "DISABLE")).upper()
         scheme = "http"
@@ -1902,12 +2002,18 @@ class _Istio:
         elif mode != "DISABLE":
             return tls, scheme, "round_robin", None, f"DestinationRule TLS mode {safe_label(mode, 32)} is not supported"
         balancer = mapping(policy.get("loadBalancer"))
-        algorithm, hash_on = "round_robin", None
-        simple = str(balancer.get("simple", "ROUND_ROBIN")).upper()
-        algorithm = {"ROUND_ROBIN": "round_robin", "LEAST_REQUEST": "least_connections", "LEAST_CONN": "least_connections",
-                     "RANDOM": "random", "PASSTHROUGH": "round_robin"}.get(simple, "round_robin")
+        algorithm, hash_on = None, None
+        simple = str(balancer.get("simple") or "UNSPECIFIED").upper()
+        if simple != "UNSPECIFIED":
+            algorithm = {"ROUND_ROBIN": "round_robin", "LEAST_REQUEST": "least_connections",
+                         "LEAST_CONN": "least_connections", "RANDOM": "random"}.get(simple)
+            if algorithm is None:
+                algorithm = "round_robin"
+                self.report.warning("istio-lb-algorithm", ref,
+                                    "The loadBalancer algorithm has no equivalent; using round robin.")
         consistent = mapping(balancer.get("consistentHash"))
         if consistent:
+            algorithm = "round_robin"
             if consistent.get("httpHeaderName"):
                 header_key = hash_on_value("header", consistent["httpHeaderName"])
                 if header_key is None:
@@ -1916,16 +2022,19 @@ class _Istio:
                 else:
                     algorithm, hash_on = "consistent_hashing", header_key
             elif mapping(consistent.get("httpCookie")).get("name"):
-                cookie_hash, cookie_config = envoy_cookie_hash(mapping(consistent["httpCookie"]), self.report,
-                                                               "istio-hash", ref)
+                cookie = consistent["httpCookie"]
+                attributes, entries, _fields = self._hash_cookie(cookie)
+                cookie_hash, cookie_config = envoy_cookie_hash(cookie, attributes, self.report, "istio-hash", ref)
                 if cookie_hash is not None:
-                    algorithm, hash_on = "consistent_hashing", (cookie_hash, cookie_config)
+                    # Ferrum issues this cookie only if the destination is not merged into a weighted split.
+                    lost = [(severity, code, ref, *text) for severity, code, _ref, *text in entries]
+                    algorithm, hash_on = "consistent_hashing", (cookie_hash, cookie_config, lost)
             elif consistent.get("useSourceIp"):
                 algorithm, hash_on = "consistent_hashing", "ip"
             else:
                 self.report.warning("istio-hash", ref, "consistentHash source has no equivalent; round robin.")
-        # (hash_on, hash_on_cookie_config), or None without consistent hashing.
-        hash_policy = hash_on if isinstance(hash_on, tuple) else ((hash_on, None) if hash_on else None)
+        # (hash_on, hash_on_cookie_config, caveats of the route), or None without consistent hashing.
+        hash_policy = hash_on if isinstance(hash_on, tuple) else ((hash_on, None, []) if hash_on else None)
         return tls, scheme, algorithm, hash_policy, None
 
 

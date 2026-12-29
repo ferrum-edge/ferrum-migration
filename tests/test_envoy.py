@@ -277,6 +277,143 @@ class EnvoySemanticsTest(unittest.TestCase):
         self.assertEqual(upstream["backend_tls_sni"], "users.internal")
         self.assertIn("backend-tls-verify-enabled", codes(report, "warning"))
 
+    def test_active_health_checks_use_the_transport_of_the_cluster(self):
+        tls = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"
+        raw_buffer = "type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer"
+        for label, socket, expected in (
+            ("tls", {"name": "envoy.transport_sockets.tls", "typed_config": {"@type": tls, "sni": "c.internal"}}, True),
+            ("raw_buffer", {"name": "envoy.transport_sockets.raw_buffer", "typed_config": {"@type": raw_buffer}}, None),
+            ("none", None, None),
+        ):
+            with self.subTest(transport=label):
+                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+                cluster = doc["static_resources"]["clusters"][0]
+                cluster["health_checks"] = [{"interval": "10s", "timeout": "2s", "healthy_threshold": 2,
+                                             "unhealthy_threshold": 3, "http_health_check": {"path": "/healthz"}}]
+                if socket:
+                    cluster["transport_socket"] = socket
+                result, _, _ = self.run_doc(doc)
+                assert_structurally_valid(self, result.config)
+                proxy = one_proxy(self, result.config, "/api")
+                self.assertEqual(proxy["backend_scheme"], "https" if expected else "http")
+                active = upstream_of(result.config, proxy)["health_checks"]["active"]
+                self.assertIs(active.get("use_tls"), expected)
+
+    def health_checked(self, *checks, cluster=None, endpoint=None):
+        """Convert one route to a cluster with these health checks; returns the active check and the report."""
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        target = doc["static_resources"]["clusters"][0]
+        target.update(cluster or {}, health_checks=[{"interval": "10s", "timeout": "2s", "healthy_threshold": 2,
+                                                     "unhealthy_threshold": 3, **check} for check in checks])
+        target["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"].update(endpoint or {})
+        result, report, _ = self.run_doc(doc)
+        assert_structurally_valid(self, result.config)
+        upstream = upstream_of(result.config, one_proxy(self, result.config, "/api"))
+        return (upstream.get("health_checks") or {}).get("active"), report
+
+    def test_health_check_success_codes(self):
+        # Envoy's ranges are half-open and only 200 counts without one; Ferrum's own default also takes 302.
+        for statuses, expected in ((None, [200]), ([], [200]), ([{"start": 204, "end": 205}], [204]),
+                                   ([{"start": "200", "end": "202"}, {"start": 201, "end": 203}], [200, 201, 202]),
+                                   ([{"start": 100, "end": 600}], list(range(100, 600)))):
+            with self.subTest(statuses=statuses):
+                active, report = self.health_checked({"http_health_check": {"path": "/z",
+                                                                            "expected_statuses": statuses}})
+                self.assertEqual(active["healthy_status_codes"], expected)
+                self.assertFalse(report.has_errors)
+        for statuses in ([{"start": 204}], [{"start": 204, "end": 204}], [{"start": 99, "end": 200}],
+                         [{"start": 500, "end": 601}], ["200"], {"start": 200, "end": 201}):
+            with self.subTest(statuses=statuses):
+                active, report = self.health_checked({"http_health_check": {"path": "/z",
+                                                                            "expected_statuses": statuses}})
+                self.assertIsNone(active)
+                self.assertIn("envoy-health", codes(report, "error"))
+
+    def test_health_checks_that_are_not_migrated_are_reported(self):
+        http = {"http_health_check": {"path": "/z"}}
+        for checks, path in (
+            (({"custom_health_check": {"name": "redis"}},), None), (({"http_health_check": {"path": "z"}},), None),
+            ((http, {"http_health_check": {"path": "/other"}}), "/z"),
+        ):
+            with self.subTest(checks=checks):
+                active, report = self.health_checked(*checks)
+                self.assertEqual(active and active["http_path"], path)
+                self.assertEqual(len([c for c in report.caveats if (c.code, c.severity) == ("envoy-health", "error")]),
+                                 1)
+
+    def test_health_check_settings_without_an_equivalent_are_named(self):
+        def named(severity, *args, **kwargs):
+            active, report = self.health_checked(*args, **kwargs)
+            self.assertEqual(active["http_path"], "/z")
+            return " ".join(c.message for c in report.caveats if (c.code, c.severity) == ("envoy-health", severity))
+
+        # Another port or an expected reply decides what counts as healthy.
+        checked = {"http_health_check": {"path": "/z", "receive": [{"text": "4F4B"}]}, "alt_port": 8081}
+        text = named("error", checked, endpoint={"health_check_config": {"port_value": 8081}})
+        for name in ("alt_port", "receive", "port_value"):
+            self.assertIn(name, text)
+        checked = {"http_health_check": {"path": "/z", "host": "test-only.example.com", "method": "HEAD"}}
+        text = named("warning", checked)
+        self.assertIn("http_health_check field(s) host, method", text)
+        self.assertNotIn("test-only", text)
+        self.assertEqual(named("error", checked), "")
+        # Values that ask for what Ferrum does anyway.
+        checked = {"http_health_check": {"path": "/z", "method": "GET", "codec_client_type": "HTTP1"},
+                   "reuse_connection": True, "unhealthy_threshold": 1}
+        self.assertEqual(named("warning", checked, endpoint={"health_check_config": {"port_value": 80}}),
+                         "Active health checks mapped approximately.")
+
+    def test_weighted_clusters_keep_a_health_check_they_share(self):
+        tls = {"transport_socket": {"name": "envoy.transport_sockets.tls", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+            "sni": "app.internal"}}}
+        check = {"interval": "10s", "timeout": "2s", "healthy_threshold": 2, "unhealthy_threshold": 3,
+                 "http_health_check": {"path": "/z"}}
+        for label, second, kept in (("same", [check], True), ("other path", [
+                {**check, "http_health_check": {"path": "/other"}}], False), ("none", [], False)):
+            with self.subTest(second=label):
+                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+                clusters = doc["static_resources"]["clusters"]
+                clusters[0].update(copy.deepcopy(tls), health_checks=[check])
+                other = copy.deepcopy(clusters[0])
+                other.update(name="d", health_checks=second)
+                other["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]["socket_address"][
+                    "address"] = "d.internal"
+                clusters.append(other)
+                self.hcm(doc)["route_config"]["virtual_hosts"][0]["routes"][0]["route"] = {"weighted_clusters": {
+                    "clusters": [{"name": "c", "weight": 50}, {"name": "d", "weight": 50}]}}
+                result, report, _ = self.run_doc(doc)
+                assert_structurally_valid(self, result.config)
+                upstream = upstream_of(result.config, one_proxy(self, result.config, "/api"))
+                self.assertEqual(len(upstream["targets"]), 2)
+                if kept:
+                    self.assertEqual(upstream["health_checks"]["active"]["http_path"], "/z")
+                    self.assertIs(upstream["health_checks"]["active"]["use_tls"], True)
+                    self.assertNotIn("envoy-health", codes(report, "error"))
+                else:
+                    self.assertNotIn("health_checks", upstream)
+                    self.assertIn("envoy-health", codes(report, "error"))
+
+    def test_weighted_cluster_without_weight_does_not_restrict_the_route(self):
+        doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+        unused = copy.deepcopy(doc["static_resources"]["clusters"][0])
+        unused.update(name="d", connect_timeout="1s", transport_socket={
+            "name": "envoy.transport_sockets.tls", "typed_config": {
+                "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+                "enforce_rsa_key_usage": True}})
+        doc["static_resources"]["clusters"].append(unused)
+        route = self.hcm(doc)["route_config"]["virtual_hosts"][0]["routes"][0]
+        for weight in ({}, {"weight": 0}, {"weight": {"value": 0}}):
+            for prefix, status in (({}, "migrated"), ({"runtime_key_prefix": "routing.canary"}, "refused")):
+                with self.subTest(weight=weight, prefix=prefix):
+                    route["route"] = {"weighted_clusters": {"clusters": [
+                        {"name": "c", "weight": 100}, {"name": "d", "host_rewrite_literal": "d.internal", **weight}],
+                        **prefix}}
+                    result, report, _ = self.run_doc(doc)
+                    proxy = one_proxy(self, result.config, "/api")
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], status)
+                    self.assertEqual(report.has_errors, status == "refused")
+
     def test_dynamic_resources_reported(self):
         doc = copy.deepcopy(self.base)
         doc["dynamic_resources"] = {"ads_config": {"api_type": "GRPC"}}
@@ -1949,7 +2086,7 @@ class EnvoyAuditFixesTest(unittest.TestCase):
         ]
         res, rep, _ = migrate("envoy", yaml.safe_dump(doc))
         assert_structurally_valid(self, res.config)
-        self.assertFalse(rep.has_errors)
+        self.assertEqual(codes(rep, "error"), {"envoy-health"})  # the split loses the health checks of c2
 
         split_p = one_proxy(self, res.config, "/split")
         self.assertEqual(split_p["retry"]["max_retries"], 4)
@@ -1986,7 +2123,7 @@ class EnvoyAuditFixesTest(unittest.TestCase):
             "http_health_check": {"path": "/healthz"},
         }]
         bad_hc_res, bad_hc_rep, _ = migrate("envoy", yaml.safe_dump(bad_hc))
-        self.assertIn("envoy-health", codes(bad_hc_rep, "warning"))
+        self.assertIn("envoy-health", codes(bad_hc_rep, "error"))
         self.assertNotIn("health_checks", bad_hc_res.config["upstreams"][0])
 
     def test_local_response_headers_on_direct_response_and_redirect(self):
@@ -2327,16 +2464,19 @@ class EnvoyLocalityWeightTest(unittest.TestCase):
         _result, report, proxy = convert(cluster("c", [_locality(9, "10.0.0.1"), _locality(1, "10.0.0.2")],
                                                  policy={"overprovisioning_factor": 90}))
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
-        # As a zero-weight weighted_clusters child, that health refusal is ignored (the child gets no requests), but
-        # a hash-table cluster with no locality weight is not a health refusal and still refuses the route.
+        # A weighted_clusters child without weight gets no requests, so its refusal does not matter unless the runtime
+        # can give it a weight.
         healthy = cluster("c", [_locality(1, "10.0.0.1")])
         split = {"weighted_clusters": {"clusters": [{"name": "c", "weight": 100}, {"name": "d", "weight": 0}]}}
         result, report, proxy = convert(healthy, cluster("d", [_locality(9, "10.0.1.1"), _locality(1, "10.0.1.2")],
                                                          policy={"overprovisioning_factor": 90}), route=split)
         self.assertEqual(list(self._weights(result, proxy)[1]), ["10.0.0.1"])
         self.assertFalse(report.has_errors)
-        _result, report, proxy = convert(healthy, cluster("d", [_locality(None, "10.0.1.1")], lb_policy="RING_HASH"),
-                                         route=split)
+        hashed = cluster("d", [_locality(None, "10.0.1.1")], lb_policy="RING_HASH")
+        _result, report, proxy = convert(healthy, hashed, route=split)
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        split["weighted_clusters"]["runtime_key_prefix"] = "routing.canary"
+        _result, report, proxy = convert(healthy, hashed, route=split)
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
 
 

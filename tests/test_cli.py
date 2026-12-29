@@ -690,6 +690,46 @@ class CliTest(unittest.TestCase):
                     self.assertTrue(any("--env-file ferrum.env" in step and "FERRUM_MODE=database" in step
                                         for step in steps), steps)
 
+    def test_next_steps_say_what_an_error_can_mean(self):
+        out = self.out_dir("errors")
+        run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out)
+        for report in (json.loads(self.read(out, "migration-report.json"))["next_steps"][0],
+                       self.read(out, "migration-report.md")):
+            self.assertIn("An error marks an item that was refused, one that is fail-closed until you complete it, or "
+                          "one that works but is less strict than in the source. The summary counts the refused routes "
+                          "and the fail-closed placeholders.", report)
+
+    def test_next_steps_put_what_validation_needs_before_it(self):
+        validate = {"file": "ferrum-edge validate --mode file", "database": "ferrum-edge validate -m file",
+                    "cp": "ferrum-edge validate -m file", "dp": "ferrum-edge validate -m file"}
+        for platform, name in (("tyk", "tyk.json"), ("nginx", "nginx.conf")):
+            for mode, command in validate.items():
+                with self.subTest(platform=platform, mode=mode):
+                    out = self.out_dir(f"{platform}-{mode}")
+                    run_cli("convert", fixture_path(platform, name), "--from", platform, "--out", out,
+                            "--run-mode", mode)
+                    steps = json.loads(self.read(out, "migration-report.json"))["next_steps"]
+                    before = steps[:next(index for index, step in enumerate(steps) if command in step)]
+                    after = steps[len(before):]
+                    self.assertTrue(any("Put every certificate, key and CA file" in step for step in before))
+                    basic_auth = platform == "tyk"
+                    self.assertEqual(any(step.startswith("Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE")
+                                         for step in before), basic_auth)
+                    self.assertEqual(any(step.startswith("Create Basic-auth credentials") for step in after),
+                                     basic_auth)
+                    self.assertEqual(any(step.startswith("Provide the frontend certificate and key paths")
+                                         for step in before), platform == "nginx" and mode != "cp")
+                    # Every step that clears the environment keeps the secret in either form.
+                    clears = [step for step in steps
+                              if "make sure nothing else sets them" in step or "no FERRUM_* variable is set" in step]
+                    self.assertEqual(len(clears), 2 if mode == "file" else 1)
+                    for step in clears:
+                        self.assertIn("FERRUM_BASIC_AUTH_HMAC_SECRET or ", step)
+                    # The Markdown report lists the same steps in the same order.
+                    markdown = self.read(out, "migration-report.md")
+                    self.assertLess(markdown.index("Put every certificate, key and CA file"),
+                                    markdown.index(command))
+
     def test_disabled_listener_warns_that_environment_overrides_the_profile(self):
         out = self.out_dir()
         code, _stdout, _stderr = run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out)

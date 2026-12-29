@@ -6,7 +6,7 @@ import unittest
 import yaml
 
 from helpers import answer, assert_structurally_valid, codes, live_routes, migrate, one_proxy, own_plugins_of, plugin, \
-    plugins_of, proxies, read_fixture, upstream_of
+    plugins_of, proxies, read_fixture, rendered_profile, upstream_of
 
 from ferrum_migration.errors import InputError
 from ferrum_migration.limits import Limits
@@ -43,6 +43,13 @@ class TraefikRuleTest(unittest.TestCase):
     def test_contradictory_hosts_are_unsatisfiable(self):
         term = rule_to_dnf("Host(`a.example.com`) && Host(`b.example.com`)", 32)[0]
         self.assertIsNone(evaluate_term(term))
+
+    def test_only_combined_matchers_count_as_alternatives(self):
+        hosts = ", ".join(f"`h{number}.example.com`" for number in range(33))
+        self.assertEqual(len(rule_to_dnf(f"Host({hosts})", 32)), 33)
+        for rule in (f"Host({hosts}) && Path(`/x`)", f"Host({hosts}) || Path(`/x`)"):
+            with self.assertRaises(RuleError):
+                rule_to_dnf(rule, 32)
 
     def test_bad_rules_raise(self):
         for rule in ("Host(`a`", "Host(a)", "&& Host(`a`)", "(" * 40 + "Host(`a`)" + ")" * 40):
@@ -1085,6 +1092,29 @@ class TraefikCanonicalSchemaTest(unittest.TestCase):
                 _result, _report, plan = asserted(yaml.safe_dump(doc))
                 self.assertEqual(plan.settings.frontend_cert_pairs, expected)
 
+    def test_unread_certificate_leaves_the_choice_to_the_operator(self):
+        pair = {"certFile": "/etc/test-only/server.crt", "keyFile": "/etc/test-only/server.key"}
+        inline = {key: "-----BEGIN SYNTHETIC-----" for key in pair}
+        for tls, router_tls, unread, error in (
+            ({}, {}, False, False),
+            ({"certificates": [pair, inline]}, {}, True, True),
+            ({"stores": {"default": {"defaultCertificate": inline}}}, {}, True, True),
+            ({"stores": {"other": {"defaultCertificate": inline}}}, {}, False, False),
+            ({"stores": {"default": {"defaultGeneratedCert": {"resolver": "le"}}}}, {}, True, False),
+            ({}, {"certResolver": "le"}, True, False),
+        ):
+            with self.subTest(tls=tls, router_tls=router_tls):
+                doc = {"http": {"routers": {"r": {"rule": "Host(`a.example.test`)", "service": "s", "tls": router_tls}},
+                                "services": {"s": {"loadBalancer": {"servers": [{"url": "http://10.0.0.1:80"}]}}}},
+                       "tls": {"certificates": [pair], **tls}}
+                result, report, plan = asserted(yaml.safe_dump(doc))
+                self.assertEqual(plan.settings.frontend_cert_pairs, [(pair["certFile"], pair["keyFile"])])
+                self.assertEqual("traefik-inline-cert" in codes(report, "error"), error)
+                profile = rendered_profile(plan, result)[0]
+                self.assertEqual("The source used several certificates" in profile, unread)
+                self.assertEqual(pair["certFile"] in profile, not unread)
+                self.assertNotIn("SYNTHETIC", profile)
+
 
 class TraefikParentRefsTest(unittest.TestCase):
     """Router ``parentRefs`` (Traefik v3.6 multi-layer routing) is never projected as an independent root route.
@@ -1573,6 +1603,18 @@ class TraefikHardeningTest(unittest.TestCase):
                         "main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}},
                         "shadow": {"loadBalancer": {"passHostHeader": False,
                                                     "servers": [{"url": "http://127.1:9090"}]}},
+                    },
+                }
+            }),
+            ("passive-healthcheck-mirror", {
+                "http": {
+                    "routers": {"r": {"rule": "Host(`a.example.test`) && PathPrefix(`/api/`)", "service": "m"}},
+                    "services": {
+                        "m": {"mirroring": {"service": "main", "mirrorBody": False,
+                                            "mirrors": [{"name": "shadow", "percent": 20}]}},
+                        "main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}},
+                        "shadow": {"loadBalancer": {"passHostHeader": False, "passiveHealthCheck": {},
+                                                    "servers": [{"url": "http://shadow.internal:9090"}]}},
                     },
                 }
             }),

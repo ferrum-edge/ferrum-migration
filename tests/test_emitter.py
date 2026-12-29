@@ -176,8 +176,52 @@ class EmitterTest(unittest.TestCase):
         self.assertIn("including the time the client takes to send a streamed request body", msg)
         self.assertIn("collecting a buffered client request body before dispatch", msg)
         self.assertIn("backend_write_timeout_ms", msg)
+        self.assertNotIn("copied by name", msg)
         _result, report = run([route("n", "/n")])
         self.assertNotIn("timeout-approximate", codes(report))
+
+    def test_only_copied_timeouts_are_named(self):
+        connect, write = "Source connect timeouts were copied", "Source write timeouts were copied"
+        both = "Source connect and write timeouts were copied by name into backend_connect_timeout_ms and " \
+               "backend_write_timeout_ms;"
+        for settings, expected in (({"connect_timeout_ms": 1000}, connect), ({"write_timeout_ms": 1000}, write),
+                                   ({"connect_timeout_ms": 1000, "write_timeout_ms": 1000}, both)):
+            with self.subTest(settings=settings):
+                _result, report = run([route("t", "/t", **settings)])
+                self.assertIn(expected, next(c.message for c in report.caveats if c.code == "timeout-approximate"))
+
+    def test_many_refusal_reasons_keep_their_order(self):
+        class Reason(str):
+            compared = 0
+
+            def __eq__(self, other):
+                Reason.compared += 1
+                return str.__eq__(self, other)
+
+            __hash__ = str.__hash__
+
+        spec = route("a", "/a")
+        reasons = [f"reason {number}" for number in range(500)]
+        for reason in [*reasons, *reasons]:
+            spec.refuse(Reason(reason))
+        self.assertEqual(spec.refusals, reasons)
+        self.assertLess(Reason.compared, 5000)
+        spec.refusals = ["reason 1"]  # the emitter can go back to an earlier list
+        for reason in ("reason 2", "reason 1"):
+            spec.refuse(reason)
+        self.assertEqual(spec.refusals, ["reason 1", "reason 2"])
+
+    def test_rejected_request_paths_are_reported_once(self):
+        _result, report = run([route("a", "/a"), route("b", "/b")])
+        found = [c for c in report.caveats if c.code == "request-paths-rejected"]
+        self.assertEqual([c.severity for c in found], ["warning"])
+        for shape in ("%20", "%C3%A9", "%2F", "backslash", "'..'", "//", "';'"):
+            self.assertIn(shape, found[0].message)
+        self.assertIn("answers 400, or the gRPC status INVALID_ARGUMENT", found[0].message)
+        self.assertIn("allow_path_parameters", found[0].action)
+        # Nothing is served, so no request path matters.
+        _result, report = run([route("a", "/a", refusals=["synthetic"])])
+        self.assertNotIn("request-paths-rejected", codes(report))
 
     def test_refused_string_prefix_siblings_cannot_reach_broader_route(self):
         # The source sent /adminx to the refused string-prefix route /admin; Ferrum's segment prefix would hand it

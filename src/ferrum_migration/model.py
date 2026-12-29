@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -18,10 +19,13 @@ class TlsSpec:
     san_allow_list: list[str] = field(default_factory=list)
 
     def key(self) -> str:
-        return "|".join([
-            "v" if self.verify else "nv", self.ca_path or "", self.client_cert_path or "",
-            self.client_key_path or "", self.sni or "", ",".join(self.san_allow_list),
-        ])
+        return upstream_key(self.verify, self.ca_path or "", self.client_cert_path or "", self.client_key_path or "",
+                            self.sni or "", self.san_allow_list)
+
+
+def upstream_key(*parts: object) -> str:
+    """One string for ``parts``. Names and paths of the input can hold any separator, so the parts are not joined."""
+    return json.dumps(parts, sort_keys=True)
 
 
 #: Ferrum's TLS 1.3 and TLS 1.2 cipher suites in its default order, the key exchange groups it can be told to use, and
@@ -48,6 +52,11 @@ class Target:
     host: str
     port: int
     weight: int = 1
+
+
+#: A report entry that waits until the routes are final: (severity, code, ref, message, action). The emitter reports
+#: the ``caveats`` of a route that reaches the output, and of the plugins and the upstream that this route uses.
+ReportEntry = tuple[str, str, str, str, str | None]
 
 
 @dataclass
@@ -78,6 +87,7 @@ class UpstreamSpec:
     #: Ferrum's round-robin cycle for the weights changes a target's share by more than the tolerance. Set where the
     #: source's own shares are known: by a merge, otherwise by the emitter before it fits the weights.
     cycle_distorts: bool | None = None
+    caveats: list[ReportEntry] = field(default_factory=list)
 
 
 @dataclass
@@ -102,6 +112,19 @@ class PluginSpec:
     ref: str = ""
     shared_key: str | None = None
     trigger: dict | None = None
+    caveats: list[ReportEntry] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class AnswerHeaders:
+    """Response headers the source adds to an answer that the emitter generates.
+
+    ``lost`` holds the report entries for those Ferrum cannot send. The emitter adds them to the report when it
+    generates such an answer.
+    """
+
+    headers: dict[str, str] = field(default_factory=dict)
+    lost: tuple[ReportEntry, ...] = ()
 
 
 @dataclass
@@ -171,6 +194,8 @@ class RouteSpec:
     connect_timeout_ms: int | None = None
     read_timeout_ms: int | None = None
     write_timeout_ms: int | None = None
+    #: ``False``: the source never offers HTTP/2 to an HTTPS backend. Ferrum does by default.
+    backend_http2: bool = True
     retry: dict | None = None
     plugins: list[PluginSpec] = field(default_factory=list)
     #: ``mesh_route_dispatch`` rules without a ``destination``: per-request overrides (timeout, rewrite, response
@@ -195,13 +220,22 @@ class RouteSpec:
     #: True when the source automatically redirects the bare path of a trailing-slash prefix to ``path + "/"``
     #: (NGINX prefix location ending in ``/`` with ``proxy_pass``/``grpc_pass`` and no bare-path location).
     bare_path_redirect: bool = False
+    #: What the source adds to that redirect, and to its own 404 for a path this route's scope does not serve.
+    bare_path_headers: AnswerHeaders = AnswerHeaders()
+    not_found_headers: AnswerHeaders = AnswerHeaders()
+    #: A caveat about the backend belongs here only if ``backend`` answers the route.
+    caveats: list[ReportEntry] = field(default_factory=list)
     # Maintained by the emitter.
     path_ok: bool = True
     trailing_slash: bool = False
     placeholder_emitted: bool = False
+    _known_refusals: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
 
     def refuse(self, reason: str) -> None:
-        if reason not in self.refusals:
+        if len(self._known_refusals) != len(self.refusals):  # the list was set or restored from outside
+            self._known_refusals = set(self.refusals)
+        if reason not in self._known_refusals:
+            self._known_refusals.add(reason)
             self.refusals.append(reason)
 
 
@@ -230,6 +264,8 @@ class HostScope:
     hosts: list[str]
     listen_port: int | None = None
     protocols: frozenset[str] | None = None
+    #: What the source adds to its own 404 for a path that no route of the scope matches.
+    not_found_headers: AnswerHeaders = AnswerHeaders()
 
 
 @dataclass
@@ -238,6 +274,8 @@ class SettingsHints:
     main_https_port: int | None = None
     bind_address: str | None = None
     frontend_cert_pairs: list[tuple[str, str]] = field(default_factory=list)
+    #: The source also has certificates that are not in readable files, so a single pair above is not its only one.
+    frontend_certs_unread: bool = False
     #: Set by the emitter only: at most one bundle, and only when it preserves every route's trust scope.
     client_ca_paths: list[str] = field(default_factory=list)
     #: Set by the emitter when per-scope client CA trust could not be established on one shared listener.
@@ -364,6 +402,8 @@ class Plan:
     global_plugins: list[PluginSpec] = field(default_factory=list)
     global_refusals: list[str] = field(default_factory=list)
     host_scopes: list[HostScope] = field(default_factory=list)
+    #: By the main listeners Ferrum opens: the scope without host names that answers what no other scope takes.
+    default_scopes: dict[frozenset[str], HostScope] = field(default_factory=dict)
     collapsed_protocols: dict[str, list[str]] = field(default_factory=dict)
     owned_hosts_by_proto: dict[str, HostOwnershipIndex] = field(default_factory=dict)
     #: Exact/identical host entries already claimed by an earlier server whose listener was dropped (e.g. ssl_conf_command),
@@ -373,6 +413,6 @@ class Plan:
     #: tuples of ``(ref, fallback_proto, named_proto, server_index, has_fallback_projection)``.
     deferred_listener_defaults: list[tuple[str, str, str, int, bool]] = field(default_factory=list)
     settings: SettingsHints = field(default_factory=SettingsHints)
-    #: Source callbacks the emitter runs once every route is final (after its own refusals), for per-conversion
-    #: caveats that must describe only the routes that reach the output.
+    #: Source callbacks the emitter runs once every route is final (after its own refusals) and before it writes the
+    #: upstreams: caveats and upstream settings that must come only from the routes that reach the output.
     final_route_reports: list[Callable[[], None]] = field(default_factory=list)

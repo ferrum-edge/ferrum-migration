@@ -162,12 +162,20 @@ and `GET /tyk/apis/oas`) and the policies (`GET /tyk/policies`), and build the s
 of `tyk.conf`: keep it private and delete it after the conversion. The tool copies none of them.
 
 A conversion that fails leaves the files of an earlier run in place, so validate only what the conversion you just ran
-wrote. With a `ferrum-edge` binary:
+wrote:
 
 ```bash
 out=./ferrum-out        # a directory that does not exist yet
 ferrum-migrate convert envoy.yaml --from envoy --out "$out"
 code=$?
+```
+
+The report's next steps list what the output needs first. Put the certificate, key and CA files that it names in place.
+For Basic authentication, set `FERRUM_BASIC_AUTH_HMAC_SECRET` to a unique random secret of at least 32 bytes, or
+`FERRUM_BASIC_AUTH_HMAC_SECRET_FILE` to the path of a UTF-8 file that holds it (whitespace at the end does not count).
+Then, with a `ferrum-edge` binary:
+
+```bash
 case $code in
   0|4) (cd "$out" && ferrum-edge validate --mode file --settings ferrum.conf --spec resources.yaml) ;;
   *)   echo "conversion failed with exit code $code; do not use $out" >&2 ;;
@@ -180,15 +188,16 @@ even when validation passes. The sections below call the output directory `ferru
 ### Run the output
 
 Environment variables take precedence over `ferrum.conf`. On a host, run Ferrum in a shell where no
-`FERRUM_*` variable is set except secret `*_FILE` settings (for example
-`FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`, which Ferrum reads only from the environment):
+`FERRUM_*` variable is set except secrets (for example `FERRUM_BASIC_AUTH_HMAC_SECRET` or
+`FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`; Ferrum reads `*_FILE` variables only from the environment):
 
 ```bash
 cd ferrum-out && ferrum-edge run --mode file --settings ferrum.conf --spec resources.yaml
 ```
 
 In a container, apply `ferrum.env` so its values replace the image's built-in `FERRUM_MODE` and
-`FERRUM_LOG_LEVEL` environment. The output directory and files are private to you (modes 0700 and
+`FERRUM_LOG_LEVEL` environment (the log level becomes `info`, the image sets `warn`).
+The output directory and files are private to you (modes 0700 and
 0600) and the image runs as UID 65532 by default, so run the container as your user. This assumes
 the container sees the files with their host owner, as with rootful Docker and an unmapped bind
 mount; with rootless Docker or `userns-remap`, IDs are translated, so make the mounted files
@@ -201,7 +210,7 @@ docker run --user "$(id -u):$(id -g)" --env-file ferrum-out/ferrum.env \
 ```
 
 Also mount the certificate files at the paths the profile names (readable by that user), pass secret
-`*_FILE` variables with `-e` and mount their files, and publish the ports the profile sets. With
+variables with `-e` and mount the files that `*_FILE` variables name, and publish the ports the profile sets. With
 Compose, list the file under `env_file` and set `user:` the same way.
 
 Nothing else may set the variables `ferrum.env` sets. Remove or reconcile Compose `environment:`
@@ -522,6 +531,12 @@ See [docs/design.md](https://github.com/ferrum-edge/ferrum-migration/blob/main/d
 * Istio output is an ingress projection only; it makes no claim about mesh behavior.
   `*.svc.cluster.local` destinations are emitted as plain DNS names that must resolve from the
   Ferrum host, unless `--kubernetes-service-discovery` is given (see Options).
+* Ferrum answers 400 (`INVALID_ARGUMENT` to gRPC and gRPC-Web clients) to some request paths that other gateways
+  serve: escaped spaces and other escaped characters that a path cannot hold unescaped (`%20`, `%7B`, non-ASCII text
+  such as `%C3%A9`), encoded slashes (`%2F`), backslashes, `.` or `..` segments, empty segments (`//`) and `;` path
+  parameters. Only `;` can be allowed, with
+  `allow_path_parameters: true` on a proxy. Look for such paths in your access logs before the cutover (ferrum-edge
+  [docs/request_path_canonicalization.md](https://github.com/ferrum-edge/ferrum-edge/blob/main/docs/request_path_canonicalization.md)).
 * An NGINX regex `server_name` is not analysed; docs/design.md describes which routes are refused
   because of it.
 * Every Ferrum behavior the mappings rely on is cited to Ferrum Edge source in
