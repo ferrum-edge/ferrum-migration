@@ -36,8 +36,8 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 Except for the listener certificate, these errors are reported only when they concern a route or an answer in the
 output.
 
-- **Kong:** `healthchecks.threshold` of an upstream that serves a route (`kong-health-threshold`), with or without a
-  health check.
+- **Kong:** `healthchecks.threshold` above 0 of an upstream that serves a route (`kong-health-threshold`), with or
+  without a health check.
 - **NGINX:** `client_header_timeout`, `client_body_timeout`, `send_timeout`, `large_client_header_buffers` and
   `http2_max_concurrent_streams`, when the value is stricter than what Ferrum enforces (`nginx-client-limits`, which
   names the Ferrum setting).
@@ -97,9 +97,10 @@ output.
   refused or unreachable route no longer decides them.
 - **Envoy hash policies:** With several `hash_policy` entries, the first one that Ferrum can use counts, and a warning
   says so. Before, only the first entry was tried.
-- **Traefik services:** `strategy` (`p2c`, `hrw`, `leasttime`), `passiveHealthCheck` and `disableHTTP2` are migrated.
-  A mirror to a service with `passiveHealthCheck` is dropped. Timeouts of weighted services with weight 0 no longer
-  refuse the route, and their `h2c` servers, `sticky` and `strategy` are no longer reported.
+- **Traefik services:** `strategy` (`p2c`, `hrw`, `leasttime`), `passiveHealthCheck` and `disableHTTP2` are migrated,
+  but not the `passiveHealthCheck` of a service with a single server (`traefik-health`, exit 4). A mirror to a service
+  with `passiveHealthCheck` is dropped. Timeouts of weighted services with weight 0 no longer refuse the route, and
+  their `h2c` servers, `sticky` and `strategy` are no longer reported.
 - **Next steps:** The report's next steps say that an error can also mark a route that works but is less strict than
   in the source. They say to put the certificate, key and CA files in place and to set the Basic
   authentication secret before the commands that need them. Creating Basic authentication credentials is a step of its
