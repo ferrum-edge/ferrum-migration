@@ -1979,6 +1979,9 @@ class _Envoy:
             elif policy not in ("ROUND_ROBIN", "LEAST_REQUEST", "RANDOM"):
                 self.report.warning("envoy-lb-policy", ref, "Load-balancing policy has no equivalent; round robin.")
             spec.health_checks = self._health(raw, ref)
+            if scheme == "https" and spec.health_checks:
+                # Envoy probes through the cluster's transport socket; a Ferrum probe is plaintext unless told otherwise.
+                spec.health_checks["active"]["use_tls"] = True
             outlier = raw.get("outlier_detection")
             failover = any(util.as_int(mapping(locality).get("priority", 0))
                            for locality in seq(mapping(raw.get("load_assignment")).get("endpoints")))

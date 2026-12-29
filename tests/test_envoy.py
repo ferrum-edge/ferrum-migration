@@ -277,6 +277,28 @@ class EnvoySemanticsTest(unittest.TestCase):
         self.assertEqual(upstream["backend_tls_sni"], "users.internal")
         self.assertIn("backend-tls-verify-enabled", codes(report, "warning"))
 
+    def test_active_health_checks_use_the_transport_of_the_cluster(self):
+        tls = "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"
+        raw_buffer = "type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer"
+        for label, socket, expected in (
+            ("tls", {"name": "envoy.transport_sockets.tls", "typed_config": {"@type": tls, "sni": "c.internal"}}, True),
+            ("raw_buffer", {"name": "envoy.transport_sockets.raw_buffer", "typed_config": {"@type": raw_buffer}}, None),
+            ("none", None, None),
+        ):
+            with self.subTest(transport=label):
+                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+                cluster = doc["static_resources"]["clusters"][0]
+                cluster["health_checks"] = [{"interval": "10s", "timeout": "2s", "healthy_threshold": 2,
+                                             "unhealthy_threshold": 3, "http_health_check": {"path": "/healthz"}}]
+                if socket:
+                    cluster["transport_socket"] = socket
+                result, _, _ = self.run_doc(doc)
+                assert_structurally_valid(self, result.config)
+                proxy = one_proxy(self, result.config, "/api")
+                self.assertEqual(proxy["backend_scheme"], "https" if expected else "http")
+                active = upstream_of(result.config, proxy)["health_checks"]["active"]
+                self.assertIs(active.get("use_tls"), expected)
+
     def test_dynamic_resources_reported(self):
         doc = copy.deepcopy(self.base)
         doc["dynamic_resources"] = {"ads_config": {"api_type": "GRPC"}}
