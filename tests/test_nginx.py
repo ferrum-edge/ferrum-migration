@@ -16,7 +16,7 @@ from ferrum_migration.cli import main as cli_main
 from ferrum_migration.envprofile import render
 from ferrum_migration.errors import InputError
 from ferrum_migration.limits import Limits
-from ferrum_migration.sources.nginx import parse
+from ferrum_migration.sources.nginx import parse, tokenize
 
 
 def nginx(text, **kwargs):
@@ -4781,12 +4781,16 @@ class NginxReturnContentTypeTest(unittest.TestCase):
         self.assertEqual(status["=/bare"], "refused")
 
     def test_default_type_whitespace_and_escapes(self):
-        # Ferrum accepts surrounding whitespace in content_type; escapes are not decoded, so they fail closed.
+        # Ferrum accepts surrounding whitespace in content_type, but no line break.
         result, _, _ = self._convert("", "", "location = /a { default_type 'application/json '; return 200 '{}'; }")
         self.assertEqual(self._content_type(result, "=/a").strip(), "application/json")
-        result, _, _ = self._convert("", "", "location = /b { default_type 'application/json; profile=\\\"x\\\"'; "
-                                             "return 200 '{}'; }")
-        self.assertEqual(one_proxy(self, result.config, "=/b")["labels"]["ferrum-migration/status"], "refused")
+        result, _, _ = self._convert("", "types { 'application/x\\ty' json; }",
+                                     "location = /b { default_type 'application/json; profile=\\\"x\\\"'; "
+                                     "return 200 '{}'; } location = /b.json { return 200 '{}'; }")
+        self.assertEqual(self._content_type(result, "=/b"), 'application/json; profile="x"')
+        self.assertEqual(self._content_type(result, "=/b.json"), "application/x\ty")
+        result, _, _ = self._convert("", "", "location = /c { default_type 'a/b\\nc'; return 200 '{}'; }")
+        self.assertEqual(one_proxy(self, result.config, "=/c")["labels"]["ferrum-migration/status"], "refused")
 
     def test_inline_and_empty_types_blocks(self):
         # An inline types block is read; an empty one turns extension mapping off (no caveat).
@@ -4923,6 +4927,47 @@ class NginxBackendAndBandwidthLimitTest(unittest.TestCase):
                 self.assertNotIn("nginx-limit-rate", codes(report))
                 self.assertNotIn("nginx-directive-omitted", codes(report))
                 self.assertFalse(report.has_errors)
+
+
+class NginxTokenEscapeTest(unittest.TestCase):
+    """The escapes NGINX decodes in a token, with or without quotes."""
+
+    def test_escapes_are_decoded_once(self):
+        for written, value in ((r"\t", "\t"), (r"\r", "\r"), (r"\n", "\n"), (r"\"", '"'), (r"\'", "'"), (r"\\", "\\"),
+                               (r"\\t", r"\t"), (r"\.", r"\."), (r"\d", r"\d"), (r"\$", r"\$"), (r"\;", r"\;"),
+                               (r"\ ", r"\ ")):
+            for quote in ("", '"', "'"):
+                with self.subTest(written=written, quote=quote):
+                    tokens = tokenize(f"name {quote}a{written}b{quote};", Limits())
+                    self.assertEqual([token for token, _line, _special in tokens], ["name", f"a{value}b", ";"])
+
+    def test_header_values(self):
+        for answer, name in (("return 200 ok;", "request_termination"),
+                             ("proxy_hide_header Content-Security-Policy; proxy_pass http://app.internal:8080;",
+                              "response_transformer")):
+            for written, severity in ((r"default-src\t'none'", None), (r"default-src 'none'\r\nX-Env: a", "error")):
+                with self.subTest(answer=answer, written=written):
+                    result, report, _ = nginx("""\
+                        server {
+                          listen 80;
+                          location /x/ { add_header Content-Security-Policy "%s" always; %s }
+                        }
+                        """ % (written, answer))
+                    assert_structurally_valid(self, result.config)
+                    self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-add-header"],
+                                     [severity] if severity else [])
+                    output = json.dumps(result.config)
+                    self.assertEqual(json.dumps("default-src\t'none'") in output, severity is None)
+                    self.assertNotIn("X-Env", output)
+                    if severity is None:
+                        plugin(self, result.config, one_proxy(self, result.config, "/x"), name)
+
+    def test_return_text(self):
+        result, _, _ = nginx(r"""
+            server { listen 80; location = /x { return 200 "a\n\"b\"\n"; } }
+            """)
+        config = plugin(self, result.config, one_proxy(self, result.config, "=/x"), "request_termination")["config"]
+        self.assertEqual(config["body"], 'a\n"b"\n')
 
 
 class NginxLocalAnswerHeaderTest(unittest.TestCase):

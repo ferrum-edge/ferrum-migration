@@ -40,6 +40,10 @@ class Directive:
     line: int
 
 
+#: The escapes NGINX decodes in a token, quoted or not (``ngx_conf_read_token``). Any other backslash stays.
+TOKEN_ESCAPES = {'"': '"', "'": "'", "\\": "\\", "t": "\t", "r": "\r", "n": "\n"}
+
+
 def tokenize(text: str, limits: Limits) -> list[tuple[str, int, bool]]:
     tokens: list[tuple[str, int, bool]] = []
     index, length, line = 0, len(text), 1
@@ -66,7 +70,7 @@ def tokenize(text: str, limits: Limits) -> list[tuple[str, int, bool]]:
             while index < length and text[index] != quote:
                 if text[index] == "\\" and index + 1 < length:
                     following = text[index + 1]
-                    buf.append(following if following in (quote, "\\") else "\\" + following)
+                    buf.append(TOKEN_ESCAPES.get(following, "\\" + following))
                     if following == "\n":
                         line += 1
                     index += 2
@@ -94,7 +98,8 @@ def tokenize(text: str, limits: Limits) -> list[tuple[str, int, bool]]:
                 if char in " \t\r\n;{}":
                     break
                 if char == "\\" and index + 1 < length:
-                    buf.append(text[index:index + 2])
+                    following = text[index + 1]
+                    buf.append(TOKEN_ESCAPES.get(following, "\\" + following))
                     index += 2
                     continue
                 buf.append(char)
@@ -462,9 +467,6 @@ class _Nginx:
                 for entry in directive.block or []:
                     if entry.name == "include":
                         level_types_unread = True  # an included types file is not read
-                        continue
-                    if "\\" in entry.name or any("\\" in extension for extension in entry.args):
-                        level_types_unread = True  # escaped values are not decoded here: treat as unknown
                         continue
                     for extension in entry.args:
                         level_types[extension.lower()] = entry.name
@@ -2834,9 +2836,8 @@ class _Nginx:
             route.termination = {"status_code": code, "content_type": "text/plain", "body": ""}
         else:
             content_type = self._return_content_type(route, scope)
-            # Ferrum accepts surrounding whitespace in content_type; backslash escapes are not decoded here.
-            if not header_value_ok(content_type, nonempty=True) or not content_type.strip(" \t") \
-                    or "\\" in content_type:
+            # Ferrum accepts surrounding whitespace in content_type.
+            if not header_value_ok(content_type, nonempty=True) or not content_type.strip(" \t"):
                 route.refuse("the effective default_type is not a representable Content-Type value")
                 return
             route.termination = {"status_code": code, "content_type": content_type, "body": value}
