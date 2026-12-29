@@ -1240,7 +1240,8 @@ class NginxFrontendScopeTest(unittest.TestCase):
         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
         self.assertEqual(plugin(self, res_tls.config, proxy, "request_termination")["config"]["status_code"], 503)
         self.assertIn("nginx-merge-slashes", codes(rep_tls, "warning"))
-        self.assertIn("HTTP 400", " ".join(c.message for c in rep_tls.caveats if c.code == "nginx-merge-slashes"))
+        self.assertIn("with HTTP 400 or, for a gRPC request, INVALID_ARGUMENT",
+                      " ".join(c.message for c in rep_tls.caveats if c.code == "nginx-merge-slashes"))
         self.assertIn("nginx-ssl-conf-command", codes(rep_tls, "error"))
         self.assertIn("route-refused", codes(rep_tls, "error"))
 

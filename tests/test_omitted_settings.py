@@ -334,6 +334,16 @@ class NginxOmittedSettingsTest(unittest.TestCase):
                 else:
                     self.assertIn(expected, text)
 
+    def test_status_of_limited_grpc_requests_is_reported(self):
+        for http, source in (("", "NGINX's 503."), ("limit_req_status 429;", "the limit_req_status.")):
+            with self.subTest(http=http):
+                _result, report, _ = migrate("nginx", f"""http {{ {http}
+                  limit_req_zone $binary_remote_addr zone=z:1m rate=5r/s;
+                  server {{ listen 80; server_name a.example.com;
+                    location / {{ grpc_pass grpc://10.0.0.1:50051; limit_req zone=z; }} }} }}""", "nginx")
+                self.assertIn("a gRPC request above the limit with HTTP 200 and the gRPC status RESOURCE_EXHAUSTED, "
+                              f"not with {source}", messages(report, "nginx-limit-req"))
+
     def test_random_parameters_are_reported(self):
         _proxy, config, report = self._convert(upstream="random two least_conn;")
         self.assertEqual(config["upstreams"][0]["algorithm"], "random")
@@ -373,6 +383,15 @@ class NginxOmittedSettingsTest(unittest.TestCase):
                 text = messages(report, "nginx-client-limits")
                 self.assertEqual([name for name in CLIENT_LIMITS if name in text], names)
 
+    def test_client_limits_of_server_level_answers_are_reported(self):
+        for listen in ("listen 80;", "listen 80; listen 443 ssl; ssl_certificate /a.crt; ssl_certificate_key /a.key;"):
+            for limit, reported in (("client_header_timeout 5s;", True), ("client_header_timeout 10s;", False)):
+                with self.subTest(listen=listen, limit=limit):
+                    _result, report, _ = migrate("nginx", f"""http {{ server {{ {listen} server_name a.example.com;
+                      {limit} return 200 ok; }} }}""", "nginx")
+                    self.assertNotIn("route-refused", codes(report))
+                    self.assertEqual("nginx-client-limits" in codes(report, "error"), reported)
+
     def test_client_limits_of_refused_routes_are_not_reported(self):
         _proxy, _config, report = self._convert("client_body_timeout 5s; limit_conn z 1;")
         self.assertIn("route-refused", codes(report, "error"))
@@ -384,6 +403,10 @@ class NginxOmittedSettingsTest(unittest.TestCase):
                                    ("http://b.internal:8080/", "b.internal", False),
                                    ("http://b.internal/", "b.internal", True),
                                    ("https://b.internal/", "b.internal", True),
+                                   ("http://[2001:db8::1]:8080/", "[2001:db8::1]:8080", True),
+                                   ("http://[2001:db8::1]:8080/", "[2001:db8::1]", False),
+                                   ("http://[2001:DB8::1]/", "[2001:db8::1]", True),
+                                   ("https://[2001:db8::1]/", "[2001:db8::1]:443", True),
                                    ("http://pool/", "pool", True), ("http://pool/", "other", False)):
             for redirect in ("", "proxy_redirect off;"):
                 with self.subTest(target=target, host=host, redirect=redirect):
@@ -426,6 +449,20 @@ class NginxOmittedSettingsTest(unittest.TestCase):
           location / { grpc_pass grpc://10.0.0.1:50051; } } }""", "nginx")
         self.assertEqual(one_proxy(self, result.config, "/")["labels"]["ferrum-migration/status"], "migrated")
         self.assertNotIn("nginx-proxy-redirect", codes(report))
+
+
+    def test_unread_certificate_leaves_the_choice_to_the_operator(self):
+        for name, unread in (("/etc/b.crt", False), ("/etc/$ssl_server_name.crt", True)):
+            with self.subTest(name=name):
+                result, _report, plan = migrate("nginx", f"""http {{
+                  server {{ listen 443 ssl; server_name a.example.com; ssl_certificate /etc/a.crt;
+                    ssl_certificate_key /etc/a.key; location / {{ proxy_pass http://10.0.0.1:80; }} }}
+                  server {{ listen 443 ssl; server_name b.example.com; ssl_certificate {name};
+                    ssl_certificate_key /etc/b.key; location / {{ proxy_pass http://10.0.0.1:80; }} }} }}""",
+                                                "nginx", tls_only=True)
+                profile = rendered_profile(plan, result)[0]
+                self.assertNotIn("/etc/a.crt", profile)
+                self.assertIn("The source used " + ("several" if unread else "2") + " certificates", profile)
 
 
 class IstioOmittedSettingsTest(unittest.TestCase):

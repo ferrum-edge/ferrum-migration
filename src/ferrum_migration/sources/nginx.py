@@ -307,6 +307,8 @@ class _Scope:
     next_upstream_timeout: dict[str, int] = field(default_factory=dict)
     request_buffering_off: bool = False
     limit_req_status: str | None = None
+    #: What the effective ``proxy_redirect`` directives do: "off", "default" or "rules".
+    proxy_redirect: str = "default"
     #: The effective limits of CLIENT_LIMITS that Ferrum's defaults do not enforce (client_body_timeout: its value).
     client_limits: dict[str, int] = field(default_factory=dict)
     auth_basic: str | None = None
@@ -405,7 +407,8 @@ class _Nginx:
                        next_upstream_tries=dict(parent.next_upstream_tries),
                        next_upstream_timeout=dict(parent.next_upstream_timeout),
                        request_buffering_off=parent.request_buffering_off,
-                       limit_req_status=parent.limit_req_status, client_limits=dict(parent.client_limits),
+                       limit_req_status=parent.limit_req_status, proxy_redirect=parent.proxy_redirect,
+                       client_limits=dict(parent.client_limits),
                        auth_basic=parent.auth_basic, auth_basic_file=parent.auth_basic_file,
                        default_type=parent.default_type, types_map=parent.types_map,
                        types_unread=parent.types_unread,
@@ -550,8 +553,9 @@ class _Nginx:
                 if not args or args[0].lower() != "on":
                     self.report.warning("nginx-merge-slashes", ref,
                                         "merge_slashes off is not migrated: Ferrum Edge rejects consecutive slashes "
-                                        "(//) with HTTP 400 regardless of NGINX's merge_slashes setting; review routes "
-                                        "that rely on raw consecutive slashes.")
+                                        "(//) regardless of NGINX's merge_slashes setting, with HTTP 400 or, for a "
+                                        "gRPC request, INVALID_ARGUMENT; review routes that rely on raw consecutive "
+                                        "slashes.")
             elif name == "limit_rate":
                 child.limit_rate_ref = None if args and util.parse_nginx_size(args[0]) == 0 else ref
             elif name in STRUCTURAL or name in SAFE_IGNORED or name in DEFINITIONS:
@@ -568,6 +572,9 @@ class _Nginx:
                 child.problems.append(f"directive {safe_label(name, 40)} is not supported")
         for name, entries in level.items():
             child.arrays[name] = entries
+        if "proxy_redirect" in level:
+            rules = {entry[0] if entry else "" for entry in level["proxy_redirect"]}
+            child.proxy_redirect = "off" if "off" in rules else "default" if rules == {"default"} else "rules"
         if "add_header" in level:
             child.add_headers = _AddHeaders(ref, level["add_header"])
         if level_types is not None:
@@ -1847,6 +1854,8 @@ class _Nginx:
                     key = next((d.args[0] for d in server.block or [] if d.name == "ssl_certificate_key" and d.args), None)
                     if key and "$" not in cert and "$" not in key:
                         settings.frontend_cert_pairs.append((cert, key))
+                    else:
+                        settings.frontend_certs_unread = True
         client_cas, client_ca_problem = self._client_trust(server, ref, on_tls)
         reject_hs = self._tls_setting(server, "ssl_reject_handshake") if on_tls else None
         if reject_hs is not None and reject_hs != "off":
@@ -2094,6 +2103,7 @@ class _Nginx:
                 self.redirect_servers.append((ref, info, base, [route]))
                 return
             route = self._new_route(base, ret_path, ret_kind, ref + " return")
+            self.client_limit_routes.append((route, scope.client_limits))
             self._apply_return(route, server_return.args, scope)
             for problem in scope.problems:
                 route.refuse(problem)
@@ -2111,6 +2121,7 @@ class _Nginx:
                 sec_base = dict(base, **sec_overrides)
                 sec_kind, sec_path = ("hostonly", None) if sec_base["hosts"] else ("prefix", "/")
                 sec_route = self._new_route(sec_base, sec_path, sec_kind, ref + " return")
+                self.client_limit_routes.append((sec_route, scope.client_limits))
                 self._apply_return(sec_route, server_return.args, scope)
                 for problem in (https_fb_problems if sec_tls else http_fb_problems):
                     sec_route.refuse(problem)
@@ -2983,7 +2994,7 @@ class _Nginx:
                 self.default_connect_routes.append((route, f"{prefix}_connect_timeout"))
             self._next_upstream(route, scope, grpc)
         self._headers(route, scope, grpc, ref)
-        self._auth_and_limits(route, scope, ref)
+        self._auth_and_limits(route, scope, ref, grpc)
 
     def _next_upstream(self, route: RouteSpec, scope: _Scope, grpc: bool) -> None:
         """Reproduce proxy_next_upstream/grpc_next_upstream for a route that uses an upstream block.
@@ -3401,8 +3412,9 @@ class _Nginx:
             if not backend.upstream_key.startswith("direct:"):
                 return {spec.name.lower()}
             host, port = spec.targets[0].host, spec.targets[0].port
+        host = f"[{host}]" if ":" in str(host) else str(host)
         hosts = {f"{host}:{port}".lower()}
-        return hosts | {str(host).lower()} if port == (443 if backend.scheme == "https" else 80) else hosts
+        return hosts | {host.lower()} if port == (443 if backend.scheme == "https" else 80) else hosts
 
     def _report_redirects(self, route: RouteSpec, scope: _Scope, default_host: bool, ref: str) -> None:
         """Report the rewriting of the backend's redirects, which Ferrum does not do (``src/proxy/headers.rs``).
@@ -3410,10 +3422,9 @@ class _Nginx:
         ``default_host``: NGINX sends the backend ``$proxy_host`` or the same name written out. Only a redirect built
         from that name starts with the ``proxy_pass`` address, which is what ``proxy_redirect default`` replaces.
         """
-        rules = [entry[0] if entry else "" for entry in scope.arrays.get("proxy_redirect", [])]
-        if route.backend is None or "off" in rules:
+        if route.backend is None or scope.proxy_redirect == "off":
             return
-        if any(rule != "default" for rule in rules):
+        if scope.proxy_redirect == "rules":
             message = ("The proxy_redirect rules are not migrated: Ferrum passes the backend's Location and Refresh "
                        "headers on unchanged.")
         elif default_host and not route.preserve_host:
@@ -3427,7 +3438,7 @@ class _Nginx:
                             "Host $host) and convert again. If this route changes the path, the redirects also need "
                             "the public path.")
 
-    def _auth_and_limits(self, route: RouteSpec, scope: _Scope, ref: str) -> None:
+    def _auth_and_limits(self, route: RouteSpec, scope: _Scope, ref: str, grpc: bool) -> None:
         if scope.auth_basic and scope.auth_basic != "off":
             route.plugins.append(PluginSpec("basic_auth", {"hide_credentials": False}, ref))
             self.report.error("nginx-basic-auth", ref, "auth_basic is emitted fail-closed: htpasswd files are never "
@@ -3460,8 +3471,10 @@ class _Nginx:
             rate_kept = ("the lowered rate (nginx-rate-limit-capped)" if number > util.MAX_RATE_LIMIT_REQUESTS else
                          "the same average rate")
             rejected = ""
-            if scope.limit_req_status != "429":
-                rejected = (" It answers a request above the limit with 429, not with "
+            if grpc or scope.limit_req_status != "429":
+                rejected = ((" It answers a gRPC request above the limit with HTTP 200 and the gRPC status "
+                             "RESOURCE_EXHAUSTED, not with " if grpc else
+                             " It answers a request above the limit with 429, not with ")
                             + ("NGINX's 503." if scope.limit_req_status is None else "the limit_req_status."))
             self.report.warning("nginx-limit-req", ref, "limit_req burst/delay semantics differ: Ferrum enforces "
                                 f"{rate_kept} with its own bucket behavior.{rejected}")
