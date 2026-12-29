@@ -246,5 +246,43 @@ class NginxFinalRoutesTest(unittest.TestCase):
                 self.assertEqual(named(report, "nginx-add-header"), reported)
 
 
+class KongFinalRoutesTest(unittest.TestCase):
+    LIVE, REFUSED = {}, {"snis": ["a.example.com"]}
+
+    def convert(self, routes, plugins=(), upstream=None):
+        """``routes`` holds (fields, plugins); the routes match /r0, /r1 and so on."""
+        doc = {"_format_version": "3.0", "plugins": list(plugins),
+               "upstreams": [{"name": "pool", "targets": [{"target": "10.0.0.1:80"}], **(upstream or {})}],
+               "services": [{"name": "s", "host": "pool", "port": 80, "protocol": "http", "routes": [
+                   {"name": f"r{number}", "paths": [f"/r{number}"], "hosts": [f"{number}.example.com"], **fields,
+                    "plugins": list(own)} for number, (fields, own) in enumerate(routes)]}]}
+        result, report, _ = migrate("kong", yaml.safe_dump(doc))
+        self.assertEqual(len(live_routes(result.config)), sum(fields is self.LIVE for fields, _own in routes))
+        return report
+
+    def test_login_protection_needs_a_live_route(self):
+        plain = [{"name": "basic-auth", "config": {}}]
+        limited = [{"name": "basic-auth", "config": {"brute_force_protection": {"strategy": "memory"}}}]
+        for routes, plugins, reported in (
+                ([(self.LIVE, limited)], (), True), ([(self.REFUSED, limited)], (), False),
+                ([(self.REFUSED, limited), (self.LIVE, plain)], (), False),
+                ([(self.REFUSED, limited), (self.LIVE, limited)], (), True),
+                ([(self.LIVE, limited), (self.REFUSED, plain)], (), True),
+                # A plugin of the route replaces the global one.
+                ([(self.LIVE, ())], limited, True), ([(self.LIVE, plain)], limited, False),
+                ([(self.LIVE, plain), (self.LIVE, ())], limited, True), ([(self.REFUSED, ())], limited, False)):
+            with self.subTest(routes=routes, plugins=plugins):
+                report = self.convert(routes, plugins)
+                self.assertEqual(named(report, "kong-basic-auth-brute-force"), reported)
+
+    def test_health_threshold_needs_a_live_route(self):
+        for routes, reported in (((self.LIVE,), True), ((self.REFUSED,), False), ((self.REFUSED, self.LIVE), True),
+                                 ((self.LIVE, self.REFUSED), True)):
+            with self.subTest(routes=routes):
+                report = self.convert([(fields, ()) for fields in routes],
+                                      upstream={"healthchecks": {"threshold": 20}})
+                self.assertEqual(named(report, "kong-health-threshold"), reported)
+
+
 if __name__ == "__main__":
     unittest.main()

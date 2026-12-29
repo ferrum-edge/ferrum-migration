@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from .. import matching, util
 from ..errors import InputError
-from ..model import BackendRef, ConsumerSpec, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import BackendRef, ConsumerSpec, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import contains_secret_reference, safe_label
 from ..safe_load import load_structured
 from . import REAL_IP_ASSERTION_FLAG
@@ -375,7 +375,6 @@ class _Kong:
         # Counted once the emitter has applied its own refusals (route conflicts, global plugins).
         self.plan.final_route_reports.append(self._report_retries)
         self.plan.final_route_reports.append(self._report_https_redirects)
-        self.plan.final_route_reports.append(self._report_health_thresholds)
         if self.forwarded_headers_replaced:
             self.report.warning(
                 "kong-forwarded-headers", "kong forwarding headers",
@@ -1647,6 +1646,15 @@ class _Kong:
             self.report.warning("kong-host-header", ref, "Upstream host_header is not migrated; Ferrum sends the "
                                 "selected target's authority.")
         spec.health_checks = self._health_checks(raw, ref)
+        # Kong compares the threshold on every request (runloop/balancer/balancers.lua), also when no check is
+        # configured or migrated: its Admin API can mark targets as unhealthy, too.
+        if mapping(raw.get("healthchecks")).get("threshold"):
+            spec.caveats.append((
+                "error", "kong-health-threshold", ref,
+                "healthchecks.threshold is not migrated: Kong answers 503 for the whole upstream when too few of its "
+                "targets are healthy. Ferrum has no such limit and keeps sending requests to the targets that are "
+                "left.",
+                "Check that the remaining targets can carry the load."))
         self.plan.upstreams[key] = spec
         return key
 
@@ -1933,7 +1941,7 @@ class _Kong:
                                         "Ferrum collect the whole request before contacting the backend.",
                                         "Add health checks to the Ferrum upstream so failed targets leave the "
                                         "rotation.")
-                spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key) for p in plugins]
+                spec.plugins = [PluginSpec(p.name, p.config, p.ref, p.shared_key, caveats=p.caveats) for p in plugins]
                 self._replace_forwarded_headers(spec, strip)
             if redirects_to_https:
                 self.https_redirects.append((ref, spec))
@@ -1962,21 +1970,6 @@ class _Kong:
                                  "HTTP-to-HTTPS redirect (https_redirect_status_code): not emitted; Ferrum's TLS-only "
                                  "profile disables the plaintext listener instead.",
                                  "Redirect plaintext requests in front of Ferrum if clients still send them.")
-
-    def _report_health_thresholds(self) -> None:
-        # Kong compares the threshold on every request (runloop/balancer/balancers.lua), also when no check is
-        # configured or migrated: its Admin API can mark targets as unhealthy, too.
-        for route in self.plan.routes:
-            if route.skip or route.refusals or route.termination is not None or route.backend is None:
-                continue
-            upstream = self.plan.upstreams.get(route.backend.upstream_key or "")
-            raw = self.upstreams.get(upstream.name) if upstream is not None else None
-            if raw is not None and mapping(raw.get("healthchecks")).get("threshold"):
-                self.report.error("kong-health-threshold", upstream.ref,
-                                  "healthchecks.threshold is not migrated: Kong answers 503 for the whole upstream "
-                                  "when too few of its targets are healthy. Ferrum has no such limit and keeps "
-                                  "sending requests to the targets that are left.",
-                                  "Check that the remaining targets can carry the load.")
 
     def _report_retries(self) -> None:
         """Once per conversion, report what the migrated service retries do not reproduce."""
@@ -2232,15 +2225,17 @@ def _kong_key_auth(self: _Kong, config: dict, ref: str) -> tuple:
 def _kong_basic_auth(self: _Kong, config: dict, ref: str) -> tuple:
     if config.get("anonymous"):
         self.report.warning("kong-anonymous", ref, "Anonymous fallback is not supported (stricter).")
+    caveats: list[ReportEntry] = []
     if mapping(config.get("brute_force_protection")).get("strategy") not in (None, "", "off", False):
-        self.report.error("kong-basic-auth-brute-force", ref,
-                          "brute_force_protection is not migrated: Ferrum does not block a user name after failed "
-                          "logins.", "Limit the rate of requests to these routes, for example with rate_limiting.")
+        caveats.append(("error", "kong-basic-auth-brute-force", ref,
+                        "brute_force_protection is not migrated: Ferrum does not block a user name after failed "
+                        "logins.", "Limit the rate of requests to these routes, for example with rate_limiting."))
     self.report.error("kong-basic-auth", ref, "basic_auth is emitted fail-closed: no Kong password can be "
                       "converted, so nobody can authenticate until new hmac_sha256 credentials exist.",
                       "Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE and create credentials in Ferrum.")
     _kong_consumer_headers(self, ref)
-    return ("plugin", PluginSpec("basic_auth", {"hide_credentials": config.get("hide_credentials") is True}, ref))
+    return ("plugin", PluginSpec("basic_auth", {"hide_credentials": config.get("hide_credentials") is True}, ref,
+                                 caveats=caveats))
 
 
 def _kong_jwt(self: _Kong, config: dict, ref: str) -> tuple:

@@ -52,7 +52,7 @@ from typing import Any
 
 from .. import matching, util
 from ..errors import InputError
-from ..model import BackendRef, Plan, PluginSpec, RouteSpec, Target, TlsSpec, UpstreamSpec
+from ..model import BackendRef, Plan, PluginSpec, ReportEntry, RouteSpec, Target, TlsSpec, UpstreamSpec
 from ..redact import safe_label
 from ..safe_load import load_structured
 from . import CONTROLS_ASSERTION_FLAG
@@ -655,8 +655,6 @@ class _Traefik:
         # then attaches it to its default entryPoints, which only the static configuration defines).
         self.entrypoints_of: dict[int, tuple[str, ...] | None] = {}
         self.invalid_entrypoints: set[int] = set()
-        # The error entries of each route's service, reported if the route is served.
-        self.service_errors: list[tuple[RouteSpec, list[tuple]]] = []
         self.controls_asserted = ctx.traefik_controls_asserted
 
     def run(self) -> Plan:
@@ -705,14 +703,7 @@ class _Traefik:
         # Counted once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
         self.plan.final_route_reports.append(self._report_grpc_http2)
-        self.plan.final_route_reports.append(self._report_service_errors)
         return self.plan
-
-    def _report_service_errors(self) -> None:
-        for spec, errors in self.service_errors:
-            if _reaches_backend(spec):
-                for code, ref, message, action in errors:
-                    self.report.error(code, ref, message, action)
 
     def _report_grpc_http2(self) -> None:
         for spec in self.plan.routes:
@@ -1030,6 +1021,7 @@ class _Traefik:
                 for problem in backend_info["problems"]:
                     spec.refuse(problem)
             spec.backend = backend_info.get("backend")
+            spec.caveats += backend_info.get("caveats", [])
             spec.preserve_host = backend_info.get("preserve_host", True)
             spec.connect_timeout_ms = backend_info.get("connect")
             spec.read_timeout_ms = backend_info.get("read")
@@ -1056,7 +1048,6 @@ class _Traefik:
                 self.https_redirects.add(id(spec))
                 self.redirect_router_refs[id(spec)] = ref
             self.priority[id(spec)] = (priority, name)
-            self.service_errors.append((spec, backend_info.get("errors", [])))
             self.plan.routes.append(spec)
 
     def _resolve_https_redirects(self) -> None:
@@ -2131,8 +2122,8 @@ class _Traefik:
             return result
         health = self._health(lb.get("healthCheck"), scheme, ref)
         self._report_fields("loadBalancer", lb, ref)
-        result["errors"] = []
-        passive = self._passive_health(lb.get("passiveHealthCheck"), len(targets), ref, result["errors"])
+        result["caveats"] = []
+        passive = self._passive_health(lb.get("passiveHealthCheck"), len(targets), ref, result["caveats"])
         if passive:
             health = {**(health or {}), "passive": passive}
         if len(targets) == 1 and not health and not sticky and not (scheme == "https" and (tls.sni or tls.san_allow_list)):
@@ -2306,7 +2297,7 @@ class _Traefik:
         self._report_fields("healthCheck", health, ref)
         return {"active": entry}
 
-    def _passive_health(self, raw: Any, servers: int, ref: str, errors: list[tuple]) -> dict | None:
+    def _passive_health(self, raw: Any, servers: int, ref: str, caveats: list[ReportEntry]) -> dict | None:
         """``passiveHealthCheck``: a server that fails too often rests for as long as the failures were counted.
 
         Traefik counts connection errors and every 5xx response, and starts over after any other response
@@ -2319,23 +2310,23 @@ class _Traefik:
         window = (util.parse_go_duration_ms(raw.get("failureWindow", "10s"), allow_unitless_float=False)
                   if isinstance(raw, dict) else None)
         if attempts is None or not window:
-            errors.append(("traefik-health", ref, "passiveHealthCheck has no usable failureWindow or "
-                           "maxFailedAttempts; it was omitted, so servers that fail keep getting requests.", None))
+            caveats.append(("error", "traefik-health", ref, "passiveHealthCheck has no usable failureWindow or "
+                            "maxFailedAttempts; it was omitted, so servers that fail keep getting requests.", None))
             return None
         if servers < 2:
-            errors.append(("traefik-health", ref,
-                           "passiveHealthCheck is not migrated for a single server: Traefik answers 503 while the "
-                           "server is marked as failed, whereas Ferrum always sends to it.",
-                           "Check that the server can take requests while it is failing."))
+            caveats.append(("error", "traefik-health", ref,
+                            "passiveHealthCheck is not migrated for a single server: Traefik answers 503 while the "
+                            "server is marked as failed, whereas Ferrum always sends to it.",
+                            "Check that the server can take requests while it is failing."))
             return None
         seconds = max(1, min((window + 999) // 1000, 86_400))
         self.report.warning("traefik-health", ref,
                             "passiveHealthCheck mapped approximately to passive health checks: Ferrum counts all "
                             "failures within the window, whereas Traefik starts over after a successful response.")
-        errors.append(("traefik-health", ref,
-                       "When passiveHealthCheck has marked every server as failed, Traefik answers 503, whereas "
-                       "Ferrum sends requests to all of them again.",
-                       "Check that the servers can take requests while all of them are failing."))
+        caveats.append(("error", "traefik-health", ref,
+                        "When passiveHealthCheck has marked every server as failed, Traefik answers 503, whereas "
+                        "Ferrum sends requests to all of them again.",
+                        "Check that the servers can take requests while all of them are failing."))
         return {"unhealthy_status_codes": list(range(500, 600)), "unhealthy_threshold": max(1, min(attempts, 1000)),
                 "unhealthy_window_seconds": seconds, "healthy_after_seconds": seconds}
 
@@ -2410,12 +2401,12 @@ class _Traefik:
                             "setting per route")
         if problems:
             return {"problems": problems}
-        errors = []
+        caveats: list[ReportEntry] = []
         if dropped_checks:
-            errors.append(("traefik-weighted-lb-options", ref, "healthCheck/passiveHealthCheck settings of a "
-                           "weighted service or its child load balancers are not migrated: the merged upstream has "
-                           "no health checks, so servers that fail keep getting requests.",
-                           "Configure Ferrum upstream health_checks manually."))
+            caveats.append(("error", "traefik-weighted-lb-options", ref, "healthCheck/passiveHealthCheck settings of a "
+                            "weighted service or its child load balancers are not migrated: the merged upstream has "
+                            "no health checks, so servers that fail keep getting requests.",
+                            "Configure Ferrum upstream health_checks manually."))
         if dropped_lb_options:
             self.report.warning("traefik-weighted-lb-options", ref, "sticky/strategy settings of a weighted service "
                                 "or its child load balancers are not migrated: the merged upstream uses weighted round "
@@ -2433,7 +2424,7 @@ class _Traefik:
         connect, read = next(iter(timeout_keys))
         return {"problems": [], "backend": BackendRef(scheme=next(iter(schemes)), upstream_key=key),
                 "preserve_host": next(iter(preserve)), "connect": connect, "read": read,
-                "http2": next(iter(http2_values), True), "errors": errors}
+                "http2": next(iter(http2_values), True), "caveats": caveats}
 
     # ------------------------------------------------------------- priorities
 
