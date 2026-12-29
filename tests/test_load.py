@@ -51,6 +51,16 @@ class LoadTest(unittest.TestCase):
         result = self.timed("nginx", text, fmt="nginx")
         self.assertEqual(result.stats["migrated_routes"], 1500)
 
+    def test_large_nginx_inherited_headers(self):
+        # Every location answers itself and inherits the same headers; they are read and reported once.
+        headers = "\n".join(f"add_header X-H-{i:05d} $request_id always;" for i in range(20_000))
+        locations = "\n".join(f"location /p-{i:05d}/ {{ deny all; }}" for i in range(1500))
+        text = f"http {{ server {{ listen 80; server_name big.example.com; {headers} {locations} }} }}"
+        start = time.perf_counter()
+        _result, report, _plan = migrate("nginx", text, fmt="nginx")
+        self.assertLess(time.perf_counter() - start, BUDGET_SECONDS)
+        self.assertEqual(sum(c.code == "nginx-add-header" for c in report.caveats), 1)
+
     def test_large_traefik(self):
         routers = {f"r{i}": {"rule": f"Host(`h{i}.example.com`) && PathPrefix(`/p`)", "service": "s"}
                    for i in range(1000)}

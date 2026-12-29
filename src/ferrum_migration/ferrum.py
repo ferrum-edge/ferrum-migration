@@ -83,8 +83,8 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import matching, util
-from .model import (DEFAULT_KEY_EXCHANGE_GROUPS, KEY_EXCHANGE_GROUPS, TLS12_SUITES, TLS13_SUITES, BackendRef, Plan,
-                    PluginSpec, RouteSpec, TlsSpec, UpstreamSpec)
+from .model import (DEFAULT_KEY_EXCHANGE_GROUPS, KEY_EXCHANGE_GROUPS, TLS12_SUITES, TLS13_SUITES, AnswerHeaders,
+                    BackendRef, Plan, PluginSpec, RouteSpec, TlsSpec, UpstreamSpec)
 from .redact import safe_label
 from .report import Report
 from .sources.common import MAX_COOKIE_TTL_SECONDS, cookie_domain_ok, cookie_path_ok, fold, hash_on_value
@@ -199,6 +199,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _add_scope_closures(plan, candidates, staged_report)
     _add_trailing_slash_placeholders(plan, candidates, mode, staged_report)
     _add_divergence_guards(plan, candidates, staged_report)
+    _add_default_closure(plan, candidates, staged_report)
     candidates = _finalize_https_redirects(plan, routes, candidates, mode, options, report, staged_report,
                                            pre_closure_state)
     _assert_frontend_protocols(candidates, mode)
@@ -276,6 +277,7 @@ def _finalize_https_redirects(plan: Plan, routes: list[RouteSpec], candidates: l
     _add_scope_closures(plan, rebuilt, report)
     _add_trailing_slash_placeholders(plan, rebuilt, mode, report)
     _add_divergence_guards(plan, rebuilt, report)
+    _add_default_closure(plan, rebuilt, report)
     return rebuilt
 
 
@@ -487,12 +489,12 @@ def validate_termination_config(termination: object) -> str | None:
                 return "a termination header name is invalid"
             lower = key.lower()
             if lower in _RESERVED_TERM_HEADERS or lower.startswith(("x-ferrum-", "grpc-")):
-                return f"termination header {lower} is reserved by Ferrum"
+                return f"termination header {safe_label(lower, 40)} is reserved by Ferrum"
             if lower in seen_names:
-                return f"duplicate termination header {lower}"
+                return f"duplicate termination header {safe_label(lower, 40)}"
             seen_names.add(lower)
             if not _term_header_value_ok(value):
-                return f"termination header {lower} has an unrepresentable value"
+                return f"termination header {safe_label(lower, 40)} has an unrepresentable value"
     try:
         encoded_size = len(json.dumps(termination, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     except (TypeError, ValueError):
@@ -2177,6 +2179,8 @@ def _components(members: list[_Cand], *, host_only: bool = True) -> list[list[_C
 
 
 REGEX_CLOSURE_PATH = "~/.*"
+#: The same for all hosts. A route without hosts may not share its path with any other route, so it is written differently.
+DEFAULT_CLOSURE_PATH = "~/(?:.*)"
 
 
 def _fail_close(cand: _Cand, reason: str) -> None:
@@ -2482,6 +2486,17 @@ class _PortHostIndex:
         return found
 
 
+def _not_found_termination(headers: AnswerHeaders, report: Report) -> dict[str, Any]:
+    """The 404 the emitter answers with where the source answers 404 itself, with the source's response headers."""
+    _report_lost_headers(headers, report)
+    return {**NOT_FOUND_TERMINATION, "headers": dict(headers.headers)} if headers.headers else NOT_FOUND_TERMINATION
+
+
+def _report_lost_headers(headers: AnswerHeaders, report: Report) -> None:
+    for entry in headers.lost:
+        report.add(*entry)
+
+
 def _add_regex_closure(scope, hosts: list[str], candidates: list[_Cand], regex_idx: _PortHostIndex,
                        report: Report) -> bool:
     """Close a scope whose host-only closure would overlap another host-only route with a catch-any regex 404.
@@ -2496,12 +2511,13 @@ def _add_regex_closure(scope, hosts: list[str], candidates: list[_Cand], regex_i
         return False
     if regex_idx.has_conflict(scope.listen_port, hosts, path_slot=True):
         return False
+    termination = _not_found_termination(scope.not_found_headers, report)
     for index, chunk in enumerate(chunks):
         suffix = f"-default-{index + 1}" if len(chunks) > 1 else "-default"
         synthetic = RouteSpec(ref=scope.ref, name=f"{scope.ref}{suffix}", hosts=chunk, kind="regex",
                               path=REGEX_CLOSURE_PATH[1:])
         closure = _Cand(synthetic, True, chunk, REGEX_CLOSURE_PATH, scope.listen_port,
-                        termination=NOT_FOUND_TERMINATION, kind_label="scope-default")
+                        termination=termination, kind_label="scope-default")
         candidates.append(closure)
         regex_idx.add(closure)
     report.info("scope-closure-regex", scope.ref,
@@ -2628,16 +2644,37 @@ def _add_scope_closures(plan: Plan, candidates: list[_Cand], report: Report) -> 
                          "Add explicit routes in the source for paths these hosts must answer, or serve the "
                          "overlapping host scopes from separate Ferrum frontends, then convert again.")
             continue
+        termination = _not_found_termination(scope.not_found_headers, report)
         for index, chunk in enumerate(chunks):
             suffix = f"-default-{index + 1}" if len(chunks) > 1 else "-default"
             synthetic = RouteSpec(ref=scope.ref, name=f"{scope.ref}{suffix}", hosts=chunk, kind="hostonly", path=None)
             closure = _Cand(synthetic, True, chunk, None, scope.listen_port,
-                            termination=NOT_FOUND_TERMINATION, kind_label="scope-default")
+                            termination=termination, kind_label="scope-default")
             candidates.append(closure)
             host_only_idx.add(closure)
         report.info("scope-closure", scope.ref,
                     "Added a host-only route answering 404 for paths this scope does not route, because the "
                     "source never falls through to other hosts' routes but Ferrum does.")
+
+
+def _add_default_closure(plan: Plan, candidates: list[_Cand], report: Report) -> None:
+    """Answer a request that no route matches with the default scope's 404 when that has response headers.
+
+    Ferrum's own 404 has none. As a catch-any regex route that comes last it only takes requests Ferrum answers with
+    404 anyway.
+    """
+    scope = plan.default_scope
+    if scope is None or any(cand.listen_path == DEFAULT_CLOSURE_PATH
+                            or not cand.hosts and cand.listen_path in ("/", REGEX_CLOSURE_PATH) for cand in candidates):
+        return
+    termination = _not_found_termination(scope.not_found_headers, report)
+    if "headers" not in termination:
+        return
+    synthetic = RouteSpec(ref=scope.ref, name=f"{scope.ref}-default", kind="regex", path=DEFAULT_CLOSURE_PATH[1:])
+    candidates.append(_Cand(synthetic, True, [], DEFAULT_CLOSURE_PATH, None, termination=termination,
+                            kind_label="scope-default"))
+    report.info("scope-closure", scope.ref, "Added a last route for every host and path that answers 404 with the "
+                "response headers of the default server.")
 
 
 def _bare_path_index_key(route: RouteSpec) -> str:
@@ -2917,6 +2954,8 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: 
             target = f"{bare}/"
             redirect_term = {"status_code": 301, "headers": {"location": target}, "body": ""}
             if validate_termination_config(redirect_term) is None:
+                redirect_term["headers"].update(route.bare_path_headers.headers)
+                _report_lost_headers(route.bare_path_headers, report)
                 guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
                               termination=redirect_term, kind_label="exact-guard")
                 candidates.append(guard)
@@ -2924,11 +2963,11 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: 
                 report.warning("nginx-bare-path-redirect", route.ref,
                                f"The source prefix ends with '/', so NGINX redirects bare {bare} to {target} "
                                f"(HTTP 301). Added an exact 301 route for {bare} with a relative Location header; "
-                               "query strings and location-level response headers or error_page rules are not "
-                               "carried onto the redirect.")
+                               "query strings and error_page rules are not carried onto the redirect.")
                 continue
             guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
-                          termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
+                          termination=_not_found_termination(route.not_found_headers, report),
+                          kind_label="exact-guard")
             candidates.append(guard)
             exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
             report.error("trailing-slash-bare-path", route.ref,
@@ -2938,7 +2977,7 @@ def _add_trailing_slash_placeholders(plan: Plan, candidates: list[_Cand], mode: 
                          f"Add an explicit bare-path route for {bare} or adjust the path before converting again.")
             continue
         guard = _Cand(synthetic, True, list(guard_hosts), exact, port,
-                      termination=NOT_FOUND_TERMINATION, kind_label="exact-guard")
+                      termination=_not_found_termination(route.not_found_headers, report), kind_label="exact-guard")
         candidates.append(guard)
         exact_indexes.setdefault(exact, _PortHostIndex()).add(guard)
         if bare_index is None:
@@ -3067,7 +3106,8 @@ def _add_divergence_guards(plan: Plan, candidates: list[_Cand], report: Report) 
         synthetic = RouteSpec(ref=route.ref, name=f"{route.name}-sibling-guard",
                               hosts=list(cand.hosts), kind="regex", path=guard_pattern)
         guard_cand = _Cand(synthetic, True, list(cand.hosts), guard_listen, cand.listen_port,
-                           termination=NOT_FOUND_TERMINATION, kind_label="prefix-guard")
+                           termination=_not_found_termination(route.not_found_headers, report),
+                           kind_label="prefix-guard")
         slot.append(guard_cand)
         new_guard_cands.append(guard_cand)
         report.info("prefix-divergence-guard", route.ref,
