@@ -199,6 +199,8 @@ HASH_POLICY_HEADER = MessageFields("hash_policy header", read=_names("header_nam
 HASH_POLICY_COOKIE = MessageFields("hash_policy cookie", read=_names("name ttl path attributes"))
 HASH_POLICY_COOKIE_ATTRIBUTE = MessageFields("hash_policy cookie attributes entry", read=_names("name value"))
 HASH_POLICY_CONNECTION = MessageFields("hash_policy connection_properties", read=_names("source_ip"))
+HASH_POLICY_QUERY_PARAMETER = MessageFields("hash_policy query_parameter", read=_names("name"))
+HASH_POLICY_FILTER_STATE = MessageFields("hash_policy filter_state", read=_names("key"))
 WEIGHTED_CLUSTERS = MessageFields(
     "weighted_clusters",
     read=_names("clusters runtime_key_prefix"),

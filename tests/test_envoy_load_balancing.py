@@ -139,8 +139,12 @@ class EnvoyHashPolicyTest(EnvoyLoadBalancingCase):
                 result, _report = self.hashed(reads, self.COOKIE, policy)
                 self.assertEqual(self.upstream(result)["hash_on"], hash_on)
 
-    def share_cookie(self, first, second, split=()):
-        """Two routes that hash one cookie into the cluster; ``split`` names the clusters of the second route."""
+    def share_cookie(self, first, second, split=(), split_first=False, match=None):
+        """Two routes that hash one cookie into the cluster; ``split`` names the clusters of the second route.
+
+        ``split_first`` puts that route first, and ``match`` adds fields to its match. Returns the configuration and
+        the report.
+        """
         doc = minimal_bootstrap({"path_separated_prefix": "/api"})
         clusters = doc["static_resources"]["clusters"]
         clusters[0]["lb_policy"] = "RING_HASH"
@@ -148,11 +152,14 @@ class EnvoyHashPolicyTest(EnvoyLoadBalancingCase):
         hcm = doc["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
         target = {"weighted_clusters": {"clusters": [{"name": name, "weight": 50} for name in split]}} if split \
             else {"cluster": "c"}
-        hcm["route_config"]["virtual_hosts"][0]["routes"] = [
-            {"match": {"path_separated_prefix": path},
+        routes = [
+            {"match": {"path_separated_prefix": path, **extra},
              "route": {**action, "hash_policy": [{"cookie": {**self.COOKIE["cookie"], **cookie}}]}}
-            for path, action, cookie in (("/api", {"cluster": "c"}, first), ("/b", target, second))]
-        return migrate("envoy", yaml.safe_dump(doc))[1]
+            for path, extra, action, cookie in (("/api", {}, {"cluster": "c"}, first),
+                                                ("/b", match or {}, target, second))]
+        hcm["route_config"]["virtual_hosts"][0]["routes"] = routes[::-1] if split_first else routes
+        result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+        return result.config, report
 
     def test_shared_cookie_with_weaker_settings_is_an_error(self):
         def attribute(name, value=None):
@@ -175,19 +182,32 @@ class EnvoyHashPolicyTest(EnvoyLoadBalancingCase):
             (secure, secure, None),
         ):
             with self.subTest(first=first, second=second):
-                self.assertEqual({item.severity for item in self.share_cookie(first, second).caveats
+                self.assertEqual({item.severity for item in self.share_cookie(first, second)[1].caveats
                                   if item.code == "envoy-hash-cookie-conflict"}, {severity} - {None})
 
     def test_cookie_that_a_split_does_not_issue_is_no_conflict(self):
         secure = {"attributes": [{"name": "Secure"}]}
-        self.assertNotIn("envoy-hash-cookie-conflict", codes(self.share_cookie({}, secure, split=("c", "d"))))
-        self.assertIn("envoy-hash-cookie-conflict", codes(self.share_cookie({}, secure, split=("c",)), "error"))
+        self.assertNotIn("envoy-hash-cookie-conflict", codes(self.share_cookie({}, secure, split=("c", "d"))[1]))
+        self.assertIn("envoy-hash-cookie-conflict", codes(self.share_cookie({}, secure, split=("c",))[1], "error"))
+
+    def test_cookie_settings_come_from_a_route_that_uses_them(self):
+        for options in ({"split": ("c", "d")}, {"split": ("c", "d"), "split_first": True},
+                        # The other route is refused.
+                        {"match": {"cookies": [{"name": "x"}]}},
+                        {"match": {"cookies": [{"name": "x"}]}, "split_first": True}):
+            with self.subTest(options=options):
+                config, report = self.share_cookie({"path": "/api"}, {"path": "/other"}, **options)
+                upstream = upstream_of(config, one_proxy(self, config, "/api"))
+                self.assertEqual(upstream["hash_on_cookie_config"]["path"], "/api")
+                self.assertNotIn("envoy-hash-cookie-conflict", codes(report))
 
     def test_unknown_fields_refuse_the_route(self):
         for policies in (({"future_field": {"x": 1}},), (self.HEADER, {"future_field": {"x": 1}}),
                          ({"connection_properties": {"source_ip": True, "future_field": 1}},),
                          ({"header": {"header_name": "X-U", "future_field": 1}},),
                          ({"cookie": {"name": "s", "ttl": "0s", "future_field": 1}},),
+                         ({"query_parameter": {"name": "u", "future_field": True}}, self.HEADER),
+                         ({"filter_state": {"key": "u", "future_field": True}}, self.HEADER),
                          ({"cookie": {"name": "s", "ttl": "0s", "attributes": [
                              {"name": "Secure", "future_field": 1}]}},)):
             with self.subTest(policies=policies):
@@ -313,7 +333,7 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
             with self.subTest(missing=missing):
                 result, report = self.checked({"tcp_health_check": check}, cluster)
                 self.assertEqual(self.active(result)["probe_type"], "tcp")
-                self.assertIn("Ferrum's TCP probe only opens a connection. The migrated health check leaves out "
+                self.assertIn("Ferrum's TCP probe only opens a connection. Ferrum's health check cannot include "
                               + missing, messages(report, "envoy-health", "error"))
 
     def test_grpc_check(self):
@@ -355,7 +375,8 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
                       "target address with GET, so its result can differ.",
                       messages(report, "envoy-health", "warning"))
         # These can decide which endpoints count as healthy.
-        self.assertIn("leaves out health_checks field(s) alt_port; http_health_check field(s) future_field; endpoint "
+        self.assertIn("cannot include health_checks field(s) alt_port; http_health_check field(s) future_field; "
+                      "endpoint "
                       "health_check_config field(s) port_value, so", messages(report, "envoy-health", "error"))
         self.assertNotIn("secret-value", messages(report, "envoy-health"))
 
@@ -475,6 +496,20 @@ class EnvoyHealthCheckTest(EnvoyLoadBalancingCase):
         for ref, name in (("envoy cluster 'c'", "host"), ("envoy cluster 'd'", "method")):
             self.assertIn(f"http_health_check field(s) {name}.", " ".join(
                 item.message for item in report.caveats if (item.ref, item.severity) == (ref, "warning")))
+
+    def test_criteria_lost_with_the_checks_of_a_split_are_named(self):
+        http, tcp = {"http_health_check": {"path": "/healthz"}}, {"tcp_health_check": {}}
+        weaker = {"tcp_health_check": {"send": {"text": "50"}, "receive": [{"text": "4F"}]}}
+        for first, second, ref, named in ((weaker, http, "c", "tcp_health_check field(s) receive"),
+                                          (http, weaker, "d", "tcp_health_check field(s) receive"),
+                                          ({**http, "alt_port": 8081}, tcp, "c", "health_checks field(s) alt_port")):
+            with self.subTest(first=first, second=second):
+                upstream, report = self.split([first], [second])
+                self.assertNotIn("health_checks", upstream)
+                self.assertIn("weighted clusters' active health checks are not migrated",
+                              messages(report, "envoy-health", "error"))
+                named_for = {item.ref for item in report.caveats if item.severity == "error" and named in item.message}
+                self.assertEqual(named_for, {f"envoy cluster '{ref}'"})
 
     def test_splits_of_routes_with_one_name_keep_their_reports(self):
         weaker = {"send": {"text": "50"}, "receive": [{"text": "4F"}]}
