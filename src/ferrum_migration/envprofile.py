@@ -390,7 +390,9 @@ def assert_listener_invariant(profile: str, protocols: str, run_mode: str) -> No
 
 def next_steps(run_mode: str, resources_name: str, tls_only: bool, basic_auth_used: bool,
                secrets_emitted: int, frontend_protocols: str = "both") -> list[str]:
-    steps = ["Read every error and warning in this report; errors mark refused or fail-closed items."]
+    steps = ["Read every error and warning in this report. An error marks an item that was refused, one that is "
+             "fail-closed until you complete it, or one that works but is less strict than in the source. The summary "
+             "counts the refused routes and the fail-closed placeholders."]
     keep_secrets = ("Nothing else may set these variables: remove or reconcile Compose `environment:` entries (they win "
                     "over env_file), Kubernetes `env` entries and later envFrom sources, and FERRUM_*_SOURCE aliases "
                     "(for example FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_SOURCE, which wins over the *_PATH setting). "

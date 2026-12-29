@@ -690,6 +690,15 @@ class CliTest(unittest.TestCase):
                     self.assertTrue(any("--env-file ferrum.env" in step and "FERRUM_MODE=database" in step
                                         for step in steps), steps)
 
+    def test_next_steps_say_what_an_error_can_mean(self):
+        out = self.out_dir("errors")
+        run_cli("convert", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--out", out)
+        for report in (json.loads(self.read(out, "migration-report.json"))["next_steps"][0],
+                       self.read(out, "migration-report.md")):
+            self.assertIn("An error marks an item that was refused, one that is fail-closed until you complete it, or "
+                          "one that works but is less strict than in the source. The summary counts the refused routes "
+                          "and the fail-closed placeholders.", report)
+
     def test_next_steps_put_what_validation_needs_before_it(self):
         validate = {"file": "ferrum-edge validate --mode file", "database": "ferrum-edge validate -m file",
                     "cp": "ferrum-edge validate -m file", "dp": "ferrum-edge validate -m file"}
