@@ -210,6 +210,7 @@ def emit(plan: Plan, options: EmitOptions, report: Report) -> EmitResult:
     _report_routes(routes, report, mode)
     _report_deferred_listener_defaults(plan, candidates, mode, report)
     _report_timeout_semantics(plan, routes, report)
+    _report_rejected_request_paths(routes, report)
     for final_route_report in plan.final_route_reports:
         final_route_report()
     stats = builder.stats(routes, candidates)
@@ -3942,3 +3943,16 @@ def _report_timeout_semantics(plan: Plan, routes: list[RouteSpec], report: Repor
                  "source.")
     report.warning("timeout-approximate", "backend timeouts", " ".join(parts),
                    "Review backend_*_timeout_ms on routes with streaming, long-polling or large uploads.")
+
+
+def _report_rejected_request_paths(routes: list[RouteSpec], report: Report) -> None:
+    """Report the request paths Ferrum refuses on every route (Edge ``docs/request_path_canonicalization.md``)."""
+    if not any(not route.skip and not route.refusals for route in routes):
+        return
+    report.warning("request-paths-rejected", "request paths",
+                   "Ferrum answers 400 to a request path that contains an escaped space or another escaped character "
+                   "a path cannot hold unescaped (%20, %7B, non-ASCII text such as %C3%A9), an encoded slash (%2F), a "
+                   "backslash, a '.' or '..' segment, an empty segment (//) or a ';' path parameter. The source "
+                   "gateway may have served such requests; the migrated routes do not.",
+                   "Look for these paths in the source gateway's access logs. Only ';' can be allowed, with "
+                   "allow_path_parameters: true on the proxy; clients that send one of the others must change.")

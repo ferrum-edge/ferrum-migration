@@ -93,8 +93,8 @@ HCM = MessageFields(
         "generate_request_id preserve_external_request_id",
         "common_http_protocol_options http_protocol_options"),
     # normalize_path, merge_slashes and path_with_escaped_slashes_action: Ferrum rejects dot segments, empty segments
-    # and encoded separators outright (ferrum-edge docs/request_path_canonicalization.md). Host matching ignores the
-    # port and a trailing dot in Ferrum (docs/routing.md).
+    # and encoded separators outright (ferrum-edge docs/request_path_canonicalization.md), which the emitter reports for
+    # every source. Host matching ignores the port and a trailing dot in Ferrum (docs/routing.md).
     inert=_names(
         "codec_type stat_prefix tracing access_log access_log_flush_interval flush_access_log_on_new_request",
         "access_log_options normalize_path merge_slashes path_with_escaped_slashes_action strip_trailing_host_dot",

@@ -179,6 +179,17 @@ class EmitterTest(unittest.TestCase):
         _result, report = run([route("n", "/n")])
         self.assertNotIn("timeout-approximate", codes(report))
 
+    def test_rejected_request_paths_are_reported_once(self):
+        _result, report = run([route("a", "/a"), route("b", "/b")])
+        found = [c for c in report.caveats if c.code == "request-paths-rejected"]
+        self.assertEqual([c.severity for c in found], ["warning"])
+        for shape in ("%20", "%C3%A9", "%2F", "backslash", "'..'", "//", "';'"):
+            self.assertIn(shape, found[0].message)
+        self.assertIn("allow_path_parameters", found[0].action)
+        # Nothing is served, so no request path matters.
+        _result, report = run([route("a", "/a", refusals=["synthetic"])])
+        self.assertNotIn("request-paths-rejected", codes(report))
+
     def test_refused_string_prefix_siblings_cannot_reach_broader_route(self):
         # The source sent /adminx to the refused string-prefix route /admin; Ferrum's segment prefix would hand it
         # to the broader live "/" route, skipping the refused policy. A guard must close that path.
