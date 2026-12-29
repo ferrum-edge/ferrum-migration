@@ -116,3 +116,23 @@ KONG_PLUGIN_CONFIGS = {name: ObjectFields(f"{name} config", known, defaults) for
     ("redirect", _names("status_code location keep_incoming_path"), {}),
     ("correlation-id", _names("header_name generator echo_downstream"), {}),
 )}
+
+# --------------------------------------------------------------------- Istio
+
+# tunnel only applies to TCP and TLS routes, which are not migrated.
+ISTIO_TRAFFIC_POLICY = ObjectFields(
+    "trafficPolicy", _names("loadBalancer connectionPool outlierDetection tls portLevelSettings proxyProtocol tunnel"),
+)
+# Ferrum has no locality load balancing for these upstreams either, so switching it off loses nothing.
+ISTIO_LOAD_BALANCER = ObjectFields(
+    "trafficPolicy.loadBalancer", _names("simple consistentHash"), {"localityLbSetting": {"enabled": False}},
+)
+# The ring settings only change how evenly clients are spread.
+ISTIO_CONSISTENT_HASH = ObjectFields(
+    "trafficPolicy.loadBalancer.consistentHash",
+    _names("httpHeaderName httpCookie useSourceIp httpQueryParameterName ringHash maglev minimumRingSize"),
+)
+# Ferrum also moves to another target for each attempt.
+ISTIO_RETRIES = ObjectFields(
+    "retries", _names("attempts retryOn perTryTimeout backoff"), {"retryIgnorePreviousHosts": True},
+)

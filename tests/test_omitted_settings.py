@@ -232,5 +232,111 @@ class NginxOmittedSettingsTest(unittest.TestCase):
         self.assertNotIn("nginx-directives-skipped", codes(self._convert()[2]))
 
 
+class IstioOmittedSettingsTest(unittest.TestCase):
+    def _convert(self, policy=None, retries=None, entry=None, destinations=("b",)):
+        """One route to ServiceEntry ``<name>.example.net`` per destination; ``policy`` applies to each of them."""
+        def resource(kind, name, spec):
+            return {"apiVersion": "networking.istio.io/v1", "kind": kind,
+                    "metadata": {"name": name, "namespace": "istio-system"}, "spec": spec}
+        route = {"route": [{"destination": {"host": f"{name}.example.net", "port": {"number": 80}},
+                            "weight": 100 // len(destinations)} for name in destinations]}
+        if retries is not None:
+            route["retries"] = retries
+        docs = [resource("Gateway", "gw", {"selector": {"istio": "ingressgateway"}, "servers": [
+            {"port": {"number": 80, "name": "http", "protocol": "HTTP"}, "hosts": ["a.example.com"]}]}),
+                resource("VirtualService", "a", {"hosts": ["a.example.com"], "gateways": ["gw"], "http": [route]})]
+        for number, name in enumerate(destinations):
+            docs.append(resource("ServiceEntry", name, {
+                "hosts": [f"{name}.example.net"], "ports": [{"number": 80, "name": "http", "protocol": "HTTP"}],
+                "resolution": "STATIC", "endpoints": [{"address": f"10.0.{number}.{item}"} for item in (1, 2)],
+                **(entry or {})}))
+            if policy is not None:
+                docs.append(resource("DestinationRule", name, {"host": f"{name}.example.net", "trafficPolicy": policy}))
+        result, report, _ = migrate("istio", yaml.safe_dump_all(docs))
+        return one_proxy(self, result.config, ..., "a.example.com"), result.config, report
+
+    def _refusal(self, **options):
+        proxy, _config, report = self._convert(**options)
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        return messages(report, "route-refused")
+
+    def test_proxy_protocol_refuses_the_route(self):
+        for value in ({"version": "V2"}, {}):
+            with self.subTest(value=value):
+                self.assertIn("proxyProtocol", self._refusal(policy={"proxyProtocol": value}))
+
+    def test_service_entry_without_readable_addresses_refuses_the_route(self):
+        selector = {"endpoints": None, "workloadSelector": {"labels": {"app": "b"}}}
+        self.assertIn("workloadSelector", self._refusal(entry=selector))
+        self.assertIn("workloadSelector", self._refusal(entry={**selector, "resolution": "DNS"}))
+        self.assertIn("has no endpoints", self._refusal(entry={"endpoints": []}))
+        proxy, config, _report = self._convert(entry={"endpoints": None, "resolution": "DNS"})
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual([target["host"] for target in config["upstreams"][0]["targets"]], ["b.example.net"])
+
+    def test_retry_settings_are_reported(self):
+        base = {"attempts": 3, "retryOn": "connect-failure"}
+        for extra, code, expected in (({"perTryTimeout": "2s"}, "istio-retry", "perTryTimeout"),
+                                      ({"backoff": "5s"}, "istio-retry", "backoff"),
+                                      ({"retryRemoteLocalities": True}, "istio-fields-omitted",
+                                       "retryRemoteLocalities"),
+                                      ({"retryIgnorePreviousHosts": False}, "istio-fields-omitted",
+                                       "retryIgnorePreviousHosts"),
+                                      ({"futureField": "secret-value"}, "istio-fields-omitted", "futureField")):
+            with self.subTest(extra=extra):
+                proxy, _config, report = self._convert(retries={**base, **extra})
+                self.assertEqual(proxy["retry"]["max_retries"], 3)
+                self.assertIn(expected, messages(report, code))
+                self.assertNotIn("secret-value", messages(report, code))
+        for retries in (base, {**base, "retryIgnorePreviousHosts": True, "retryRemoteLocalities": False},
+                        {"attempts": 0, "perTryTimeout": "2s", "backoff": "5s"}):
+            with self.subTest(retries=retries):
+                _proxy, _config, report = self._convert(retries=retries)
+                self.assertNotIn("istio-retry", codes(report))
+                self.assertNotIn("istio-fields-omitted", codes(report))
+
+    def test_traffic_policy_settings_are_named_once(self):
+        policy = {"retryBudget": {"percent": 20}, "futureField": "secret-value", "tunnel": {"protocol": "CONNECT"},
+                  "loadBalancer": {"warmup": {"duration": "10s"}, "localityLbSetting": {"enabled": True},
+                                   "backendUtilization": {}, "consistentHash": {"useSourceIp": True, "newKey": 1}}}
+        _proxy, _config, report = self._convert(policy)
+        text = messages(report, "istio-fields-omitted")
+        for expected in ("trafficPolicy field(s) futureField, retryBudget are",
+                         "trafficPolicy.loadBalancer field(s) localityLbSetting, warmup are",
+                         "trafficPolicy.loadBalancer.consistentHash field(s) newKey are"):
+            self.assertEqual(text.count(expected), 1, text)
+        self.assertNotIn("secret-value", text)
+        _proxy, _config, report = self._convert({"loadBalancer": {"localityLbSetting": {"enabled": False}}})
+        self.assertNotIn("istio-fields-omitted", codes(report))
+
+    def test_default_algorithm_is_least_requests(self):
+        for policy in (None, {}, {"loadBalancer": {"warmup": {"duration": "10s"}}},
+                       {"loadBalancer": {"simple": "UNSPECIFIED"}}):
+            with self.subTest(policy=policy):
+                _proxy, config, _report = self._convert(policy)
+                self.assertEqual(config["upstreams"][0]["algorithm"], "least_connections")
+        for endpoints in ([{"address": "10.0.0.1"}],
+                          [{"address": "10.0.0.1", "weight": 3}, {"address": "10.0.0.2", "weight": 1}]):
+            with self.subTest(endpoints=endpoints):
+                _proxy, config, report = self._convert(entry={"endpoints": endpoints})
+                self.assertIn("round_robin", config["upstreams"][0]["algorithm"])
+                self.assertNotIn("upstream-weights-ignored", codes(report))
+
+    def test_named_algorithm_is_kept(self):
+        for simple, algorithm, reported in (("ROUND_ROBIN", "round_robin", False), ("RANDOM", "random", False),
+                                            ("PASSTHROUGH", "round_robin", True)):
+            with self.subTest(simple=simple):
+                _proxy, config, report = self._convert({"loadBalancer": {"simple": simple}})
+                self.assertEqual(config["upstreams"][0]["algorithm"], algorithm)
+                self.assertEqual("istio-lb-algorithm" in codes(report, "warning"), reported)
+
+    def test_stickiness_lost_in_a_split_is_reported(self):
+        for policy, reported in (({"loadBalancer": {"consistentHash": {"useSourceIp": True}}}, True), (None, False)):
+            with self.subTest(policy=policy):
+                _proxy, config, report = self._convert(policy, destinations=("b", "c"))
+                self.assertEqual(config["upstreams"][0]["algorithm"], "weighted_round_robin")
+                self.assertEqual("stickiness is lost" in messages(report, "istio-hash"), reported)
+
+
 if __name__ == "__main__":
     unittest.main()

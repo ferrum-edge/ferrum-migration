@@ -36,6 +36,8 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering,
                      retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
+from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_LOAD_BALANCER, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY,
+                            ObjectFields, report_omitted_fields)
 
 PLATFORM = "istio"
 ROOT_NAMESPACE = "istio-system"
@@ -1014,6 +1016,8 @@ class _Istio:
             spec.retry = config
             for note in notes:
                 self.report.warning("istio-retry", ref, note)
+            if util.as_int(retries.get("attempts", 0)) != 0:
+                self._retry_unmapped(retries, ref)
         else:
             self.report.info("istio-default-retries", ref, "Istio's implicit default retry policy is not reproduced.")
         if entry.get("fault"):
@@ -1032,6 +1036,20 @@ class _Istio:
         if raw_headers is not None and not isinstance(raw_headers, dict):
             spec.refuse("route headers section is not a mapping")
         self._headers(spec, mapping(raw_headers))
+
+    def _retry_unmapped(self, retries: dict, ref: str) -> None:
+        """Warn for each ``retries`` setting the Ferrum retry config cannot carry."""
+        if retries.get("perTryTimeout") is not None:
+            self.report.warning("istio-retry", ref, "retries.perTryTimeout is not carried over; Ferrum has no "
+                                "per-attempt deadline, so an attempt that Istio would end early keeps running until a "
+                                "route timeout ends it.")
+        if retries.get("backoff") is not None:
+            self.report.warning("istio-retry", ref, "retries.backoff is not carried over; Ferrum waits a fixed 100 ms "
+                                "between attempts.")
+        self._report_fields(ISTIO_RETRIES, retries, ref)
+
+    def _report_fields(self, fields: ObjectFields, item: dict, ref: str) -> None:
+        report_omitted_fields(self.report, PLATFORM, ref, fields.label, fields.omitted(item))
 
     def _mirrors(self, spec: RouteSpec, entry: dict, namespace: str, gw_ns: str, ref: str) -> None:
         # Istio mirrors rewrite :authority with '-shadow' and apply mesh Auto mTLS / DestinationRule namespace
@@ -1315,6 +1333,11 @@ class _Istio:
                                 "from one merged upstream, so they were not migrated for this route. It gets Istio's "
                                 "default connect timeout (10 seconds).")
             settings = dict(DEFAULT_POOL_SETTINGS)
+        if any(m.algorithm == "consistent_hashing" for m in members):
+            self.report.warning("istio-hash", spec.ref,
+                                "Each weighted destination's consistentHash applies to its own endpoints; Ferrum "
+                                "serves the split from one merged upstream with weighted round robin, so stickiness is "
+                                "lost for this route.")
         # Outlier detection applies to each destination's own endpoints (its ejection cap included); one merged
         # upstream would pool them, even when the settings match.
         health = None
@@ -1390,6 +1413,12 @@ class _Istio:
                 # Discovered targets are pod addresses: keep verifying the backend certificate against the Service
                 # name, as the DNS target did.
                 tls.sni = fqdn
+        if algorithm is None:
+            # Istio's default is least requests. Ferrum's least_connections ignores weights, so endpoints with
+            # different ones keep their shares instead.
+            several = discovery is not None or len(targets) > 1
+            algorithm = ("least_connections" if several and len({target.weight for target in targets}) <= 1
+                         else "round_robin")
         hash_on, cookie_config = hash_policy if hash_policy else (None, None)
         passive, pool_settings = self._resilience(rule, port, f"istio destination {safe_label(fqdn)}:{port}", targets,
                                                   discovered=discovery is not None)
@@ -1591,7 +1620,12 @@ class _Istio:
             resolution = str(spec.get("resolution", "NONE")).upper()
             if resolution == "NONE":
                 return [], port, se_sans, se_ns, "ServiceEntry with resolution NONE (passthrough) is not migrated"
+            if spec.get("workloadSelector") is not None:
+                return [], port, se_sans, se_ns, ("ServiceEntry workloadSelector takes the addresses from "
+                                                  "WorkloadEntry objects or pods, which are not read")
             endpoints = [mapping(e) for e in seq(spec.get("endpoints"))]
+            if not endpoints and resolution == "STATIC":
+                return [], port, se_sans, se_ns, "ServiceEntry with resolution STATIC has no endpoints"
             if not endpoints:
                 return [Target(fqdn, util.parse_port(port_entry.get("targetPort")) or port, 1)], port, se_sans, se_ns, None
             targets = []
@@ -1854,6 +1888,10 @@ class _Istio:
         if cache_key in self.resilience_cache:  # one report per destination, however many routes use it
             return self.resilience_cache[cache_key]
         policy = self._effective_policy(rule, port)
+        self._report_fields(ISTIO_TRAFFIC_POLICY, policy, ref)
+        balancer = mapping(policy.get("loadBalancer"))
+        self._report_fields(ISTIO_LOAD_BALANCER, balancer, ref)
+        self._report_fields(ISTIO_CONSISTENT_HASH, mapping(balancer.get("consistentHash")), ref)
         passive = None
         if isinstance(policy.get("outlierDetection"), dict):
             passive = istio_outlier_passive(policy["outlierDetection"], discovered or endpoints_are_hosts(targets),
@@ -1865,10 +1903,15 @@ class _Istio:
         return passive, settings
 
     def _traffic_policy(self, rule: dict | None, port: int | None, ref: str, se_sans: list[str] | None = None):
+        """(tls, scheme, algorithm, hash policy, refusal reason). No algorithm means that the source names none."""
         tls = TlsSpec()
         if rule is None:
-            return tls, "http", "round_robin", None, None
+            return tls, "http", None, None, None
         policy = self._effective_policy(rule, port)
+        if policy.get("proxyProtocol") is not None:
+            return tls, "http", "round_robin", None, (
+                "DestinationRule proxyProtocol makes Istio send a PROXY protocol header to the backend, which Ferrum "
+                "does only on TCP proxies")
         tls_policy = mapping(policy.get("tls"))
         mode = str(tls_policy.get("mode", "DISABLE")).upper()
         scheme = "http"
@@ -1911,12 +1954,18 @@ class _Istio:
         elif mode != "DISABLE":
             return tls, scheme, "round_robin", None, f"DestinationRule TLS mode {safe_label(mode, 32)} is not supported"
         balancer = mapping(policy.get("loadBalancer"))
-        algorithm, hash_on = "round_robin", None
-        simple = str(balancer.get("simple", "ROUND_ROBIN")).upper()
-        algorithm = {"ROUND_ROBIN": "round_robin", "LEAST_REQUEST": "least_connections", "LEAST_CONN": "least_connections",
-                     "RANDOM": "random", "PASSTHROUGH": "round_robin"}.get(simple, "round_robin")
+        algorithm, hash_on = None, None
+        simple = str(balancer.get("simple") or "UNSPECIFIED").upper()
+        if simple != "UNSPECIFIED":
+            algorithm = {"ROUND_ROBIN": "round_robin", "LEAST_REQUEST": "least_connections",
+                         "LEAST_CONN": "least_connections", "RANDOM": "random"}.get(simple)
+            if algorithm is None:
+                algorithm = "round_robin"
+                self.report.warning("istio-lb-algorithm", ref,
+                                    "The loadBalancer algorithm has no equivalent; using round robin.")
         consistent = mapping(balancer.get("consistentHash"))
         if consistent:
+            algorithm = "round_robin"
             if consistent.get("httpHeaderName"):
                 header_key = hash_on_value("header", consistent["httpHeaderName"])
                 if header_key is None:
