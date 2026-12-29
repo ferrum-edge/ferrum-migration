@@ -1,7 +1,7 @@
 # Mappings
 
-All Ferrum facts below were checked against Ferrum Edge `v1.4.0` at
-`51db83be5d135b3d0351914a5555d52622a98865`: `src/config/types.rs` (`Proxy`, `Upstream`,
+All Ferrum facts below were checked against Ferrum Edge `v1.5.0` at
+`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`: `src/config/types.rs` (`Proxy`, `Upstream`,
 `Consumer`, `PluginConfig`, `GatewayConfig`, all `deny_unknown_fields`), the plugin
 constructors in `src/plugins/*.rs` (closed key sets), `src/consumer_index.rs`,
 `src/router_cache.rs`, `docs/routing.md`, `docs/request_path_canonicalization.md`,
@@ -255,10 +255,10 @@ not exercise it.
 
 ## Tyk Gateway
 
-Read from the source of Tyk Gateway 5.8 and 5.17 (`gateway/`, `apidef/`, `internal/httputil/`, `internal/policy/`). The
-two versions behave alike in everything mapped here unless a row says otherwise. An export writes every field, set or
-not, so only fields with a value count. A field the tool does not know refuses the API (`tyk-unknown-field`), because it
-may limit access.
+Read from the source of Tyk Gateway 5.8 and 5.17 (`gateway/`, `apidef/`, `internal/httputil/`, `internal/policy/`), and
+not compared with a running Tyk gateway. The two versions behave alike in everything mapped here unless a row says
+otherwise. An export writes every field, set or not, so only fields with a value count. A field the tool does not know
+refuses the API (`tyk-unknown-field`), because it may limit access.
 
 The input is one JSON or YAML file: a classic API definition, a Tyk OAS document (`x-tyk-api-gateway`), a list of them, a
 Dashboard export (`{"apis": [{"api_definition": ...}]}`), or a bundle with the gateway's settings and policies:
@@ -506,7 +506,7 @@ source sets the `backend_path` that reproduces its own composition:
 
 ## Resolved from Ferrum Edge source
 
-Checked at Ferrum Edge `v1.4.0` (`51db83be5d135b3d0351914a5555d52622a98865`):
+Checked at Ferrum Edge `v1.5.0` (`bb0ac8d7ef7b4730503da236ac2ec4ede0a83366`):
 
 * `request_termination`'s `trigger.path_prefix` is a plain string prefix of the canonical request path
   (`Trigger::PathPrefix(prefix) => ctx.path.starts_with(prefix.as_str())` in `src/plugins/request_termination.rs`),

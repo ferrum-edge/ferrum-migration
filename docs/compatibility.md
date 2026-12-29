@@ -3,8 +3,8 @@
 > **Current status:** Ferrum Migration is a stable `1.x` release (see
 > [README Status](../README.md#status)). This compatibility contract is in
 > effect starting with `1.0.0` (which targeted Ferrum Edge `v1.0.1`); `1.1.0` targeted
-> Ferrum Edge `v1.1.0`, `1.2.0` targeted Ferrum Edge `v1.2.0`, and `1.4.0` targets Ferrum Edge
-> `v1.4.0` (there is no `1.3.0`).
+> Ferrum Edge `v1.1.0`, `1.2.0` targeted Ferrum Edge `v1.2.0`, `1.4.0` targeted Ferrum Edge
+> `v1.4.0` (there is no `1.3.0`), and `1.5.0` targets Ferrum Edge `v1.5.0`.
 
 Ferrum Migration follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 (`X.Y.Z`, with `__version__` in `src/ferrum_migration/__init__.py` as the single
@@ -27,14 +27,13 @@ Within `1.x`, existing flags keep their names, argument types, defaults and
 meanings; minor releases may add new flags:
 
 * Global: `--version`
-* `convert` and `check`: `--from` (`kong`, `nginx`, `traefik`, `envoy`, `istio`, `tyk`),
+* `convert` and `check`: `--from` (`kong`, `nginx`, `traefik`, `envoy`, `istio`, and since `1.5.0` `tyk`),
   `--input-format` (`auto`, `yaml`, `json`, `toml`, `nginx`), `--run-mode`
   (`file`, `database`, `cp`, `dp`), `--tls-only`,
   `--kubernetes-service-discovery`,
   `--assert-traefik-input-includes-effective-controls`, `--assert-kong-trusted-ips-empty`,
-  `--assert-nginx-trusted-proxies-write-bare-addresses`, `--assert-tyk-clients-connect-directly`, `--strict`,
-  `--max-input-bytes`. `tyk` and `--assert-tyk-clients-connect-directly` are not in release 1.4.0: they need an
-  installation from a checkout. `ferrum-migrate platforms` lists the sources your installation has.
+  `--assert-nginx-trusted-proxies-write-bare-addresses`, `--assert-tyk-clients-connect-directly` (since `1.5.0`),
+  `--strict`, `--max-input-bytes`
 * `convert` only: `--out`, `--force`, `--include-secrets`,
   `--resources-format` (`yaml`, `json`)
 * `check` only: `--json`

@@ -16,8 +16,6 @@ with the sdist, the wheel, `SHA256SUMS` and build provenance attestations, and, 
      `## [X.Y.Z] - YYYY-MM-DD` section below it and leave `## [Unreleased]` in place. That
      section becomes the GitHub release notes; the workflow refuses a missing, undated or empty
      one, or one marked `<!-- release-check: untagged historical entry; never released -->`.
-   * In `README.md`, `docs/compatibility.md` and `examples/README.md`, replace every "not in release" note about a
-     feature of this release with the version that adds it (`X.Y.Z`).
    * If the release targets a different Ferrum Edge release, re-pin it in the same or an
      earlier pull request (see "Changing the target Ferrum Edge release").
    * Merge once every CI check on the pull request's head is green.
@@ -150,5 +148,5 @@ re-verification, not a version bump alone:
   `docs/mappings.md`, after re-checking every mapping and every "Resolved from Ferrum Edge source"
   entry against the new release's source.
 * Code comments, docstrings and report messages that cite the old Edge version (search for
-  it, for example `rg -n '1\.4\.0'` while v1.4.0 is the pin).
+  it, for example `rg -n '1\.5\.0'` while v1.5.0 is the pin).
 * A `CHANGELOG.md` entry.

@@ -13,7 +13,7 @@ fail-closed 503 placeholder:
 | Traefik (TOML) | [`tests/fixtures/traefik/dynamic.toml`](../tests/fixtures/traefik/dynamic.toml) | 4 | with the statement: every route migrated, no refusal (v2 multi-host rule, ipAllowList), but a `prefix-string-siblings` error to review. Without it: refused (`traefik-controls-unverified`) |
 | Envoy | [`tests/fixtures/envoy/envoy.yaml`](../tests/fixtures/envoy/envoy.yaml) | 4 | first-match shadowing, weighted clusters + prefix_rewrite, direct_response, header-matched route refused, vhost 404 closure |
 | Istio | [`tests/fixtures/istio/istio.yaml`](../tests/fixtures/istio/istio.yaml) | 4 | Gateway TLS, weighted destinations, DestinationRule TLS/LB, ServiceEntry endpoints, CORS, subset route refused, mesh VS and Secret ignored |
-| Tyk (not in release 1.4.0) | [`tests/fixtures/tyk/tyk.json`](../tests/fixtures/tyk/tyk.json) | 4 | `tyk.conf`, seven APIs and a policy in one file: classic and OAS definitions, API key, Basic and JWT authentication, allow list, mock response, per-endpoint headers, timeout, rewrite and rate limit, URL versions, a body transform → 503 for that endpoint, GraphQL API refused |
+| Tyk | [`tests/fixtures/tyk/tyk.json`](../tests/fixtures/tyk/tyk.json) | 4 | `tyk.conf`, seven APIs and a policy in one file: classic and OAS definitions, API key, Basic and JWT authentication, allow list, mock response, per-endpoint headers, timeout, rewrite and rate limit, URL versions, a body transform → 503 for that endpoint, GraphQL API refused |
 
 Try them:
 
