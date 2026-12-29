@@ -42,6 +42,9 @@ KONG_DEFAULT_TIMEOUT_MS = 60_000
 KONG_DEFAULT_RETRIES = 5
 KONG_MAX_RETRIES = 32_767
 TLS_PROTOCOLS = {"https", "grpcs", "wss"}
+#: Ferrum verifies a backend's chain with rustls-webpki, which allows this many intermediate CAs (MAX_SUB_CA_COUNT,
+#: src/verify_cert.rs, 0.103.16 in Ferrum Edge v1.5.0) and has no setting to lower it.
+_FERRUM_CHAIN_MAX_INTERMEDIATES = 6
 #: ``https_redirect_status_code`` values that make Kong redirect a plaintext request. The default, 426, only refuses it.
 _HTTPS_REDIRECT_STATUSES = (301, 302, 307, 308)
 SERVICE_SCHEMES = {"http": "http", "grpc": "http", "ws": "http", "https": "https", "grpcs": "https", "wss": "https"}
@@ -1486,6 +1489,13 @@ class _Kong:
                               "Provision those CA certificates manually as a PEM file on the Ferrum host, set "
                               "backend_tls_server_ca_cert_path on the recreated proxy or upstream, and validate before "
                               "serving traffic.")
+        depth = service.get("tls_verify_depth")
+        if scheme == "https" and tls.verify and depth is not None:
+            # OpenSSL counts the intermediate CAs of the chain, too.
+            parsed_depth = util.as_int(depth)
+            if parsed_depth is None or parsed_depth < _FERRUM_CHAIN_MAX_INTERMEDIATES:
+                result["problems"].append("service tls_verify_depth limits the backend's certificate chain more than "
+                                          f"Ferrum, which accepts {_FERRUM_CHAIN_MAX_INTERMEDIATES} intermediate CAs")
         if service.get("client_certificate"):
             self.report.error("kong-client-certificate", ref,
                               "The service presented a client certificate (mTLS); key material is never migrated, "
@@ -1715,6 +1725,12 @@ class _Kong:
         if result:
             self.report.warning("kong-health-checks", ref, "Health checks were mapped approximately (thresholds, "
                                 "intervals and status lists); ejection timing differs from Kong.")
+            if checks.get("threshold"):
+                self.report.error("kong-health-threshold", ref,
+                                  "healthchecks.threshold is not migrated: Kong answers 503 for the whole upstream when "
+                                  "too few of its targets are healthy. Ferrum keeps sending all requests to the "
+                                  "healthy ones.",
+                                  "Check that the remaining targets can carry the load.")
         return result or None
 
     def _build_route(self, route: dict, service_key: str | None, ref: str, index: int) -> None:
@@ -2206,6 +2222,10 @@ def _kong_key_auth(self: _Kong, config: dict, ref: str) -> tuple:
 def _kong_basic_auth(self: _Kong, config: dict, ref: str) -> tuple:
     if config.get("anonymous"):
         self.report.warning("kong-anonymous", ref, "Anonymous fallback is not supported (stricter).")
+    if mapping(config.get("brute_force_protection")).get("strategy") not in (None, "", "off", False):
+        self.report.error("kong-basic-auth-brute-force", ref,
+                          "brute_force_protection is not migrated: Ferrum does not block a user name after failed "
+                          "logins.", "Limit the rate of requests to these routes, for example with rate_limiting.")
     self.report.error("kong-basic-auth", ref, "basic_auth is emitted fail-closed: no Kong password can be "
                       "converted, so nobody can authenticate until new hmac_sha256 credentials exist.",
                       "Export FERRUM_BASIC_AUTH_HMAC_SECRET_FILE and create credentials in Ferrum.")

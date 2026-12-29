@@ -117,9 +117,9 @@ class IstioDefaultTimeoutsTest(unittest.TestCase):
         self.assertEqual(timeouts(proxy), (10_000, DAY_MS))
         self.assertIn("istio-dropped", codes(report, "warning"))
 
-    def test_split_over_different_connect_timeouts_uses_the_default(self):
+    def test_split_over_different_connect_timeouts_uses_the_shortest(self):
         proxy, report = self._convert("b.example.net", "slow.example.net")
-        self.assertEqual(timeouts(proxy), (10_000, DAY_MS))
+        self.assertEqual(timeouts(proxy), (2000, DAY_MS))
         self.assertIn("istio-resilience-weighted", codes(report, "warning"))
         proxy, report = self._convert("b.example.net", "c.example.net")
         self.assertEqual(timeouts(proxy), (10_000, DAY_MS))

@@ -136,7 +136,8 @@ class KongOmittedSettingsTest(unittest.TestCase):
                  "error_code, error_message"),
                 ("ip-restriction", {"allow": ["10.0.0.0/8"], "status": 404}, None),
                 ("acl", {"allow": ["g"], "always_use_authenticated_groups": True}, "always_use_authenticated_groups"),
-                ("cors", {"origins": ["https://a.example.com"], "future_field": "secret-value"}, "future_field")):
+                ("cors", {"origins": ["https://a.example.com"], "future_field": "secret-value"}, "future_field"),
+                ("cors", {"origins": ["https://a.example.com"], "future_field": False}, "future_field")):
             with self.subTest(plugin=name):
                 _proxy, _config, report = self._convert(plugins=[{"name": name, "config": config}])
                 text = messages(report, "kong-fields-omitted", name)
@@ -153,20 +154,44 @@ class KongOmittedSettingsTest(unittest.TestCase):
                 "healthy": {"interval": 5}, "headers": {"x-probe": ["1"]}, "https_verify_certificate": True}}})
         text = messages(report, "kong-fields-omitted")
         for expected in ("route field(s) future_match", "service field(s) tls_sans", "upstream field(s) use_srv_name",
-                         "upstream healthchecks field(s) threshold",
                          "upstream healthchecks.active field(s) headers are"):
             self.assertIn(expected, text)
         self.assertNotIn("secret-value", text)
+        self.assertIn("answers 503 for the whole upstream", messages(report, "kong-health-threshold"))
+        self.assertIn("kong-health-threshold", codes(report, "error"))
+
+    def test_limits_that_ferrum_does_not_have_are_errors(self):
+        for protection, reported in (({"strategy": "memory"}, True), ({"strategy": "off", "redis": {"port": 6379}}, False),
+                                     (None, False)):
+            with self.subTest(protection=protection):
+                _proxy, _config, report = self._convert(plugins=[
+                    {"name": "basic-auth", "config": {"brute_force_protection": protection}}])
+                self.assertEqual("kong-basic-auth-brute-force" in codes(report, "error"), reported)
+                self.assertNotIn("kong-fields-omitted", codes(report))
+
+    def test_chain_depth_below_ferrums_limit_refuses_the_route(self):
+        tls = {"protocol": "https", "port": 443, "tls_verify": True}
+        for service, refused in (({**tls, "tls_verify_depth": 1}, True), ({**tls, "tls_verify_depth": 0}, True),
+                                 ({**tls, "tls_verify_depth": 5}, True), ({**tls, "tls_verify_depth": "x"}, True),
+                                 ({**tls, "tls_verify_depth": 6}, False), ({**tls, "tls_verify_depth": None}, False),
+                                 ({**tls, "tls_verify_depth": 1, "tls_verify": False}, False),
+                                 ({"tls_verify": True, "tls_verify_depth": 1}, False)):
+            with self.subTest(service=service):
+                proxy, _config, report = self._convert(service=service)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused" if refused else "migrated")
+                self.assertEqual("tls_verify_depth" in messages(report, "route-refused"), refused)
+                self.assertNotIn("kong-fields-omitted", codes(report))
 
     def test_defaults_and_metadata_are_not_reported(self):
         _proxy, _config, report = self._convert(
             route={"tags": ["t"], "created_at": 1, "https_redirect_status_code": 426, "response_buffering": True},
             service={"tags": ["t"], "enabled": True, "tls_verify_depth": None},
-            plugins=[{"name": "key-auth", "enabled": True, "protocols": ["http", "https"], "config": {
+            plugins=[{"name": "acl", "config": {"allow": ["g"], "always_use_authenticated_groups": False}},
+                     {"name": "key-auth", "enabled": True, "protocols": ["http", "https"], "config": {
                 "key_names": ["apikey"], "run_on_preflight": True, "realm": None}},
                      {"name": "rate-limiting", "config": {"minute": 5, "error_code": 429, "fault_tolerant": True,
                                                           "error_message": "API rate limit exceeded"}}],
-            upstream={"slots": 10000, "hash_on": "none", "healthchecks": {"threshold": 0, "active": {
+            upstream={"slots": 10000, "hash_on": "none", "use_srv_name": False, "healthchecks": {"threshold": 0, "active": {
                 "type": "http", "concurrency": 10, "https_verify_certificate": False}}})
         self.assertNotIn("kong-fields-omitted", codes(report))
 
@@ -265,13 +290,13 @@ class NginxOmittedSettingsTest(unittest.TestCase):
 
 
 class IstioOmittedSettingsTest(unittest.TestCase):
-    def _convert(self, policy=None, retries=None, entry=None, destinations=("b",)):
+    def _convert(self, policy=None, retries=None, entry=None, destinations=("b",), route=None):
         """One route to ServiceEntry ``<name>.example.net`` per destination; ``policy`` applies to each of them."""
         def resource(kind, name, spec):
             return {"apiVersion": "networking.istio.io/v1", "kind": kind,
                     "metadata": {"name": name, "namespace": "istio-system"}, "spec": spec}
         route = {"route": [{"destination": {"host": f"{name}.example.net", "port": {"number": 80}},
-                            "weight": 100 // len(destinations)} for name in destinations]}
+                            "weight": 100 // len(destinations)} for name in destinations], **(route or {})}
         if retries is not None:
             route["retries"] = retries
         docs = [resource("Gateway", "gw", {"selector": {"istio": "ingressgateway"}, "servers": [
@@ -308,13 +333,14 @@ class IstioOmittedSettingsTest(unittest.TestCase):
 
     def test_retry_settings_are_reported(self):
         base = {"attempts": 3, "retryOn": "connect-failure"}
-        for extra, code, expected in (({"perTryTimeout": "2s"}, "istio-retry", "perTryTimeout"),
-                                      ({"backoff": "5s"}, "istio-retry", "backoff"),
+        for extra, code, expected in (({"backoff": "5s"}, "istio-retry", "backoff"),
                                       ({"retryRemoteLocalities": True}, "istio-fields-omitted",
                                        "retryRemoteLocalities"),
                                       ({"retryIgnorePreviousHosts": False}, "istio-fields-omitted",
                                        "retryIgnorePreviousHosts"),
-                                      ({"futureField": "secret-value"}, "istio-fields-omitted", "futureField")):
+                                      ({"futureField": "secret-value"}, "istio-fields-omitted", "futureField"),
+                                      ({"futureField": False}, "istio-fields-omitted", "futureField"),
+                                      ({"futureField": {}}, "istio-fields-omitted", "futureField")):
             with self.subTest(extra=extra):
                 proxy, _config, report = self._convert(retries={**base, **extra})
                 self.assertEqual(proxy["retry"]["max_retries"], 3)
@@ -327,15 +353,38 @@ class IstioOmittedSettingsTest(unittest.TestCase):
                 self.assertNotIn("istio-retry", codes(report))
                 self.assertNotIn("istio-fields-omitted", codes(report))
 
+    def test_shorter_limit_for_one_attempt_is_an_error(self):
+        for limit, timeout, reported in (("2s", None, True), ("2s", "10s", True), ("soon", None, True),
+                                         ("0s", None, False), ("10s", "10s", False), ("20s", "10s", False)):
+            with self.subTest(limit=limit, timeout=timeout):
+                _proxy, _config, report = self._convert(
+                    retries={"attempts": 3, "retryOn": "connect-failure", "perTryTimeout": limit},
+                    route={"timeout": timeout})
+                self.assertEqual("istio-retry" in codes(report, "error"), reported)
+                self.assertEqual("retries.perTryTimeout is not migrated" in messages(report, "istio-retry"), reported)
+
+    def test_retry_budget_is_an_error_when_the_route_retries(self):
+        policy = {"retryBudget": {}}
+        for retries, destinations, reported in (
+                ({"attempts": 3, "retryOn": "connect-failure"}, ("b",), True),
+                ({"attempts": 3, "retryOn": "connect-failure"}, ("b", "c"), True),
+                ({"attempts": 0}, ("b",), False), (None, ("b",), False)):
+            with self.subTest(retries=retries, destinations=destinations):
+                _proxy, _config, report = self._convert(policy, retries=retries, destinations=destinations)
+                self.assertEqual("istio-retry" in codes(report, "error"), reported)
+                self.assertEqual("trafficPolicy.retryBudget" in messages(report, "istio-retry"), reported)
+
     def test_traffic_policy_settings_are_named_once(self):
-        policy = {"retryBudget": {"percent": 20}, "futureField": "secret-value", "tunnel": {"protocol": "CONNECT"},
+        policy = {"futureField": "secret-value", "tunnel": {"protocol": "CONNECT"},
                   "loadBalancer": {"warmup": {"duration": "10s"}, "localityLbSetting": {"enabled": True},
-                                   "backendUtilization": {}, "consistentHash": {"useSourceIp": True, "newKey": 1}}}
+                                   "backendUtilization": {}, "consistentHash": {
+                                       "useSourceIp": True, "newKey": 1, "minimumRingSize": 1024,
+                                       "ringHash": {"minimumRingSize": 4096}}}}
         _proxy, _config, report = self._convert(policy)
         text = messages(report, "istio-fields-omitted")
-        for expected in ("trafficPolicy field(s) futureField, retryBudget are",
-                         "trafficPolicy.loadBalancer field(s) localityLbSetting, warmup are",
-                         "trafficPolicy.loadBalancer.consistentHash field(s) newKey are"):
+        for expected in ("trafficPolicy field(s) futureField are",
+                         "trafficPolicy.loadBalancer field(s) backendUtilization, localityLbSetting, warmup are",
+                         "trafficPolicy.loadBalancer.consistentHash field(s) minimumRingSize, newKey, ringHash are"):
             self.assertEqual(text.count(expected), 1, text)
         self.assertNotIn("secret-value", text)
         _proxy, _config, report = self._convert({"loadBalancer": {"localityLbSetting": {"enabled": False}}})
@@ -347,11 +396,12 @@ class IstioOmittedSettingsTest(unittest.TestCase):
             with self.subTest(policy=policy):
                 _proxy, config, _report = self._convert(policy)
                 self.assertEqual(config["upstreams"][0]["algorithm"], "least_connections")
-        for endpoints in ([{"address": "10.0.0.1"}],
-                          [{"address": "10.0.0.1", "weight": 3}, {"address": "10.0.0.2", "weight": 1}]):
+        for endpoints, algorithm in (
+                ([{"address": "10.0.0.1"}], "round_robin"),
+                ([{"address": "10.0.0.1", "weight": 3}, {"address": "10.0.0.2", "weight": 1}], "weighted_round_robin")):
             with self.subTest(endpoints=endpoints):
                 _proxy, config, report = self._convert(entry={"endpoints": endpoints})
-                self.assertIn("round_robin", config["upstreams"][0]["algorithm"])
+                self.assertEqual(config["upstreams"][0]["algorithm"], algorithm)
                 self.assertNotIn("upstream-weights-ignored", codes(report))
 
     def test_named_algorithm_is_kept(self):
@@ -361,6 +411,11 @@ class IstioOmittedSettingsTest(unittest.TestCase):
                 _proxy, config, report = self._convert({"loadBalancer": {"simple": simple}})
                 self.assertEqual(config["upstreams"][0]["algorithm"], algorithm)
                 self.assertEqual("istio-lb-algorithm" in codes(report, "warning"), reported)
+        for key, algorithm in (({"useSourceIp": True}, "consistent_hashing"),
+                               ({"httpQueryParameterName": "u"}, "round_robin")):
+            with self.subTest(key=key):
+                _proxy, config, _report = self._convert({"loadBalancer": {"consistentHash": key}})
+                self.assertEqual(config["upstreams"][0]["algorithm"], algorithm)
 
     def test_stickiness_lost_in_a_split_is_reported(self):
         for policy, reported in (({"loadBalancer": {"consistentHash": {"useSourceIp": True}}}, True), (None, False)):

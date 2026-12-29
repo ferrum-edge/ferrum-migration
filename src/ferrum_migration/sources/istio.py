@@ -33,7 +33,7 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
                      mapping,
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
-                     replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering,
+                     replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering, retry_applies,
                      retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
 from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_LOAD_BALANCER, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY,
@@ -130,6 +130,8 @@ class _Istio:
         # Workload selector of the Gateway currently being bound (for DestinationRule workloadSelector checks).
         self.current_gw_selector: dict = {}
         self.resilience_cache: dict[tuple, tuple[dict | None, dict]] = {}
+        # Destinations (as in UpstreamSpec.source_destinations) whose policy sets a retryBudget.
+        self.retry_budgets: set[str] = set()
         # --kubernetes-service-discovery: Kubernetes Service objects from the input, by (namespace, name).
         self.services: dict[tuple[str, str], dict] = {}
         self.discovery_namespaces: set[str] = set()
@@ -187,6 +189,7 @@ class _Istio:
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         # Counted once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
+        self.plan.final_route_reports.append(self._report_retry_budgets)
         return self.plan
 
     def _report_retry_buffering(self) -> None:
@@ -201,6 +204,17 @@ class _Istio:
                                 "Remove retry from upload and streaming routes in the generated config, or "
                                 "set retries.attempts: 0 on those routes in the source, or raise "
                                 "FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES and the route's backend_read_timeout_ms.")
+
+    def _report_retry_budgets(self) -> None:
+        for spec in self.plan.routes:
+            if spec.skip or spec.refusals or spec.backend is None or not retry_applies(spec):
+                continue
+            upstream = self.plan.upstreams.get(spec.backend.upstream_key or "")
+            if upstream is not None and upstream.source_destinations & self.retry_budgets:
+                self.report.error("istio-retry", spec.ref, "trafficPolicy.retryBudget is not migrated: Ferrum does not "
+                                  "limit how many requests may be retries at the same time, so this route's retries "
+                                  "can put more load on a failing backend.",
+                                  "Lower the route's retry.max_retries if the backend needs that protection.")
 
     # ---------------------------------------------------------------- gateways
 
@@ -1017,7 +1031,7 @@ class _Istio:
             for note in notes:
                 self.report.warning("istio-retry", ref, note)
             if util.as_int(retries.get("attempts", 0)) != 0:
-                self._retry_unmapped(retries, ref)
+                self._retry_unmapped(retries, spec)
         else:
             self.report.info("istio-default-retries", ref, "Istio's implicit default retry policy is not reproduced.")
         if entry.get("fault"):
@@ -1037,12 +1051,16 @@ class _Istio:
             spec.refuse("route headers section is not a mapping")
         self._headers(spec, mapping(raw_headers))
 
-    def _retry_unmapped(self, retries: dict, ref: str) -> None:
-        """Warn for each ``retries`` setting the Ferrum retry config cannot carry."""
-        if retries.get("perTryTimeout") is not None:
-            self.report.warning("istio-retry", ref, "retries.perTryTimeout is not carried over; Ferrum has no "
-                                "per-attempt deadline, so an attempt that Istio would end early keeps running until a "
-                                "route timeout ends it.")
+    def _retry_unmapped(self, retries: dict, spec: RouteSpec) -> None:
+        """Report each ``retries`` setting the Ferrum retry config cannot carry."""
+        ref = spec.ref
+        per_try = retries.get("perTryTimeout")
+        limit = util.parse_go_duration_ms(per_try) if per_try is not None else 0
+        # Zero means no limit, and Envoy ignores one that is not shorter than the route's timeout.
+        if limit is None or 0 < limit < spec.read_timeout_ms:
+            self.report.error("istio-retry", ref, "retries.perTryTimeout is not migrated: Ferrum has no deadline for a "
+                              "single attempt, so a slow attempt that Istio would end can keep running.",
+                              "Lower the route's backend_read_timeout_ms if slow attempts must end sooner.")
         if retries.get("backoff") is not None:
             self.report.warning("istio-retry", ref, "retries.backoff is not carried over; Ferrum waits a fixed 100 ms "
                                 "between attempts.")
@@ -1329,10 +1347,9 @@ class _Istio:
         settings = members[0].proxy_settings
         if any(m.proxy_settings != settings for m in members):
             self.report.warning("istio-resilience-weighted", spec.ref,
-                                "Weighted destinations have different connectionPool settings; Ferrum serves them "
-                                "from one merged upstream, so they were not migrated for this route. It gets Istio's "
-                                "default connect timeout (10 seconds).")
-            settings = dict(DEFAULT_POOL_SETTINGS)
+                                "Weighted destinations have different connect timeouts; Ferrum serves them from one "
+                                "merged upstream, so the shortest one applies to all of them.")
+            settings = min((m.proxy_settings for m in members), key=lambda item: item["backend_connect_timeout_ms"])
         if any(m.algorithm == "consistent_hashing" for m in members):
             self.report.warning("istio-hash", spec.ref,
                                 "Each weighted destination's consistentHash applies to its own endpoints; Ferrum "
@@ -1422,6 +1439,8 @@ class _Istio:
         hash_on, cookie_config = hash_policy if hash_policy else (None, None)
         passive, pool_settings = self._resilience(rule, port, f"istio destination {safe_label(fqdn)}:{port}", targets,
                                                   discovered=discovery is not None)
+        if rule is not None and self._effective_policy(rule, port).get("retryBudget") is not None:
+            self.retry_budgets.add(f"istio:{fqdn}:{port}")
         if rule is None and not self.no_dr_warned:
             self.no_dr_warned = True
             self.report.warning("istio-no-destination-rule", ref, "Destinations without a DestinationRule are reached "

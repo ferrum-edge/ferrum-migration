@@ -16,8 +16,6 @@ from typing import Any
 from ..report import Report
 from .envoy_fields import field_names
 
-_UNSET = (None, "", [], {}, False, 0)
-
 
 def _names(*groups: str) -> frozenset[str]:
     return frozenset(name for group in groups for name in group.split())
@@ -39,7 +37,8 @@ class ObjectFields:
     ``known``: mapped, refused or reported by the translator itself, or without effect on what clients and backends
     see (names, tags, timestamps, tuning), or only used by a setting that is reported.
     ``defaults``: fields that are not carried over, with the source's default. A dump writes defaults out, so such a
-    field is reported only when it has another value.
+    field is reported only when it has another value. Of any other field only ``null``, ``""`` and ``[]`` count as unset,
+    because its default is not known.
     """
 
     label: str
@@ -54,7 +53,7 @@ class ObjectFields:
     def _changes(self, key: Any, value: Any) -> bool:
         if key in self.defaults:
             return value is not None and value != self.defaults[key]
-        return value not in _UNSET
+        return value is not None and value != "" and value != []
 
 
 # ---------------------------------------------------------------------- Kong
@@ -64,7 +63,7 @@ _KONG_ENTITY = "id name tags created_at updated_at"
 KONG_SERVICE = ObjectFields(
     "service",
     _names(_KONG_ENTITY, "url protocol host port path retries connect_timeout read_timeout write_timeout",
-           "client_certificate tls_verify ca_certificates enabled routes plugins filter_chains"),
+           "client_certificate tls_verify tls_verify_depth ca_certificates enabled routes plugins filter_chains"),
 )
 # priority belongs to expression routes, which are refused. Ferrum streams a response that no plugin has to read, so
 # response_buffering only changes memory use in the gateway.
@@ -81,8 +80,9 @@ KONG_UPSTREAM = ObjectFields(
     _names(_KONG_ENTITY, "targets algorithm slots healthchecks host_header hash_on hash_on_header hash_on_cookie",
            "hash_on_cookie_path hash_on_query_arg hash_on_uri_capture hash_fallback hash_fallback_header",
            "hash_fallback_query_arg hash_fallback_uri_capture sticky_sessions_cookie sticky_sessions_cookie_path"),
+    {"use_srv_name": False},
 )
-KONG_HEALTHCHECKS = ObjectFields("upstream healthchecks", _names("active passive"))
+KONG_HEALTHCHECKS = ObjectFields("upstream healthchecks", _names("active passive threshold"))
 KONG_ACTIVE_CHECK = ObjectFields(
     "upstream healthchecks.active", _names("type timeout concurrency http_path healthy unhealthy"),
     {"https_verify_certificate": True},
@@ -96,10 +96,11 @@ KONG_PLUGIN = ObjectFields(
 KONG_PLUGIN_CONFIGS = {name: ObjectFields(f"{name} config", known, defaults) for name, known, defaults in (
     ("key-auth", _names("key_names key_in_header key_in_query key_in_body hide_credentials anonymous"),
      {"run_on_preflight": True}),
-    ("basic-auth", _names("hide_credentials anonymous"), {"realm": "service"}),
+    ("basic-auth", _names("hide_credentials anonymous brute_force_protection"), {"realm": "service"}),
     ("jwt", _names("uri_param_names cookie_names header_names key_claim_name secret_is_base64 claims_to_verify",
                    "maximum_expiration anonymous"), {"run_on_preflight": True}),
-    ("acl", _names("allow deny whitelist blacklist hide_groups_header include_consumer_groups"), {}),
+    ("acl", _names("allow deny whitelist blacklist hide_groups_header include_consumer_groups"),
+     {"always_use_authenticated_groups": False}),
     # header_name and path only act with a limit_by that is refused; redis, sync_rate and fault_tolerant only with a
     # policy that is reported.
     ("rate-limiting", _names("second minute hour day month year limit_by header_name path policy hide_client_headers",
@@ -121,18 +122,19 @@ KONG_PLUGIN_CONFIGS = {name: ObjectFields(f"{name} config", known, defaults) for
 
 # tunnel only applies to TCP and TLS routes, which are not migrated.
 ISTIO_TRAFFIC_POLICY = ObjectFields(
-    "trafficPolicy", _names("loadBalancer connectionPool outlierDetection tls portLevelSettings proxyProtocol tunnel"),
+    "trafficPolicy",
+    _names("loadBalancer connectionPool outlierDetection tls portLevelSettings proxyProtocol retryBudget tunnel"),
 )
 # Ferrum has no locality load balancing for these upstreams either, so switching it off loses nothing.
 ISTIO_LOAD_BALANCER = ObjectFields(
     "trafficPolicy.loadBalancer", _names("simple consistentHash"), {"localityLbSetting": {"enabled": False}},
 )
-# The ring settings only change how evenly clients are spread.
 ISTIO_CONSISTENT_HASH = ObjectFields(
     "trafficPolicy.loadBalancer.consistentHash",
-    _names("httpHeaderName httpCookie useSourceIp httpQueryParameterName ringHash maglev minimumRingSize"),
+    _names("httpHeaderName httpCookie useSourceIp httpQueryParameterName"),
 )
 # Ferrum also moves to another target for each attempt.
 ISTIO_RETRIES = ObjectFields(
-    "retries", _names("attempts retryOn perTryTimeout backoff"), {"retryIgnorePreviousHosts": True},
+    "retries", _names("attempts retryOn perTryTimeout backoff"),
+    {"retryIgnorePreviousHosts": True, "retryRemoteLocalities": False},
 )
