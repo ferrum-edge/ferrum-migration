@@ -241,3 +241,19 @@ UPSTREAM_HTTP_OPTIONS = MessageFields(
     omitted=_names("common_http_protocol_options upstream_http_protocol_options explicit_http_config",
                    "use_downstream_protocol_config auto_config"),
 )
+#: ``api/envoy/extensions/transport_sockets/tls/v3`` messages of a cluster's transport socket.
+UPSTREAM_TLS = MessageFields(
+    "UpstreamTlsContext",
+    read=_names("common_tls_context sni enforce_rsa_key_usage auto_sni_san_validation"),
+    inert=_names("max_session_keys"),
+    omitted=_names("allow_renegotiation auto_host_sni"),
+)
+# custom_handshaker, custom_tls_certificate_selector and the certificate provider fields are left out on purpose: they
+# decide which certificate Envoy presents or accepts.
+UPSTREAM_COMMON_TLS = MessageFields(
+    "upstream common_tls_context",
+    read=_names(
+        "tls_params tls_certificates tls_certificate_sds_secret_configs validation_context",
+        "validation_context_sds_secret_config combined_validation_context"),
+    inert=_names("alpn_protocols key_log max_send_fragment certificate_compression"),
+)

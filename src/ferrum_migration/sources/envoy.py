@@ -39,8 +39,9 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
 from .envoy_fields import (CLUSTER, CLUSTER_WEIGHT, COMMON_HTTP_OPTIONS, DIRECT_RESPONSE, DIRECT_RESPONSE_BODY,
                            ENDPOINT, EXTENSION, FILTER_CHAIN, HCM, HTTP1_OPTIONS, HTTP_FILTER, LB_ENDPOINT, LISTENER,
                            LISTENER_FILTER, LOAD_ASSIGNMENT, LOCALITY_ENDPOINTS, REDIRECT, ROUTE, ROUTE_ACTION,
-                           ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, UPGRADE, UPSTREAM_HTTP_OPTIONS,
-                           VIRTUAL_HOST, WEIGHTED_CLUSTERS, MessageFields, field_names)
+                           ROUTE_CONFIGURATION, ROUTE_MATCH, ROUTER, SOCKET_ADDRESS, UPGRADE, UPSTREAM_COMMON_TLS,
+                           UPSTREAM_HTTP_OPTIONS, UPSTREAM_TLS, VIRTUAL_HOST, WEIGHTED_CLUSTERS, MessageFields,
+                           field_names)
 from .listener_tls import record_listener_tls, restricts_ferrum, version_range
 
 PLATFORM = "envoy"
@@ -2307,7 +2308,12 @@ class _Envoy:
                 return TlsSpec(), "http", [f"upstream transport_socket {safe_label(kind, 48)} is not supported"]
         config = mapping(socket.get("typed_config"))
         common = mapping(config.get("common_tls_context"))
-        problems: list[str] = []
+        problems = [problem for problem in (self._fields_problem(UPSTREAM_TLS, config, ref),
+                                            self._fields_problem(UPSTREAM_COMMON_TLS, common, ref)) if problem]
+        if config.get("enforce_rsa_key_usage") is not None \
+                and _proto_bool(config["enforce_rsa_key_usage"]) is not False:
+            problems.append("enforce_rsa_key_usage rejects backend certificates by their keyUsage extension, which "
+                            "Ferrum does not check")
         params = mapping(common.get("tls_params"))
         if (common.get("tls_params") and not params) \
                 or any(params[key] for key in params if key not in TLS_PARAMS_FIELDS) \
@@ -2322,7 +2328,7 @@ class _Envoy:
         if validation:
             extra_validation = [k for k in validation
                                 if k not in ("trusted_ca", "match_subject_alt_names", "match_typed_subject_alt_names")
-                                and validation.get(k)]
+                                and (validation.get(k) or (k == "max_verify_depth" and validation[k] is not None))]
             if extra_validation:
                 problems.append("upstream TLS validation constraints beyond trusted_ca and exact SANs "
                                 f"({', '.join(sorted(extra_validation)[:4])}) are not supported")
@@ -2397,6 +2403,15 @@ class _Envoy:
                 problems.append("inline client certificate material is never migrated")
         if isinstance(config.get("sni"), str):
             tls.sni = config["sni"]
+        if config.get("auto_sni_san_validation") is not None \
+                and _proto_bool(config["auto_sni_san_validation"]) is not False:
+            # Ferrum checks the certificate against the server name it sends (src/tls/backend.rs), so it makes the same
+            # check when that name is the one Envoy sends.
+            if tls.sni and _proto_bool(config.get("auto_host_sni") or False) is False:
+                tls.verify = True
+            else:
+                problems.append("auto_sni_san_validation checks backend certificates against a server name that is "
+                                "not fixed by sni, and Ferrum would check another name")
         return tls, "https", problems
 
     def _health(self, raw: dict, ref: str) -> dict | None:
