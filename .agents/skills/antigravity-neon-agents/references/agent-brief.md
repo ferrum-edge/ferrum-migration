@@ -71,7 +71,8 @@ source of truth. Use a virtual environment outside the worktree and run the chec
 python3 -m venv <ABS_VENV>
 <ABS_VENV>/bin/python -m pip install -r requirements-ci.txt
 <ABS_VENV>/bin/python -m pip install --no-deps -e .
-<ABS_VENV>/bin/python -m compileall -q src tests acceptance
+<ABS_VENV>/bin/python -m compileall -q src tests acceptance scripts
+<ABS_VENV>/bin/python scripts/release_check.py repo
 <ABS_VENV>/bin/python -m unittest discover -s tests -v
 <ABS_VENV>/bin/python -m unittest discover -s acceptance/tests -v
 ```
@@ -112,10 +113,11 @@ and report, exit; the controller owns post-push CI and review monitoring.
 7. Never merge, delete the worktree, or delete the branch.
 
 One workflow gates this repository: `.github/workflows/ci.yml` (`CI`), on every pull request
-and on pushes to `main`. It runs the byte-compile, unit, harness, and CLI smoke steps on
-Python 3.11-3.13 (plus macOS on 3.12), and a Linux job that validates converter output with the
-pinned ferrum-edge release and runs the loopback runtime acceptance. This repository keeps no
-standing known-flake list; confirm the failure signature from the job log before rerunning.
+and on pushes to `main`. It runs the byte-compile, repository metadata, unit, harness, and CLI
+smoke steps on Python 3.11-3.13 (plus macOS on 3.12), a `package` job that builds and checks the
+sdist and wheel, and a Linux job that validates converter output with the pinned ferrum-edge
+release and runs the loopback runtime acceptance. This repository keeps no standing known-flake
+list; confirm the failure signature from the job log before rerunning.
 
 ## Final report
 

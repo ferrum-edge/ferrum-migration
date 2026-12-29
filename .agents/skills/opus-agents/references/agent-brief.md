@@ -71,7 +71,8 @@ source of truth. Use a virtual environment outside the worktree and run the chec
 python3 -m venv <ABS_VENV>
 <ABS_VENV>/bin/python -m pip install -r requirements-ci.txt
 <ABS_VENV>/bin/python -m pip install --no-deps -e .
-<ABS_VENV>/bin/python -m compileall -q src tests acceptance
+<ABS_VENV>/bin/python -m compileall -q src tests acceptance scripts
+<ABS_VENV>/bin/python scripts/release_check.py repo
 <ABS_VENV>/bin/python -m unittest discover -s tests -v
 <ABS_VENV>/bin/python -m unittest discover -s acceptance/tests -v
 ```
