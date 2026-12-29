@@ -2972,6 +2972,7 @@ def _fingerprint(cand: _Cand) -> str:
         "termination": cand.termination, "methods": route.methods, "retry": route.retry,
         "websocket": route.websocket,
         "timeouts": [route.connect_timeout_ms, route.read_timeout_ms, route.write_timeout_ms],
+        "http1_only": backend is not None and backend.scheme == "https" and not route.backend_http2,
     }
     return json.dumps(data, sort_keys=True, default=str)
 
@@ -3929,17 +3930,21 @@ def _report_timeout_semantics(plan: Plan, routes: list[RouteSpec], report: Repor
     """Label projected backend timeouts as approximations: equal units do not mean equal semantics."""
     live = [r for r in routes if not r.skip and not r.refusals and r.termination is None and r.backend is not None]
     has_read = any(r.read_timeout_ms for r in live)
-    has_other = any(r.connect_timeout_ms or r.write_timeout_ms for r in live)
-    if not (has_read or has_other):
+    others = [kind for kind, present in (
+        ("connect", any(r.connect_timeout_ms or (r.backend.upstream_key and plan.upstreams[
+            r.backend.upstream_key].proxy_settings.get("backend_connect_timeout_ms")) for r in live)),
+        ("write", any(r.write_timeout_ms for r in live))) if present]
+    if not (has_read or others):
         return
     parts: list[str] = []
     if has_read:
         source = _SOURCE_READ_TIMEOUT.get(plan.platform, "the source's read timeout has its own semantics")
         parts.append(f"Source read timeouts were copied into backend_read_timeout_ms, but {source}. "
                      f"{_EDGE_READ_TIMEOUT}")
-    if has_other:
-        parts.append("Source connect and write timeouts were copied by name into backend_connect_timeout_ms and "
-                     "backend_write_timeout_ms; their exact timing points in Ferrum were not runtime-verified.")
+    if others:
+        parts.append(f"Source {' and '.join(others)} timeouts were copied by name into "
+                     f"{' and '.join(f'backend_{kind}_timeout_ms' for kind in others)}; their exact timing points in "
+                     "Ferrum were not runtime-verified.")
     parts.append("The numbers carry over, but the timing behavior is only an approximation: long pauses in "
                  "streamed responses, slow uploads or long-running responses can time out differently than in the "
                  "source.")
@@ -3952,9 +3957,10 @@ def _report_rejected_request_paths(routes: list[RouteSpec], report: Report) -> N
     if not any(not route.skip and not route.refusals for route in routes):
         return
     report.warning("request-paths-rejected", "request paths",
-                   "Ferrum answers 400 to a request path that contains an escaped space or another escaped character "
-                   "a path cannot hold unescaped (%20, %7B, non-ASCII text such as %C3%A9), an encoded slash (%2F), a "
-                   "backslash, a '.' or '..' segment, an empty segment (//) or a ';' path parameter. The source "
-                   "gateway may have served such requests; the migrated routes do not.",
+                   "Ferrum answers 400, or the gRPC status INVALID_ARGUMENT to a gRPC or gRPC-Web client, to a request "
+                   "path that contains an escaped space or another escaped character a path cannot hold unescaped (%20, "
+                   "%7B, non-ASCII text such as %C3%A9), an encoded slash (%2F), a backslash, a '.' or '..' segment, an "
+                   "empty segment (//) or a ';' path parameter. The source gateway may have served such requests; the "
+                   "migrated routes do not.",
                    "Look for these paths in the source gateway's access logs. Only ';' can be allowed, with "
                    "allow_path_parameters: true on the proxy; clients that send one of the others must change.")

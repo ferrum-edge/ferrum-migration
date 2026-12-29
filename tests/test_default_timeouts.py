@@ -39,6 +39,7 @@ class TraefikDefaultTimeoutsTest(unittest.TestCase):
         proxy, report = self._convert()
         self.assertEqual(timeouts(proxy), (30_000, DAY_MS))
         self.assertIn("no limit when unset or 0, written as 24h", approximate(report))
+        self.assertIn("Source connect timeouts were copied", approximate(report))
         # A default is not a value of the input that was changed.
         self.assertNotIn("timeout-clamped", codes(report))
 
@@ -106,6 +107,7 @@ class IstioDefaultTimeoutsTest(unittest.TestCase):
         proxy, report = self._convert("b.example.net")
         self.assertEqual(timeouts(proxy), (10_000, DAY_MS))
         self.assertIn("no limit when unset or 0, written as 24h", approximate(report))
+        self.assertIn("Source connect timeouts were copied", approximate(report))
         self.assertNotIn("timeout-clamped", codes(report))
 
     def test_configured_timeouts_are_kept(self):

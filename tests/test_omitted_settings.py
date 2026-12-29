@@ -6,6 +6,7 @@ import yaml
 
 from helpers import codes, live_routes, migrate, one_proxy, plugin
 
+from ferrum_migration.errors import InputError
 from ferrum_migration.sources.kong import _PLUGIN_HANDLERS
 from ferrum_migration.sources.object_fields import KONG_PLUGIN_CONFIGS
 from ferrum_migration.sources.traefik import _OMITTED_FIELDS, _TYPED_FIELDS
@@ -59,6 +60,8 @@ class TraefikOmittedSettingsTest(unittest.TestCase):
             "unhealthy_status_codes": list(range(500, 600)), "unhealthy_threshold": 2, "unhealthy_window_seconds": 3,
             "healthy_after_seconds": 3}})
         self.assertIn("mapped approximately", messages(report, "traefik-health"))
+        self.assertIn("traefik-health", codes(report, "error"))  # all servers failed: 503 in Traefik only
+        self.assertIn("Traefik answers 503, whereas Ferrum", messages(report, "traefik-health"))
         config, _proxy, _report = self._convert({"passiveHealthCheck": {}, "healthCheck": {"path": "/up"}})
         checks = config["upstreams"][0]["health_checks"]
         self.assertEqual(checks["passive"]["unhealthy_threshold"], 1)
@@ -72,18 +75,78 @@ class TraefikOmittedSettingsTest(unittest.TestCase):
             with self.subTest(balancer=balancer, servers=servers):
                 config, _proxy, report = self._convert(balancer, servers=servers)
                 self.assertFalse([item for item in config["upstreams"] if "health_checks" in item])
-                self.assertIn("traefik-health", codes(report, "warning"))
+                self.assertIn("traefik-health", codes(report, "error"))
+
+    def test_passive_health_check_spelling_and_unknown_fields(self):
+        for value in ({"failurewindow": "2s"}, {"MaxFailedAttempts": 5}):
+            with self.subTest(value=value), self.assertRaisesRegex(InputError, "passiveHealthCheck"):
+                self._convert({"passiveHealthCheck": value})
+        _config, _proxy, report = self._convert({"passiveHealthCheck": {"futureField": "secret-value"}})
+        self.assertIn("passiveHealthCheck field(s) futureField are", messages(report, "traefik-fields-omitted"))
 
     def test_http2_to_the_backend_can_be_turned_off(self):
         for servers in (1, 2):
             with self.subTest(servers=servers):
-                _config, proxy, _report = self._convert(transport={"disableHTTP2": True}, servers=servers,
+                _config, proxy, report = self._convert(transport={"disableHTTP2": True}, servers=servers,
                                                         url="https://b{}.example.net")
                 self.assertIs(proxy["pool_enable_http2"], False)
+                self.assertIn("native gRPC", messages(report, "traefik-disable-http2"))
         for transport, url in (({"disableHTTP2": True}, "http://10.0.0.{}:80"),
                                ({"disableHTTP2": False}, "https://b{}.example.net")):
             with self.subTest(transport=transport, url=url):
-                self.assertNotIn("pool_enable_http2", self._convert(transport=transport, url=url)[1])
+                _config, proxy, report = self._convert(transport=transport, url=url)
+                self.assertNotIn("pool_enable_http2", proxy)
+                self.assertNotIn("traefik-disable-http2", codes(report))
+
+    def _split(self, first, second, url="https://{}.example.net"):
+        """A weighted service over two services: ``(weight, loadBalancer fields)`` each."""
+        services = {name: {"loadBalancer": {"servers": [{"url": url.format(name)}], **fields}}
+                    for name, (_weight, fields) in (("a", first), ("b", second))}
+        services["s"] = {"weighted": {"services": [{"name": "a", "weight": first[0]},
+                                                   {"name": "b", "weight": second[0]}]}}
+        doc = {"http": {"routers": {"r": {"rule": "Host(`a.example.com`)", "service": "s"}}, "services": services,
+                        "serversTransports": {"h1": {"disableHTTP2": True}}}}
+        result, report, _ = migrate("traefik", yaml.safe_dump(doc), traefik_controls_asserted=True)
+        return one_proxy(self, result.config, ..., "a.example.com"), report
+
+    def test_split_needs_one_http2_setting_for_its_live_https_servers(self):
+        http1 = {"serversTransport": "h1"}
+        for first, second, options, status, expected in (
+                ((1, http1), (1, {}), {}, "refused", None),
+                ((1, http1), (1, http1), {}, "migrated", False),
+                ((0, http1), (1, {}), {}, "migrated", None),
+                ((1, http1), (0, {}), {}, "migrated", False),
+                ((1, http1), (1, {}), {"url": "http://{}.example.net"}, "migrated", None)):
+            with self.subTest(first=first, second=second, options=options):
+                proxy, report = self._split(first, second, **options)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], status)
+                self.assertEqual(proxy.get("pool_enable_http2"), expected)
+                self.assertEqual("disableHTTP2" in messages(report, "route-refused"), status == "refused")
+
+    def test_health_checks_lost_in_a_split_are_an_error(self):
+        for fields, severities in (({"passiveHealthCheck": {}}, {"error"}), ({"healthCheck": {"path": "/"}}, {"error"}),
+                                   ({"strategy": "p2c"}, {"warning"}), ({}, set())):
+            with self.subTest(fields=fields):
+                _proxy, report = self._split((1, fields), (1, {}))
+                self.assertEqual({c.severity for c in report.caveats if c.code == "traefik-weighted-lb-options"},
+                                 severities)
+        _proxy, report = self._split((0, {"passiveHealthCheck": {}}), (1, {}))
+        self.assertNotIn("traefik-weighted-lb-options", codes(report))
+
+    def test_sibling_paths_do_not_reach_a_route_with_another_protocol(self):
+        # Traefik's PathPrefix(`/api`) also matches /apix, which Ferrum sends to the route for /.
+        for transport, equal in (("h2", True), ("h1", False)):
+            with self.subTest(transport=transport):
+                server = [{"url": "https://b.example.net"}]
+                doc = {"http": {
+                    "routers": {"api": {"rule": "Host(`a.example.com`) && PathPrefix(`/api`)", "service": "api"},
+                                "all": {"rule": "Host(`a.example.com`)", "service": "all"}},
+                    "services": {"api": {"loadBalancer": {"servers": server, "serversTransport": transport}},
+                                 "all": {"loadBalancer": {"servers": server}}},
+                    "serversTransports": {"h1": {"disableHTTP2": True}, "h2": {"disableHTTP2": False}}}}
+                _result, report, _ = migrate("traefik", yaml.safe_dump(doc), traefik_controls_asserted=True)
+                diverging = {code for code in codes(report) if code.startswith("prefix-")}
+                self.assertEqual(not diverging, equal, diverging)
 
     def test_other_settings_are_named(self):
         cases = (

@@ -141,7 +141,7 @@ _TYPED_FIELDS: dict[str, dict[str, Any]] = {
     "service": {"loadBalancer": "loadBalancer", "weighted": "weighted", "mirroring": "mirroring", "failover": None,
                 "highestRandomWeight": None, "middlewares": None},
     "loadBalancer": {"sticky": "sticky", "servers": ("list", "server"), "strategy": None, "healthCheck": "healthCheck",
-                     "passiveHealthCheck": None, "passHostHeader": None, "responseForwarding": None,
+                     "passiveHealthCheck": "passiveHealthCheck", "passHostHeader": None, "responseForwarding": None,
                      "serversTransport": None},
     "server": {"url": None, "weight": None, "preservePath": None},
     "sticky": {"cookie": "cookie"},
@@ -150,6 +150,7 @@ _TYPED_FIELDS: dict[str, dict[str, Any]] = {
     "healthCheck": {"scheme": None, "mode": None, "path": None, "method": None, "status": None, "port": None,
                     "interval": None, "unhealthyInterval": None, "timeout": None, "hostname": None,
                     "followRedirects": None, "headers": None},
+    "passiveHealthCheck": {"failureWindow": None, "maxFailedAttempts": None},
     "weighted": {"services": ("list", "weightedService"), "sticky": "sticky", "healthCheck": None},
     "weightedService": {"name": None, "weight": None},
     "mirroring": {"service": None, "mirrorBody": None, "maxBodySize": None, "mirrors": ("list", "mirror"),
@@ -697,7 +698,18 @@ class _Traefik:
         check_route_budget(len(self.plan.routes), self.ctx.limits)
         # Counted once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
+        self.plan.final_route_reports.append(self._report_grpc_http2)
         return self.plan
+
+    def _report_grpc_http2(self) -> None:
+        for spec in self.plan.routes:
+            if not spec.skip and not spec.refusals and spec.termination is None and spec.backend is not None \
+                    and spec.backend.scheme == "https" and not spec.backend_http2:
+                self.report.error("traefik-disable-http2", spec.ref,
+                                  "disableHTTP2 is migrated for ordinary requests only: Ferrum always sends native gRPC "
+                                  "requests to the backend over HTTP/2.",
+                                  "Block native gRPC requests in front of Ferrum if the backend must not receive "
+                                  "HTTP/2.")
 
     def _report_retry_buffering(self) -> None:
         count = sum(1 for spec in self.plan.routes if retry_adds_buffering(spec))
@@ -1907,9 +1919,10 @@ class _Traefik:
                 # passHostHeader is explicitly false so the virtual-host boundary matches.
                 dropped += 1
                 continue
-            if lb.get("healthCheck") is not None:
+            check = next((key for key in ("healthCheck", "passiveHealthCheck") if lb.get(key) is not None), None)
+            if check is not None:
                 self.report.warning("traefik-mirroring", ref,
-                                    "Mirror target configures loadBalancer.healthCheck, which Ferrum static "
+                                    f"Mirror target configures loadBalancer.{check}, which Ferrum static "
                                     "request_mirror endpoints do not evaluate; mirror dropped.")
                 continue
             if any(isinstance(srv, dict) and isinstance(srv.get("url"), str)
@@ -2276,23 +2289,28 @@ class _Traefik:
         """
         if raw is None:
             return None
+        self._report_fields("passiveHealthCheck", mapping(raw), ref)
         attempts = util.as_int(raw.get("maxFailedAttempts", 1)) if isinstance(raw, dict) else None
         window = (util.parse_go_duration_ms(raw.get("failureWindow", "10s"), allow_unitless_float=False)
                   if isinstance(raw, dict) else None)
         if attempts is None or not window:
-            self.report.warning("traefik-health", ref, "passiveHealthCheck has no usable failureWindow or "
-                                "maxFailedAttempts; omitted.")
+            self.report.error("traefik-health", ref, "passiveHealthCheck has no usable failureWindow or "
+                              "maxFailedAttempts; it was omitted, so servers that fail keep getting requests.")
             return None
         if servers < 2:
-            self.report.warning("traefik-health", ref,
-                                "passiveHealthCheck is not migrated for a single server: Traefik answers 503 while the "
-                                "server is marked as failed, whereas Ferrum always sends to it.")
+            self.report.error("traefik-health", ref,
+                              "passiveHealthCheck is not migrated for a single server: Traefik answers 503 while the "
+                              "server is marked as failed, whereas Ferrum always sends to it.",
+                              "Check that the server can take requests while it is failing.")
             return None
         seconds = max(1, min((window + 999) // 1000, 86_400))
         self.report.warning("traefik-health", ref,
                             "passiveHealthCheck mapped approximately to passive health checks: Ferrum counts all "
-                            "failures within the window, whereas Traefik starts over after a successful response, and "
-                            "Ferrum sends to every server again when all of them are marked as failed.")
+                            "failures within the window, whereas Traefik starts over after a successful response.")
+        self.report.error("traefik-health", ref,
+                          "When passiveHealthCheck has marked every server as failed, Traefik answers 503, whereas "
+                          "Ferrum sends requests to all of them again.",
+                          "Check that the servers can take requests while all of them are failing.")
         return {"unhealthy_status_codes": list(range(500, 600)), "unhealthy_threshold": max(1, min(attempts, 1000)),
                 "unhealthy_window_seconds": seconds, "healthy_after_seconds": seconds}
 
@@ -2302,10 +2320,12 @@ class _Traefik:
         preserve = set()
         tls_keys = set()
         timeout_keys: set[tuple] = set()
+        http2_values = set()  # disableHTTP2 only acts on HTTPS servers that get requests
         tls_value = TlsSpec()
         problems: list[str] = []
-        lb_options = ("healthCheck", "sticky", "passiveHealthCheck")
-        dropped_lb_options = any(weighted.get(key) is not None for key in lb_options)
+        checks = ("healthCheck", "passiveHealthCheck")
+        dropped_checks = weighted.get("healthCheck") is not None
+        dropped_lb_options = weighted.get("sticky") is not None
         for child in seq(weighted.get("services")):
             if not isinstance(child, dict) or not isinstance(child.get("name"), str):
                 problems.append("weighted child without a name")
@@ -2334,8 +2354,9 @@ class _Traefik:
                 problems.append("loadBalancer.passHostHeader is not a boolean")
             preserve.add(pass_host)
             tls_keys.add(tls_value.key())
-            timeout_keys.add(_route_transport(timeouts))
-            dropped_lb_options = (dropped_lb_options or any(lb.get(key) is not None for key in lb_options)
+            connect, read, http2 = _route_transport(timeouts)
+            timeout_keys.add((connect, read))
+            dropped_lb_options = (dropped_lb_options or lb.get("sticky") is not None
                                   or lb.get("strategy") not in (None, "", "wrr"))
             self._report_fields("loadBalancer", lb, f"traefik service '{safe_label(base)}'")
             # Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 keeps the
@@ -2346,19 +2367,30 @@ class _Traefik:
                 problems.append("weighted child weight is not a non-negative integer")
                 continue
             parts.append((weight, targets))
+            if weight > 0:
+                dropped_checks = dropped_checks or any(lb.get(key) is not None for key in checks)
+                if scheme == "https":
+                    http2_values.add(http2)
         if len(schemes) > 1 or len(preserve) > 1 or len(tls_keys) > 1:
             problems.append("weighted children differ in scheme, passHostHeader or transport")
         if len(timeout_keys) > 1:
             problems.append("weighted children differ in serversTransport forwardingTimeouts (dialTimeout/"
-                            "responseHeaderTimeout) or disableHTTP2, and Ferrum applies one setting per route")
+                            "responseHeaderTimeout), and Ferrum applies one timeout per route")
+        if len(http2_values) > 1:
+            problems.append("weighted children differ in serversTransport disableHTTP2, and Ferrum applies one "
+                            "setting per route")
         if problems:
             return {"problems": problems}
+        if dropped_checks:
+            self.report.error("traefik-weighted-lb-options", ref, "healthCheck/passiveHealthCheck settings of a "
+                              "weighted service or its child load balancers are not migrated: the merged upstream has "
+                              "no health checks, so servers that fail keep getting requests.",
+                              "Configure Ferrum upstream health_checks manually.")
         if dropped_lb_options:
-            self.report.warning("traefik-weighted-lb-options", ref, "healthCheck/passiveHealthCheck/sticky/strategy "
-                                "settings of a weighted service or its child load balancers are not migrated: the "
-                                "merged upstream uses weighted round robin without health checks or session "
-                                "stickiness.",
-                                "Configure Ferrum upstream health_checks or hash_on manually if needed.")
+            self.report.warning("traefik-weighted-lb-options", ref, "sticky/strategy settings of a weighted service "
+                                "or its child load balancers are not migrated: the merged upstream uses weighted round "
+                                "robin without session stickiness.",
+                                "Configure Ferrum upstream hash_on manually if needed.")
         merged = merge_weighted_targets(parts)
         if merged is None:
             return {"problems": ["weighted service sends no traffic anywhere"]}
@@ -2368,9 +2400,10 @@ class _Traefik:
         key = f"weighted:{name}"
         self.plan.upstreams[key] = UpstreamSpec(key=key, name=name, ref=ref, targets=targets, tls=tls_value,
                                                 algorithm="weighted_round_robin", cycle_distorts=cycle_distorts)
-        connect, read, http2 = next(iter(timeout_keys))
+        connect, read = next(iter(timeout_keys))
         return {"problems": [], "backend": BackendRef(scheme=next(iter(schemes)), upstream_key=key),
-                "preserve_host": next(iter(preserve)), "connect": connect, "read": read, "http2": http2}
+                "preserve_host": next(iter(preserve)), "connect": connect, "read": read,
+                "http2": next(iter(http2_values), True)}
 
     # ------------------------------------------------------------- priorities
 

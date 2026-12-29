@@ -1581,6 +1581,18 @@ class TraefikHardeningTest(unittest.TestCase):
                     },
                 }
             }),
+            ("passive-healthcheck-mirror", {
+                "http": {
+                    "routers": {"r": {"rule": "Host(`a.example.test`) && PathPrefix(`/api/`)", "service": "m"}},
+                    "services": {
+                        "m": {"mirroring": {"service": "main", "mirrorBody": False,
+                                            "mirrors": [{"name": "shadow", "percent": 20}]}},
+                        "main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}},
+                        "shadow": {"loadBalancer": {"passHostHeader": False, "passiveHealthCheck": {},
+                                                    "servers": [{"url": "http://shadow.internal:9090"}]}},
+                    },
+                }
+            }),
             ("disable-http2-mirror", {
                 "http": {
                     "routers": {"r": {"rule": "Host(`a.example.test`) && PathPrefix(`/api/`)", "service": "m"}},

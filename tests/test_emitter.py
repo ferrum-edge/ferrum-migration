@@ -176,8 +176,19 @@ class EmitterTest(unittest.TestCase):
         self.assertIn("including the time the client takes to send a streamed request body", msg)
         self.assertIn("collecting a buffered client request body before dispatch", msg)
         self.assertIn("backend_write_timeout_ms", msg)
+        self.assertNotIn("copied by name", msg)
         _result, report = run([route("n", "/n")])
         self.assertNotIn("timeout-approximate", codes(report))
+
+    def test_only_copied_timeouts_are_named(self):
+        connect, write = "Source connect timeouts were copied", "Source write timeouts were copied"
+        both = "Source connect and write timeouts were copied by name into backend_connect_timeout_ms and " \
+               "backend_write_timeout_ms;"
+        for settings, expected in (({"connect_timeout_ms": 1000}, connect), ({"write_timeout_ms": 1000}, write),
+                                   ({"connect_timeout_ms": 1000, "write_timeout_ms": 1000}, both)):
+            with self.subTest(settings=settings):
+                _result, report = run([route("t", "/t", **settings)])
+                self.assertIn(expected, next(c.message for c in report.caveats if c.code == "timeout-approximate"))
 
     def test_many_refusal_reasons_keep_their_order(self):
         class Reason(str):
@@ -206,6 +217,7 @@ class EmitterTest(unittest.TestCase):
         self.assertEqual([c.severity for c in found], ["warning"])
         for shape in ("%20", "%C3%A9", "%2F", "backslash", "'..'", "//", "';'"):
             self.assertIn(shape, found[0].message)
+        self.assertIn("answers 400, or the gRPC status INVALID_ARGUMENT", found[0].message)
         self.assertIn("allow_path_parameters", found[0].action)
         # Nothing is served, so no request path matters.
         _result, report = run([route("a", "/a", refusals=["synthetic"])])
