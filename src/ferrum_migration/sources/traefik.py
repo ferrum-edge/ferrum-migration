@@ -741,6 +741,11 @@ class _Traefik:
         fields = _OBJECT_FIELDS[struct]
         report_omitted_fields(self.report, PLATFORM, ref, fields.label, fields.omitted(item))
 
+    def _report_sticky(self, service: dict, ref: str) -> None:
+        sticky = mapping(service.get("sticky"))
+        self._report_fields("sticky", sticky, ref)
+        self._report_fields("cookie", mapping(sticky.get("cookie")), ref)
+
     # ------------------------------------------------- canonical typed fields
 
     def _canonical_schema_gate(self) -> None:
@@ -1983,11 +1988,12 @@ class _Traefik:
             plugins.append(PluginSpec("request_mirror", built, ref))
         return plugins, dropped, None
 
-    def _transport(self, name: Any, ref: str) -> tuple[TlsSpec, dict, list[str]]:
+    def _transport(self, name: Any, ref: str, gets_requests: bool = True) -> tuple[TlsSpec, dict, list[str]]:
         """Backend TLS, connection settings and refusal reasons for one ``serversTransport`` reference.
 
         Used for direct load balancers and for every weighted child alike. A transport that cannot be
         found, or whose identity controls cannot be reproduced, is a refusal reason, never a silent default.
+        The timeouts of a child without weight have no effect and are not read.
         """
         tls = TlsSpec(verify=True)
         timeouts: dict = {}
@@ -2040,6 +2046,8 @@ class _Traefik:
         elif http1_only:
             timeouts["http2"] = False
         forwarding = mapping(transport.get("forwardingTimeouts"))
+        if not gets_requests:
+            return tls, timeouts, problems
         self._report_fields("serversTransport", transport, f"traefik serversTransport '{safe_label(base)}'")
         self._report_fields("forwardingTimeouts", forwarding, f"traefik serversTransport '{safe_label(base)}'")
         for rw_key in ("readTimeout", "writeTimeout"):
@@ -2063,14 +2071,15 @@ class _Traefik:
                 timeouts[dst_key] = util.MAX_TIMEOUT_MS + 1
         return tls, timeouts, problems
 
-    def _servers(self, lb: dict, ref: str) -> tuple[str | None, list[Target], list[str]]:
+    def _servers(self, lb: dict, ref: str, gets_requests: bool = True) -> tuple[str | None, list[Target], list[str]]:
         problems: list[str] = []
         scheme = None
         targets: list[Target] = []
         h2c = False
         for server in seq(lb.get("servers")):
             url = server.get("url") if isinstance(server, dict) else None
-            self._report_fields("server", mapping(server), ref)
+            if gets_requests:
+                self._report_fields("server", mapping(server), ref)
             try:
                 server_scheme, host, port, path = util.split_url(url, {"http": 80, "https": 443, "h2c": 80})
             except util.UrlProblem as exc:
@@ -2092,7 +2101,7 @@ class _Traefik:
                 targets.append(Target(host, port, weight))
         if not targets and not problems:
             problems.append("load balancer has no servers")
-        if h2c and not problems:
+        if h2c and gets_requests and not problems:
             # Ferrum has no h2c backend scheme: a plaintext backend gets HTTP/2 prior knowledge only for native gRPC
             # requests (gRPC is a per-request flavor), and every other request is sent over HTTP/1.1.
             # Reported as an error with the route kept: gRPC over h2c works unchanged, but an ordinary request to an
@@ -2114,7 +2123,7 @@ class _Traefik:
         tls, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
         result["problems"].extend(transport_problems)  # same list object as `problems`
         result["connect"], result["read"], result["http2"] = _route_transport(timeouts)
-        self._report_fields("sticky", mapping(lb.get("sticky")), ref)
+        self._report_sticky(lb, ref)
         sticky = mapping(mapping(lb.get("sticky")).get("cookie"))
         problems.extend(f"sticky cookie {key} is not a boolean" for key in ("secure", "httpOnly")
                         if _file_bool(sticky.get(key)) is None)
@@ -2170,7 +2179,6 @@ class _Traefik:
         ``Max-Age=<ttl_seconds>`` unless ``session_cookie`` is set, and bounds ``ttl_seconds`` at
         86400. Every value Ferrum would refuse at admission is replaced here, with a report finding.
         """
-        self._report_fields("cookie", sticky, ref)
         default_name = f"traefik-{util.slugify(name)}"
         raw_name = sticky.get("name")
         hash_on = hash_on_value("cookie", raw_name) if raw_name else None
@@ -2343,6 +2351,7 @@ class _Traefik:
         checks = ("healthCheck", "passiveHealthCheck")
         dropped_checks = weighted.get("healthCheck") is not None
         dropped_lb_options = weighted.get("sticky") is not None
+        self._report_sticky(weighted, ref)
         for child in seq(weighted.get("services")):
             if not isinstance(child, dict) or not isinstance(child.get("name"), str):
                 problems.append("weighted child without a name")
@@ -2359,11 +2368,16 @@ class _Traefik:
             if not lb:
                 problems.append("weighted children must be load balancers")
                 continue
-            scheme, targets, child_problems = self._servers(lb, ref)
+            # Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 keeps the
+            # child out of the rotation. Anything that is not a non-negative integer refuses the route.
+            raw_weight = child.get("weight")
+            weight = 1 if raw_weight is None else util.as_int(raw_weight)
+            child_ref = f"traefik service '{safe_label(base)}'"
+            scheme, targets, child_problems = self._servers(lb, child_ref, weight != 0)
             problems.extend(child_problems)
             # Each child's serversTransport is resolved exactly like a direct load balancer's: an undefined
             # transport or unmigratable identity control refuses the route instead of falling back to defaults.
-            tls_value, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref)
+            tls_value, timeouts, transport_problems = self._transport(lb.get("serversTransport"), ref, weight != 0)
             problems.extend(transport_problems)
             schemes.add(scheme)
             pass_host = _pass_host_header(lb)
@@ -2372,19 +2386,17 @@ class _Traefik:
             preserve.add(pass_host)
             tls_keys.add(tls_value.key())
             connect, read, http2 = _route_transport(timeouts)
-            dropped_lb_options = (dropped_lb_options or lb.get("sticky") is not None
-                                  or lb.get("strategy") not in (None, "", "wrr"))
-            self._report_fields("loadBalancer", lb, f"traefik service '{safe_label(base)}'")
-            # Traefik's WRRService.SetDefaults gives an omitted child weight the value 1; an explicit 0 keeps the
-            # child out of the rotation. Anything that is not a non-negative integer refuses the route.
-            raw_weight = child.get("weight")
-            weight = 1 if raw_weight is None else util.as_int(raw_weight)
             if weight is None or weight < 0:
                 problems.append("weighted child weight is not a non-negative integer")
                 continue
             parts.append((weight, targets))
             if weight > 0:
                 timeout_keys.add((connect, read))
+                self._report_sticky(lb, child_ref)
+                for struct, item in (("loadBalancer", lb), *((key, mapping(lb.get(key))) for key in checks)):
+                    self._report_fields(struct, item, child_ref)
+                dropped_lb_options = (dropped_lb_options or lb.get("sticky") is not None
+                                      or lb.get("strategy") not in (None, "", "wrr"))
                 dropped_checks = dropped_checks or any(lb.get(key) is not None for key in checks)
                 if scheme == "https":
                     http2_values.add(http2)

@@ -131,8 +131,31 @@ class TraefikOmittedSettingsTest(unittest.TestCase):
                 _proxy, report = self._split((1, fields), (1, {}))
                 self.assertEqual({c.severity for c in report.caveats if c.code == "traefik-weighted-lb-options"},
                                  severities)
-        _proxy, report = self._split((0, {"passiveHealthCheck": {}}), (1, {}))
-        self.assertNotIn("traefik-weighted-lb-options", codes(report))
+        for idle in ({"passiveHealthCheck": {}}, {"sticky": {"cookie": {}}}, {"strategy": "p2c"}):
+            with self.subTest(idle=idle):
+                _proxy, report = self._split((0, idle), (1, {}))
+                self.assertNotIn("traefik-weighted-lb-options", codes(report))
+
+    def test_omitted_fields_of_a_split_are_named_for_the_service_they_belong_to(self):
+        for fields, named in (({"healthCheck": {"path": "/", "unhealthyInterval": "2s"}},
+                               "healthCheck field(s) unhealthyInterval"),
+                              ({"passiveHealthCheck": {"futureField": 1}}, "passiveHealthCheck field(s) futureField"),
+                              ({"sticky": {"cookie": {"futureField": 1}}}, "cookie field(s) futureField"),
+                              ({"servers": [{"url": "https://a.example.net", "futureField": 1}]},
+                               "server field(s) futureField")):
+            for weight in (1, 0):
+                with self.subTest(named=named, weight=weight):
+                    _proxy, report = self._split((weight, fields), (1, {}))
+                    self.assertEqual([item.message.split(" are ")[0] for item in report.caveats
+                                      if (item.code, item.ref) == ("traefik-fields-omitted", "traefik service 'a'")],
+                                     [named] * weight)
+
+    def test_plaintext_http2_servers_of_an_idle_service_are_not_reported(self):
+        for weight in (1, 0):
+            with self.subTest(weight=weight):
+                _proxy, report = self._split((weight, {"servers": [{"url": "h2c://a.example.net"}]}), (1, {}),
+                                             url="http://{}.example.net")
+                self.assertEqual("traefik-h2c-backend" in codes(report, "error"), weight == 1)
 
     def test_health_check_errors_need_a_served_route(self):
         servers = {"servers": [{"url": "http://10.0.0.1:80"}, {"url": "http://10.0.0.2:80"}]}

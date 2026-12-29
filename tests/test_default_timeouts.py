@@ -70,6 +70,11 @@ class TraefikDefaultTimeoutsTest(unittest.TestCase):
                 proxy, _report = self._convert(forwarding, second, weights=weights)
                 self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
                 self.assertEqual(timeouts(proxy), (2000, DAY_MS))
+        for idle in ({"responseHeaderTimeout": "500us"}, {"dialTimeout": "1ns"}, {"readTimeout": "5s"}):
+            for weight, status in ((0, "migrated"), (1, "refused")):
+                with self.subTest(idle=idle, weight=weight):
+                    proxy, _report = self._convert(live, idle, weights=(1, weight))
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], status)
 
 
 class IstioDefaultTimeoutsTest(unittest.TestCase):
