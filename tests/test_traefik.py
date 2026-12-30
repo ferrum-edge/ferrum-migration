@@ -2308,23 +2308,35 @@ class TraefikHardeningTest(unittest.TestCase):
 class TraefikAuditFixesTest(unittest.TestCase):
     def test_plaintext_mirror_names_the_fips_mode_that_refuses_it(self):
         # Ferrum Edge v1.6.0 refuses request_mirror.allow_plaintext with FERRUM_FIPS_MODE=enforce
-        # (src/fips/policy.rs), so the report says it for the mirrors that need the option, and only for them.
-        for url, plaintext in (("http://shadow.internal:9090", True), ("https://shadow.internal:9443", False)):
-            with self.subTest(url=url):
+        # (src/fips/policy.rs), so the report says it for the mirrors that need the option and are in the output, and
+        # only for them: not for a loopback IP address, and not for a mirror that a path rewrite removes.
+        for url, rewrite, plaintext in (("http://shadow.internal:9090", False, True),
+                                        ("http://shadow.internal:9090", True, False),
+                                        ("https://shadow.internal:9443", False, False),
+                                        ("http://127.0.0.1:9090", False, False)):
+            with self.subTest(url=url, rewrite=rewrite):
+                router = {"rule": "Host(`a.example.test`) && PathPrefix(`/api/`)", "service": "m"}
+                if rewrite:
+                    router["middlewares"] = ["strip"]
                 result, report, _ = asserted(yaml.safe_dump({"http": {
-                    "routers": {"r": {"rule": "Host(`a.example.test`) && PathPrefix(`/api/`)", "service": "m"}},
+                    "routers": {"r": router},
+                    "middlewares": {"strip": {"stripPrefix": {"prefixes": ["/api"]}}},
                     "services": {
                         "m": {"mirroring": {"service": "main", "mirrorBody": False,
                                             "mirrors": [{"name": "shadow", "percent": 20}]}},
                         "main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}},
                         "shadow": {"loadBalancer": {"passHostHeader": False, "servers": [{"url": url}]}}}}}))
                 proxy = one_proxy(self, result.config, "/api", "a.example.test")
-                config = plugin(self, result.config, proxy, "request_mirror")["config"]
-                self.assertEqual(config.get("allow_plaintext", False), plaintext)
-                caveat, = [c for c in report.caveats if c.code == "traefik-mirroring"]
-                self.assertEqual(caveat.severity, "warning")
-                self.assertEqual("FERRUM_FIPS_MODE=enforce" in caveat.message, plaintext)
-                self.assertEqual("https://" in (caveat.action or ""), plaintext)
+                if rewrite:
+                    self.assertNotIn("request_mirror", yaml.safe_dump(result.config))
+                else:
+                    config = plugin(self, result.config, proxy, "request_mirror")["config"]
+                    self.assertEqual(config.get("allow_plaintext", False), plaintext)
+                caveats = [c for c in report.caveats if c.code == "traefik-mirroring"]
+                self.assertEqual({c.severity for c in caveats}, {"warning"})
+                fips = [c for c in caveats if "FERRUM_FIPS_MODE=enforce" in c.message]
+                self.assertEqual([(c.ref, "https://" in (c.action or "")) for c in fips],
+                                 [("traefik service 'm'", True)] if plaintext else [])
 
     def test_cross_protocol_and_entrypoint_precedence_never_shadows(self):
         # GHSA-j6g9-4v6g-g939 live repro: a higher-priority HTTPS router must NEVER shadow/delete a protected

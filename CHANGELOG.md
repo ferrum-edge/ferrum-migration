@@ -159,8 +159,8 @@ route or an answer in the output.
 - The mappings were checked again against the Edge source. The settings, fields, plugin options and limits that the
   converter writes or relies on are the same as for `v1.5.0`. The container command names the `v1.6.0` image.
 - **FIPS mode:** With `FERRUM_FIPS_MODE=enforce`, Edge 1.6.0 refuses a file whose `request_mirror` sets
-  `allow_plaintext: true`. The converter writes this for a Traefik mirror with an `http://` target, and the warning
-  `traefik-mirroring` now says so. Give the mirror an `https://` target, or remove it.
+  `allow_plaintext: true`. The converter writes this for a Traefik mirror with an `http://` target that is not a loopback
+  IP address, and a `traefik-mirroring` warning now says so. Give the mirror an `https://` target, or remove it.
 - **gRPC-Web:** On routes with the `grpc_web` plugin (from Envoy's gRPC-Web filter), Edge 1.6.0 refuses a request with a
   trailer whose name starts with `x-forwarded-`. No configuration check can find this: look at what your clients send.
 - Edge 1.6.0 also refuses more values in mesh policies (`mesh_authz`), Istio and Gateway API objects in Kubernetes, and AI

@@ -703,6 +703,7 @@ class _Traefik:
         # Counted once the emitter has applied its own refusals.
         self.plan.final_route_reports.append(self._report_retry_buffering)
         self.plan.final_route_reports.append(self._report_grpc_http2)
+        self.plan.final_route_reports.append(self._report_plaintext_mirrors)
         return self.plan
 
     def _report_grpc_http2(self) -> None:
@@ -713,6 +714,17 @@ class _Traefik:
                                   "requests to the backend over HTTP/2.",
                                   "Block native gRPC requests in front of Ferrum if the backend must not receive "
                                   "HTTP/2.")
+
+    def _report_plaintext_mirrors(self) -> None:
+        """Only for mirrors that are in the output: a path-rewriting or refused route has none."""
+        services = {plugin.ref: None for spec in self.plan.routes if _reaches_backend(spec) for plugin in spec.plugins
+                    if plugin.name == "request_mirror" and plugin.config.get("allow_plaintext")}
+        for ref in services:
+            self.report.warning("traefik-mirroring", ref,
+                                "A mirror uses plain HTTP and therefore sets allow_plaintext. With "
+                                "FERRUM_FIPS_MODE=enforce, Ferrum Edge v1.6.0 refuses the resources file because of it.",
+                                "For a Ferrum in FIPS mode, give the mirror target an https:// URL in the input, or "
+                                "remove the mirror.")
 
     def _report_retry_buffering(self) -> None:
         count = sum(1 for spec in self.plan.routes if retry_adds_buffering(spec))
@@ -1877,16 +1889,10 @@ class _Traefik:
             if mirror_plugins:
                 main_result = dict(main_result)
                 main_result["plugins"] = list(main_result.get("plugins", [])) + mirror_plugins
-                plaintext = any(plugin.config.get("allow_plaintext") for plugin in mirror_plugins)
                 self.report.warning("traefik-mirroring", ref,
                                     f"Migrated {len(mirror_plugins)} mirror target(s) to request_mirror; Ferrum "
                                     "redacts credential-like headers and query parameters on mirrored requests by "
-                                    "default (stricter)."
-                                    + (" A mirror uses plain HTTP and therefore sets allow_plaintext. With "
-                                       "FERRUM_FIPS_MODE=enforce, Ferrum Edge v1.6.0 refuses the resources file "
-                                       "because of it." if plaintext else ""),
-                                    "For a Ferrum in FIPS mode, give the mirror target an https:// URL in the input, "
-                                    "or remove the mirror." if plaintext else None)
+                                    "default (stricter).")
             if dropped:
                 self.report.warning("traefik-mirroring", ref,
                                     f"{dropped} mirror target(s) could not be represented as a single static "
