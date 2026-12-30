@@ -10,6 +10,42 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [1.6.0] - @@RELEASE_DATE@@
+
+**Many inputs that 1.5.0 converted with exit code 0 now end with exit code 4.** The output is still written, and the
+exit codes mean the same as before. More routes are refused, and the report now has an error where Ferrum does not
+enforce a setting of your gateway, or enforces it less strictly. 1.5.0 gave only a warning there, or no entry at all, so
+a conversion that passed may have lost such a setting. Common cases:
+
+- **NGINX:** `client_header_timeout`, `client_body_timeout`, `send_timeout` and `large_client_header_buffers` below
+  Ferrum's limits, `limit_rate`, `max_conns`, and `add_header` with `Strict-Transport-Security`,
+  `Content-Security-Policy` or `Access-Control-Allow-Origin` on a proxied route.
+- **Traefik:** `passiveHealthCheck`, and health checks of a weighted service.
+- **Envoy:** upstream TLS settings that the converter does not know, and health checks that Ferrum does not have or that
+  check less there.
+- **Istio:** `retries.perTryTimeout`, and some routes to a host with a ServiceEntry or a headless Service.
+- **Kong:** `healthchecks.threshold`.
+
+"Refused now" and "Errors now" below list the cases.
+
+If a CI pipeline runs the converter:
+
+1. Stay on 1.5.0 until you have done the next steps: `python -m pip install ferrum-migration==1.5.0`.
+2. Run 1.6.0 by hand with the options of your pipeline: `ferrum-migrate check INPUT --from PLATFORM`. It writes no
+   files.
+3. Go through the errors. Change the input, or decide how you replace the setting in Ferrum or in front of it. A refused
+   route answers 503 until you complete it by hand.
+4. An error that you accept still gives exit code 4. Do not make the pipeline ignore exit code 4, because it also stands
+   for refused routes. Compare the errors in `migration-report.json` (`caveats` with `severity` `error`, by `code` and
+   `source`) with a list that you have reviewed, and fail on every other one.
+
+With `--strict`, every conversion that migrates at least one route now ends with 4: its report always has the new warning
+`request-paths-rejected`.
+
+Targets **Ferrum Edge `v1.6.0`** (`@@EDGE_COMMIT@@`), replacing `v1.5.0`. Edge 1.6.0 accepts the
+files that 1.5.0 wrote, except in FIPS mode with a plaintext mirror (see below). Convert again to see what the report
+now names, and to get the default timeouts of Traefik and Istio, which are longer than Ferrum's.
+
 ### Refused now, converted before
 
 - Istio routes whose DestinationRule sets `proxyProtocol`, and routes to a ServiceEntry with a `workloadSelector` or
@@ -117,6 +153,21 @@ route or an answer in the output.
   in the source. They say to put the certificate, key and CA files in place and to set the Basic
   authentication secret before the commands that need them. Creating Basic authentication credentials is a step of its
   own after them. All steps accept `FERRUM_BASIC_AUTH_HMAC_SECRET` as well as `FERRUM_BASIC_AUTH_HMAC_SECRET_FILE`.
+
+### Changed for Ferrum Edge v1.6.0
+
+- The mappings were checked again against the Edge source. The settings, fields, plugin options and limits that the
+  converter writes or relies on are the same as for `v1.5.0`. The container command names the `v1.6.0` image.
+- **FIPS mode:** With `FERRUM_FIPS_MODE=enforce`, Edge 1.6.0 refuses a file whose `request_mirror` sets
+  `allow_plaintext: true`. The converter writes this for a Traefik mirror with an `http://` target, and the warning
+  `traefik-mirroring` now says so. Give the mirror an `https://` target, or remove it.
+- **gRPC-Web:** On routes with the `grpc_web` plugin (from Envoy's gRPC-Web filter), Edge 1.6.0 refuses a request with a
+  trailer whose name starts with `x-forwarded-`. No configuration check can find this: look at what your clients send.
+- Edge 1.6.0 also refuses more values in mesh policies (`mesh_authz`), Istio and Gateway API objects in Kubernetes, and AI
+  plugins. The output of the converter has none of these. If you give Istio objects to Ferrum directly, read Edge's
+  [upgrade guide](https://github.com/ferrum-edge/ferrum-edge/blob/v1.6.0/docs/upgrade_guide.md#upgrading-to-160).
+- If you import into `database` or `cp` mode: Edge 1.6.0 brings no database migration of its own. On a database of Edge
+  1.4.0 or earlier, its first gateway runs the migration that came with 1.5.0, so back up the database first.
 
 ### Added
 
