@@ -148,5 +148,5 @@ re-verification, not a version bump alone:
   `docs/mappings.md`, after re-checking every mapping and every "Resolved from Ferrum Edge source"
   entry against the new release's source.
 * Code comments, docstrings and report messages that cite the old Edge version (search for
-  it, for example `rg -n '1\.5\.0'` while v1.5.0 is the pin).
+  it, for example `rg -n '1\.6\.0'` while v1.6.0 is the pin).
 * A `CHANGELOG.md` entry.

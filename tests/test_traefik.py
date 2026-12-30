@@ -2306,6 +2306,54 @@ class TraefikHardeningTest(unittest.TestCase):
 
 
 class TraefikAuditFixesTest(unittest.TestCase):
+    def test_plaintext_mirror_names_the_fips_mode_that_refuses_it(self):
+        # Ferrum Edge v1.6.0 refuses request_mirror.allow_plaintext with FERRUM_FIPS_MODE=enforce
+        # (src/fips/policy.rs), so the report says it for the mirrors that need the option and are in the output, and
+        # only for them: not for a loopback IP address, and not for a mirror that a path rewrite removes.
+        for url, rewrite, plaintext in (("http://shadow.internal:9090", False, True),
+                                        ("http://shadow.internal:9090", True, False),
+                                        ("https://shadow.internal:9443", False, False),
+                                        ("http://127.0.0.1:9090", False, False)):
+            with self.subTest(url=url, rewrite=rewrite):
+                router = {"rule": "Host(`a.example.test`) && PathPrefix(`/api/`)", "service": "m"}
+                if rewrite:
+                    router["middlewares"] = ["strip"]
+                result, report, _ = asserted(yaml.safe_dump({"http": {
+                    "routers": {"r": router},
+                    "middlewares": {"strip": {"stripPrefix": {"prefixes": ["/api"]}}},
+                    "services": {
+                        "m": {"mirroring": {"service": "main", "mirrorBody": False,
+                                            "mirrors": [{"name": "shadow", "percent": 20}]}},
+                        "main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}},
+                        "shadow": {"loadBalancer": {"passHostHeader": False, "servers": [{"url": url}]}}}}}))
+                proxy = one_proxy(self, result.config, "/api", "a.example.test")
+                if rewrite:
+                    self.assertNotIn("request_mirror", yaml.safe_dump(result.config))
+                else:
+                    config = plugin(self, result.config, proxy, "request_mirror")["config"]
+                    self.assertEqual(config.get("allow_plaintext", False), plaintext)
+                caveats = [c for c in report.caveats if c.code == "traefik-mirroring"]
+                self.assertEqual({c.severity for c in caveats}, {"warning"})
+                fips = [c for c in caveats if "FERRUM_FIPS_MODE=enforce" in c.message]
+                self.assertEqual([(c.ref, "https://" in (c.action or "")) for c in fips],
+                                 [("traefik service 'm'", True)] if plaintext else [])
+
+    def test_plaintext_mirror_warning_counts_services_with_a_redacted_name(self):
+        # Both names look like keys, so the report shows "<redacted>" for both; the count still covers each mirror.
+        names = ["A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "Z1y2X3w4V5u6T7s8R9q0P1o2N3m4L5k6J7i8"]
+        services = {"main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}},
+                    "shadow": {"loadBalancer": {"passHostHeader": False,
+                                                "servers": [{"url": "http://shadow.internal:9090"}]}}}
+        services |= {name: {"mirroring": {"service": "main", "mirrorBody": False,
+                                          "mirrors": [{"name": "shadow", "percent": 20}]}} for name in names}
+        _, report, _ = asserted(yaml.safe_dump({"http": {
+            "routers": {f"r{i}": {"rule": f"Host(`{i}.example.test`) && PathPrefix(`/api/`)", "service": name}
+                        for i, name in enumerate(names)},
+            "services": services}}))
+        fips, = [c for c in report.caveats if "FERRUM_FIPS_MODE=enforce" in c.message]
+        self.assertEqual(fips.ref, "traefik service '<redacted>'")
+        self.assertTrue(fips.message.startswith("2 mirror(s) in the output use plain HTTP"), fips.message)
+
     def test_cross_protocol_and_entrypoint_precedence_never_shadows(self):
         # GHSA-j6g9-4v6g-g939 live repro: a higher-priority HTTPS router must NEVER shadow/delete a protected
         # HTTP router and expose its path to an unauthenticated HTTP catch-all.
