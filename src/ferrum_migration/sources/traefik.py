@@ -717,12 +717,14 @@ class _Traefik:
 
     def _report_plaintext_mirrors(self) -> None:
         """Only for mirrors that are in the output: a path-rewriting or refused route has none."""
-        services = {plugin.ref: None for spec in self.plan.routes if _reaches_backend(spec) for plugin in spec.plugins
-                    if plugin.name == "request_mirror" and plugin.config.get("allow_plaintext")}
-        for ref in services:
+        # Counted, because services with a redacted name share one ref.
+        mirrors = Counter(plugin.ref for spec in self.plan.routes if _reaches_backend(spec) for plugin in spec.plugins
+                          if plugin.name == "request_mirror" and plugin.config.get("allow_plaintext"))
+        for ref, count in mirrors.items():
             self.report.warning("traefik-mirroring", ref,
-                                "A mirror uses plain HTTP and therefore sets allow_plaintext. With "
-                                "FERRUM_FIPS_MODE=enforce, Ferrum Edge v1.6.0 refuses the resources file because of it.",
+                                f"{count} mirror(s) in the output use plain HTTP and therefore set allow_plaintext. "
+                                "With FERRUM_FIPS_MODE=enforce, Ferrum Edge v1.6.0 refuses the resources file because "
+                                "of it.",
                                 "For a Ferrum in FIPS mode, give the mirror target an https:// URL in the input, or "
                                 "remove the mirror.")
 

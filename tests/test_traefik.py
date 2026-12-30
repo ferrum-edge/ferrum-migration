@@ -2338,6 +2338,22 @@ class TraefikAuditFixesTest(unittest.TestCase):
                 self.assertEqual([(c.ref, "https://" in (c.action or "")) for c in fips],
                                  [("traefik service 'm'", True)] if plaintext else [])
 
+    def test_plaintext_mirror_warning_counts_services_with_a_redacted_name(self):
+        # Both names look like keys, so the report shows "<redacted>" for both; the count still covers each mirror.
+        names = ["A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "Z1y2X3w4V5u6T7s8R9q0P1o2N3m4L5k6J7i8"]
+        services = {"main": {"loadBalancer": {"servers": [{"url": "http://main.internal:8080"}]}},
+                    "shadow": {"loadBalancer": {"passHostHeader": False,
+                                                "servers": [{"url": "http://shadow.internal:9090"}]}}}
+        services |= {name: {"mirroring": {"service": "main", "mirrorBody": False,
+                                          "mirrors": [{"name": "shadow", "percent": 20}]}} for name in names}
+        _, report, _ = asserted(yaml.safe_dump({"http": {
+            "routers": {f"r{i}": {"rule": f"Host(`{i}.example.test`) && PathPrefix(`/api/`)", "service": name}
+                        for i, name in enumerate(names)},
+            "services": services}}))
+        fips, = [c for c in report.caveats if "FERRUM_FIPS_MODE=enforce" in c.message]
+        self.assertEqual(fips.ref, "traefik service '<redacted>'")
+        self.assertTrue(fips.message.startswith("2 mirror(s) in the output use plain HTTP"), fips.message)
+
     def test_cross_protocol_and_entrypoint_precedence_never_shadows(self):
         # GHSA-j6g9-4v6g-g939 live repro: a higher-priority HTTPS router must NEVER shadow/delete a protected
         # HTTP router and expose its path to an unauthenticated HTTP catch-all.
