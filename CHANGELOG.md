@@ -10,7 +10,7 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
-## [1.6.0] - @@RELEASE_DATE@@
+## [1.6.0] - 2026-12-30
 
 **Many inputs that 1.5.0 converted with exit code 0 now end with exit code 4.** The output is still written, and the
 exit codes mean the same as before. More routes are refused, and the report now has an error where Ferrum does not
@@ -42,7 +42,7 @@ If a CI pipeline runs the converter:
 With `--strict`, every conversion that migrates at least one route now ends with 4: its report always has the new warning
 `request-paths-rejected`.
 
-Targets **Ferrum Edge `v1.6.0`** (`@@EDGE_COMMIT@@`), replacing `v1.5.0`. Edge 1.6.0 accepts the
+Targets **Ferrum Edge `v1.6.0`** (`2c97e5870c91b6bef1e553496b6722a6fdb5f832`), replacing `v1.5.0`. Edge 1.6.0 accepts the
 files that 1.5.0 wrote, except in FIPS mode with a plaintext mirror (see below). Convert again to see what the report
 now names, and to get the default timeouts of Traefik and Istio, which are longer than Ferrum's.
 
