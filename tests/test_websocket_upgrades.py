@@ -143,6 +143,8 @@ class NginxWebSocketTest(WebSocketTestCase):
                      "map ${http_upgrade} $connection_upgrade { '' close; default upgrade; }",
                      "map $http_upgrade $connection_upgrade { ~*^websocket$ upgrade; default close; }",
                      "map $http_upgrade $connection_upgrade { websocket Upgrade; default close; }",
+                     r"map $http_upgrade $connection_upgrade { \websocket upgrade; default close; }",
+                     r"map $http_upgrade $connection_upgrade { \default close; \~websocket close; default upgrade; }",
                      "map $http_upgrade $connection_upgrade { ~^$ close; default upgrade; }",
                      "map $http_upgrade $connection_upgrade { default 'keep-alive, Upgrade'; '' close; }",
                      "map $http_connection $connection_upgrade { ~*upgrade $http_connection; default keep-alive; }"):

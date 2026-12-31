@@ -4116,7 +4116,9 @@ def _map_results(source: Directive) -> set[str]:
     if any(entry.name in ("include", "hostnames") for entry in source.block or []):
         return {OWN_VARIABLE}
     default = next((result for key, result in entries if key == "default"), "")
-    fixed = {key.lower(): result for key, result in entries if key != "default" and not key.startswith("~")}
+    # A leading backslash only says that the rest is plain text, such as `\default` (ngx_http_map).
+    fixed = {key.removeprefix("\\").lower(): result
+             for key, result in entries if key != "default" and not key.startswith("~")}
     patterns = [(key, result) for key, result in entries if key.startswith("~")]
     sent = next((values for header, (_token, values) in HANDSHAKE.items()
                  if _variable(source.args[0]) == "$http_" + header), None)
