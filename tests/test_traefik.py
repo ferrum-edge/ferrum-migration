@@ -2866,10 +2866,6 @@ class TraefikBufferingRequestStreamingTest(unittest.TestCase):
                     "ferrum-migration/status"], "refused")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TraefikNegativePriorityTest(unittest.TestCase):
     # #43: Traefik replaces only an omitted or zero priority with the rule length. A negative priority ranks below
     # every other router, so it must not become the rule length and shadow the exact route.
@@ -2967,3 +2963,82 @@ class TraefikForwardedHeadersTest(unittest.TestCase):
                                    key=lambda p: p["id"].encode())
                 self.assertEqual([r["value"] for p in instances for r in p["config"]["rules"] if r["key"] == "x-step"],
                                  names)
+
+
+class TraefikUnrepresentableMiddlewareTest(unittest.TestCase):
+    """A middleware Ferrum cannot reproduce refuses its router; it is never skipped while the route stays live."""
+
+    def _refusal(self, middlewares, chain, path="/guarded"):
+        result, report, _ = asserted(yaml.safe_dump({"http": {
+            "routers": {"guarded": {"rule": f"PathPrefix(`{path}`)", "service": "s", "middlewares": chain},
+                        "open": {"rule": "PathPrefix(`/open`)", "service": "s"}},
+            "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}},
+            "middlewares": middlewares}}))
+        self.assertEqual(live_routes(result.config), [("/open", [])])
+        guarded = one_proxy(self, result.config, path)
+        self.assertEqual(plugin(self, result.config, guarded, "request_termination")["config"]["status_code"], 503)
+        refusals = [c.message for c in report.caveats if c.code == "route-refused" and c.severity == "error"]
+        self.assertEqual(len(refusals), 1)
+        return refusals[0]
+
+    def test_middleware_that_cannot_be_resolved_refuses_the_router(self):
+        for middlewares, chain, reason in (
+                ({}, ["auth@kubernetescrd"], "middleware from provider kubernetescrd is not in the input"),
+                ({"outer": {"chain": {"middlewares": ["auth@docker"]}}}, ["outer"],
+                 "middleware from provider docker is not in the input"),
+                ({"outer": {"chain": {"middlewares": ["missing"]}}}, ["outer"], "middleware missing is undefined"),
+                ({"a": {"chain": {"middlewares": ["b"]}}, "b": {"chain": {"middlewares": ["a"]}}}, ["a"],
+                 "middleware chain cycle"),
+                ({}, 5, "middlewares list has unexpected types")):
+            with self.subTest(middlewares=middlewares, chain=chain):
+                self.assertIn(reason, self._refusal(middlewares, chain))
+
+    def test_access_settings_ferrum_cannot_enforce_refuse_the_router(self):
+        users = ["alice:$2y$05$test-only-not-a-hash"]
+        for middleware, reason in (
+                ({"basicAuth": {"users": users, "headerField": "X-User"}}, "basicAuth headerField"),
+                ({"digestAuth": {"users": users}}, "digestAuth has no safe Ferrum equivalent"),
+                ({"ipAllowList": {"sourceRange": []}}, "sourceRange is empty or invalid"),
+                ({"ipAllowList": {"sourceRange": ["10.0.0.0/8", "10.0.0.0/33"]}}, "sourceRange is empty or invalid"),
+                ({"rateLimit": {"average": 10, "sourceCriterion": {"requestHeaderName": "X-Tenant"}}},
+                 "sourceCriterion"),
+                ({"rateLimit": {"average": 10, "sourceCriterion": {"requestHost": True}}}, "sourceCriterion"),
+                ({"rateLimit": {"average": 10, "sourceCriterion": {"ipStrategy": {"depth": 1}}}}, "sourceCriterion"),
+                ({"rateLimit": {"average": 10, "period": "500ms"}}, "not a whole number of seconds"),
+                ({"rateLimit": {"average": 10, "period": "48h"}}, "longer than a day"),
+                ({"inFlightReq": {"amount": 10}}, "inFlightReq has no safe Ferrum equivalent"),
+                ({"headers": {"sslRedirect": True}}, "headers.sslRedirect")):
+            with self.subTest(middleware=middleware):
+                refusal = self._refusal({"m": middleware}, ["m"])
+                self.assertIn(reason, refusal)
+                self.assertNotIn("test-only-not-a-hash", refusal)
+
+    def test_path_rewrites_ferrum_cannot_reproduce_refuse_the_router(self):
+        # Ferrum strips whole segments once: /abc minus /a would otherwise reach the backend as a different path.
+        for middlewares, path, reason in (
+                ({"m": {"stripPrefix": {"prefixes": ["/a"]}}}, "/abc", "splits a path segment"),
+                ({"m": {"stripPrefix": {"prefixes": ["/a"]}}, "n": {"stripPrefix": {"prefixes": ["/b"]}}}, "/a/b",
+                 "several stripPrefix"),
+                ({"m": {"stripPrefixRegex": {"regex": ["/a"]}}}, "/a", "stripPrefixRegex"),
+                ({"m": {"replacePath": {"path": "/x"}}}, "/a", "replacePath")):
+            with self.subTest(middlewares=middlewares, path=path):
+                self.assertIn(reason, self._refusal(middlewares, list(middlewares), path))
+
+    def test_requests_of_a_refused_rule_do_not_reach_the_catch_all(self):
+        # Traefik's PathPrefix also matches /admin.php, which no /admin placeholder answers in Ferrum: the catch-all
+        # needs a guard for it. A template rule has no path of its own to refuse, so it takes the catch-all with it.
+        guarded = {"/admin/users/1": "refused", "/admin.php": "guard", "/shop": "migrated"}
+        for router, answers in (
+                ({"rule": "PathPrefix(`/admin`) && PathPrefix(`/admin/users`)"}, guarded),
+                ({"rule": "PathPrefix(`/admin`) && ClientIP(`192.0.2.0/24`)"}, guarded),
+                ({"rule": "Path(`/admin/{id}`)", "ruleSyntax": "v2"}, {"/admin/7": "refused"})):
+            with self.subTest(router=router):
+                result, _report, _ = asserted(yaml.safe_dump({"http": {
+                    "routers": {"admin": {**router, "service": "s"},
+                                "all": {"rule": "PathPrefix(`/`)", "service": "s"}},
+                    "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}}}}))
+                self.assertEqual({path: answer(result.config, "any.example.test", path) for path in answers}, answers)
+
+
+if __name__ == "__main__":
+    unittest.main()
