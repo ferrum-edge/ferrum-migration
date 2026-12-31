@@ -9,7 +9,7 @@ from unittest import mock
 
 import yaml
 
-from helpers import fixture_path
+from helpers import fixture_path, one_proxy, plugins_of
 
 from ferrum_migration.cli import main
 from ferrum_migration.envprofile import KNOWN_SETTINGS, RUN_MODES, active_settings, conf_value
@@ -545,6 +545,34 @@ class CliTest(unittest.TestCase):
         self.assertIn("input rejected", err)
         self.assertNotIn("test-only-secret-zz9", err)
         self.assertFalse(os.path.exists(self.out_dir()))
+
+    def test_lost_access_control_needs_review_and_leaves_no_live_route_or_key(self):
+        # Who may pass the ACL is unknown (its group names a consumer the input lacks), so even with --include-secrets
+        # neither a working key nor a forwarding route may reach the files that Ferrum loads.
+        path = os.path.join(self.temp.name, "kong.yaml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("""_format_version: "3.0"
+services:
+- name: s
+  url: http://s.internal:8080
+  routes: [{name: guarded, paths: [/guarded], plugins: [{name: key-auth}, {name: acl, config: {deny: [suspended]}}]}]
+consumers:
+- {username: alice, keyauth_credentials: [{key: test-only-key-alice-0001}]}
+acls: [{consumer: nobody, group: suspended}]
+""")
+        out = self.out_dir()
+        code, stdout, stderr = run_cli("convert", "--from", "kong", path, "--out", out, "--include-secrets")
+        self.assertEqual(code, 4, stderr)
+        resources = yaml.safe_load(self.read(out, "resources.yaml"))
+        self.assertEqual([p["labels"]["ferrum-migration/status"] for p in resources["proxies"]], ["refused"])
+        guarded = one_proxy(self, resources, "/guarded")
+        self.assertEqual([(p["plugin_name"], p["config"]["status_code"], "trigger" in p["config"])
+                          for p in plugins_of(resources, guarded)], [("request_termination", 503, False)])
+        self.assertNotIn("s.internal", self.read(out, "resources.yaml"))
+        report = json.loads(self.read(out, "migration-report.json"))
+        self.assertEqual((report["summary"]["migrated_routes"], report["summary"]["credentials_emitted"]), (0, 0))
+        for text in (stdout, stderr, *(self.read(out, name) for name in OUTPUT_FILES)):
+            self.assertNotIn("test-only-key-alice-0001", text)
 
     def test_max_input_bytes(self):
         code, _out, _err = run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong",

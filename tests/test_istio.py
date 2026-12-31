@@ -1,3 +1,4 @@
+import copy
 import json
 import textwrap
 import unittest
@@ -2690,6 +2691,117 @@ spec:
                                         self._se("shadow", "tenant", self.PARTNER, "203.0.113.66", ["."]))
         self.assertEqual([item.code for item in report.caveats].count("istio-serviceentry-export"), 1)
         self.assertEqual(live_routes(result.config), [])
+
+
+
+class IstioUnrepresentableTlsTest(unittest.TestCase):
+    """TLS and match settings Ferrum cannot reproduce refuse the route instead of serving it less strictly."""
+
+    def _convert(self, server=None, rule=None, destination_tls=None):
+        host = "app.shop.svc.cluster.local"
+        rule = rule or {}
+        # Istio wants no route beside a delegate.
+        action = {} if "delegate" in rule else {"route": [{"destination": {"host": host, "port": {"number": 80}}}]}
+        docs = [
+            {"apiVersion": "networking.istio.io/v1", "kind": "Gateway", "metadata": {"name": "gw", "namespace": "shop"},
+             "spec": {"selector": {"istio": "ingressgateway"}, "servers": [
+                 server or {"port": {"number": 80, "name": "http", "protocol": "HTTP"}, "hosts": ["*"]}]}},
+            {"apiVersion": "networking.istio.io/v1", "kind": "VirtualService",
+             "metadata": {"name": "vs", "namespace": "shop"},
+             "spec": {"hosts": ["shop.example.test"], "gateways": ["gw"], "http": [
+                 {"match": [{"uri": {"prefix": "/cart"}}], **action, **rule}]}}]
+        if destination_tls is not None:
+            docs.append({"apiVersion": "networking.istio.io/v1", "kind": "DestinationRule",
+                         "metadata": {"name": "dr", "namespace": "shop"},
+                         "spec": {"host": host, "trafficPolicy": {"tls": destination_tls}}})
+        result, report, plan = migrate("istio", yaml.safe_dump_all(docs))
+        proxy = one_proxy(self, result.config, "/cart", "shop.example.test")
+        refusals = " ".join(c.message for c in report.caveats if c.code == "route-refused")
+        return result.config, proxy, refusals, report, plan
+
+    def test_server_tls_mode_that_cannot_be_reproduced_refuses_its_routes(self):
+        files = {"serverCertificate": "/etc/synthetic/tls.crt", "privateKey": "/etc/synthetic/tls.key"}
+        ca = {"caCertificates": "/etc/synthetic/ca.crt"}
+        for tls, reason in (
+                ({"mode": "PASSTHROUGH"}, "TLS mode PASSTHROUGH"),
+                ({"mode": "AUTO_PASSTHROUGH"}, "TLS mode AUTO_PASSTHROUGH"),
+                ({"mode": "ISTIO_MUTUAL"}, "TLS mode ISTIO_MUTUAL"),
+                ({"mode": "MUTUAL", **files}, "mutual TLS without a caCertificates file path"),
+                ({"mode": "MUTUAL", "credentialName": "shop-tls"}, "mutual TLS without a caCertificates file path"),
+                ({"mode": "MUTUAL", **files, **ca, "caCrl": "/etc/synthetic/ca.crl"}, "caCrl"),
+                ({"mode": "SIMPLE", **files}, None)):
+            with self.subTest(tls=tls):
+                _config, proxy, refusals, report, plan = self._convert(server={
+                    "port": {"number": 443, "name": "https", "protocol": "HTTPS"}, "hosts": ["shop.example.test"],
+                    "tls": tls})
+                self.assertEqual(plan.settings.client_ca_paths, [])
+                self.assertEqual("istio-server-tls" in codes(report, "error"), reason is not None)
+                if reason is None:
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                else:
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                    self.assertIn(reason, refusals)
+
+    def test_backend_tls_that_cannot_be_reproduced_refuses_the_route(self):
+        for tls, reason in (
+                ({"mode": "SIMPLE", "credentialName": "backend-ca"}, "credentialName"),
+                ({"mode": "SIMPLE", "caCertificates": "/etc/synthetic/ca.crt", "caCrl": "/etc/synthetic/ca.crl"},
+                 "caCrl"),
+                ({"mode": "SIMPLE", "caCertificates": "/etc/synthetic/ca.crt", "subjectAltNames": 5},
+                 "subjectAltNames has unexpected types"),
+                ({"mode": "MUTUAL", "caCertificates": "/etc/synthetic/ca.crt"},
+                 "MUTUAL TLS without client certificate file paths"),
+                ({"mode": "STRICT"}, "TLS mode STRICT is not supported")):
+            with self.subTest(tls=tls):
+                config, proxy, refusals, _report, _plan = self._convert(destination_tls=tls)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn(reason, refusals)
+                self.assertEqual(config["upstreams"], [])
+
+    def test_mutual_backend_tls_keeps_identity_trust_and_name_checks(self):
+        config, proxy, _refusals, _report, _plan = self._convert(destination_tls={
+            "mode": "MUTUAL", "clientCertificate": "/etc/synthetic/client.crt",
+            "privateKey": "/etc/synthetic/client.key",
+            "caCertificates": "/etc/synthetic/ca.crt", "subjectAltNames": ["app.internal.test"],
+            "sni": "app.internal.test"})
+        self.assertEqual((proxy["labels"]["ferrum-migration/status"], proxy["backend_scheme"]), ("migrated", "https"))
+        upstream = upstream_of(config, proxy)
+        self.assertEqual({key: value for key, value in upstream.items() if key.startswith("backend_tls")}, {
+            "backend_tls_verify_server_cert": True,
+            "backend_tls_server_ca_cert_path": "/etc/synthetic/ca.crt",
+            "backend_tls_client_cert_path": "/etc/synthetic/client.crt",
+            "backend_tls_client_key_path": "/etc/synthetic/client.key",
+            "backend_tls_san_allow_list": ["app.internal.test"],
+            "backend_tls_sni": "app.internal.test"})
+
+    def test_conditions_and_rewrites_ferrum_cannot_express_refuse_the_route(self):
+        uri = {"uri": {"prefix": "/cart"}}
+        for rule, reason in (
+                ({"match": [{**uri, "method": {"regex": "GET|HEAD"}}]}, "non-exact method matcher"),
+                ({"match": [{**uri, "sourceNamespace": "ops"}]}, "sourceNamespace"),
+                ({"match": [{**uri, "gateways": {"name": "gw"}}]}, "gateways matcher with unexpected types"),
+                ({"delegate": {"name": "cart"}}, "delegate VirtualServices are not migrated"),
+                ({"rewrite": {"uriRegexRewrite": {"match": "^/cart", "rewrite": "/"}}}, "uriRegexRewrite"),
+                ({"corsPolicy": {"allowOrigins": [{"exact": "https://a.example.test", "prefix": "https://b"}]}},
+                 "ambiguous matcher"),
+                ({"corsPolicy": {"allowOrigins": [{"regex": ".*"}], "allowCredentials": True}},
+                 "allowCredentials=true with a wildcard")):
+            with self.subTest(rule=rule):
+                _config, proxy, refusals, _report, _plan = self._convert(rule=rule)
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn(reason, refusals)
+
+    def test_two_gateways_with_one_name_are_rejected(self):
+        # Kubernetes keeps one object per name, so which server list was live cannot be known.
+        gateway = {"apiVersion": "networking.istio.io/v1", "kind": "Gateway",
+                   "metadata": {"name": "gw", "namespace": "a"},
+                   "spec": {"selector": {"istio": "ingressgateway"}, "servers": [
+                       {"port": {"number": 80, "name": "http", "protocol": "HTTP"}, "hosts": ["*"]}]}}
+        with self.assertRaisesRegex(InputError, "duplicate Istio Gateway"):
+            migrate("istio", yaml.safe_dump_all([gateway, copy.deepcopy(gateway)]))
+        other = copy.deepcopy(gateway)
+        other["metadata"]["namespace"] = "b"
+        migrate("istio", yaml.safe_dump_all([gateway, other]))
 
 
 if __name__ == "__main__":

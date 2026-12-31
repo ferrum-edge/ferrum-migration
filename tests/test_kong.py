@@ -4,8 +4,8 @@ import unittest
 
 import yaml
 
-from helpers import answer, assert_structurally_valid, codes, migrate, one_proxy, own_plugins_of, plugin, plugins_of, \
-    read_fixture, upstream_of
+from helpers import answer, assert_structurally_valid, codes, live_routes, migrate, one_proxy, own_plugins_of, plugin, \
+    plugins_of, read_fixture, upstream_of
 
 
 class KongFixtureTest(unittest.TestCase):
@@ -2576,10 +2576,6 @@ class KongMappedIpEntriesTest(unittest.TestCase):
                 self.assertEqual(self.mapped_caveats(report), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class KongFailoverTargetsTest(unittest.TestCase):
     # #38: Kong 3.12+ failover targets take traffic only when every regular target is unhealthy. Ferrum has no
     # standby targets, so they must not join the regular pool.
@@ -2762,3 +2758,124 @@ class KongRefusedRouteCoverageTest(unittest.TestCase):
         self.assertEqual(answer(config, "app.example.test", "/api-docs"), "prefix-guard")
         self.assertEqual(answer(config, "www.example.test", "/api-docs"), "migrated")
         self.assertIn("prefix-string-siblings", codes(report, "error"))
+
+
+class KongUnrepresentableAccessControlTest(unittest.TestCase):
+    """An access setting Ferrum cannot enforce refuses its route instead of being dropped from it."""
+
+    @staticmethod
+    def _convert(name, config, **kwargs):
+        return migrate("kong", yaml.safe_dump({"_format_version": "3.0", "services": [{
+            "name": "s", "url": "http://s.internal:8080", "routes": [
+                {"name": "guarded", "paths": ["/guarded"], "plugins": [{"name": name, "config": config}]},
+                {"name": "open", "paths": ["/open"]}]}]}), kong_trusted_ips_empty=True, **kwargs)
+
+    def _assert_only_the_guarded_route_is_refused(self, name, config, reason):
+        result, report, _ = self._convert(name, config)
+        guarded = one_proxy(self, result.config, "/guarded")
+        self.assertEqual(guarded["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(plugin(self, result.config, guarded, "request_termination")["config"]["status_code"], 503)
+        self.assertEqual(one_proxy(self, result.config, "/open")["labels"]["ferrum-migration/status"], "migrated")
+        refusals = [c.message for c in report.caveats if c.code == "route-refused" and c.severity == "error"]
+        self.assertEqual(len(refusals), 1)
+        self.assertIn(reason, refusals[0])
+
+    def test_jwt_settings_that_would_verify_tokens_differently_refuse_the_route(self):
+        for config, reason in (
+                ({"secret_is_base64": True}, "secret_is_base64"),
+                ({"maximum_expiration": 3600, "claims_to_verify": ["exp"]}, "maximum_expiration"),
+                ({"header_names": ["authorization", "x-token"]}, "several token headers"),
+                ({"header_names": ["x token"]}, "not a valid HTTP header token"),
+                ({"claims_to_verify": {"exp": True}}, "claims_to_verify has unexpected types")):
+            with self.subTest(config=config):
+                self._assert_only_the_guarded_route_is_refused("jwt", config, reason)
+
+    def test_jwt_requires_exactly_the_claims_kong_verified(self):
+        # Kong rejects a token without a claim that claims_to_verify names; without the setting it checks neither.
+        for claims, expected in ((None, (False, None)), (["exp"], (True, None)), (["nbf"], (False, True)),
+                                 (["exp", "nbf"], (True, True))):
+            with self.subTest(claims=claims):
+                result, _report, _ = self._convert("jwt", {} if claims is None else {"claims_to_verify": claims})
+                config = plugin(self, result.config, one_proxy(self, result.config, "/guarded"), "jwt_auth")["config"]
+                self.assertEqual((config["require_exp"], config.get("require_nbf")), expected)
+
+    def test_access_plugin_that_cannot_be_enforced_refuses_the_route(self):
+        # One bad ip-restriction entry refuses the whole list: dropping only that entry would open a deny list.
+        for name, config, reason in (
+                ("key-auth", {"key_in_header": False, "key_in_query": False, "key_in_body": True},
+                 "no key location is enabled"),
+                ("key-auth", {"key_names": ["api key"]}, "not a valid header/query token"),
+                ("key-auth", {"key_names": ["k1", "k2", "k3", "k4", "k5"]}, "more than 8 key locations"),
+                ("acl", {}, "ACL without allow or deny groups"),
+                ("acl", {"allow": 5}, "allow/deny lists have unexpected types"),
+                ("acl", {"allow": ["staff"], "include_consumer_groups": True}, "include_consumer_groups"),
+                ("rate-limiting", {}, "no rate-limit window configured"),
+                ("rate-limiting", {"second": 5, "minute": 0}, "minute limit is not a positive integer"),
+                ("rate-limiting", {"minute": True}, "minute limit is not a positive integer"),
+                ("rate-limiting", {"minute": 5, "limit_by": "credential"}, "limit_by"),
+                ("rate-limiting", {"minute": 5, "limit_by": "header", "header_name": "x-tenant"}, "limit_by"),
+                ("ip-restriction", {}, "no allow or deny entries"),
+                ("ip-restriction", {"allow": ["10.0.0.0/33"]}, "an IP/CIDR entry is not valid"),
+                ("ip-restriction", {"deny": ["192.0.2.7", "not-an-address"]}, "an IP/CIDR entry is not valid")):
+            with self.subTest(name=name, config=config):
+                self._assert_only_the_guarded_route_is_refused(name, config, reason)
+
+    def test_acl_membership_of_an_unknown_consumer_refuses_the_acl_routes(self):
+        # The group belongs to someone the input does not show, so who passes the ACL is unknown.
+        result, report, _ = migrate("kong", textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+            - name: s
+              url: http://s.internal:8080
+              routes:
+              - name: guarded
+                paths: [/guarded]
+                plugins: [{name: key-auth}, {name: acl, config: {deny: [suspended]}}]
+              - {name: open, paths: [/open]}
+            consumers:
+            - {username: alice, keyauth_credentials: [{key: test-only-key-alice-0001}]}
+            acls: [{consumer: nobody, group: suspended}]
+        """), include_secrets=True)
+        self.assertIn("kong-acl-unresolved", codes(report, "error"))
+        self.assertEqual(one_proxy(self, result.config, "/guarded")["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(one_proxy(self, result.config, "/open")["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(result.secrets_emitted, 0)
+        self.assertNotIn("test-only-key-alice-0001", json.dumps(result.config))
+
+    def test_expression_route_refuses_the_routes_it_may_take_requests_from(self):
+        # The expression is not parsed, so it may match any request, and Kong may prefer it to every other route.
+        result, report, _ = migrate("kong", textwrap.dedent("""
+            _format_version: "3.0"
+            services:
+            - name: s
+              url: http://s.internal:8080
+              routes:
+              - {name: by-path, paths: [/reports]}
+              - {name: by-expression, expression: 'http.path ^= "/reports/private"', priority: 100}
+        """))
+        self.assertEqual(live_routes(result.config), [])
+        for path in ("/reports", "/reports/private/1", "/elsewhere"):
+            with self.subTest(path=path):
+                self.assertEqual(answer(result.config, "any.example.test", path), "refused")
+        self.assertIn("route-refused", codes(report, "error"))
+
+    def test_response_transformer_keeps_header_rules_and_names_what_it_drops(self):
+        result, report, _ = self._convert("response-transformer", {
+            "remove": {"headers": ["X-Powered-By"], "json": ["password"]},
+            "rename": {"headers": ["X-Old:X-New", "Set-Cookie:X-Session"]},
+            "replace": {"headers": ["X-Env:prod"]},
+            "add": {"headers": ["X-Frame-Options:DENY", "X-Api-Key:test-only-response-secret"]}})
+        proxy = one_proxy(self, result.config, "/guarded")
+        self.assertEqual(plugin(self, result.config, proxy, "response_transformer")["config"]["rules"], [
+            {"operation": "remove", "target": "header", "key": "x-powered-by"},
+            {"operation": "rename", "target": "header", "key": "x-old", "new_key": "x-new"},
+            {"operation": "add", "target": "header", "key": "x-frame-options", "value": "DENY"}])
+        messages = [c.message for c in report.caveats if c.code == "kong-response-transformer"]
+        self.assertEqual(messages,
+                         ["Some response transformations were not translated: add, json body, rename, replace."])
+        self.assertNotIn("test-only-response-secret",
+                         json.dumps([result.config, [c.to_dict() for c in report.caveats]]))
+
+
+if __name__ == "__main__":
+    unittest.main()
