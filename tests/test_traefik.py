@@ -2753,6 +2753,34 @@ class TraefikMalformedNumberTest(unittest.TestCase):
                 self.assertEqual(status, "migrated")
                 self.assertIn("traefik-rate-limit-off", codes(report, "info"))
 
+    def test_middleware_that_is_not_a_mapping_refuses(self):
+        for name, value in (("rateLimit", False), ("rateLimit", 5), ("rateLimit", []), ("rateLimit", True),
+                            ("ipAllowList", False), ("basicAuth", True), ("headers", "x"), ("compress", 5)):
+            with self.subTest(name=name, value=value):
+                _result, report, _proxy, status = self._convert({name: value})
+                self.assertEqual(status, "refused")
+                self.assertIn("middleware m config is not a mapping",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+        _result, report, _proxy, status = self._convert({"rateLimit": {"average": 10, "sourceCriterion": False}})
+        self.assertEqual(status, "refused")
+        self.assertIn("rateLimit sourceCriterion is not a mapping", " ".join(c.message for c in report.caveats))
+        # Traefik's file format allows this for the middlewares whose settings are all optional (file:"allowEmpty").
+        for name in ("compress", "contentType"):
+            self.assertEqual(self._convert({name: True})[3], "migrated", name)
+
+    def test_rate_limit_values_that_traefik_accepts(self):
+        for config in ({"average": "+10"}, {"average": 10, "period": "0s"}, {"average": 10, "period": 0},
+                       {"average": 10, "period": "1s"}):
+            with self.subTest(config=config):
+                result, _report, proxy, status = self._convert({"rateLimit": config})
+                self.assertEqual(status, "migrated")
+                self.assertEqual(plugin(self, result.config, proxy, "rate_limiting")["config"]["limits"],
+                                 [{"scope": "default", "requests_per_second": 10}])
+        for config in ({"average": "+-10"}, {"average": "+"}, {"average": 10, "period": "-1s"},
+                       {"average": 10, "period": False}):
+            with self.subTest(config=config):
+                self.assertEqual(self._convert({"rateLimit": config})[3], "refused")
+
     def test_rate_limit_period_is_compared_exactly(self):
         for period, reason in (("1.0004s", "not a whole number of seconds"), ("1s1ns", "not a whole number of seconds"),
                                ("24h0.0004s", "not a whole number of seconds"), ("24h1s", "longer than a day")):

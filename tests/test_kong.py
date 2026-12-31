@@ -1909,6 +1909,9 @@ class KongMalformedSettingTest(unittest.TestCase):
                 ({"remove": {"headers": 5}}, "remove", []),
                 ({"remove": ["X-Trace"], "rename": ["a:b"], "add": "a:b"}, "add, remove, rename", []),
                 ({"replace": ["x"], "append": ["x"]}, "append, replace", []),
+                ({"remove": {"headers": False}}, "remove", []),
+                ({"remove": {"headers": 0}, "add": {"json": False}}, "add, remove", []),
+                ({"add": 0, "rename": False}, "add, rename", []),
                 ({"remove": {"headers": ["X-Trace"]}}, None, ["x-trace"]),
                 ({"remove": {"headers": []}, "add": None}, None, [])):
             with self.subTest(config=config):
@@ -1918,6 +1921,41 @@ class KongMalformedSettingTest(unittest.TestCase):
                 self.assertEqual(removed, kept)
                 self.assertEqual([c.message for c in report.caveats if c.code == "kong-response-transformer"],
                                  [f"Some response transformations were not translated: {names}."] if names else [])
+
+    def test_request_transformer_with_a_value_of_the_wrong_type_refuses(self):
+        for section in ("remove", "add", "rename", "replace", "append"):
+            for name in ("headers", "querystring", "body"):
+                for value in (False, 0, 5):
+                    with self.subTest(section=section, name=name, value=value):
+                        _result, report, proxy = self._convert("request-transformer", {section: {name: value}})
+                        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                        self.assertIn(f"'{section}' has a value of an unexpected type",
+                                      " ".join(c.message for c in report.caveats))
+        for value in ([], {}, None):  # an empty list, also as Lua writes it
+            with self.subTest(value=value):
+                config = {"remove": {"body": value, "querystring": ["a"]}}
+                self.assertEqual(self._convert("request-transformer", config)[2]["labels"]["ferrum-migration/status"],
+                                 "migrated")
+
+    def test_access_list_of_the_wrong_type_refuses(self):
+        for name, entry in (("ip-restriction", "192.0.2.1"), ("acl", "staff")):
+            for allow in (False, 0):
+                with self.subTest(name=name, allow=allow):
+                    _result, report, proxy = self._convert(name, {"allow": allow, "deny": [entry]})
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                    self.assertIn("allow/deny lists have unexpected types", " ".join(c.message for c in report.caveats))
+
+    def test_route_matcher_of_the_wrong_type_refuses(self):
+        def convert(matchers):
+            return migrate("kong", yaml.safe_dump({"_format_version": "3.0", "services": [{
+                "name": "s", "url": "http://s.internal", "routes": [{"name": "r", "paths": ["/a"], **matchers}]}]}))
+        for name in ("headers", "snis", "expression", "sources", "destinations"):
+            with self.subTest(name=name):
+                result, report, _ = convert({name: False})
+                self.assertEqual(one_proxy(self, result.config, "/a")["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn(f"a {name} value of the wrong type", " ".join(c.message for c in report.caveats))
+        result, _report, _ = convert({"headers": {}, "snis": [], "expression": None, "sources": {}})
+        self.assertEqual(one_proxy(self, result.config, "/a")["labels"]["ferrum-migration/status"], "migrated")
 
     def test_jwt_lifetime_cap_of_any_form_refuses(self):
         for cap in (3600, 3600.5, 0.5, "soon"):

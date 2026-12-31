@@ -372,6 +372,30 @@ class RoutingTest(TykCase):
         self.convert(api("a", proxy=same, domain="a.example.com"), api("c", proxy=same, domain="c.example.com"))
         self.assertFalse(any(route.refusals for route in self.plan.routes))
 
+    def test_settings_of_the_wrong_type_do_not_read_as_unset(self):
+        wrong = "a setting that decides who is served or how much has a value of the wrong type"
+        limited = {"rate": 5, "per": 60}
+        for settings in ({"active": "false"}, {"internal": 1}, {"use_keyless": "yes"}, {"use_basic_auth": "true"},
+                         {"enable_jwt": 1}, {"enable_signature_checking": []}, {"domain": ["a.example"]},
+                         {"graphql": True}, {"graphql": {"enabled": "true"}}, {"global_rate_limit": 5},
+                         {"global_rate_limit": {**limited, "rate": "5"}},
+                         {"global_rate_limit": {**limited, "rate": True}}, {"version": {"global_size_limit": "1000"}}):
+            with self.subTest(settings=settings):
+                self.assertIn(wrong, self.refusal(api(**settings)))
+        for settings in ({}, {"active": None}, {"global_rate_limit": limited}, {"graphql": {"enabled": False}},
+                         {"version": {"global_size_limit": 1000}}):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.status(self.route(api(**settings))[1]), "migrated")
+
+    def test_switch_of_an_oas_api_that_is_no_boolean_is_refused(self):
+        for changes in ({"upstream": {"rateLimit": {"enabled": "true", "rate": 5, "per": "60s"}}},
+                        {"server": {"customDomain": {"enabled": 1, "name": "a.example"}}},
+                        {"server": {"ipAccessControl": {"Enabled": "yes", "allow": ["192.0.2.1"]}}},
+                        {"operations": {"list": {"block": {"enabled": "true"}}}}):
+            with self.subTest(changes=changes):
+                self.assertIn("an enabled setting is not true or false", self.refusal(oas(**changes)))
+        self.assertIn("its custom domain is not a mapping", self.refusal(oas(server={"customDomain": "a.example"})))
+
     def test_apis_tyk_does_not_serve_are_left_out(self):
         nothing = api("nothing", proxy={"listen_path": ""})
         config = self.convert(api("off", active=False), api("inner", internal=True), nothing, api())

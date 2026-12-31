@@ -30,7 +30,7 @@ from . import TYK_CLIENT_IP_ASSERTION_FLAG
 from . import tyk_fields as fields
 from . import tyk_oas as oas
 from .common import (SourceContext, check_route_budget, cors_config, header_name_ok, is_loopback_ip_literal, mapping,
-                     query_rule, request_header_rule, seq, str_list)
+                     mistyped, query_rule, request_header_rule, seq, str_list)
 from .listener_tls import record_listener_tls, version_range
 from .tyk_endpoints import PathReader, not_
 from .tyk_middleware import FORBIDDEN, GatewaySettings, Middleware, has_reference
@@ -56,6 +56,10 @@ _AUTH_METHODS = {
     "use_go_plugin_auth": "a custom plugin", "enable_coprocess_auth": "a custom plugin",
     "custom_plugin_auth_enabled": "a custom plugin",
 }
+#: Settings of a definition that decide who is served: with another type they would read as unset.
+_ACCESS_TYPES = {"active": bool, "internal": bool, "use_keyless": bool, "domain": str, "domain_disabled": bool,
+                 "disable_rate_limit": bool, "graphql": dict, "global_rate_limit": dict, "version_data": dict,
+                 "auth_configs": dict, **{name: bool for name in _AUTH_METHODS}, "external_oauth": dict}
 #: Definition fields that are copied as they are, so a reference to a secret store in them would be taken literally.
 _COPIED = ("domain", "auth", "auth_configs", "CORS", "jwt_identity_base_field", "jwt_policy_field_name")
 
@@ -505,7 +509,9 @@ class _Tyk:
                 (upstream_identity, _BACKEND_IDENTITY),
                 (any(mapping(item).get("name") not in ("header_injector", "response_body_transform")
                      for item in seq(data.get("response_processors"))), "it uses a custom response processor"),
-                (_expires(data.get("expiration")), "it has an expiry date")):
+                (_expires(data.get("expiration")), "it has an expiry date"),
+                (_mistyped_settings(data), "a setting that decides who is served or how much has a value of the "
+                                           "wrong type")):
             if active:
                 spec.refuse(reason)
 
@@ -1054,6 +1060,18 @@ class _Tyk:
                 "on its own, because the API accepts several policies or has paths without authentication, so a user "
                 "of several APIs can send more in total.", "Lower the limits if the total matters.")
         return plugins
+
+
+def _mistyped_settings(data: dict) -> bool:
+    """Whether a setting that limits access has another type than Tyk's. Tyk does not load such a definition."""
+    limit = mapping(data.get("global_rate_limit"))
+    versions = mapping(data.get("version_data"))
+    return bool(mistyped(data, _ACCESS_TYPES) or mistyped(mapping(data.get("graphql")), {"enabled": bool})
+                or mistyped(limit, {"rate": (int, float), "per": (int, float), "disabled": bool})
+                or mistyped(versions, {"versions": dict})
+                or any(version is not None and not isinstance(version, dict)
+                       or mistyped(mapping(version), {"global_size_limit": (int, float)})
+                       for version in mapping(versions.get("versions")).values()))
 
 
 def _folded(section: Any) -> dict:

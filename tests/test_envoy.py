@@ -659,13 +659,34 @@ class EnvoyPrefixSemanticsTest(unittest.TestCase):
 
 
     def test_path_that_is_not_a_string_refuses_the_route(self):
-        for match in ({"prefix": 5}, {"path": ["/a"]}, {"path_separated_prefix": True}, {"safe_regex": {"regex": 5}},
-                      {"safe_regex": {}}):
+        for match in ({"prefix": 5}, {"prefix": False}, {"prefix": 0}, {"prefix": []}, {"path": ["/a"]},
+                      {"path_separated_prefix": True}, {"safe_regex": {"regex": 5}}, {"safe_regex": {}}):
             with self.subTest(match=match):
                 result, report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap(match)))
                 self.assertEqual(live_routes(result.config), [])
                 self.assertIn("the path to match is not a string",
                               " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+        result, _report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap({"prefix": ""})))
+        self.assertEqual(live_routes(result.config), [("/", [])])
+
+    def test_condition_of_the_wrong_type_refuses_the_route(self):
+        for key, value in (("headers", False), ("headers", {}), ("query_parameters", 0), ("dynamic_metadata", ""),
+                           ("tls_context", [])):
+            with self.subTest(key=key, value=value):
+                result, report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap({"path": "/a", key: value})))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn(f"{key} in the route match has a value of the wrong type",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+        result, _report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap({"path": "/a", "headers": []})))
+        self.assertEqual(live_routes(result.config), [("=/a", [])])
+
+    def test_route_that_is_not_a_mapping_keeps_later_routes_from_its_requests(self):
+        later = {"name": "r", "match": {"path": "/a"}, "route": {"cluster": "c"}}
+        for entry in ("deny", None, 5):
+            with self.subTest(entry=entry):
+                result, report, _plan = migrate("envoy", yaml.safe_dump(bootstrap_with_routes([entry, later])))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn("route-refused", codes(report, "error"))
 
 
 class EnvoyHardeningTest(unittest.TestCase):

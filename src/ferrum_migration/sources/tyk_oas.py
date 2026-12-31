@@ -14,7 +14,7 @@ from typing import Any
 
 from .. import util
 from . import tyk_fields as fields
-from .common import mapping, seq
+from .common import mapping, mistyped, seq
 
 EXTENSION = "x-tyk-api-gateway"
 STREAMING_EXTENSION = "x-tyk-streaming"
@@ -57,6 +57,8 @@ def lower(document: dict) -> Definition:
     data["proxy"] = {}
     version: dict[str, Any] = {"name": "", "use_extended_paths": True, "extended_paths": {}}
     data["version_data"] = {"not_versioned": True, "versions": {"": version}}
+    if _unclear_switch(extension):
+        result.refusals.append("an enabled setting is not true or false")
     _info(result, mapping(extension.get("info")))
     _upstream(result, mapping(extension.get("upstream")), version)
     _server(result, mapping(extension.get("server")))
@@ -78,6 +80,14 @@ def _check(result: Definition, table: fields.Fields, item: dict, path: str) -> N
 def _enabled(section: Any) -> bool:
     # Go reads field names without regard to case.
     return any(value is True and str(key).lower() == "enabled" for key, value in mapping(section).items())
+
+
+def _unclear_switch(section: Any) -> bool:
+    """Whether an ``enabled`` field in ``section`` has a value that is no boolean, which ``_enabled`` reads as off."""
+    if isinstance(section, list):
+        return any(map(_unclear_switch, section))
+    return any(str(key).lower() == "enabled" and value is not None and not isinstance(value, bool)
+               or _unclear_switch(value) for key, value in mapping(section).items())
 
 
 def seconds(value: Any) -> float | None:
@@ -146,6 +156,8 @@ def _server(result: Definition, server: dict) -> None:
     data["use_mutual_tls_auth"] = _enabled(server.get("clientCertificates"))
     tags = mapping(server.get("gatewayTags"))
     data["tags"], data["tags_disabled"] = tags.get("tags"), not _enabled(tags)
+    if mistyped(server, {"customDomain": dict}):
+        result.refusals.append("its custom domain is not a mapping")
     domain = mapping(server.get("customDomain"))
     data["domain"], data["domain_disabled"] = domain.get("name"), not _enabled(domain)
     data["certificates"] = domain.get("certificates") if _enabled(domain) else []

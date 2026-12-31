@@ -32,6 +32,7 @@ from .common import (ENVOY_ADD_IF_ABSENT, ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUE
                      envoy_sanitized_headers,
                      fault_injection_config, hash_cookie_attributes, hash_on_value,
                      header_name_ok, header_value_ok, is_gateway_owned_request_header, lost_cookie_attributes, mapping,
+                     mistyped,
                      merge_weighted_targets, replaced_prefix_backend_path, replaced_prefix_keeps_double_slash,
                      request_header_rule, request_id_plugin, retry_adds_buffering, retry_buffering_message,
                      retry_from_policy, selection_targets, seq,
@@ -270,6 +271,8 @@ _EXACT_NAME_KINDS = {
 # RouteMatch fields that are single messages: present (even empty) means the route only matches requests that
 # satisfy them. Envoy's `grpc: {}` (GrpcRouteMatchOptions) matches only requests with a gRPC content type.
 _ENVOY_MESSAGE_MATCHERS = frozenset({"grpc", "runtime_fraction", "cel_expr"})
+_ENVOY_MATCHER_TYPES = {"headers": list, "query_parameters": list, "cookies": list, "dynamic_metadata": list,
+                        "filter_state": list, "tls_context": dict}
 
 
 def _kind(item: Any) -> str:
@@ -1123,10 +1126,9 @@ class _Envoy:
             self.report.warning("envoy-require-tls", ref, "require_tls EXTERNAL_ONLY is treated as HTTPS-only.")
         routes: list[RouteSpec] = []
         for route_index, raw in enumerate(seq(vhost.get("routes"))):
-            if not isinstance(raw, dict):
-                continue
-            spec = self._route(raw, route_index, name, ref, hosts, listen_port, requires_tls, tls, cors_enabled,
-                               vhost, shared)
+            # An entry that is not a mapping is a route with an unknown match, so later routes cannot be relied on.
+            spec = self._route(mapping(raw), route_index, name, ref, hosts, listen_port, requires_tls, tls,
+                               cors_enabled, vhost, shared)
             spec.unrepresented_hosts = list(unrepresented)
             if host_problem and hosts is not None:
                 spec.refuse(f"some virtual host domains are not representable ({host_problem})")
@@ -1243,7 +1245,7 @@ class _Envoy:
             spec.extra_conditions = True
             spec.refuse(match_problem)
         if "prefix" in match:
-            spec.kind, spec.path = "prefix", match.get("prefix") or "/"
+            spec.kind, spec.path = "prefix", "/" if match.get("prefix") in (None, "") else match["prefix"]
             spec.empty_source_prefix = match.get("prefix") == ""
             # `prefix` is a plain string prefix (/api also matches /apix); `path_separated_prefix` below is
             # segment-based like Ferrum and needs no sibling report.
@@ -1288,6 +1290,9 @@ class _Envoy:
             if value or (key in _ENVOY_MESSAGE_MATCHERS and value is not None):
                 spec.extra_conditions = True
                 spec.refuse(f"matches on {key}, which Ferrum cannot express")
+        for key in mistyped(match, _ENVOY_MATCHER_TYPES):
+            spec.extra_conditions = True
+            spec.refuse(f"{key} in the route match has a value of the wrong type")
         # Per-route/vhost filter config is keyed by the exact HCM filter name (including disabled filters) and can
         # re-enable an authentication filter for this route only. Resolve every key against hcm_filter_kinds and its
         # override @type rather than matching substrings on the filter name.

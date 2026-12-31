@@ -21,24 +21,46 @@ code 0 now end with exit code 4.
 ### Fixed
 
 - **NGINX:** each `include` that is not followed is an error (`nginx-include-not-followed`), at every level of the file.
-  A stock Debian/Ubuntu `nginx.conf`, whose sites are all in included files, was converted to an empty configuration with
-  exit code 0, even with `--strict`. Includes of `mime.types` and of the module directory, and those in `events`,
+  A stock Debian/Ubuntu `nginx.conf`, whose sites are all in included files, was converted to an empty configuration
+  with exit code 0, even with `--strict`. Includes of `mime.types` and of the module directory, and those in `events`,
   `types`, `map`, `geo` and `split_clients` blocks, hide nothing that would be migrated and are only named in an info
   entry (`nginx-include-assumed`).
 - **NGINX:** a route to an `upstream` block with an `include` is refused. It was migrated with the servers of the block
   itself only.
 - **NGINX:** every block outside `http` is an error (`nginx-context-unsupported`). `stream` and `mail` were not reported
   in a file without an `http` block, and a `server` or other block beside `http` was never reported.
-- **Istio:** a Gateway server with an unknown TLS mode is refused. It was treated as `SIMPLE`.
+- **NGINX:** a variable that the input defines itself (`map`, `geo`, `split_clients`, `set`, a named group and so on) is
+  no longer taken for the built-in variable of the same name. With `map $host $http_region { ... }`, a header set to
+  `$http_region` was filled from the client's `Region` header; the route is now refused.
+- **NGINX:** a route passes WebSocket upgrades only if the values of `Upgrade` and `Connection` are known to pass them.
+  Every variable counted before. The usual `map $http_upgrade $connection_upgrade` still passes; an unknown value gives
+  a 403 for upgrades and the new warning `nginx-websocket-unknown`.
+- **Istio:** a Gateway server with an unknown TLS mode is refused. It was treated as `SIMPLE`. The report does not
+  repeat the unknown value.
 - **Istio:** a `match` with a field that the converter does not know, or with a value of the wrong type, refuses its
   route. The condition was ignored, so the route served requests that Istio sends elsewhere; a `uri` value that is not
-  a string ended with an internal error. The same internal error in Envoy route matches is now a refusal too.
-- **Kong:** `response-transformer` entries that cannot be read, such as `remove.headers` names that are not header names,
-  are reported (`kong-response-transformer`), and the other names of the same list are kept.
+  a string ended with an internal error. The same internal error in Envoy route matches is now a refusal too, and in
+  both a `prefix` of `false`, `0` or `[]` no longer means `/`. A path that cannot be read also refuses the later routes
+  that it may cover.
+- **Istio:** a DestinationRule whose `trafficPolicy` or `tls` is not a mapping refuses its routes. They used plain HTTP
+  to the backend.
+- **Envoy:** a route match condition of the wrong type (`headers: false`) refuses the route, and a list entry that is
+  not a route refuses the later routes that it may cover. Both were ignored.
+- **Kong:** wrongly typed values are no longer read as unset: nested fields of `request-transformer` (refused) and
+  `response-transformer` (reported), `allow` and `deny` of `acl` and `ip-restriction`, and the route's `headers`,
+  `snis`, `expression`, `sources` and `destinations` (refused). A nested plugin or route that is not a mapping ends with
+  exit code 3, like one at the top level.
+- **Tyk:** an API whose `active`, `domain`, authentication, `graphql`, version, size limit or rate limit setting has a
+  value of the wrong type is refused, and so is a Tyk OAS document with an `enabled` that is not `true` or `false`. The
+  setting was read as unset, so an API could be served without it.
+- **Kong:** `response-transformer` entries that cannot be read, such as `remove.headers` names that are not header
+  names, are reported (`kong-response-transformer`), and the other names of the same list are kept.
 - **Kong:** a `jwt` `maximum_expiration` that is not a whole number refuses the route instead of being ignored, and an
   empty `header_names` (`jwt`) or `key_names` (`key-auth`) no longer enables Kong's default name.
 - **Traefik:** a `rateLimit` whose `average` is not a whole number refuses the router instead of being read as no limit,
   and a `period` is compared exactly: `1.0004s` was rounded to one second. An unreadable `stsSeconds` is reported.
+- **Traefik:** a middleware whose configuration is not a mapping, such as `rateLimit: false`, refuses the router; its
+  settings were read as unset. An `average` of `"+10"` and a `period` of 0 (one second in Traefik) are converted.
 - Malformed YAML numbers and booleans (`0x_`, `!!int abc`), numbers with thousands of digits in YAML, JSON and TOML, and
   characters that YAML does not allow end with exit code 3, as documented. They ended with exit code 1.
 

@@ -28,7 +28,8 @@ from .common import (RATE_LIMIT_CAPPED_ACTION, RATE_LIMIT_PER_NODE, RATE_LIMIT_S
                      check_route_budget, cookie_path_ok, correlation_id_header_ok, cors_config, forwarded_header_rules,
                      hash_on_value,
                      has_explicit_default_origin_port, has_leading_zero_origin_port, header_name_ok, header_value_ok,
-                     is_canonical_http_origin, mapping, query_rule, rate_limit_capped_message, rate_limit_quantity,
+                     is_canonical_http_origin, mapping, mistyped, query_rule, rate_limit_capped_message,
+                     rate_limit_quantity,
                      request_header_rule, response_header_rule, seq, retry_buffering_message, str_list,
                      streaming_body_limit_message)
 from .object_fields import (KONG_ACTIVE_CHECK, KONG_HEALTHCHECKS, KONG_PLUGIN, KONG_PLUGIN_CONFIGS, KONG_ROUTE,
@@ -467,15 +468,13 @@ class _Kong:
                 self.service_by_name.setdefault(service["name"], []).append(key)
             if isinstance(service.get("id"), str):
                 self.service_by_id.setdefault(service["id"], []).append(key)
-            for plugin in seq(service.get("plugins")):
-                if isinstance(plugin, dict):
-                    if "route" in plugin and plugin.get("route") is not None:
-                        self.pending_nested_service_plugins.append((plugin, key))
-                    else:
-                        self._register_plugin(plugin, "service", key)
-            for route in seq(service.get("routes")):
-                if isinstance(route, dict):
-                    self._register_route(route, key)
+            for plugin in _entries(service, "plugins"):
+                if "route" in plugin and plugin.get("route") is not None:
+                    self.pending_nested_service_plugins.append((plugin, key))
+                else:
+                    self._register_plugin(plugin, "service", key)
+            for route in _entries(service, "routes"):
+                self._register_route(route, key)
 
     def _register_route(self, route: dict, service_key: str | None) -> None:
         index = len(self.routes)
@@ -486,12 +485,11 @@ class _Kong:
             self.route_by_name.setdefault(route["name"], []).append(index)
         if isinstance(route.get("id"), str):
             self.route_by_id.setdefault(route["id"], []).append(index)
-        for plugin in seq(route.get("plugins")):
-            if isinstance(plugin, dict):
-                if "service" in plugin and plugin.get("service") is not None:
-                    self.pending_nested_route_plugins.append((plugin, index, service_key))
-                else:
-                    self._register_plugin(plugin, "route", str(index))
+        for plugin in _entries(route, "plugins"):
+            if "service" in plugin and plugin.get("service") is not None:
+                self.pending_nested_route_plugins.append((plugin, index, service_key))
+            else:
+                self._register_plugin(plugin, "route", str(index))
 
     def _index_pending_nested_plugins(self) -> None:
         for plugin, route_idx, owner_service_key in self.pending_nested_route_plugins:
@@ -1769,6 +1767,7 @@ class _Kong:
         extra = []
         if protocol_invalid:
             extra.append("protocols with unexpected types")
+        extra += [f"a {name} value of the wrong type" for name in mistyped(route, _ROUTE_MATCHER_TYPES)]
         if route.get("headers"):
             extra.append("header matchers")
         if route.get("snis"):
@@ -2277,10 +2276,14 @@ def _kong_jwt(self: _Kong, config: dict, ref: str) -> tuple:
     return ("plugin", PluginSpec("jwt_auth", plugin_config, ref))
 
 
+#: The lists of acl and ip-restriction. An empty list can be ``{}`` in a dump.
+_ACCESS_LISTS = dict.fromkeys(("allow", "whitelist", "deny", "blacklist"), (list, dict, str))
+
+
 def _kong_acl(self: _Kong, config: dict, ref: str) -> tuple:
     allow = str_list(config.get("allow") or config.get("whitelist"))
     deny = str_list(config.get("deny") or config.get("blacklist"))
-    if allow is None or deny is None:
+    if allow is None or deny is None or mistyped(config, _ACCESS_LISTS):
         return ("refuse", "allow/deny lists have unexpected types")
     if config.get("include_consumer_groups"):
         return ("refuse", "include_consumer_groups relies on consumer groups, which are not migrated")
@@ -2406,6 +2409,8 @@ def _kong_cors(self: _Kong, config: dict, ref: str) -> tuple:
 
 
 def _kong_ip_restriction(self: _Kong, config: dict, ref: str) -> tuple:
+    if mistyped(config, _ACCESS_LISTS):
+        return ("refuse", "allow/deny lists have unexpected types")
     plugin_config: dict[str, Any] = {}
     for source_keys, target in ((("allow", "whitelist"), "allow"), (("deny", "blacklist"), "deny")):
         values = None
@@ -2544,11 +2549,31 @@ def _kong_request_size(self: _Kong, config: dict, ref: str) -> tuple:
     return ("plugin", PluginSpec("request_size_limiting", {"max_bytes": max_bytes}, ref))
 
 
+#: Route matchers the tool refuses when set: with another type they would read as unset. An empty map can be ``[]``
+#: and an empty list ``{}`` in a dump.
+_ROUTE_MATCHER_TYPES = {"headers": (dict, list), "snis": (list, dict, str), "expression": str,
+                        "sources": (list, dict), "destinations": (list, dict)}
+
+
+def _entries(owner: dict, name: str) -> list[dict]:
+    """The plugins or routes nested in a service or route, under the same rule as those at the top level."""
+    entries = seq(owner.get(name))
+    if not all(isinstance(entry, dict) for entry in entries):
+        raise InputError(f"every Kong {name[:-1]} must be a mapping")
+    return entries
+
+
 def _split_pair(entry: Any) -> tuple[str, str] | None:
     if not isinstance(entry, str) or ":" not in entry:
         return None
     name, _, value = entry.partition(":")
     return name, value
+
+
+def _unreadable_lists(config: dict, section: str, *names: str) -> bool:
+    """Whether a list of a transformer's ``section`` is no list. An empty list can be ``{}`` in a dump."""
+    block = mapping(config.get(section))
+    return any(block[name] != {} for name in mistyped(block, dict.fromkeys(names, (list, str))))
 
 
 def _kong_request_transformer(self: _Kong, config: dict, ref: str) -> tuple:
@@ -2558,6 +2583,8 @@ def _kong_request_transformer(self: _Kong, config: dict, ref: str) -> tuple:
     for section in ("replace", "append", "remove", "rename", "add"):
         if config.get(section) is not None and not isinstance(config.get(section), dict):
             return ("refuse", f"'{section}' section is not a mapping")
+        if _unreadable_lists(config, section, "headers", "querystring", "body", "uri"):
+            return ("refuse", f"'{section}' has a value of an unexpected type")
     for section in ("replace", "append"):
         block = mapping(config.get(section))
         if any(block.get(sub) for sub in ("headers", "querystring", "body", "uri")):
@@ -2612,8 +2639,9 @@ def _kong_request_transformer(self: _Kong, config: dict, ref: str) -> tuple:
 
 def _kong_response_transformer(self: _Kong, config: dict, ref: str) -> tuple:
     rules: list[dict] = []
-    dropped = [section for section in ("replace", "append", "remove", "rename", "add")
-               if config.get(section) is not None and not isinstance(config[section], dict)]
+    sections = ("replace", "append", "remove", "rename", "add")
+    dropped = mistyped(config, dict.fromkeys(sections, dict))
+    dropped += [section for section in sections if _unreadable_lists(config, section, "headers", "json", "json_types")]
     for section in ("replace", "append"):
         if any(mapping(config.get(section)).get(sub) for sub in ("headers", "json")):
             dropped.append(section)

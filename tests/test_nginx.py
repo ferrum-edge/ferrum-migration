@@ -197,6 +197,63 @@ class NginxSemanticsTest(unittest.TestCase):
                 self.assertEqual([c.ref for c in report.caveats if c.code == "nginx-context-unsupported"
                                   and c.severity == "error"], [ref])
 
+    def test_two_includes_on_one_line_of_a_block_are_one_entry(self):
+        _result, report, _ = nginx("http { include a.conf; include b.conf; }\nserver { listen 80; include c.conf; }")
+        self.assertEqual(self._include_lines(report), ["nginx include (line 1)", "nginx include (line 2)"])
+
+    def test_variable_that_the_input_defines_is_not_the_built_in_one(self):
+        # NGINX lets map, geo, set and named groups define $http_region; it is then no request header.
+        use = "proxy_set_header X-Region $http_region;"
+        for name, http, server, location in (
+                ("map", "map $host $http_region { default east; }", "", use),
+                ("map with an include", "map $host $http_region { include sites.map; default east; }", "", use),
+                ("upper case", "map $host $HTTP_Region { default east; }", "", use),
+                ("braces", "map $host $http_region { default east; }", "", use.replace("http_region", "{http_region}")),
+                ("geo", "geo $http_region { default east; }", "", use),
+                ("geo of an address", "geo $arg_ip $http_region { default east; }", "", use),
+                ("split_clients", "split_clients $arg_id $http_region { 50% a; * b; }", "", use),
+                ("set", "", "set $http_region east;", use),
+                ("set in the location", "", "", "set $http_region east; " + use),
+                ("server_name", "", "server_name ~^(?<http_region>[a-z]+)[.]example[.]test$;", use)):
+            with self.subTest(name):
+                result, report, _ = nginx("http { %s server { listen 80; %s location = /x { proxy_pass "
+                                          "http://a.internal:1; %s } } }" % (http, server, location))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn("route-refused", codes(report, "error"))
+                self.assertNotIn("header.region", json.dumps(result.config))
+        result, _report, _ = nginx("server { listen 80; location ~ '^/(?P<http_region>[a-z]+)/x$' { proxy_pass "
+                                   "http://a.internal:1; %s } }" % use)
+        self.assertEqual(live_routes(result.config), [])
+        # A header that nothing in the input defines is still the request's own.
+        result, _report, _ = nginx("http { map $host $http_other { default east; } server { listen 80; location = /x "
+                                   "{ proxy_pass http://a.internal:1; %s } } }" % use)
+        self.assertEqual(live_routes(result.config), [("=/x", [])])
+        self.assertIn("header.region", json.dumps(result.config))
+
+    def test_own_http_host_is_not_the_clients_host(self):
+        for http, preserved in (("", True), ("map $uri $http_host { default internal.example; }", False)):
+            with self.subTest(http=http):
+                result, report, _ = nginx("http { %s server { listen 80; location = /x { proxy_pass "
+                                          "http://a.internal:1; proxy_set_header Host $http_host; } } }" % http)
+                self.assertEqual(one_proxy(self, result.config, "=/x")["preserve_host_header"], preserved)
+                self.assertEqual("nginx-host-override" in codes(report, "warning"), not preserved)
+
+    def test_every_use_of_an_own_variable_is_refused_or_reported(self):
+        plain = "location = /x { proxy_pass http://a.internal:1; %s }"
+        for prefix in ("arg", "cookie", "http"):
+            for block in (plain % "proxy_set_header X-A $V;", plain % "add_header X-A $V;",
+                          plain % "limit_req zone=z;", plain % "if ($V) { return 403; }",
+                          "location = /x { return 200 $V; }", "location = /x { return 302 https://$V/; }",
+                          "location = /x { proxy_pass http://$V; }"):
+                with self.subTest(prefix=prefix, block=block):
+                    text = ("http { map $host $V { include x.map; default 1; } limit_req_zone $V zone=z:1m rate=5r/s; "
+                            "server { listen 80; %s } }" % block).replace("$V", f"${prefix}_x")
+                    result, report, _ = nginx(text)
+                    self.assertTrue(live_routes(result.config) == [] or codes(report, "error")
+                                    or "nginx-add-header" in codes(report, "warning"), codes(report))
+                    for built_in in ("header.x", "query.x", "cookie.x", "$input"):
+                        self.assertNotIn(built_in, json.dumps(result.config))
+
     def test_lua_blocks_rejected(self):
         with self.assertRaises(InputError):
             nginx("""

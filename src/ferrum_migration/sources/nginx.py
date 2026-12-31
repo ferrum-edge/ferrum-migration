@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field, replace
 
 from .. import matching, util
@@ -155,6 +155,65 @@ def parse(text: str, limits: Limits) -> list[Directive]:
         return items
 
     return block(0)
+
+
+# --------------------------------------------------------------- variables
+
+#: A variable reference. NGINX lowercases variable names.
+VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))", re.ASCII)
+#: A named group in a regular expression, which NGINX makes a variable too.
+NAMED_GROUP = re.compile(r"\(\?P?[<'](\w+)[>']", re.ASCII)
+#: Directives whose first argument is a variable that they define, such as set, auth_request_set and js_set.
+DEFINES_VARIABLE = re.compile(r"set|set_\w+|\w+_set|js_var")
+#: Written in place of the ``$`` of a variable that the input defines itself, so that no code takes it for the
+#: built-in variable of the same name. NGINX configurations cannot hold it: names are letters, digits and ``_``.
+OWN_VARIABLE = "$input:"
+
+
+def _own_variables(directives: list[Directive]) -> dict[str, Directive | None]:
+    """The variables that the input defines: name to its ``map`` block, or None if anything else sets the value."""
+    found: dict[str, Directive | None] = {}
+
+    def define(argument: str, source: Directive | None = None) -> None:
+        match = VARIABLE.fullmatch(argument)
+        if match:
+            name = (match[1] or match[2]).lower()
+            found[name] = source if name not in found else None
+
+    def visit(items: list[Directive]) -> None:
+        for directive in items:
+            name, args = directive.name, directive.args
+            for text in (name, *args):
+                for match in NAMED_GROUP.finditer(text):
+                    found[match[1].lower()] = None
+            if name in ("map", "split_clients", "keyval") and len(args) > 1:
+                define(args[1], directive if name == "map" else None)
+            elif name == "geo" and args:
+                define(args[-1])
+            elif DEFINES_VARIABLE.fullmatch(name) and args:
+                define(args[0])
+            elif name == "geoip2":
+                for entry in directive.block or []:
+                    define(entry.name)
+            visit(directive.block or [])
+
+    visit(directives)
+    return found
+
+
+def _mark_own_variables(directives: list[Directive], names: Collection[str]) -> None:
+    """Rewrite every use of ``names`` in place (``OWN_VARIABLE``).
+
+    A map, geo or set may define a name with a built-in prefix, such as ``$http_region`` or ``$arg_x``, and NGINX then
+    uses that value and not the request's header or argument (``ngx_http_variables_init_vars``).
+    """
+    def mark(match: re.Match) -> str:
+        name = (match[1] or match[2]).lower()
+        return OWN_VARIABLE + name if name in names else match[0]
+
+    for directive in directives:
+        directive.args = [VARIABLE.sub(mark, arg) for arg in directive.args]
+        _mark_own_variables(directive.block or [], names)
 
 
 # ------------------------------------------------------------------ scopes
@@ -631,7 +690,8 @@ class _Nginx:
         What an unread file configures is unknown: whole servers, or an access rule. So each such include is an error,
         whether or not a route in this file is affected. The exceptions, whose lines are added to ``assumed``, are
         files that by their well-known name or their place cannot hold anything that is migrated; ``apply`` reports
-        ``proxy_params``. Nothing in a ``stream`` or ``mail`` block is migrated, which is an error of its own.
+        ``proxy_params``. An entry names a line, so includes on one line of a block share one. Nothing in a ``stream``
+        or ``mail`` block is migrated, which is an error of its own, so an include there has no entry.
         """
         for directive in directives:
             if directive.name == "include":
@@ -655,6 +715,9 @@ class _Nginx:
 
     def run(self) -> Plan:
         top = parse(self.text, self.ctx.limits)
+        self.own_variables = _own_variables(top)
+        if self.own_variables:
+            _mark_own_variables(top, self.own_variables)
         http_blocks = [d for d in top if d.name == "http"]
         if len(http_blocks) > 1:
             raise InputError("more than one http block")
@@ -3378,7 +3441,14 @@ class _Nginx:
         request_rules: list[dict] = []
         self._report_underscore_headers()
         host_value: str | None = None
-        route.websocket = not grpc and _forwards_websocket_upgrade(entries)
+        upgrades = False if grpc else _forwards_websocket_upgrade(entries, self.own_variables)
+        route.websocket = upgrades is True
+        if upgrades is None:
+            self.report.warning("nginx-websocket-unknown", ref, "The Upgrade or Connection header sent to the backend "
+                                "depends on a variable whose value for a WebSocket handshake is not known here, so "
+                                "Ferrum answers WebSocket upgrades on this route with 403.",
+                                "If clients may open WebSocket connections here, set the headers to $http_upgrade and "
+                                "to upgrade in a copy of the input and convert again.")
         for entry in entries:
             if len(entry) != 2:
                 route.refuse("malformed proxy_set_header")
@@ -3936,22 +4006,65 @@ def _nginx_regex(pattern: str, case_insensitive: bool) -> str | None:
     return body
 
 
-def _forwards_websocket_upgrade(entries: list[list[str]]) -> bool:
-    """Whether ``proxy_set_header`` passes a client's WebSocket handshake on to the backend.
+def _forwards_websocket_upgrade(entries: list[list[str]], own: dict[str, Directive | None]) -> bool | None:
+    """Whether ``proxy_set_header`` passes a client's WebSocket handshake on to the backend. None: not known.
 
     ``Upgrade`` and ``Connection`` are hop-by-hop: NGINX drops the first and writes its own second unless the
-    configuration sets both, usually to ``$http_upgrade`` and to ``upgrade`` or a mapped variable.
+    configuration sets both, usually to ``$http_upgrade`` and to ``upgrade`` or a mapped variable. ``own`` holds the
+    variables that the input defines.
     """
-    upgrade = connection = False
+    answers: dict[str, list[bool | None]] = {token: [] for token in HANDSHAKE.values()}
     for entry in entries:
-        if len(entry) != 2:
-            continue
-        name, value = entry[0].lower(), entry[1].lower()
-        if name == "upgrade":
-            upgrade = upgrade or "$" in value or "websocket" in value
-        elif name == "connection":
-            connection = connection or "$" in value or "upgrade" in value
-    return upgrade and connection
+        token = HANDSHAKE.get("$http_" + entry[0].lower()) if len(entry) == 2 else None
+        if token:
+            answers[token].append(_sends_handshake(entry[1], token, own))
+    results = [True if True in found else None if None in found else False for found in answers.values()]
+    return False if False in results else None if None in results else True
+
+
+#: The request headers of a WebSocket handshake, and what each must hold.
+HANDSHAKE = {"$http_upgrade": "websocket", "$http_connection": "upgrade"}
+
+
+def _sends_handshake(value: str, token: str, own: dict[str, Directive | None]) -> bool | None:
+    """Whether ``value`` holds ``token`` for a client that sends a WebSocket handshake. None: not known."""
+    value = re.sub(r"\A\$\{(\w+)\}\Z", r"$\1", value).lower()
+    if token in re.sub(r"\$[\w:{}]+", "", value) or HANDSHAKE.get(value) == token:
+        return True
+    if "$" not in value:
+        return False
+    if value == "$connection_upgrade" and token == "upgrade":
+        # The name that the NGINX documentation uses. A file for one site leaves the map in nginx.conf.
+        return True
+    source = own.get(value.removeprefix(OWN_VARIABLE)) if value.startswith(OWN_VARIABLE) else None
+    if source is None:
+        return None
+    answers = {None if OWN_VARIABLE in result else _sends_handshake(result, token, {})
+               for result in _handshake_results(source)}
+    return answers.pop() if len(answers) == 1 else None
+
+
+def _handshake_results(source: Directive) -> list[str]:
+    """The values a ``map`` can have for a WebSocket handshake; a value that is not known is a variable."""
+    sent = HANDSHAKE.get(re.sub(r"\A\$\{(\w+)\}\Z", r"$\1", source.args[0]).lower())
+    entries = [(entry.name, entry.args[0]) for entry in source.block or [] if len(entry.args) == 1]
+    if any(key in ("include", "hostnames") for key, _result in entries) \
+            or any(entry.name == "hostnames" for entry in source.block or []):
+        return [OWN_VARIABLE]
+    default = [result for key, result in entries if key == "default"] or [""]
+    patterns = [(key, result) for key, result in entries if key.startswith("~")]
+    fixed = [(key, result) for key, result in entries if key not in ("default", "volatile") and key[:1] != "~"]
+    if sent is None:
+        return [result for _key, result in fixed + patterns] + default
+    for key, result in fixed:
+        if key.lower() == sent:
+            return [result]
+    results = []
+    for key, result in patterns:
+        results.append(result)
+        if re.fullmatch(r"~\*?\^?" + sent + r"\$?", key, re.IGNORECASE):
+            return results
+    return results + default
 
 
 def _header_value(value: str) -> str | None:
