@@ -216,7 +216,7 @@ def _patterns(directive: Directive) -> list[str]:
         return args if args and args[0].startswith("~") else []
     if name == "if":
         return args if not {"~", "~*", "!~", "!~*"}.isdisjoint(args) else []
-    if name in ("server_name", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path"):
+    if name in ("server_name", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path", "proxy_cookie_flags"):
         return [arg for arg in args if arg.startswith("~")]
     return []
 
@@ -314,7 +314,8 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
 DATA_BLOCKS = frozenset({"events", "types", "map", "geo", "split_clients"})
 #: Where the packages of Debian/Ubuntu (``modules-enabled``), RHEL/Fedora and Alpine (``modules``) keep the
 #: ``load_module`` lines that their stock nginx.conf includes at the top level.
-MODULE_INCLUDE = re.compile(r"(?:.*/)?modules(?:-enabled)?/[^/]+\.conf")
+MODULE_INCLUDES = frozenset({"/etc/nginx/modules-enabled/*.conf", "modules-enabled/*.conf",
+                             "/usr/share/nginx/modules/*.conf", "/etc/nginx/modules/*.conf"})
 #: Limits for clients that NGINX can set lower than Ferrum: what Ferrum does with its default settings, and what to
 #: set (ferrum-edge ``docs/configuration.md``).
 CLIENT_LIMITS = {
@@ -738,7 +739,7 @@ class _Nginx:
                 if in_http and base == "proxy_params":
                     continue
                 if context in DATA_BLOCKS or (in_http and base == "mime.types") \
-                        or (context in ("main", "file") and MODULE_INCLUDE.fullmatch(target)):
+                        or (context in ("main", "file") and target in MODULE_INCLUDES):
                     assumed.append(directive.line)
                     continue
                 where = "at the top level" if context in ("main", "file") else f"in the {safe_label(context, 40)} block"
@@ -785,7 +786,7 @@ class _Nginx:
             if any(d.name == "location" for d in top):
                 raise InputError("location blocks must be inside a server block")
             # The module directory holds no directives of the http context (see _report_includes).
-            http = [d for d in top if d.name != "include" or not d.args or not MODULE_INCLUDE.fullmatch(d.args[0])]
+            http = [d for d in top if d.name != "include" or MODULE_INCLUDES.isdisjoint(d.args[:1])]
         self.skipped_directives.update({directive.name for directive in top} & SAFE_IGNORED)
         self.http_directives = http
         self.http_legacy_ssl = False
@@ -4045,10 +4046,10 @@ def _nginx_regex(pattern: str, case_insensitive: bool) -> str | None:
     return body
 
 
-#: What a header must hold in a WebSocket handshake, and the values that clients send in it: every browser writes
-#: ``Upgrade: websocket``, but ``Connection`` also comes in lower case and next to other options.
+#: What a header must hold in a WebSocket handshake, and the values that clients send in it, in any mix of upper and
+#: lower case (RFC 6455, 4.2.1). ``Connection`` may name other options too.
 HANDSHAKE = {"upgrade": ("websocket", ("websocket",)),
-             "connection": ("upgrade", ("Upgrade", "upgrade", "keep-alive, Upgrade"))}
+             "connection": ("upgrade", ("upgrade", "keep-alive, upgrade", "upgrade, keep-alive"))}
 #: The ``map`` patterns that are compared: literal text with optional anchors, such as ``~*upgrade`` and ``~^$``.
 PLAIN_PATTERN = re.compile(r"~(\*?)(\^?)([\w ,-]*)(\$?)", re.ASCII)
 
@@ -4117,8 +4118,8 @@ def _map_results(source: Directive) -> set[str]:
         return {default, *(result for _key, result in entries)}
     results: set[str] = set()
     for value in sent:
-        if value.lower() in fixed:  # NGINX compares text without regard to case, and before the patterns
-            results.add(fixed[value.lower()])
+        if value in fixed:  # NGINX compares text without regard to case, and before the patterns
+            results.add(fixed[value])
             continue
         for key, result in patterns:
             matched = _pattern_matches(key, value)
@@ -4132,16 +4133,18 @@ def _map_results(source: Directive) -> set[str]:
 
 
 def _pattern_matches(key: str, value: str) -> bool | None:
-    """Whether a ``map`` pattern matches; None when it is more than ``PLAIN_PATTERN``."""
+    """Whether a ``map`` pattern matches ``value`` in whatever case a client writes it. None: it depends on the case, or
+    the pattern is more than ``PLAIN_PATTERN``."""
     plain = PLAIN_PATTERN.fullmatch(key)
     if plain is None:
         return None
     any_case, start, text, end = plain.groups()
-    if any_case:
-        text, value = text.lower(), value.lower()
+    folded = text.lower()
     if start and end:
-        return value == text
-    return value.startswith(text) if start else value.endswith(text) if end else text in value
+        matched = value == folded
+    else:
+        matched = value.startswith(folded) if start else value.endswith(folded) if end else folded in value
+    return None if matched and not any_case and folded != text.upper() else matched
 
 
 def _header_value(value: str) -> str | None:

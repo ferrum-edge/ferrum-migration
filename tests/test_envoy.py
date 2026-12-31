@@ -678,6 +678,9 @@ class EnvoyPrefixSemanticsTest(unittest.TestCase):
                 self.assertEqual(live_routes(result.config), [(path, [])])
         for match, reason in (({"prefix": "/", "path": "/a"}, "sets more than one path"),
                               ({"path": "/a", "safe_regex": {"regex": "/b"}}, "sets more than one path"),
+                              ({"safe_regex": None, "path_separated_prefix": "/a", "connect_matcher": {}},
+                               "sets more than one path"),
+                              ({"prefix": "/a", "path_match_policy": {"name": "t"}}, "sets more than one path"),
                               ({"prefix": None}, "route match type is not supported")):
             with self.subTest(match=match):
                 result, report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap(match)))

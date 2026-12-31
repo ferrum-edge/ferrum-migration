@@ -63,7 +63,8 @@ code 0 now end with exit code 4.
   setting was read as unset, so an API could be served without it.
 - **Tyk:** field names of a Tyk OAS document are read without regard to case, as Tyk does; `Allow` in `ipAccessControl`
   and `Name` in `customDomain` were lost. A field that is set twice in different case refuses the API, and so does a
-  rate limit or authentication field of a classic definition in another case.
+  rate limit or authentication field of a classic definition in another case. If the API then has two listen paths,
+  custom domains or states, the input is rejected with exit code 3.
 - **Kong:** `response-transformer` entries that cannot be read, such as `remove.headers` names that are not header
   names, are reported (`kong-response-transformer`), and the other names of the same list are kept.
 - **Kong:** a `jwt` `maximum_expiration` that is not a whole number refuses the route instead of being ignored, and an

@@ -272,7 +272,7 @@ _EXACT_NAME_KINDS = {
 # satisfy them. Envoy's `grpc: {}` (GrpcRouteMatchOptions) matches only requests with a gRPC content type.
 _ENVOY_MESSAGE_MATCHERS = frozenset({"grpc", "runtime_fraction", "cel_expr"})
 #: The alternatives of ``path_specifier``: a route sets one.
-_ENVOY_PATH_MATCHERS = ("prefix", "path", "safe_regex", "path_separated_prefix")
+_ENVOY_PATH_MATCHERS = ("prefix", "path", "safe_regex", "path_separated_prefix", "connect_matcher", "path_match_policy")
 _ENVOY_MATCHER_TYPES = {"headers": list, "query_parameters": list, "cookies": list, "dynamic_metadata": list,
                         "filter_state": list, "tls_context": dict}
 

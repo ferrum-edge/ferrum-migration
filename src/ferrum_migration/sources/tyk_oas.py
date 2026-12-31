@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .. import util
+from ..errors import InputError
 from . import tyk_fields as fields
 from .common import mapping, seq
 
@@ -20,6 +21,9 @@ EXTENSION = "x-tyk-api-gateway"
 STREAMING_EXTENSION = "x-tyk-streaming"
 _METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 _PARAMETER = re.compile(r"\{[^}]+\}")
+#: The settings that decide whether and where an API is served, which a refusal needs too.
+_PLACE = frozenset("""server.listenPath.value server.customDomain server.customDomain.name server.customDomain.enabled
+                      info.state.active info.state.internal""".split())
 
 
 @dataclass
@@ -103,14 +107,30 @@ def _normalized(value: Any, shape: fields.Shape, path: str, wrong: list[str]) ->
             for key, item in value.items():
                 name = key if key in shape else names.get(str(key).lower(), key)
                 where = f"{path}.{name}".lstrip(".") if name in shape else path
+                item = _normalized(item, shape.get(name), where, wrong)
                 if name in result:
                     wrong.append(where)
-                result[name] = _normalized(item, shape.get(name), where, wrong)
+                    item = _merged(result[name], item, where)
+                result[name] = item
             return result
     elif isinstance(value, shape):
         return value
     wrong.append(path)
     return None
+
+
+def _merged(first: Any, second: Any, path: str) -> Any:
+    """The value of a setting that is there twice. Go reads the second object into the first one.
+
+    The API is refused, but the refusal needs the place of the API: if that is not clear, a wider API could serve the
+    requests of this one.
+    """
+    if isinstance(first, dict) and isinstance(second, dict):
+        return first | {key: _merged(first[key], value, f"{path}.{key}") if key in first else value
+                        for key, value in second.items()}
+    if path in _PLACE and first != second:
+        raise InputError(f"a Tyk OAS document sets {path} twice, with different values")
+    return first if second is None else second
 
 
 def seconds(value: Any) -> float | None:

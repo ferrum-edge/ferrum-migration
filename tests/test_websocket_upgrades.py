@@ -143,7 +143,6 @@ class NginxWebSocketTest(WebSocketTestCase):
                      "map ${http_upgrade} $connection_upgrade { '' close; default upgrade; }",
                      "map $http_upgrade $connection_upgrade { ~*^websocket$ upgrade; default close; }",
                      "map $http_upgrade $connection_upgrade { websocket Upgrade; default close; }",
-                     "map $http_upgrade $connection_upgrade { ~^websocket$ upgrade; default close; }",
                      "map $http_upgrade $connection_upgrade { ~^$ close; default upgrade; }",
                      "map $http_upgrade $connection_upgrade { default 'keep-alive, Upgrade'; '' close; }",
                      "map $http_connection $connection_upgrade { ~*upgrade $http_connection; default keep-alive; }"):
@@ -158,7 +157,7 @@ class NginxWebSocketTest(WebSocketTestCase):
         for http in ("map $http_upgrade $connection_upgrade { default close; }",
                      "map $http_upgrade $connection_upgrade { websocket close; default upgrade; }",
                      "map $http_upgrade $connection_upgrade { '' upgrade; }",
-                     "map $http_upgrade $connection_upgrade { ~^WebSocket$ upgrade; default close; }",
+                     "map $http_upgrade $connection_upgrade { ~^WebSocket$ no; default close; }",
                      "map $http_upgrade $connection_upgrade { default no-upgrade; }"):
             with self.subTest(http=http):
                 result, report = self.convert(self.USUAL, http=http)
@@ -174,7 +173,11 @@ class NginxWebSocketTest(WebSocketTestCase):
                 ("", "", upgrade),  # defined in a file that the input does not hold
                 ("map $host $http_upgrade { include upgrade.map; }", "", self.USUAL),
                 ("map $http_upgrade $connection_upgrade { include upgrade.map; default upgrade; }", "", self.USUAL),
-                # Clients also send "Connection: keep-alive, Upgrade", and "upgrade" in lower case.
+                # Clients may write both values in any case, and other options before or after "upgrade".
+                ("map $http_upgrade $ws { ~^WebSocket$ ''; default $http_upgrade; }", "", upgrade),
+                ("map $http_upgrade $ws { ~SOCKET ''; default $http_upgrade; }", "", upgrade),
+                ("map $http_upgrade $connection_upgrade { ~^websocket$ upgrade; default close; }", "", self.USUAL),
+                ("map $http_connection $connection_upgrade { ~*upgrade$ upgrade; default close; }", "", self.USUAL),
                 ("map $http_connection $connection_upgrade { upgrade upgrade; default close; }", "", self.USUAL),
                 ("map $http_connection $connection_upgrade { ~Upgrade upgrade; default close; }", "", self.USUAL),
                 ("map $http_upgrade $connection_upgrade { ~w.b upgrade; default close; }", "", self.USUAL),

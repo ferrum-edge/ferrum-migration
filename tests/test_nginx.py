@@ -188,9 +188,17 @@ class NginxSemanticsTest(unittest.TestCase):
                        if c.code == "nginx-include-not-followed")
         self.assertIn("The include at the top level was not followed", message)
         # The names count only where the packages use them: elsewhere the file can hold anything.
-        for text in ("http { include /etc/nginx/modules-enabled/*.conf; }", "include mime.types; http { }"):
+        for text in ("http { include /etc/nginx/modules-enabled/*.conf; }", "include mime.types; http { }",
+                     "include /etc/nginx/conf.d/modules/*.conf; http { }"):
             with self.subTest(text=text):
                 self.assertEqual(self._include_lines(nginx(text)[1]), ["nginx include (line 1)"])
+        for target in ("/etc/nginx/conf.d/modules/access.conf", "/etc/nginx/conf.d/modules/*.conf", "modules/*.conf",
+                       "/etc/nginx/modules-enabled/access.conf", "/srv/modules-enabled/*.conf"):
+            with self.subTest(target=target):  # it may hold "deny all;" for every server
+                result, report, _ = nginx("include %s; server { listen 80; location /x { proxy_pass "
+                                          "http://a.internal:1; } }" % target)
+                self.assertEqual(live_routes(result.config), [])
+                self.assertEqual(self._include_lines(report), ["nginx include (line 1)"])
 
     def test_blocks_outside_http_are_reported(self):
         for text, ref in (("stream { server { listen 53; proxy_pass a:53; } }", "nginx stream (line 1)"),
@@ -232,7 +240,13 @@ class NginxSemanticsTest(unittest.TestCase):
         result, _report, _ = nginx("server { listen 80; location ~ '^/(?P<http_region>[a-z]+)/x$' { proxy_pass "
                                    "http://a.internal:1; %s } }" % use)
         self.assertEqual(live_routes(result.config), [])
-        # NGINX has one set of variables for all servers.
+        # NGINX has one set of variables for all servers and locations.
+        for other in ("proxy_cookie_flags ~^(?<http_region>.+)$ secure;",
+                      "proxy_cookie_path ~^/(?<http_region>.+)$ /;", "proxy_cookie_domain ~^(?<http_region>.+)$ a;"):
+            with self.subTest(other=other):
+                result, _report, _ = nginx("server { listen 80; location @other { proxy_pass http://b.internal:1; %s } "
+                                           "location = /x { proxy_pass http://a.internal:1; %s } }" % (other, use))
+                self.assertEqual(live_routes(result.config), [])
         for other in ("rewrite ^/(?<http_region>[a-z]+)$ /b break;",
                       "if ($arg_a ~* '^(?<http_region>[a-z]+)$') { return 403; }",
                       "server_name ~^(?<http_region>[a-z]+)[.]example[.]test$;"):

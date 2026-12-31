@@ -6,7 +6,7 @@ import unittest
 
 import yaml
 
-from helpers import codes, migrate, one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
+from helpers import answering_proxy, codes, migrate, one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
 from test_tyk_endpoints import node_matches
 
 from ferrum_migration.errors import InputError
@@ -437,6 +437,38 @@ class RoutingTest(TykCase):
                 self.assertTrue(self.plan.routes[0].refusals)  # no --assert-tyk-direct-clients
         self.assertIn("set twice (server.ipAccessControl.allow)", self.refusal(oas(
             server={"ipAccessControl": {"enabled": True, "allow": [], "Allow": ["192.0.2.1"]}})))
+
+    def test_refusal_of_a_section_that_is_set_twice_keeps_the_place_of_the_api(self):
+        # Tyk reads the second object into the first. Without the 503, the API at / would answer for this one.
+        whole = oas("root", server={"listenPath": {"value": "/", "strip": True}})
+        limited = {"ipAccessControl": {"enabled": True, "allow": ["192.0.2.1"]}}
+        domain = {"customDomain": {"enabled": True, "name": "a.example.com"}}
+        for first, second in (({}, limited), (domain, limited), (limited, {"customDomain": domain["customDomain"]}),
+                              ({}, None), ({}, {"listenPath": {"strip": False}}), ({}, {"listenPath": None})):
+            for order in (1, -1):
+                document = oas(server=first)
+                extension = document["x-tyk-api-gateway"]
+                extension |= dict([("server", extension.pop("server")), ("Server", second)][::order])
+                with self.subTest(first=first, second=second, order=order):
+                    self.assertIn("set twice (server", self.refusal(document, whole))
+                    proxy = answering_proxy(self.result.config, "a.example.com", "/catalog/items")
+                    self.assertEqual(self.status(proxy), "refused")
+
+    def test_place_of_an_api_that_is_set_twice_is_rejected(self):
+        domain = {"enabled": True, "name": "a.example.com"}
+        for section, first, second in (
+                ("server", {"listenPath": {"value": "/a/"}}, {"listenPath": {"value": "/b/"}}),
+                ("server", {"customDomain": domain}, {"customDomain": domain | {"name": "b.example.com"}}),
+                ("server", {"customDomain": domain}, {"customDomain": domain | {"enabled": False}}),
+                ("server", {"customDomain": domain}, {"customDomain": None}),
+                ("info", {"state": {"active": True}}, {"state": {"active": False}}),
+                ("info", {"state": {"internal": False}}, {"state": {"internal": True}})):
+            document = oas()
+            document["x-tyk-api-gateway"] |= {section: first, section.title(): second}
+            with self.subTest(first=first, second=second), self.assertRaises(InputError) as caught:
+                self.convert(document)
+            self.assertIn("twice, with different values", str(caught.exception))
+            self.assertNotIn("example.com", str(caught.exception))
 
     def test_endpoint_limit_of_an_oas_api_with_a_quoted_rate_is_refused(self):
         limit = {"enabled": True, "rate": "5", "per": "60s"}
