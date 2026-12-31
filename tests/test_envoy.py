@@ -3361,5 +3361,58 @@ class EnvoyHeaderEvaluationTest(unittest.TestCase):
                 self.assertIn("envoy-response-header", codes(report, "warning"))
 
 
+
+class EnvoyUnmigratedListenerTest(unittest.TestCase):
+    """What decides whether a request may pass before the route table is never dropped while the routes stay live."""
+
+    @staticmethod
+    def _listener(doc):
+        return doc["static_resources"]["listeners"][0]
+
+    def test_listener_that_selects_or_filters_connections_is_skipped(self):
+        rbac = {"name": "envoy.filters.network.rbac", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC", "stat_prefix": "x"}}
+        original_dst = {"name": "envoy.filters.listener.original_dst", "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst"}}
+
+        def source_ranges(listener):
+            listener["filter_chains"][0]["filter_chain_match"] = {
+                "source_prefix_ranges": [{"address_prefix": "192.0.2.0", "prefix_len": 24}]}
+
+        for name, change, code in (
+                ("source ranges", source_ranges, "envoy-filter-chain-match"),
+                ("two chains", lambda item: item["filter_chains"].append(copy.deepcopy(item["filter_chains"][0])),
+                 "envoy-filter-chains"),
+                ("network rbac", lambda item: item["filter_chains"][0]["filters"].insert(0, rbac),
+                 "envoy-network-filters"),
+                ("original_dst", lambda item: item.update(listener_filters=[original_dst]), "envoy-original-dst")):
+            with self.subTest(name):
+                doc = minimal_bootstrap({"path_separated_prefix": "/api"})
+                change(self._listener(doc))
+                result, report, _ = migrate("envoy", yaml.safe_dump(doc))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn(code, codes(report, "error"))
+        result, _report, _ = migrate("envoy", yaml.safe_dump(minimal_bootstrap({"path_separated_prefix": "/api"})))
+        self.assertEqual(live_routes(result.config), [("/api", [])])
+
+    def test_client_certificate_trust_outside_the_input_refuses_the_routes(self):
+        file_ca = {"trusted_ca": {"filename": "/etc/synthetic/client-ca.pem"}}
+        for name, context in (
+                ("sds", {"validation_context_sds_secret_config": {"name": "client-ca"}}),
+                ("combined", {"combined_validation_context": {
+                    "default_validation_context": file_ca,
+                    "validation_context_sds_secret_config": {"name": "client-ca"}}}),
+                ("no ca", {})):
+            with self.subTest(name):
+                doc = with_client_cert_listener(minimal_bootstrap({"path_separated_prefix": "/api"}), file_ca)
+                tls = self._listener(doc)["filter_chains"][0]["transport_socket"]["typed_config"]["common_tls_context"]
+                del tls["validation_context"]
+                tls.update(context)
+                result, report, plan = migrate("envoy", yaml.safe_dump(doc))
+                self.assertEqual(one_proxy(self, result.config, "/api")["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn("envoy-client-ca", codes(report, "error"))
+                self.assertEqual(plan.settings.client_ca_paths, [])
+
+
 if __name__ == "__main__":
     unittest.main()

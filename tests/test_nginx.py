@@ -5702,3 +5702,68 @@ class NginxRequestHeaderTest(unittest.TestCase):
     def test_request_id_in_a_header_ferrum_cannot_write_it_to_refuses(self):
         self.assertEqual(self.convert("X-Request-Id $request_id")[0], "migrated")
         self.assertEqual(self.convert("traceparent $request_id")[0], "refused")
+
+
+class NginxUnrepresentableAccessTest(unittest.TestCase):
+    """Access rules, limits and location matching that Ferrum cannot reproduce refuse the location."""
+
+    PASS = "proxy_pass http://app.internal:8080;"
+
+    def _refusal(self, location, listen_path, server="", http=""):
+        result, report, _ = nginx(f"""
+            http {{
+                {http}
+                server {{ listen 80; {server} {location} location = /open {{ {self.PASS} }} }}
+            }}
+        """, nginx_bare_addresses_asserted=True)
+        proxy = one_proxy(self, result.config, listen_path)
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(plugin(self, result.config, proxy, "request_termination")["config"]["status_code"], 503)
+        return " ".join(c.message for c in report.caveats if c.code == "route-refused" and "/open" not in c.ref)
+
+    def test_satisfy_any_is_never_read_as_satisfy_all(self):
+        rules = "allow 10.0.0.0/8; deny all; auth_basic staff; auth_basic_user_file /etc/synthetic/htpasswd;"
+        self.assertIn("satisfy any", self._refusal(f"location /in {{ satisfy any; {rules} {self.PASS} }}", "/in"))
+        self.assertIn("satisfy any", self._refusal(f"location /in {{ {self.PASS} }}", "/in", f"satisfy any; {rules}"))
+        # With satisfy all, NGINX's default, both controls apply, as they do in Ferrum.
+        result, _report, _ = nginx(f"server {{ listen 80; location /in {{ satisfy all; {rules} {self.PASS} }} }}",
+                                   nginx_bare_addresses_asserted=True)
+        proxy = one_proxy(self, result.config, "/in")
+        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+        self.assertEqual(plugin(self, result.config, proxy, "ip_restriction")["config"], {"allow": ["10.0.0.0/8"]})
+        plugin(self, result.config, proxy, "basic_auth")
+
+    def test_limit_req_that_cannot_be_enforced_refuses_the_location(self):
+        location = f"location /api {{ limit_req zone=z; {self.PASS} }}"
+        for http, reason in (
+                ("", "limit_req references an unknown zone"),
+                ("limit_req_zone $http_x_tenant zone=z:1m rate=10r/s;", "zone key or rate"),
+                ("limit_req_zone $binary_remote_addr zone=z:1m rate=ten;", "zone key or rate"),
+                ("limit_req_zone $binary_remote_addr zone=z:1m rate=10r/s; limit_req_dry_run on;",
+                 "limit_req_dry_run")):
+            with self.subTest(http=http):
+                self.assertIn(reason, self._refusal(location, "/api", http=http))
+
+    def test_regex_with_top_level_alternation_is_not_anchored_as_one_branch(self):
+        # Ferrum anchors the whole pattern, whereas each branch of ^/admin|/internal has its own (or no) anchor.
+        self.assertIn("top-level alternation",
+                      self._refusal(f"location ~ ^/admin|/internal {{ {self.PASS} }}", "~^/admin|/internal"))
+        result, _report, _ = nginx(f"server {{ listen 80; location ~ ^/(admin|internal)/x$ {{ {self.PASS} }} }}")
+        self.assertEqual(live_routes(result.config), [("~/(admin|internal)/x", [])])
+
+    def test_nested_location_refuses_its_parent(self):
+        # The nested block has its own access rules; the parent's route would answer its requests without them.
+        self.assertIn("nested locations", self._refusal(
+            f"location /docs {{ {self.PASS} location /docs/private {{ deny all; }} }}", "/docs"))
+
+    def test_malformed_structure_is_rejected(self):
+        for text, reason in (
+                ("http { server { listen 80;", "missing '}'"),
+                ("http { } }", "unexpected '}'"),
+                ("http { server { listen 80 } }", "missing ';'"),
+                ('http { server { server_name "a; } }', "unterminated quoted string"),
+                ("http { } http { }", "more than one http block"),
+                ("location / { return 200; }", "must be inside a server block")):
+            with self.subTest(text=text), self.assertRaises(InputError) as caught:
+                nginx(text)
+            self.assertIn(reason, str(caught.exception))

@@ -46,6 +46,27 @@ class SafeLoadTest(unittest.TestCase):
         with self.assertRaises(InputError):
             self.load("[" * 100 + "]" * 100)
 
+    def test_nesting_that_exhausts_the_parser_is_rejected(self):
+        # A parser that recurses gives up before the depth limit is checked on the finished tree; a deeper stack
+        # (Python 3.14's JSON parser) leaves it to that limit. Neither may surface as an internal error.
+        for fmt, text in (("yaml", "a: " + "[" * 20_000 + "]" * 20_000), ("json", "[" * 100_000 + "]" * 100_000),
+                          ("toml", "a = " + "[" * 20_000 + "]" * 20_000)):
+            with self.subTest(fmt=fmt), self.assertRaisesRegex(InputError, "nesting (is too deep|exceeds depth)"):
+                self.load(text, fmt)
+
+    def test_strings_and_keys_no_output_file_could_hold_are_rejected(self):
+        for fmt, text, reason in (
+                ("json", '{"a": "\\ud800"}', "a string value contains lone Unicode surrogates"),
+                ("json", '{"\\udfff": 1}', "a mapping key contains lone Unicode surrogates"),
+                ("yaml", "? [a, b]\n: 1\n", "unhashable YAML mapping key at line 1")):
+            with self.subTest(text=text), self.assertRaisesRegex(InputError, reason):
+                self.load(text, fmt)
+        limits = Limits(max_string_bytes=4)
+        self.assertEqual(self.load("k: abcd", limits=limits), [{"k": "abcd"}])
+        for text in ("k: abcde", "abcde: 1", "k: \u00e9\u00e9\u00e9"):  # the limit counts UTF-8 bytes
+            with self.subTest(text=text), self.assertRaisesRegex(InputError, "exceeds the string-size limit"):
+                self.load(text, limits=limits)
+
     def test_multi_document_policy(self):
         with self.assertRaises(InputError):
             self.load("a: 1\n---\nb: 2\n")

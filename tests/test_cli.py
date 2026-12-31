@@ -546,6 +546,32 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("test-only-secret-zz9", err)
         self.assertFalse(os.path.exists(self.out_dir()))
 
+    def test_lost_access_control_needs_review_and_leaves_no_live_route_or_key(self):
+        # Who may pass the ACL is unknown (its group names a consumer the input lacks), so even with --include-secrets
+        # neither a working key nor a forwarding route may reach the files that Ferrum loads.
+        path = os.path.join(self.temp.name, "kong.yaml")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("""_format_version: "3.0"
+services:
+- name: s
+  url: http://s.internal:8080
+  routes: [{name: guarded, paths: [/guarded], plugins: [{name: key-auth}, {name: acl, config: {deny: [suspended]}}]}]
+consumers:
+- {username: alice, keyauth_credentials: [{key: test-only-key-alice-0001}]}
+acls: [{consumer: nobody, group: suspended}]
+""")
+        out = self.out_dir()
+        code, stdout, stderr = run_cli("convert", "--from", "kong", path, "--out", out, "--include-secrets")
+        self.assertEqual(code, 4, stderr)
+        resources = yaml.safe_load(self.read(out, "resources.yaml"))
+        self.assertEqual([p["labels"]["ferrum-migration/status"] for p in resources["proxies"]], ["refused"])
+        self.assertEqual([p["config"]["status_code"] for p in resources["plugin_configs"]
+                          if p["plugin_name"] == "request_termination"], [503])
+        report = json.loads(self.read(out, "migration-report.json"))
+        self.assertEqual((report["summary"]["migrated_routes"], report["summary"]["credentials_emitted"]), (0, 0))
+        for text in (stdout, stderr, *(self.read(out, name) for name in OUTPUT_FILES)):
+            self.assertNotIn("test-only-key-alice-0001", text)
+
     def test_max_input_bytes(self):
         code, _out, _err = run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong",
                                    "--max-input-bytes", "64")
