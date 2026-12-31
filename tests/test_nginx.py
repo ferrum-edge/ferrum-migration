@@ -7,6 +7,7 @@ import os
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from helpers import answer, assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, \
     one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
@@ -115,6 +116,218 @@ class NginxSemanticsTest(unittest.TestCase):
             }
         """)
         self.assertEqual(one_proxy(self, result.config, "/x")["labels"]["ferrum-migration/status"], "refused")
+
+    def _include_lines(self, report):
+        """Lines of the includes reported as not followed; each is an error of its own."""
+        found = [c for c in report.caveats if c.code == "nginx-include-not-followed"]
+        self.assertEqual({c.severity for c in found} - {"error"}, set())
+        return [c.ref for c in found]
+
+    def test_stock_nginx_conf_reports_the_site_files_it_does_not_read(self):
+        # Debian's nginx.conf: every server is in an included file, so the output is empty.
+        result, report, _ = nginx("""
+            user www-data;
+            include /etc/nginx/modules-enabled/*.conf;
+            events { worker_connections 768; }
+            http {
+                include /etc/nginx/mime.types;
+                include /etc/nginx/conf.d/*.conf;
+                include /etc/nginx/sites-enabled/*;
+            }
+        """)
+        self.assertEqual(result.config["proxies"], [])
+        self.assertEqual(self._include_lines(report), ["nginx include (line 7)", "nginx include (line 8)"])
+        assumed = [c for c in report.caveats if c.code == "nginx-include-assumed"]
+        self.assertEqual([c.severity for c in assumed], ["info"])
+        self.assertIn("Line(s) 3, 6.", assumed[0].message)
+
+    def test_include_that_is_not_followed_is_reported_in_every_block(self):
+        served = "location /x { proxy_pass http://a.internal:1; }"
+        for name, text in (
+                ("main", "include x.conf; http { server { listen 80; %s } }" % served),
+                ("http", "http { include x.conf; server { listen 80; %s } }" % served),
+                ("http without server", "http { include x.conf; }"),
+                ("bare file", "include x.conf; server { listen 80; %s }" % served),
+                ("bare file without server", "include x.conf;"),
+                ("server", "http { server { listen 80; include x.conf; %s } }" % served),
+                ("server without location", "http { server { listen 80; include x.conf; } }"),
+                ("location", "http { server { listen 80; location /x { include x.conf; } } }"),
+                ("nested location", "http { server { listen 80; location /x { location /x/y { include x.conf; } } } }"),
+                ("if", "http { server { listen 80; if ($host = a) { include x.conf; } %s } }" % served),
+                ("limit_except", "http { server { listen 80; location /x { limit_except GET { include x.conf; } } } }"),
+                ("unused upstream", "http { upstream u { server a:1; include x.conf; } server { listen 80; %s } }"
+                 % served)):
+            with self.subTest(name):
+                _result, report, _ = nginx(text)
+                self.assertEqual(self._include_lines(report), ["nginx include (line 1)"])
+
+    def test_upstream_with_an_include_refuses_its_routes(self):
+        # The file may hold more servers or another balancing method, so the visible servers are not the pool.
+        result, report, _ = nginx("""
+            upstream u { server a.internal:1; include peers.conf; }
+            server { listen 80; location /x { proxy_pass http://u; } }
+        """)
+        self.assertEqual(one_proxy(self, result.config, "/x")["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(result.config["upstreams"], [])
+        self.assertEqual(self._include_lines(report), ["nginx include (line 2)"])
+
+    def test_upstream_with_an_include_is_read_once(self):
+        locations = "".join(f"location /r{number} {{ proxy_pass http://u; }} " for number in range(5))
+        with mock.patch("ferrum_migration.util.split_host_port", wraps=util.split_host_port) as split:
+            result, _report, _ = nginx("upstream u { server a.internal:1; include peers.conf; } "
+                                       f"server {{ listen 80; {locations} }}")
+        self.assertEqual([call.args[0] for call in split.call_args_list].count("a.internal:1"), 1)
+        self.assertEqual({one_proxy(self, result.config, f"/r{number}")["labels"]["ferrum-migration/status"]
+                          for number in range(5)}, {"refused"})
+
+    def test_include_that_can_hide_nothing_is_only_an_info(self):
+        for text in ("include /etc/nginx/modules-enabled/*.conf; http { %s }",
+                     "include /etc/nginx/modules-enabled/*.conf; %s", "include mime.types; %s",
+                     "include /usr/share/nginx/modules/*.conf; http { %s }",
+                     "http { include mime.types; %s }", "http { types { include extra.types; } %s }",
+                     "events { include events.conf; } http { %s }",
+                     "http { map $http_a $b { include a.map; } %s }", "http { geo $g { include geo.conf; } %s }",
+                     "http { split_clients $arg_a $s { include split.conf; } %s }"):
+            with self.subTest(text=text):
+                served = "server { listen 80; location /x { proxy_pass http://a.internal:1; } }"
+                result, report, _ = nginx(text % served)
+                self.assertEqual(live_routes(result.config), [("/x", [])])
+                self.assertEqual(self._include_lines(report), [])
+                self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-include-assumed"], ["info"])
+        message = next(c.message for c in nginx("include x.conf; server { listen 80; }")[1].caveats
+                       if c.code == "nginx-include-not-followed")
+        self.assertIn("The include at the top level was not followed", message)
+        # The names count only where the packages use them: elsewhere the file can hold anything.
+        for text in ("http { include /etc/nginx/modules-enabled/*.conf; }", "include mime.types; http { }",
+                     "include /etc/nginx/conf.d/modules/*.conf; http { }"):
+            with self.subTest(text=text):
+                self.assertEqual(self._include_lines(nginx(text)[1]), ["nginx include (line 1)"])
+        for target in ("/etc/nginx/conf.d/modules/access.conf", "/etc/nginx/conf.d/modules/*.conf", "modules/*.conf",
+                       "/etc/nginx/modules-enabled/access.conf", "/srv/modules-enabled/*.conf"):
+            with self.subTest(target=target):  # it may hold "deny all;" for every server
+                result, report, _ = nginx("include %s; server { listen 80; location /x { proxy_pass "
+                                          "http://a.internal:1; } }" % target)
+                self.assertEqual(live_routes(result.config), [])
+                self.assertEqual(self._include_lines(report), ["nginx include (line 1)"])
+
+    def test_blocks_outside_http_are_reported(self):
+        for text, ref in (("stream { server { listen 53; proxy_pass a:53; } }", "nginx stream (line 1)"),
+                          ("mail { server { listen 25; } }", "nginx mail (line 1)"),
+                          ("http { } server { listen 80; return 200; }", "nginx server (line 1)")):
+            with self.subTest(text=text):
+                _result, report, _ = nginx(text)
+                self.assertEqual([c.ref for c in report.caveats if c.code == "nginx-context-unsupported"
+                                  and c.severity == "error"], [ref])
+
+    def test_two_includes_on_one_line_of_a_block_are_one_entry(self):
+        _result, report, _ = nginx("http { include a.conf; include b.conf; }\nserver { listen 80; include c.conf; }")
+        self.assertEqual(self._include_lines(report), ["nginx include (line 1)", "nginx include (line 2)"])
+
+    def test_variable_that_the_input_defines_is_not_the_built_in_one(self):
+        # NGINX lets map, geo, set and named groups define $http_region; it is then no request header.
+        use = "proxy_set_header X-Region $http_region;"
+        for name, http, server, location in (
+                ("map", "map $host $http_region { default east; }", "", use),
+                ("map with an include", "map $host $http_region { include sites.map; default east; }", "", use),
+                ("upper case", "map $host $HTTP_Region { default east; }", "", use),
+                ("braces", "map $host $http_region { default east; }", "", use.replace("http_region", "{http_region}")),
+                ("geo", "geo $http_region { default east; }", "", use),
+                ("geo of an address", "geo $arg_ip $http_region { default east; }", "", use),
+                ("split_clients", "split_clients $arg_id $http_region { 50% a; * b; }", "", use),
+                ("set", "", "set $http_region east;", use),
+                ("set in the location", "", "", "set $http_region east; " + use),
+                ("server_name", "", "server_name ~^(?<http_region>[a-z]+)[.]example[.]test$;", use),
+                ("rewrite", "", "", "rewrite ^/(?<http_region>[a-z]+)$ /b break; " + use),
+                ("if", "", "if ($arg_a ~* '^(?<http_region>[a-z]+)$') { return 403; }", use),
+                ("map pattern", "map $arg_a $b { ~^(?<http_region>[a-z]+)$ x; default y; }", "", use),
+                ("proxy_redirect", "", "proxy_redirect '~^http://(?<http_region>[a-z]+)/' /;", use)):
+            with self.subTest(name):
+                result, report, _ = nginx("http { %s server { listen 80; %s location = /x { proxy_pass "
+                                          "http://a.internal:1; %s } } }" % (http, server, location))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn("route-refused", codes(report, "error"))
+                self.assertNotIn("header.region", json.dumps(result.config))
+        result, _report, _ = nginx("server { listen 80; location ~ '^/(?P<http_region>[a-z]+)/x$' { proxy_pass "
+                                   "http://a.internal:1; %s } }" % use)
+        self.assertEqual(live_routes(result.config), [])
+        # NGINX has one set of variables for all servers and locations.
+        for other in ("proxy_cookie_flags ~^(?<http_region>.+)$ secure;",
+                      "proxy_cookie_path ~^/(?<http_region>.+)$ /;", "proxy_cookie_domain ~^(?<http_region>.+)$ a;"):
+            with self.subTest(other=other):
+                result, _report, _ = nginx("server { listen 80; location @other { proxy_pass http://b.internal:1; %s } "
+                                           "location = /x { proxy_pass http://a.internal:1; %s } }" % (other, use))
+                self.assertEqual(live_routes(result.config), [])
+        for other in ("rewrite ^/(?<http_region>[a-z]+)$ /b break;",
+                      "if ($arg_a ~* '^(?<http_region>[a-z]+)$') { return 403; }",
+                      "server_name ~^(?<http_region>[a-z]+)[.]example[.]test$;"):
+            with self.subTest(other=other):
+                result, _report, _ = nginx("http { server { listen 80; server_name a.example; location = /x { "
+                                           "proxy_pass http://a.internal:1; %s } } server { listen 81; %s } }"
+                                           % (use, other))
+                self.assertNotIn("header.region", json.dumps(result.config))
+        # A header that nothing in the input defines is still the request's own: a named group in other text is no
+        # pattern, the rows of a map are no directives, and stream and mail have variables of their own.
+        for outside, http, server in (
+                ("", "map $host $http_other { default east; }", ""),
+                ("", "", "add_header X-Debug '(?<http_region>east)';"),
+                ("", "map $arg_command $command { set $http_region; default east; }", ""),
+                ("", "map $arg_command $command { '(?<http_region>east)' a; default b; }", ""),
+                ("stream { map $ssl_preread_server_name $http_region { default east; } }", "", ""),
+                ("mail { server { listen 25; set $http_region east; } }", "", "")):
+            with self.subTest(outside=outside, http=http, server=server):
+                result, _report, _ = nginx("%s http { %s server { listen 80; %s location = /x { proxy_pass "
+                                           "http://a.internal:1; %s } } }" % (outside, http, server, use))
+                self.assertEqual(live_routes(result.config), [("=/x", [])])
+                self.assertIn("header.region", json.dumps(result.config))
+
+    def test_dollar_sign_in_literal_text_is_not_a_variable(self):
+        # NGINX compares a location as it is written, also when the input defines a variable of that name.
+        for own in ("", "map $host $metadata { default x; }"):
+            for location, path in (("= /odata/$metadata", "/odata/$metadata"),
+                                   ("^~ /odata/$metadata", "/odata/$metadata"),
+                                   ("/odata/$metadata/", "/odata/$metadata/x")):
+                with self.subTest(own=own, location=location):
+                    result, _report, _ = nginx(
+                        "http { %s server { listen 80; server_name a.example; location %s { deny all; } "
+                        "location /odata/ { proxy_pass http://b.internal:1; } } }" % (own, location))
+                    self.assertEqual(answer(result.config, "a.example", path), "terminated")
+                    self.assertEqual(answer(result.config, "a.example", "/odata/x"), "migrated")
+                    self.assertNotIn("$input", json.dumps(result.config))
+
+    def test_own_http_host_is_not_the_clients_host(self):
+        for http, preserved in (("", True), ("map $uri $http_host { default internal.example; }", False)):
+            with self.subTest(http=http):
+                result, report, _ = nginx("http { %s server { listen 80; location = /x { proxy_pass "
+                                          "http://a.internal:1; proxy_set_header Host $http_host; } } }" % http)
+                self.assertEqual(one_proxy(self, result.config, "=/x")["preserve_host_header"], preserved)
+                self.assertEqual("nginx-host-override" in codes(report, "warning"), not preserved)
+
+        # A redirect to the input's own $http_host is not the upgrade to HTTPS of the same host.
+        for http, folded in (("", True), ("map $uri $http_host { default other.example; }", False)):
+            for block in ("return 301 https://$http_host$request_uri;",
+                          "location / { return 301 https://$http_host$request_uri; }"):
+                with self.subTest(http=http, block=block):
+                    _result, report, _ = nginx(
+                        "http { %s server { listen 443 ssl; ssl_certificate a; ssl_certificate_key b; server_name "
+                        "a.example; location / { proxy_pass http://a.internal:1; } } server { listen 80; server_name "
+                        "a.example; %s } }" % (http, block))
+                    self.assertEqual("nginx-redirect-refused" in codes(report, "error"), not folded)
+
+    def test_every_use_of_an_own_variable_is_refused_or_reported(self):
+        plain = "location = /x { proxy_pass http://a.internal:1; %s }"
+        for prefix in ("arg", "cookie", "http"):
+            for block in (plain % "proxy_set_header X-A $V;", plain % "add_header X-A $V;",
+                          plain % "limit_req zone=z;", plain % "if ($V) { return 403; }",
+                          "location = /x { return 200 $V; }", "location = /x { return 302 https://$V/; }",
+                          "location = /x { proxy_pass http://$V; }"):
+                with self.subTest(prefix=prefix, block=block):
+                    text = ("http { map $host $V { include x.map; default 1; } limit_req_zone $V zone=z:1m rate=5r/s; "
+                            "server { listen 80; %s } }" % block).replace("$V", f"${prefix}_x")
+                    result, report, _ = nginx(text)
+                    self.assertTrue(live_routes(result.config) == [] or codes(report, "error")
+                                    or "nginx-add-header" in codes(report, "warning"), codes(report))
+                    for built_in in ("header.x", "query.x", "cookie.x", "$input"):
+                        self.assertNotIn(built_in, json.dumps(result.config))
 
     def test_lua_blocks_rejected(self):
         with self.assertRaises(InputError):

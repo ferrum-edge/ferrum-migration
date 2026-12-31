@@ -2220,6 +2220,135 @@ class IstioAuditFixesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
 
 
+class IstioUnreadableSettingTest(unittest.TestCase):
+    """A TLS mode or a match condition the converter does not know refuses the route."""
+
+    def _convert(self, match=None, tls=None, more=()):
+        files = {"serverCertificate": "/etc/synthetic/tls.crt", "privateKey": "/etc/synthetic/tls.key"}
+        server = {"port": {"number": 80, "name": "http", "protocol": "HTTP"}, "hosts": ["*"]} if tls is None else {
+            "port": {"number": 443, "name": "https", "protocol": "HTTPS"}, "hosts": ["*"], "tls": {**files, **tls}}
+        result, report, _ = migrate("istio", yaml.safe_dump_all([
+            {"apiVersion": "networking.istio.io/v1", "kind": "Gateway", "metadata": {"name": "gw", "namespace": "a"},
+             "spec": {"selector": {"istio": "ingressgateway"}, "servers": [server]}},
+            {"apiVersion": "networking.istio.io/v1", "kind": "VirtualService",
+             "metadata": {"name": "v", "namespace": "a"},
+             "spec": {"hosts": ["shop.example.test"], "gateways": ["gw"], "http": [
+                 {"match": [{"uri": {"prefix": "/cart"}}] if match is None else match,
+                  "route": [{"destination": {"host": "app.a.svc.cluster.local", "port": {"number": 80}}}]},
+                 *more]}}]))
+        return result.config, report, " ".join(c.message for c in report.caveats if c.code == "route-refused")
+
+    def test_server_tls_mode_is_only_simple_when_it_says_so(self):
+        for tls, reason in (({"mode": "s3cr3t"}, "TLS mode is not one that Istio knows"),
+                            ({"mode": 5}, "TLS mode is not one that Istio knows"),
+                            ({"mode": "istio_mutual"}, "TLS mode ISTIO_MUTUAL is not migrated"),
+                            # istio/api: PASSTHROUGH = 0, the protobuf default
+                            ({}, "TLS mode PASSTHROUGH (Istio's default"),
+                            ({"mode": None}, "TLS mode PASSTHROUGH (Istio's default")):
+            with self.subTest(tls=tls):
+                config, report, refusals = self._convert(tls=tls)
+                self.assertEqual(live_routes(config), [])
+                self.assertIn(reason, refusals)
+                self.assertIn("istio-server-tls", codes(report, "error"))
+                self.assertNotIn("s3cr3t", str(report.caveats).lower())
+        for mode in ("SIMPLE", "simple"):
+            with self.subTest(mode=mode):
+                config, report, _refusals = self._convert(tls={"mode": mode})
+                self.assertEqual(live_routes(config), [("/cart", ["shop.example.test"])])
+                self.assertNotIn("istio-server-tls", codes(report))
+
+    def test_match_condition_that_cannot_be_read_refuses_the_route(self):
+        uri = {"uri": {"prefix": "/cart"}}
+        for match, reason in (
+                ([{**uri, "futureField": {"exact": "secret-value"}}], "field(s) futureField"),
+                ([{**uri, "futureField": False}], "field(s) futureField"),
+                ([{"uri": "/cart"}], "a uri value of the wrong type"),
+                ([{"uri": {"prefix": 5}}], "a uri value that is not a string"),
+                ([{"uri": {"exact": ["/cart"]}}], "a uri value that is not a string"),
+                ([{**uri, "method": "GET"}], "a method value of the wrong type"),
+                ([{**uri, "port": "https"}], "a port that is not a number"),
+                ([{**uri, "port": False}], "a port that is not a number"),
+                ([{**uri, "headers": False}], "a headers value of the wrong type"),
+                ([{**uri, "headers": []}], "a headers value of the wrong type"),
+                ([{**uri, "withoutHeaders": 0}], "a withoutHeaders value of the wrong type"),
+                ([{**uri, "queryParams": "a"}], "a queryParams value of the wrong type"),
+                ([{**uri, "sourceNamespace": []}], "a sourceNamespace value of the wrong type"),
+                ([{**uri, "ignoreUriCase": "yes"}], "a ignoreUriCase value of the wrong type"),
+                ([{**uri, "ignoreUriCase": 0}], "a ignoreUriCase value of the wrong type"),
+                ([{"uri": False}], "a uri value of the wrong type"),
+                (["/cart"], "an entry that is not a mapping"), ([None], "an entry that is not a mapping"),
+                ({}, "an entry that is not a mapping")):
+            with self.subTest(match=match):
+                config, _report, refusals = self._convert(match)
+                self.assertEqual(live_routes(config), [])
+                self.assertIn(reason, refusals)
+                self.assertNotIn("secret-value", refusals)
+        # An empty prefix is Istio's "/"; an unset one is no condition either.
+        for prefix in ("", None):
+            self.assertEqual(live_routes(self._convert([{"uri": {"prefix": prefix}}])[0]),
+                             [("/", ["shop.example.test"])])
+        # Known fields without an effect on the requests, and unset ones, change nothing.
+        config, _report, _refusals = self._convert([{**uri, "name": "n", "statPrefix": "s", "port": 80,
+                                                    "futureField": None, "otherField": ""}])
+        self.assertEqual(live_routes(config), [("/cart", ["shop.example.test"])])
+
+
+class IstioUnknownPathTest(IstioUnreadableSettingTest):
+    """A path that cannot be read could be any path, so it takes the later routes of the host with it."""
+
+    test_server_tls_mode_is_only_simple_when_it_says_so = None
+    test_match_condition_that_cannot_be_read_refuses_the_route = None
+
+    def test_later_routes_are_refused_too(self):
+        later = {"match": [{"uri": {"exact": "/orders"}}],
+                 "route": [{"destination": {"host": "b.a.svc.cluster.local", "port": {"number": 80}}}]}
+        for uri in ({"exact": 5}, {"exact": ["/orders"]}, {"prefix": False}, {"prefix": 0}, {"prefix": []},
+                    {"regex": {}}, "/orders", False):
+            with self.subTest(uri=uri):
+                config, report, refusals = self._convert([{"uri": uri}], more=[later])
+                self.assertEqual(live_routes(config), [])
+                self.assertIn("No placeholder was emitted for it", refusals)
+                self.assertIn("route-refused", codes(report, "error"))
+        self.assertEqual(live_routes(self._convert([{"uri": {"exact": "/cart"}}], more=[later])[0]),
+                         [("=/cart", ["shop.example.test"]), ("=/orders", ["shop.example.test"])])
+
+    def test_null_matcher_is_not_set(self):
+        for uri, path in (({"prefix": None, "exact": "/healthz"}, "=/healthz"),
+                          ({"prefix": None, "regex": "/a[0-9]"}, "~/a[0-9]"), ({"exact": None, "prefix": "/a"}, "/a")):
+            with self.subTest(uri=uri):
+                self.assertEqual(live_routes(self._convert([{"uri": uri}])[0]), [(path, ["shop.example.test"])])
+        later = {"match": [{"uri": {"exact": "/orders"}}],
+                 "route": [{"destination": {"host": "b.a.svc.cluster.local", "port": {"number": 80}}}]}
+        config, _report, refusals = self._convert([{"uri": {"exact": "/a", "prefix": "/"}}], more=[later])
+        self.assertEqual(live_routes(config), [])
+        self.assertIn("a uri with more than one value", refusals)
+        method = {"exact": "GET", "prefix": "P"}
+        self.assertEqual(live_routes(self._convert([{"uri": {"exact": "/a"}, "method": method}])[0]), [])
+
+    def test_destination_tls_of_the_wrong_type_is_not_no_tls(self):
+        rule = {"apiVersion": "networking.istio.io/v1", "kind": "DestinationRule",
+                "metadata": {"name": "d", "namespace": "a"}, "spec": {"host": "app.a.svc.cluster.local"}}
+        gateway = {"apiVersion": "networking.istio.io/v1", "kind": "Gateway", "metadata": {"name": "gw"}, "spec": {
+            "selector": {"istio": "ingressgateway"},
+            "servers": [{"port": {"number": 80, "name": "http", "protocol": "HTTP"}, "hosts": ["*"]}]}}
+        service = {"apiVersion": "networking.istio.io/v1", "kind": "VirtualService", "metadata": {"name": "v"},
+                   "spec": {"hosts": ["*"], "gateways": ["gw"], "http": [
+                       {"route": [{"destination": {"host": "app.a.svc.cluster.local", "port": {"number": 80}}}]}]}}
+        tls = {"mode": "SIMPLE"}
+        for policy, live in ((False, 0), ("SIMPLE", 0), ({"tls": False}, 0), ({"tls": "SIMPLE"}, 0),
+                             ({"portLevelSettings": "x"}, 0), ({"portLevelSettings": ["x"]}, 0),
+                             ({"portLevelSettings": [{"port": 80, "tls": tls}]}, 0),
+                             ({"portLevelSettings": [{"tls": tls}]}, 0),
+                             ({"portLevelSettings": {"port": {"number": 80}, "tls": tls}}, 0),
+                             ({"portLevelSettings": None}, 1), ({"portLevelSettings": []}, 1),
+                             ({"portLevelSettings": [{"port": {"number": 80}, "tls": tls}]}, 1),
+                             (None, 1), ({"tls": None}, 1), ({"tls": {"mode": "SIMPLE"}}, 1)):
+            with self.subTest(policy=policy):
+                rule["spec"]["trafficPolicy"] = policy
+                result, _report, _ = migrate("istio", yaml.safe_dump_all([gateway, service, rule]))
+                self.assertEqual(len(live_routes(result.config)), live)
+
+
 class IstioVirtualServiceExportTest(unittest.TestCase):
     # A VirtualService is only visible to gateway proxies in namespaces it is exported to; the gateway pods'
     # namespace is not in the input, so a restricted exportTo cannot be proven to reach the ingress gateway.

@@ -22,6 +22,7 @@ import datetime as _dt
 import errno
 import json
 import os
+import re
 import signal
 import stat
 import sys
@@ -202,8 +203,32 @@ _BoundedLoader.add_constructor("tag:yaml.org,2002:timestamp",
                                lambda loader, node: loader.construct_scalar(node))
 
 
+def _checked_scalar(construct):
+    """PyYAML's bool, int and float constructors raise ValueError, KeyError or IndexError for text that is no such
+    value (``0x_``, ``!!int abc``, more digits than Python converts)."""
+    def checked(loader, node):
+        try:
+            return construct(loader, node)
+        except (ValueError, LookupError, OverflowError):
+            raise InputError(f"invalid YAML scalar at line {node.start_mark.line + 1}, "
+                             f"column {node.start_mark.column + 1}") from None
+    return checked
+
+
+for _tag in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:int", "tag:yaml.org,2002:float"):
+    _BoundedLoader.add_constructor(_tag, _checked_scalar(yaml.SafeLoader.yaml_constructors[_tag]))
+
+
+#: The line breaks of YAML 1.1, which ``yaml`` also counts.
+_LINE_BREAK = re.compile("\r\n|[\n\r\x85\u2028\u2029]")
+
+
 def load_yaml(text: str, limits: Limits, allow_multi: bool) -> list[Any]:
-    loader = _BoundedLoader(text)
+    try:
+        loader = _BoundedLoader(text)
+    except yaml.reader.ReaderError as exc:  # raised before anything is parsed
+        line = len(_LINE_BREAK.findall(text, 0, exc.position)) + 1
+        raise InputError(f"character that is not allowed in YAML at line {line}") from None
     loader._limits = limits
     loader._aliases = 0
     loader._nodes = 0
@@ -225,6 +250,8 @@ def load_yaml(text: str, limits: Limits, allow_multi: bool) -> list[Any]:
         raise InputError(f"YAML syntax error{where}: {sanitize_parser_message(exc.problem)}") from None
     except yaml.YAMLError:
         raise InputError("invalid YAML") from None
+    except (ValueError, OverflowError):  # the scanner: an escape beyond Unicode, a %YAML version of 5000 digits
+        raise InputError(f"invalid YAML value at line {loader.line + 1}") from None
     except RecursionError:
         raise InputError("YAML nesting is too deep") from None
     finally:
@@ -267,6 +294,8 @@ def load_json(text: str) -> Any:
         raise InputError(
             f"JSON syntax error at line {exc.lineno}, column {exc.colno}: {sanitize_parser_message(exc.msg)}"
         ) from None
+    except ValueError:  # Python converts at most 4300 digits
+        raise InputError("JSON number has too many digits") from None
     except RecursionError:
         raise InputError("JSON nesting is too deep") from None
 
@@ -276,8 +305,14 @@ def load_toml(text: str) -> Any:
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
         raise InputError(f"TOML syntax error: {sanitize_parser_message(str(exc))}") from None
+    except ValueError:  # Python converts at most 4300 digits
+        raise InputError("TOML number has too many digits") from None
     except RecursionError:
         raise InputError("TOML nesting is too deep") from None
+
+
+#: More than any setting needs; every such number can be written in decimal.
+_MAX_INT_BITS = 4096
 
 
 def _check_string(text: str, limit: int, what: str) -> None:
@@ -289,8 +324,14 @@ def _check_string(text: str, limit: int, what: str) -> None:
         raise InputError(f"{what} exceeds the string-size limit")
 
 
+def _check_int(value: int) -> None:
+    # Python refuses to write a number of more than 4300 digits, which a hexadecimal YAML or TOML value can have.
+    if value.bit_length() > _MAX_INT_BITS:
+        raise InputError("a number has too many digits")
+
+
 def check_tree(obj: Any, limits: Limits) -> Any:
-    """Enforce visit/depth/string budgets and normalize date/time values to strings."""
+    """Enforce visit/depth/string/number budgets and normalize date/time values to strings."""
     visits = 0
 
     def normalize(value: Any) -> Any:
@@ -311,6 +352,8 @@ def check_tree(obj: Any, limits: Limits) -> Any:
             for key in list(node.keys()):
                 if isinstance(key, str):
                     _check_string(key, limits.max_string_bytes, "a mapping key")
+                elif isinstance(key, int):
+                    _check_int(key)
                 value = normalize(node[key])
                 if value is not node[key]:
                     node[key] = value
@@ -323,6 +366,8 @@ def check_tree(obj: Any, limits: Limits) -> Any:
                 stack.append((normalized, depth + 1))
         elif isinstance(node, str):
             _check_string(node, limits.max_string_bytes, "a string value")
+        elif isinstance(node, int):
+            _check_int(node)
     return root
 
 

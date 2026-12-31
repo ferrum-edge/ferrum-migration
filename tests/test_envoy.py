@@ -658,6 +658,55 @@ class EnvoyPrefixSemanticsTest(unittest.TestCase):
         self.assertNotIn("route-refused", codes(report))
 
 
+    def test_path_that_is_not_a_string_refuses_the_route(self):
+        for match in ({"prefix": 5}, {"prefix": False}, {"prefix": 0}, {"prefix": []}, {"path": ["/a"]},
+                      {"path_separated_prefix": True}, {"safe_regex": {"regex": 5}}, {"safe_regex": {}}):
+            with self.subTest(match=match):
+                result, report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap(match)))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn("the path to match is not a string",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+        result, _report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap({"prefix": ""})))
+        self.assertEqual(live_routes(result.config), [("/", [])])
+
+    def test_null_matcher_is_not_set(self):
+        for match, path in (({"prefix": None, "path": "/healthz"}, "=/healthz"),
+                            ({"prefix": None, "path_separated_prefix": "/a"}, "/a"),
+                            ({"path": None, "safe_regex": {"regex": "/a[0-9]"}}, "~/a[0-9]")):
+            with self.subTest(match=match):
+                result, _report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap(match)))
+                self.assertEqual(live_routes(result.config), [(path, [])])
+        for match, reason in (({"prefix": "/", "path": "/a"}, "sets more than one path"),
+                              ({"path": "/a", "safe_regex": {"regex": "/b"}}, "sets more than one path"),
+                              ({"safe_regex": None, "path_separated_prefix": "/a", "connect_matcher": {}},
+                               "sets more than one path"),
+                              ({"prefix": "/a", "path_match_policy": {"name": "t"}}, "sets more than one path"),
+                              ({"prefix": None}, "route match type is not supported")):
+            with self.subTest(match=match):
+                result, report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap(match)))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn(reason, " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+
+    def test_condition_of_the_wrong_type_refuses_the_route(self):
+        for key, value in (("headers", False), ("headers", {}), ("query_parameters", 0), ("dynamic_metadata", ""),
+                           ("tls_context", [])):
+            with self.subTest(key=key, value=value):
+                result, report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap({"path": "/a", key: value})))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn(f"{key} in the route match has a value of the wrong type",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+        result, _report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap({"path": "/a", "headers": []})))
+        self.assertEqual(live_routes(result.config), [("=/a", [])])
+
+    def test_route_that_is_not_a_mapping_keeps_later_routes_from_its_requests(self):
+        later = {"name": "r", "match": {"path": "/a"}, "route": {"cluster": "c"}}
+        for entry in ("deny", None, 5):
+            with self.subTest(entry=entry):
+                result, report, _plan = migrate("envoy", yaml.safe_dump(bootstrap_with_routes([entry, later])))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn("route-refused", codes(report, "error"))
+
+
 class EnvoyHardeningTest(unittest.TestCase):
     def test_optional_downstream_validation_context_is_not_dropped(self):
         doc = minimal_bootstrap({"path_separated_prefix": "/api"})

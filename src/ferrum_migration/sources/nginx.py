@@ -1,8 +1,9 @@
 """NGINX OSS ``http {}`` reverse-proxy configuration to the IR.
 
 The parser is a small, bounded tokenizer for the nginx configuration grammar.
-``include`` directives are never followed (only well-known ``mime.types`` and
-Debian ``proxy_params`` are recognized by name); Lua/Perl/JS blocks are refused.
+``include`` directives are never followed, and each is reported. Only well-known
+files are recognized by name (``mime.types``, Debian ``proxy_params``, the
+distributions' module directories); Lua/Perl/JS blocks are refused.
 Only ``http`` reverse proxying (``proxy_pass``/``grpc_pass``/``return``) is
 migrated; ``stream``/``mail`` contexts and static file serving are reported.
 """
@@ -11,7 +12,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field, replace
 
 from .. import matching, util
@@ -156,6 +157,100 @@ def parse(text: str, limits: Limits) -> list[Directive]:
     return block(0)
 
 
+# --------------------------------------------------------------- variables
+
+#: A variable reference. NGINX lowercases variable names.
+VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))", re.ASCII)
+#: A named group in a regular expression, which NGINX makes a variable too.
+NAMED_GROUP = re.compile(r"\(\?P?[<'](\w+)[>']", re.ASCII)
+#: Directives whose first argument is a variable that they define, such as set, auth_request_set and js_set.
+DEFINES_VARIABLE = re.compile(r"set|set_\w+|\w+_set|js_var")
+#: The blocks of the ``http`` configuration that hold directives. The rows of a ``map`` or ``types`` block are data, and
+#: ``stream`` and ``mail`` have variables of their own.
+DIRECTIVE_BLOCKS = frozenset({"http", "server", "location", "if", "limit_except"})
+#: Written in place of the ``$`` of a variable that the input defines itself, so that no code takes it for the
+#: built-in variable of the same name. NGINX configurations cannot hold it: names are letters, digits and ``_``.
+OWN_VARIABLE = "$input:"
+
+
+def _own_variables(directives: list[Directive]) -> dict[str, Directive | None]:
+    """The variables that the input defines: name to its ``map`` block, or None if anything else sets the value."""
+    found: dict[str, Directive | None] = {}
+
+    def define(argument: str, source: Directive | None = None) -> None:
+        match = VARIABLE.fullmatch(argument)
+        if match:
+            name = (match[1] or match[2]).lower()
+            found[name] = source if name not in found else None
+
+    def visit(items: list[Directive]) -> None:
+        for directive in items:
+            name, args = directive.name, directive.args
+            for text in _patterns(directive):
+                for match in NAMED_GROUP.finditer(text):
+                    found[match[1].lower()] = None
+            if name in ("map", "split_clients", "keyval") and len(args) > 1:
+                define(args[1], directive if name == "map" else None)
+            elif name == "geo" and args:
+                define(args[-1])
+            elif DEFINES_VARIABLE.fullmatch(name) and args:
+                define(args[0])
+            elif name == "geoip2":
+                for entry in directive.block or []:
+                    define(entry.name)
+            if name in DIRECTIVE_BLOCKS:
+                visit(directive.block or [])
+
+    visit(directives)
+    return found
+
+
+def _patterns(directive: Directive) -> list[str]:
+    """The regular expressions of a directive whose named groups NGINX makes variables (``ngx_http_regex_compile``)."""
+    name, args = directive.name, directive.args
+    if name == "rewrite":
+        return args[:1]
+    if name == "map":
+        return [entry.name for entry in directive.block or [] if entry.name.startswith("~")]
+    if name == "location":
+        return args if args and args[0].startswith("~") else []
+    if name == "if":
+        return args if not {"~", "~*", "!~", "!~*"}.isdisjoint(args) else []
+    if name in ("server_name", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path", "proxy_cookie_flags"):
+        return [arg for arg in args if arg.startswith("~")]
+    return []
+
+
+def _mark_own_variables(directives: list[Directive], names: Collection[str]) -> None:
+    """Rewrite the uses of ``names`` in place (``OWN_VARIABLE``) where the translator gives a variable a meaning.
+
+    A map, geo or set may define a name with a built-in prefix, such as ``$http_region``, and NGINX then uses that value
+    and not the request's header (``ngx_http_variables_init_vars``). Only the value of a request header, the target of a
+    ``return`` and what a map reads and returns are rewritten. Everything else stays as written: a location, a pattern
+    or a map key is plain text to NGINX even with a ``$`` in it, and in other values the translator refuses or reports
+    any variable, or reads only those that NGINX does not let the input define, such as ``$remote_addr``.
+    """
+    def mark(match: re.Match) -> str:
+        name = (match[1] or match[2]).lower()
+        return OWN_VARIABLE + name if name in names else match[0]
+
+    def rewrite(directive: Directive, position: int) -> None:
+        if 0 <= position < len(directive.args):
+            directive.args[position] = VARIABLE.sub(mark, directive.args[position])
+
+    for directive in directives:
+        if directive.name in ("proxy_set_header", "grpc_set_header"):
+            rewrite(directive, 1)
+        elif directive.name == "return":
+            rewrite(directive, len(directive.args) - 1)
+        elif directive.name == "map":
+            rewrite(directive, 0)
+            for entry in directive.block or []:
+                rewrite(entry, 0)
+        elif directive.name in DIRECTIVE_BLOCKS:
+            _mark_own_variables(directive.block or [], names)
+
+
 # ------------------------------------------------------------------ scopes
 
 INHERITED_ARRAYS = {"proxy_set_header", "grpc_set_header", "allow", "deny", "add_header", "proxy_hide_header",
@@ -213,6 +308,14 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
               "grpc_ssl_trusted_certificate", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_name",
               "grpc_ssl_server_name", "gzip", "gzip_types", "gzip_comp_level", "gzip_min_length",
               "gzip_proxied", "gzip_disable", "gzip_http_version"} | INHERITED_ARRAYS
+#: Blocks that can only hold entries of their own kind, which the converter does not migrate: an include there hides no
+#: server, route or access rule. A route that uses a variable of a ``map``, ``geo`` or ``split_clients`` block is
+#: refused or reported where it is used, with or without the include.
+DATA_BLOCKS = frozenset({"events", "types", "map", "geo", "split_clients"})
+#: Where the packages of Debian/Ubuntu (``modules-enabled``), RHEL/Fedora and Alpine (``modules``) keep the
+#: ``load_module`` lines that their stock nginx.conf includes at the top level.
+MODULE_INCLUDES = frozenset({"/etc/nginx/modules-enabled/*.conf", "modules-enabled/*.conf",
+                             "/usr/share/nginx/modules/*.conf", "/etc/nginx/modules/*.conf"})
 #: Limits for clients that NGINX can set lower than Ferrum: what Ferrum does with its default settings, and what to
 #: set (ferrum-edge ``docs/configuration.md``).
 CLIENT_LIMITS = {
@@ -376,6 +479,8 @@ class _Nginx:
         self.retry_routes: list[RouteSpec] = []
         #: Directives of SAFE_IGNORED in the input, named in one report entry.
         self.skipped_directives: set[str] = set()
+        #: Keys of the upstreams that hold an include, so that their routes are refused.
+        self.refused_upstreams: set[str] = set()
         #: Routes under a limit of CLIENT_LIMITS that is stricter than Ferrum's.
         self.client_limit_routes: list[tuple[RouteSpec, dict[str, int]]] = []
         #: Routes to an upstream block that carry NGINX's default 60s connect timeout, with the directive that sets it.
@@ -617,21 +722,73 @@ class _Nginx:
 
     # ----------------------------------------------------------------- run
 
+    def _report_includes(self, directives: list[Directive], context: str, assumed: list[int]) -> None:
+        """Report every ``include`` below ``context``: a block name, ``main`` for the top level of nginx.conf, or
+        ``file`` for that of a file without an ``http`` block. Such a file is usually one for ``conf.d``, which is read
+        in the ``http`` block, but it can also be a part of nginx.conf itself.
+
+        What an unread file configures is unknown: whole servers, or an access rule. So each such include is an error,
+        whether or not a route in this file is affected. The exceptions, whose lines are added to ``assumed``, are
+        files that by their well-known name or their place cannot hold anything that is migrated; ``apply`` reports
+        ``proxy_params``. An entry names a line, so includes on one line of a block share one. Nothing in a ``stream``
+        or ``mail`` block is migrated, which is an error of its own, so an include there has no entry.
+        """
+        for directive in directives:
+            if directive.name == "include":
+                target = directive.args[0] if directive.args else ""
+                base = target.rsplit("/", 1)[-1]
+                in_http = context in ("file", "http", "server", "location")
+                if in_http and base == "proxy_params":
+                    continue
+                if context in DATA_BLOCKS or (in_http and base == "mime.types") \
+                        or (context in ("main", "file") and target in MODULE_INCLUDES):
+                    assumed.append(directive.line)
+                    continue
+                where = "at the top level" if context in ("main", "file") else f"in the {safe_label(context, 40)} block"
+                self.report.error("nginx-include-not-followed", f"nginx include (line {directive.line})",
+                                  f"The include {where} was not followed, because the input is one file. Nothing that "
+                                  "the included files configure is in the output, for example servers, routes or "
+                                  "access rules.",
+                                  "Put the content of the files in place of the include line in a copy of the input "
+                                  "and convert again.")
+            elif directive.block and directive.name not in ("stream", "mail"):
+                self._report_includes(directive.block, directive.name, assumed)
+
     def run(self) -> Plan:
         top = parse(self.text, self.ctx.limits)
+        self.own_variables = _own_variables(top)
+        if self.own_variables:
+            _mark_own_variables(top, self.own_variables)
         http_blocks = [d for d in top if d.name == "http"]
         if len(http_blocks) > 1:
             raise InputError("more than one http block")
+        for directive in top:
+            if directive.name in ("stream", "mail"):
+                self.report.error("nginx-context-unsupported", f"nginx {directive.name} (line {directive.line})",
+                                  "TCP/UDP stream and mail proxying are not migrated.")
+            elif http_blocks and directive.block is not None and directive.name not in ("http", "events"):
+                self.report.error("nginx-context-unsupported",
+                                  f"nginx {safe_label(directive.name, 40)} (line {directive.line})",
+                                  "Only the content of the http block is migrated; this block is outside it.",
+                                  "Move the block into the http block in a copy of the input if it belongs there, and "
+                                  "convert again.")
+        assumed_includes: list[int] = []
+        self._report_includes(top, "main" if http_blocks else "file", assumed_includes)
+        if assumed_includes:
+            self.report.info("nginx-include-assumed", HTTP_REF,
+                             "These includes were not followed, and lose nothing that would be migrated: they name "
+                             "mime.types or the module directory, which were taken to hold only types and "
+                             "load_module lines, or are in a block whose entries are not migrated (events, types, "
+                             f"map, geo, split_clients). Line(s) {', '.join(map(str, sorted(assumed_includes)))}.",
+                             "If you added other directives to mime.types or to the module directory, put them in a "
+                             "copy of the input.")
         if http_blocks:
-            for directive in top:
-                if directive.name in ("stream", "mail"):
-                    self.report.error("nginx-context-unsupported", f"nginx {directive.name} (line {directive.line})",
-                                      "TCP/UDP stream and mail proxying are not migrated.")
             http = http_blocks[0].block or []
         else:
             if any(d.name == "location" for d in top):
                 raise InputError("location blocks must be inside a server block")
-            http = top
+            # The module directory holds no directives of the http context (see _report_includes).
+            http = [d for d in top if d.name != "include" or MODULE_INCLUDES.isdisjoint(d.args[:1])]
         self.skipped_directives.update({directive.name for directive in top} & SAFE_IGNORED)
         self.http_directives = http
         self.http_legacy_ssl = False
@@ -3184,6 +3341,8 @@ class _Nginx:
         key = upstream_key(name, scheme, tls.key())
         if key in self.plan.upstreams:
             return key
+        if key in self.refused_upstreams:
+            return None  # read once, however many routes name it
         block = self.upstream_blocks[name]
         name = block.args[0]  # the spelling the upstream block declares, for ids and diagnostics
         ref = f"nginx upstream '{safe_label(name)}' (line {block.line})"
@@ -3266,6 +3425,9 @@ class _Nginx:
                                         "and sends the request to the better of them, whereas Ferrum picks one.",
                                         "Set algorithm: least_connections in the Ferrum upstream if the load must be "
                                         "compared.")
+            elif directive.name == "include":
+                self.refused_upstreams.add(key)
+                return None  # the servers or the balancing method in the file are unknown (see _report_includes)
             elif directive.name in ("keepalive", "keepalive_timeout", "keepalive_requests", "keepalive_time", "zone"):
                 self.skipped_directives.add(directive.name)
             else:
@@ -3324,7 +3486,14 @@ class _Nginx:
         request_rules: list[dict] = []
         self._report_underscore_headers()
         host_value: str | None = None
-        route.websocket = not grpc and _forwards_websocket_upgrade(entries)
+        upgrades = False if grpc else _forwards_websocket_upgrade(entries, self.own_variables)
+        route.websocket = upgrades is True
+        if upgrades is None:
+            self.report.warning("nginx-websocket-unknown", ref, "The Upgrade or Connection header sent to the backend "
+                                "depends on a variable whose value for a WebSocket handshake is not known here, so "
+                                "Ferrum answers WebSocket upgrades on this route with 403.",
+                                "If clients may open WebSocket connections here, set the headers to $http_upgrade and "
+                                "to upgrade in a copy of the input and convert again.")
         for entry in entries:
             if len(entry) != 2:
                 route.refuse("malformed proxy_set_header")
@@ -3882,22 +4051,108 @@ def _nginx_regex(pattern: str, case_insensitive: bool) -> str | None:
     return body
 
 
-def _forwards_websocket_upgrade(entries: list[list[str]]) -> bool:
-    """Whether ``proxy_set_header`` passes a client's WebSocket handshake on to the backend.
+#: What a header must hold in a WebSocket handshake, and the values that clients send in it, in any mix of upper and
+#: lower case (RFC 6455, 4.2.1). ``Connection`` may name other options too, with or without a space after the comma.
+HANDSHAKE = {"upgrade": ("websocket", ("websocket",)),
+             "connection": ("upgrade", ("upgrade", "keep-alive, upgrade", "upgrade, keep-alive", "keep-alive,upgrade",
+                                        "upgrade,keep-alive"))}
+#: The ``map`` patterns that are compared: literal text with optional anchors, such as ``~*upgrade`` and ``~^$``.
+PLAIN_PATTERN = re.compile(r"~(\*?)(\^?)([\w ,-]*)(\$?)", re.ASCII)
+
+
+def _forwards_websocket_upgrade(entries: list[list[str]], own: dict[str, Directive | None]) -> bool | None:
+    """Whether ``proxy_set_header`` passes a client's WebSocket handshake on to the backend. None: not known.
 
     ``Upgrade`` and ``Connection`` are hop-by-hop: NGINX drops the first and writes its own second unless the
-    configuration sets both, usually to ``$http_upgrade`` and to ``upgrade`` or a mapped variable.
+    configuration sets both, usually to ``$http_upgrade`` and to ``upgrade`` or a mapped variable. ``own`` holds the
+    variables that the input defines.
     """
-    upgrade = connection = False
+    answers: dict[str, list[bool | None]] = {header: [] for header in HANDSHAKE}
     for entry in entries:
-        if len(entry) != 2:
+        if len(entry) == 2 and entry[0].lower() in HANDSHAKE:
+            answers[entry[0].lower()].append(_holds_token(entry[1], entry[0].lower(), own))
+    return _all(_any(found) for found in answers.values())
+
+
+def _any(answers: Iterable[bool | None]) -> bool | None:
+    found = set(answers)
+    return True if True in found else None if None in found else False
+
+
+def _all(answers: Iterable[bool | None]) -> bool | None:
+    found = set(answers)
+    return False if False in found else None if None in found else True
+
+
+def _holds_token(value: str, header: str, own: dict[str, Directive | None]) -> bool | None:
+    """Whether a value for ``header`` holds the token of a WebSocket handshake when a client sends one.
+
+    Only whole members of the comma-separated list count. None: not known.
+    """
+    def member(text: str) -> bool | None:
+        if "$" not in text:
+            return text.lower() == HANDSHAKE[header][0]
+        name = _variable(text)
+        if name == "$http_" + header:
+            return True
+        source = own.get(name.removeprefix(OWN_VARIABLE)) if name.startswith(OWN_VARIABLE) else None
+        if source is None:
+            # The name that the NGINX documentation uses: a file for one site leaves its map in nginx.conf.
+            return True if name == "$connection_upgrade" and header == "connection" else None
+        answers = {_holds_token(result, header, {}) for result in _map_results(source)}
+        return answers.pop() if len(answers) == 1 else None
+
+    return _any(member(part.strip()) for part in value.split(","))
+
+
+def _variable(text: str) -> str:
+    """A value that is one variable, in one spelling: ``${Name}`` is ``$name``."""
+    return re.sub(r"\A\$\{(\w+)\}\Z", r"$\1", text).lower()
+
+
+def _map_results(source: Directive) -> set[str]:
+    """Every value a ``map`` may have for a WebSocket handshake; ``OWN_VARIABLE`` stands for one that is not known."""
+    entries = [(entry.name, entry.args[0]) for entry in source.block or [] if len(entry.args) == 1]
+    if any(entry.name in ("include", "hostnames") for entry in source.block or []):
+        return {OWN_VARIABLE}
+    default = next((result for key, result in entries if key == "default"), "")
+    # A leading backslash only says that the rest is plain text, such as `\default` (ngx_http_map).
+    fixed = {key.removeprefix("\\").lower(): result
+             for key, result in entries if key != "default" and not key.startswith("~")}
+    patterns = [(key, result) for key, result in entries if key.startswith("~")]
+    sent = next((values for header, (_token, values) in HANDSHAKE.items()
+                 if _variable(source.args[0]) == "$http_" + header), None)
+    if sent is None:
+        return {default, *(result for _key, result in entries)}
+    results: set[str] = set()
+    for value in sent:
+        if value in fixed:  # NGINX compares text without regard to case, and before the patterns
+            results.add(fixed[value])
             continue
-        name, value = entry[0].lower(), entry[1].lower()
-        if name == "upgrade":
-            upgrade = upgrade or "$" in value or "websocket" in value
-        elif name == "connection":
-            connection = connection or "$" in value or "upgrade" in value
-    return upgrade and connection
+        for key, result in patterns:
+            matched = _pattern_matches(key, value)
+            if matched is not False:
+                results.add(result)
+            if matched:
+                break
+        else:
+            results.add(default)
+    return results
+
+
+def _pattern_matches(key: str, value: str) -> bool | None:
+    """Whether a ``map`` pattern matches ``value`` in whatever case a client writes it. None: it depends on the case, or
+    the pattern is more than ``PLAIN_PATTERN``."""
+    plain = PLAIN_PATTERN.fullmatch(key)
+    if plain is None:
+        return None
+    any_case, start, text, end = plain.groups()
+    folded = text.lower()
+    if start and end:
+        matched = value == folded
+    else:
+        matched = value.startswith(folded) if start else value.endswith(folded) if end else folded in value
+    return None if matched and not any_case and folded != text.upper() else matched
 
 
 def _header_value(value: str) -> str | None:

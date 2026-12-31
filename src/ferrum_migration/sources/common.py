@@ -6,7 +6,7 @@ import ipaddress
 import math
 import re
 from collections import Counter
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -184,6 +184,19 @@ def seq(value: Any) -> list:
     if value is None:
         return []
     return value if isinstance(value, list) else [value]
+
+
+def mistyped(item: dict, fields: Mapping[str, type | tuple[type, ...]]) -> list[str]:
+    """The names in ``fields`` whose value in ``item`` is set but not of the given type.
+
+    Check with this before ``mapping``, ``seq`` or ``or`` puts a default in place of a value: a condition or a limit
+    written as ``false``, ``0`` or ``[]`` would otherwise read as absent. A boolean is not a number here.
+    """
+    def fits(value: Any, kinds: tuple[type, ...]) -> bool:
+        return isinstance(value, kinds) and (bool in kinds or not isinstance(value, bool))
+
+    return [name for name, kind in fields.items() if item.get(name) is not None
+            and not fits(item[name], kind if isinstance(kind, tuple) else (kind,))]
 
 
 def str_list(value: Any) -> list[str] | None:

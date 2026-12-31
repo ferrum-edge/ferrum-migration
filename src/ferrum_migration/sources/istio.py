@@ -33,14 +33,15 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      cors_origin_star_probe, envoy_cookie_hash, envoy_sanitized_headers,
                      fault_injection_config, hash_cookie_attributes, hash_on_value,
                      endpoints_are_hosts, header_value_ok, istio_connection_pool, istio_outlier_passive,
-                     lost_cookie_attributes, mapping,
-                     merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
+                     lost_cookie_attributes, mapping, merge_weighted_targets, mistyped,
+                     parse_percentage, replaced_prefix_backend_path,
                      replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering, retry_applies,
                      retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
+from .envoy_fields import field_names
 from .listener_tls import record_listener_tls, version_range
 from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_HASH_COOKIE, ISTIO_HASH_COOKIE_ATTRIBUTE,
-                            ISTIO_LOAD_BALANCER, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY, ObjectFields,
-                            report_omitted_fields)
+                            ISTIO_LOAD_BALANCER, ISTIO_MATCH, ISTIO_MATCH_TYPES, ISTIO_RETRIES,
+                            ISTIO_TRAFFIC_POLICY, ObjectFields, report_omitted_fields)
 
 PLATFORM = "istio"
 ROOT_NAMESPACE = "istio-system"
@@ -293,7 +294,7 @@ class _Istio:
                 "port": util.parse_port(port.get("number")),
                 "protocol": protocol,
                 "tls": protocol == "HTTPS",
-                "tls_mode": str(tls.get("mode", "SIMPLE")).upper() if protocol == "HTTPS" else None,
+                "tls_mode": _server_tls_mode(tls.get("mode")) if protocol == "HTTPS" else None,
                 "redirect": tls.get("httpsRedirect") is True and protocol != "HTTPS",
                 "hosts": str_list(raw.get("hosts")) or [],
                 "tls_config": tls,
@@ -324,8 +325,11 @@ class _Istio:
     def _server_tls(self, server: dict) -> str | None:
         mode = server["tls_mode"]
         tls = server["tls_config"]
-        if mode in ("PASSTHROUGH", "AUTO_PASSTHROUGH", "ISTIO_MUTUAL"):
-            return f"TLS mode {mode} is not migrated"
+        if mode not in ("SIMPLE", "MUTUAL", "OPTIONAL_MUTUAL"):
+            if mode is None:
+                return "TLS mode is not one that Istio knows"
+            unset = "" if tls.get("mode") else " (Istio's default, because the server sets no mode)"
+            return f"TLS mode {mode}{unset} is not migrated"
         cert, key = tls.get("serverCertificate"), tls.get("privateKey")
         if isinstance(cert, str) and isinstance(key, str):
             self.plan.settings.frontend_cert_pairs.append((cert, key))
@@ -921,11 +925,14 @@ class _Istio:
         name = str(entry.get("name") or f"{vs_name}-http-{index + 1}")
         base_ref = f"istio route '{safe_label(name)}' in {vs_ref}"
         blocks: dict[tuple, dict] = {}
-        for match in seq(entry.get("match")) or [{}]:
-            match = mapping(match)
+        # `match: {}` would otherwise read as one entry that matches every request.
+        matches = [None] if entry.get("match") == {} else seq(entry.get("match"))
+        for raw_match in matches or [{}]:
+            match = mapping(raw_match)
             port_condition = False
-            if match.get("port"):
-                if util.as_int(match.get("port")) not in server_ports:
+            port = util.as_int(match.get("port"))
+            if match.get("port") and port is not None:
+                if port not in server_ports:
                     continue
                 # One projection serves several gateway server ports (plaintext and HTTPS share these hosts):
                 # Ferrum cannot keep a match that only applied on one of them.
@@ -942,9 +949,25 @@ class _Istio:
                 ):
                     continue
                 extra = []
-            uri = mapping(match.get("uri"))
+            # A condition that cannot be read must not be left out: the route would serve requests that Istio sends
+            # elsewhere.
+            if not isinstance(raw_match, dict):
+                extra.append("an entry that is not a mapping")
+            wrong = mistyped(match, ISTIO_MATCH_TYPES)
+            extra.extend(f"a {key} value of the wrong type" for key in wrong)
+            if match.get("port") is not None and port is None:
+                extra.append("a port that is not a number")
+            unknown = ISTIO_MATCH.omitted(match)
+            if unknown:
+                extra.append(f"field(s) {field_names(unknown, 10)}")
+            # A null field is not set (ProtoJSON), so it must not hide the one that is.
+            uri, method = ({key: value for key, value in mapping(match.get(name)).items() if value is not None}
+                           for name in ("uri", "method"))
+            path_ok = "uri" not in wrong and len(uri) < 2
+            if len(uri) > 1:
+                extra.append("a uri with more than one value")
             extra.extend(key for key in ("headers", "queryParams", "authority", "scheme", "sourceLabels",
-                                         "sourceNamespace", "withoutHeaders") if match.get(key))
+                                         "sourceNamespace", "withoutHeaders") if match.get(key) and key not in wrong)
             if port_condition:
                 extra.append("one gateway server port (match.port) while Ferrum serves these hosts on both its "
                              "plaintext and HTTPS listeners")
@@ -954,7 +977,7 @@ class _Istio:
                 # A VirtualService uri.prefix is a plain string prefix (/api also matches /apix); flagged for the
                 # emitter's sibling report below. exact and regex matches are not prefixes. Istio-generated
                 # (route-semantics) VirtualServices use path-separated prefixes instead.
-                kind, path = "prefix", uri["prefix"] or "/"
+                kind, path = "prefix", "/" if uri["prefix"] == "" else uri["prefix"]
                 if self.route_semantics and isinstance(path, str) and path != "/":
                     kind, path = "segment", (path[:-1] if path.endswith("/") else path) or "/"
             elif "regex" in uri:
@@ -964,30 +987,34 @@ class _Istio:
                 extra.append("uri matcher")
             else:
                 kind, path = "prefix", "/"
+            if not isinstance(path, str):
+                path, path_ok = "/", False
+                extra.append("a uri value that is not a string")
             # ignoreUriCase applies to exact and prefix URI matches only. Ferrum matches paths case-sensitively:
             # the route keeps its exact-case path and the emitter refuses every route that could receive the case
             # variants (fail closed), instead of letting them reach an overlapping route.
-            ignore_case = bool(match.get("ignoreUriCase")) and kind in ("exact", "prefix", "segment")
+            # A value of the wrong type refuses this route; the other routes are kept away from the case variants too.
+            ignore_case = (match.get("ignoreUriCase") is True or "ignoreUriCase" in wrong) \
+                and kind in ("exact", "prefix", "segment")
             if ignore_case:
                 self.report.warning("istio-ignore-case", base_ref,
                                     "ignoreUriCase: Ferrum matches this path case-sensitively. Only the exact-case "
                                     "path is routed here; other case variants answer 404 or a fail-closed response, "
                                     "and routes that could receive them were refused.")
-            method = mapping(match.get("method"))
             methods = None
             if method:
-                if "exact" in method:
-                    methods = [str(method["exact"]).upper()]
+                if list(method) == ["exact"] and isinstance(method["exact"], str):
+                    methods = [method["exact"].upper()]
                 else:
                     extra.append("non-exact method matcher")
-            key = (kind, path, tuple(extra), ignore_case)
+            key = (kind, path, tuple(extra), ignore_case, path_ok)
             block = blocks.setdefault(key, {"methods": [], "all": False})
             if methods is None:
                 block["all"] = True
             else:
                 block["methods"].extend(m for m in methods if m not in block["methods"])
         routes = []
-        for number, ((kind, path, extra, ignore_case), block) in enumerate(blocks.items()):
+        for number, ((kind, path, extra, ignore_case, path_ok), block) in enumerate(blocks.items()):
             spec = RouteSpec(ref=base_ref if len(blocks) == 1 else f"{base_ref} match #{number + 1}",
                              name=name if number == 0 else f"{name}-{number + 1}",
                              hosts=list(hosts), kind=kind, path=path, listen_port=listen_port,
@@ -995,6 +1022,7 @@ class _Istio:
             if kind == "segment":
                 spec.kind, spec.prefix_semantics = "prefix", "segment"
             spec.case_insensitive = ignore_case
+            spec.path_ok = path_ok
             spec.methods = None if block["all"] else list(block["methods"])
             spec.report_prefix_siblings = kind == "prefix"
             for condition in extra:
@@ -2118,6 +2146,14 @@ class _Istio:
             return tls, "http", "round_robin", None, (
                 "DestinationRule proxyProtocol makes Istio send a PROXY protocol header to the backend, which Ferrum "
                 "does only on TCP proxies")
+        if mistyped(mapping(rule.get("spec")), {"trafficPolicy": dict}) or mistyped(policy, {"tls": dict}):
+            return tls, "http", "round_robin", None, "DestinationRule trafficPolicy or its tls is not a mapping"
+        levels = mapping(mapping(rule.get("spec")).get("trafficPolicy")).get("portLevelSettings")
+        if levels is not None and not (isinstance(levels, list) and all(
+                util.parse_port(mapping(mapping(level).get("port")).get("number")) for level in levels)):
+            # The setting that cannot be read may be the TLS of this port.
+            return tls, "http", "round_robin", None, (
+                "DestinationRule portLevelSettings has an entry that cannot be read")
         tls_policy = mapping(policy.get("tls"))
         mode = str(tls_policy.get("mode", "DISABLE")).upper()
         scheme = "http"
@@ -2263,6 +2299,22 @@ def _translate_istio_fault(raw: Any) -> tuple[str, Any]:
         return "omit", None
     cfg, err = fault_injection_config(abort=abort_cfg, delay=delay_cfg)
     return ("plugin", cfg) if cfg is not None else ("drop", err)
+
+
+#: ServerTLSSettings.TLSmode in istio/api. The report names a mode only from this list, never the text of the input.
+SERVER_TLS_MODES = ("PASSTHROUGH", "SIMPLE", "MUTUAL", "AUTO_PASSTHROUGH", "ISTIO_MUTUAL", "OPTIONAL_MUTUAL")
+
+
+def _server_tls_mode(value: Any) -> str | None:
+    """The TLS mode of a Gateway server, or None for one that Istio does not know.
+
+    The protobuf default is PASSTHROUGH: Istio does not terminate TLS for a server that sets no mode, so it serves none
+    of the HTTP routes.
+    """
+    if value is None or value == "":
+        return "PASSTHROUGH"
+    mode = value.upper() if isinstance(value, str) else None
+    return mode if mode in SERVER_TLS_MODES else None
 
 
 def _bind_address(value: Any) -> str | None:

@@ -137,6 +137,15 @@ ISTIO_HASH_COOKIE = ObjectFields("trafficPolicy.loadBalancer.consistentHash.http
                                  _names("name path ttl attributes"))
 ISTIO_HASH_COOKIE_ATTRIBUTE = ObjectFields("trafficPolicy.loadBalancer.consistentHash.httpCookie.attributes",
                                            _names("name value"))
+# A match with a field that is not listed is refused, not only reported: the field narrows the requests of the route.
+ISTIO_MATCH = ObjectFields(
+    "match", _names("name uri scheme method authority headers port sourceLabels gateways queryParams ignoreUriCase",
+                    "withoutHeaders sourceNamespace statPrefix"),
+)
+#: The type of each of these fields but ``port``, which may be a number in text.
+ISTIO_MATCH_TYPES = {"uri": dict, "scheme": dict, "method": dict, "authority": dict, "headers": dict,
+                     "queryParams": dict, "withoutHeaders": dict, "sourceLabels": dict, "sourceNamespace": str,
+                     "ignoreUriCase": bool}
 # Ferrum also moves to another target for each attempt.
 ISTIO_RETRIES = ObjectFields(
     "retries", _names("attempts retryOn perTryTimeout backoff"),

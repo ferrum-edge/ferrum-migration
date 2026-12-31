@@ -1893,6 +1893,109 @@ class KongAuditFixesTest(unittest.TestCase):
                 self.assertEqual(one_proxy(self, bres.config, "/r")["labels"]["ferrum-migration/status"], "refused")
 
 
+class KongMalformedSettingTest(unittest.TestCase):
+    """A setting that cannot be read refuses the route or is reported; it never just disappears."""
+
+    def _convert(self, name, config):
+        result, report, _ = migrate("kong", yaml.safe_dump({"_format_version": "3.0", "services": [{
+            "name": "s", "url": "http://s.internal", "routes": [{"name": "r", "paths": ["/a"]}],
+            "plugins": [{"name": name, "config": config}]}]}))
+        return result, report, one_proxy(self, result.config, "/a")
+
+    def test_response_transformations_that_are_dropped_are_reported(self):
+        for config, names, kept in (
+                ({"remove": {"headers": ["X-Trace", 1]}}, "remove", ["x-trace"]),
+                ({"remove": {"headers": ["X-Trace", "X-Debug:v", "bad name"]}}, "remove", ["x-trace"]),
+                ({"remove": {"headers": 5}}, "remove", []),
+                ({"remove": ["X-Trace"], "rename": ["a:b"], "add": "a:b"}, "add, remove, rename", []),
+                ({"replace": ["x"], "append": ["x"]}, "append, replace", []),
+                ({"remove": {"headers": False}}, "remove", []),
+                ({"remove": {"headers": 0}, "add": {"json": False}}, "add, remove", []),
+                ({"add": 0, "rename": False}, "add, rename", []),
+                ({"remove": {"headers": ["X-Trace"]}}, None, ["x-trace"]),
+                ({"remove": {"headers": []}, "add": None}, None, []),
+                ({section: {"headers": {}} for section in ("remove", "rename", "add")}, None, [])):
+            with self.subTest(config=config):
+                result, report, proxy = self._convert("response-transformer", config)
+                removed = [rule["key"] for item in own_plugins_of(result.config, proxy)
+                           if item["plugin_name"] == "response_transformer" for rule in item["config"]["rules"]]
+                self.assertEqual(removed, kept)
+                self.assertEqual([c.message for c in report.caveats if c.code == "kong-response-transformer"],
+                                 [f"Some response transformations were not translated: {names}."] if names else [])
+
+    def test_request_transformer_with_a_value_of_the_wrong_type_refuses(self):
+        for section in ("remove", "add", "rename", "replace", "append"):
+            for name in ("headers", "querystring", "body"):
+                for value in (False, 0, 5):
+                    with self.subTest(section=section, name=name, value=value):
+                        _result, report, proxy = self._convert("request-transformer", {section: {name: value}})
+                        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                        self.assertIn(f"'{section}' has a value of an unexpected type",
+                                      " ".join(c.message for c in report.caveats))
+        for value in ([], {}, None):  # an empty list, also as Lua writes it
+            with self.subTest(value=value):
+                config = {"remove": {"body": value, "headers": value, "querystring": ["a"]},
+                          "rename": {"headers": value}, "add": {"querystring": value}}
+                self.assertEqual(self._convert("request-transformer", config)[2]["labels"]["ferrum-migration/status"],
+                                 "migrated")
+
+    def test_access_list_of_the_wrong_type_refuses(self):
+        for name, entry in (("ip-restriction", "192.0.2.1"), ("acl", "staff")):
+            for allow in (False, 0):
+                with self.subTest(name=name, allow=allow):
+                    _result, report, proxy = self._convert(name, {"allow": allow, "deny": [entry]})
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                    self.assertIn("allow/deny lists have unexpected types", " ".join(c.message for c in report.caveats))
+
+    def test_switch_of_an_authentication_plugin_that_is_no_boolean_refuses(self):
+        for name, switches in (("key-auth", ("key_in_header", "key_in_query", "key_in_body", "hide_credentials")),
+                               ("basic-auth", ("hide_credentials",)), ("jwt", ("secret_is_base64",)),
+                               ("acl", ("include_consumer_groups", "hide_groups_header"))):
+            for switch in switches:
+                config = {"allow": ["staff"]} if name == "acl" else {}
+                for value in ("false", "true", 0, []):
+                    with self.subTest(name=name, switch=switch, value=value):
+                        _result, report, proxy = self._convert(name, {**config, switch: value})
+                        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                        self.assertIn(f"{switch} is not true or false", " ".join(c.message for c in report.caveats))
+                self.assertEqual(self._convert(name, {**config, switch: None})[2]["labels"]["ferrum-migration/status"],
+                                 "migrated")
+
+    def test_route_matcher_of_the_wrong_type_refuses(self):
+        def convert(matchers):
+            return migrate("kong", yaml.safe_dump({"_format_version": "3.0", "services": [{
+                "name": "s", "url": "http://s.internal", "routes": [{"name": "r", "paths": ["/a"], **matchers}]}]}))
+        for name in ("headers", "snis", "expression", "sources", "destinations"):
+            with self.subTest(name=name):
+                result, report, _ = convert({name: False})
+                self.assertEqual(one_proxy(self, result.config, "/a")["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn(f"a {name} value of the wrong type", " ".join(c.message for c in report.caveats))
+        result, _report, _ = convert({"headers": {}, "snis": [], "expression": None, "sources": {}})
+        self.assertEqual(one_proxy(self, result.config, "/a")["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_jwt_lifetime_cap_of_any_form_refuses(self):
+        for cap in (3600, 3600.5, 0.5, "soon"):
+            with self.subTest(cap=cap):
+                _result, report, proxy = self._convert("jwt", {"maximum_expiration": cap, "claims_to_verify": ["exp"]})
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn("maximum_expiration", " ".join(c.message for c in report.caveats))
+        for config in ({"maximum_expiration": 0}, {"maximum_expiration": 0.0}, {"maximum_expiration": None}):
+            with self.subTest(config=config):
+                self.assertEqual(self._convert("jwt", config)[2]["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_empty_list_of_credential_names_is_not_the_default(self):
+        # Kong then looks for the credential nowhere, so Ferrum must not accept one in the default header.
+        for name, setting, default in (("jwt", "header_names", "header:Authorization"),
+                                       ("key-auth", "key_names", "header:apikey")):
+            with self.subTest(name=name):
+                result, _report, proxy = self._convert(name, {setting: []})
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertNotIn(default, json.dumps(result.config))
+                result, _report, proxy = self._convert(name, {})
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertIn(default, json.dumps(result.config))
+
+
 class KongRequestSizeStreamingTest(unittest.TestCase):
     # #33: Kong buffers the body and rejects an oversized chunked upload before the upstream; Ferrum streams it up
     # to max_bytes. The mapping must say so, and require_content_length (no Ferrum equivalent) fails closed.

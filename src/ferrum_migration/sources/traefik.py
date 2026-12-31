@@ -61,7 +61,7 @@ from .common import (MAX_COOKIE_TTL_SECONDS, RATE_LIMIT_CAPPED_ACTION, RATE_LIMI
                      STREAMING_BODY_LIMIT_ACTION, WEIGHTS_ROUNDED, SourceContext,
                      add_request_rules,
                      check_route_budget, compression_config, cookie_domain_ok, cookie_path_ok, cors_config,
-                     forwarded_header_rules, hash_on_value, literal_value, mapping, merge_weighted_targets,
+                     forwarded_header_rules, hash_on_value, literal_value, mapping, merge_weighted_targets, mistyped,
                      parse_percentage, rate_limit_capped_message, rate_limit_quantity, request_header_rule,
                      request_mirror_config, response_header_rule, retry_adds_buffering, retry_buffering_message, seq,
                      str_list, streaming_body_limit_message)
@@ -585,6 +585,17 @@ def _traefik_backend_path(kind: str, path: str | None, strip: str | None, force_
         remainder = remainder[:-1]  # the listen path drops that slash, so the forwarded remainder keeps it
     value = added + remainder
     return value if value not in ("", "/") or added else None
+
+
+#: Middlewares that Traefik's file decoder also accepts as ``name: true`` (``file:"allowEmpty"``).
+_MAY_BE_EMPTY = frozenset({"compress", "contentType"})
+
+
+def _file_int(value: Any) -> int | None:
+    """A whole number as Traefik's file decoder reads it (paerser: ``strconv.ParseInt``, which allows a plus sign)."""
+    if isinstance(value, str) and value.startswith("+") and value[1:2].isdigit():
+        value = value[1:]
+    return util.as_int(value)
 
 
 def _file_bool(value: Any) -> bool | None:
@@ -1358,8 +1369,10 @@ class _Traefik:
                     acc.refusals.append(f"middleware chain {safe_label(base, 48)} middlewares list has unexpected types")
                     continue
                 result.extend(self._resolve_middlewares(children, acc, depth + 1, seen | {base}))
+            elif config is None or isinstance(config, dict) or (mw_type in _MAY_BE_EMPTY and _file_bool(config)):
+                result.append((base, mw_type, mapping(config)))
             else:
-                result.append((base, mw_type, mapping(config) if config is not None else {}))
+                acc.refusals.append(f"middleware {safe_label(base, 48)} config is not a mapping")
         return result
 
     def _apply_middleware(self, name: str, mw_type: str, config: dict, acc: _Acc, router_ref: str) -> None:
@@ -1624,23 +1637,34 @@ class _Traefik:
             else:
                 self.report.warning("traefik-response-header", ref, f"Response header not migrated ({problem}).")
         security: list[tuple[str, str]] = []
-        sts = util.as_int(config.get("stsSeconds"))
-        if sts and sts > 0:
+
+        def switch(name: str) -> bool | None:
+            value = _file_bool(config.get(name))
+            if value is None:
+                self.report.warning("traefik-response-header", ref,
+                                    f"Response header not migrated ({name} is not true or false).")
+            return value
+
+        sts = 0 if config.get("stsSeconds") is None else _file_int(config["stsSeconds"])
+        if sts is None:
+            self.report.warning("traefik-response-header", ref,
+                                "Response header not migrated (stsSeconds is not a whole number).")
+        elif sts > 0:
             value = f"max-age={sts}"
-            if config.get("stsIncludeSubdomains"):
+            if switch("stsIncludeSubdomains"):
                 value += "; includeSubDomains"
-            if config.get("stsPreload"):
+            if switch("stsPreload"):
                 value += "; preload"
             security.append(("strict-transport-security", value))
         if config.get("customFrameOptionsValue"):
             security.append(("x-frame-options", str(config["customFrameOptionsValue"])))
-        elif config.get("frameDeny"):
+        elif switch("frameDeny"):
             security.append(("x-frame-options", "DENY"))
-        if config.get("contentTypeNosniff"):
+        if switch("contentTypeNosniff"):
             security.append(("x-content-type-options", "nosniff"))
         if config.get("customBrowserXSSValue"):
             security.append(("x-xss-protection", str(config["customBrowserXSSValue"])))
-        elif config.get("browserXssFilter"):
+        elif switch("browserXssFilter"):
             security.append(("x-xss-protection", "1; mode=block"))
         for key, header in (("contentSecurityPolicy", "content-security-policy"),
                             ("contentSecurityPolicyReportOnly", "content-security-policy-report-only"),
@@ -1813,20 +1837,28 @@ class _Traefik:
                      "retryable_status_codes": []}
 
     def _rate_limit(self, config: dict, acc: _Acc, ref: str) -> None:
+        if mistyped(config, {"sourceCriterion": dict}):
+            acc.refusals.append("rateLimit sourceCriterion is not a mapping")
+            return
         criterion = mapping(config.get("sourceCriterion"))
         self._report_fields("sourceCriterion", criterion, ref)
         if criterion.get("ipStrategy") or criterion.get("requestHeaderName") or criterion.get("requestHost"):
             acc.refusals.append("rateLimit sourceCriterion has no Ferrum equivalent")
             return
-        average = util.as_int(config.get("average"))
-        if not average or average <= 0:
+        average = 0 if config.get("average") is None else _file_int(config["average"])
+        if average is None:
+            acc.refusals.append("rateLimit average is not a whole number")
+            return
+        if average <= 0:
             self.report.info("traefik-rate-limit-off", ref, "rateLimit with average 0 means no limit; omitted.")
             return
-        period_ms = util.parse_go_duration_ms(config.get("period", "1s"))
-        if not period_ms or period_ms % 1000:
+        period = 0 if config.get("period") is None else util.parse_go_duration_ns(config["period"])
+        if period == 0:
+            period = 1_000_000_000  # as Traefik does (pkg/middlewares/ratelimiter)
+        if period is None or period % 1_000_000_000:
             acc.refusals.append("rateLimit period is not a whole number of seconds")
             return
-        seconds = period_ms // 1000
+        seconds = period // 1_000_000_000
         units = {1: "second", 60: "minute", 3600: "hour"}
         number = min(average, util.MAX_RATE_LIMIT_REQUESTS)
         if seconds in units:

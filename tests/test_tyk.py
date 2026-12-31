@@ -6,7 +6,7 @@ import unittest
 
 import yaml
 
-from helpers import codes, migrate, one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
+from helpers import answering_proxy, codes, migrate, one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
 from test_tyk_endpoints import node_matches
 
 from ferrum_migration.errors import InputError
@@ -371,6 +371,121 @@ class RoutingTest(TykCase):
         self.assertTrue(all(route.refusals for route in self.plan.routes))
         self.convert(api("a", proxy=same, domain="a.example.com"), api("c", proxy=same, domain="c.example.com"))
         self.assertFalse(any(route.refusals for route in self.plan.routes))
+
+    def test_settings_of_the_wrong_type_do_not_read_as_unset(self):
+        wrong = ("a setting that decides who is served or how much has a value of the wrong type or a name in another "
+                 "case")
+        limited = {"rate": 5, "per": 60}
+        for settings in ({"active": "false"}, {"internal": 1}, {"use_keyless": "yes"}, {"use_basic_auth": "true"},
+                         {"enable_jwt": 1}, {"enable_signature_checking": []}, {"domain": ["a.example"]},
+                         {"graphql": True}, {"graphql": {"enabled": "true"}}, {"global_rate_limit": 5},
+                         {"global_rate_limit": {**limited, "rate": "5"}},
+                         {"global_rate_limit": {**limited, "rate": True}}, {"version": {"global_size_limit": "1000"}},
+                         {"version": {"use_extended_paths": "true"}},
+                         {"version": {"use_extended_paths": 1}}, {"version": {"extended_paths": []}},
+                         {"paths": {"black_list": {"path": "/x"}}},
+                         {"paths": {"rate_limit": [entry("/x", rate="5", per=60)]}},
+                         {"paths": {"rate_limit": [entry("/x", rate=5, per=True)]}},
+                         {"paths": {"size_limits": [entry("/x", size_limit="10")]}},
+                         {"paths": {"black_list": [entry("/x", disabled="false")]}},
+                         {"global_rate_limit": {"Rate": 5, "Per": 60}}, {"graphql": {"Enabled": True}}):
+            with self.subTest(settings=settings):
+                self.assertIn(wrong, self.refusal(api(**settings)))
+        for settings in ({}, {"active": None}, {"global_rate_limit": limited}, {"graphql": {"enabled": False}},
+                         {"version": {"global_size_limit": 1000}}):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.status(self.route(api(**settings))[1]), "migrated")
+
+    def test_switch_of_an_oas_api_that_is_no_boolean_is_refused(self):
+        for changes, name in (
+                ({"upstream": {"rateLimit": {"enabled": "true", "rate": 5, "per": "60s"}}},
+                 "upstream.rateLimit.enabled"),
+                ({"server": {"customDomain": {"enabled": 1, "name": "a.example"}}}, "server.customDomain.enabled"),
+                ({"server": {"customDomain": "a.example"}}, "server.customDomain"),
+                ({"server": {"authentication": True}}, "server.authentication"),
+                ({"server": {"ipAccessControl": {"Enabled": "yes", "allow": ["192.0.2.1"]}}},
+                 "server.ipAccessControl.enabled"),
+                ({"operations": {"list": {"block": True}}}, "middleware.operations.block"),
+                ({"operations": {"list": True}}, "middleware.operations"),
+                ({"operations": {"list": {"block": {"enabled": "true"}}}}, "middleware.operations.block.enabled")):
+            with self.subTest(changes=changes):
+                self.assertIn(f"settings have a value of the wrong type or are set twice ({name})",
+                              self.refusal(oas(**changes)))
+
+    def test_names_the_user_chose_are_no_settings(self):
+        # An operation called "enabled", and data for a plugin, hold no switch of Tyk's.
+        paths = {"/items": {"get": {"operationId": "enabled"}, "post": {"operationId": "Block"}}}
+        config, proxy = self.route(oas(paths=paths, operations={"enabled": {"block": {"enabled": True}}},
+                                       pluginConfig={"data": {"enabled": True, "value": {"enabled": "yes"}}}))
+        self.assertEqual(self.status(proxy), "migrated")
+        self.assertEqual(self.answer(config, proxy, "GET", "/catalog/items"), 403)
+        self.assertIsNone(self.answer(config, proxy, "POST", "/catalog/items"))
+        document = oas(server={"authentication": {"enabled": True, "securitySchemes": {
+            "enabled": {"enabled": True, "header": {"enabled": True, "name": "X-Key"}}}}})
+        document["components"] = {"securitySchemes": {"enabled": {"type": "apiKey", "in": "header", "name": "X-Key"}}}
+        document["security"] = [{"enabled": []}]
+        self.assertEqual(self.status(self.route(document)[1]), "migrated")
+
+    def test_field_names_of_an_oas_api_are_read_without_regard_to_case(self):
+        config = self.convert(oas(server={"customDomain": {"Enabled": True, "Name": "a.example.com"}}))
+        self.assertEqual({tuple(proxy["hosts"]) for proxy in config["proxies"]}, {("a.example.com",)})
+        config, proxy = self.route(oas(operations={"list": {"Block": {"ENABLED": True}}}))
+        self.assertEqual(self.answer(config, proxy, "GET", "/catalog/items"), 403)
+        for name in ("allow", "Allow"):
+            with self.subTest(name=name):
+                self.convert(oas(server={"ipAccessControl": {"enabled": True, name: ["192.0.2.1"]}}))
+                self.assertTrue(self.plan.routes[0].refusals)  # no --assert-tyk-direct-clients
+        self.assertIn("set twice (server.ipAccessControl.allow)", self.refusal(oas(
+            server={"ipAccessControl": {"enabled": True, "allow": [], "Allow": ["192.0.2.1"]}})))
+
+    def test_refusal_of_a_section_that_is_set_twice_keeps_the_place_of_the_api(self):
+        # Tyk reads the second object into the first. Without the 503, the API at / would answer for this one.
+        whole = oas("root", server={"listenPath": {"value": "/", "strip": True}})
+        limited = {"ipAccessControl": {"enabled": True, "allow": ["192.0.2.1"]}}
+        domain = {"customDomain": {"enabled": True, "name": "a.example.com"}}
+        for first, second in (({}, limited), (domain, limited), (limited, {"customDomain": domain["customDomain"]}),
+                              ({}, None), ({}, {"listenPath": {"strip": False}}), ({}, {"listenPath": None})):
+            for order in (1, -1):
+                document = oas(server=first)
+                extension = document["x-tyk-api-gateway"]
+                extension |= dict([("server", extension.pop("server")), ("Server", second)][::order])
+                with self.subTest(first=first, second=second, order=order):
+                    self.assertIn("set twice (server", self.refusal(document, whole))
+                    proxy = answering_proxy(self.result.config, "a.example.com", "/catalog/items")
+                    self.assertEqual(self.status(proxy), "refused")
+
+    def test_place_of_an_api_that_is_set_twice_is_rejected(self):
+        domain = {"enabled": True, "name": "a.example.com"}
+        for section, first, second in (
+                ("server", {"listenPath": {"value": "/a/"}}, {"listenPath": {"value": "/b/"}}),
+                ("server", {"customDomain": domain}, {"customDomain": domain | {"name": "b.example.com"}}),
+                ("server", {"customDomain": domain}, {"customDomain": domain | {"enabled": False}}),
+                ("server", {"customDomain": domain}, {"customDomain": None}),
+                ("info", {"state": {"active": True}}, {"state": {"active": False}}),
+                ("info", {"state": {"internal": False}}, {"state": {"internal": True}})):
+            document = oas()
+            document["x-tyk-api-gateway"] |= {section: first, section.title(): second}
+            with self.subTest(first=first, second=second), self.assertRaises(InputError) as caught:
+                self.convert(document)
+            self.assertIn("twice, with different values", str(caught.exception))
+            self.assertNotIn("example.com", str(caught.exception))
+        # Only one of the two has a state. The API would be left out, and a wider one would answer for it.
+        for state in ({"active": False}, {"internal": True}, {"active": True}):
+            for order in (1, -1):
+                document = oas()
+                extension = document["x-tyk-api-gateway"]
+                info = {key: value for key, value in extension.pop("info").items() if key != "state"}
+                extension |= dict([("Info", {"state": state}), ("info", info)][::order])
+                with self.subTest(state=state, order=order):
+                    if state == {"active": True}:
+                        self.assertIn("set twice (info", self.refusal(document))
+                    else:
+                        with self.assertRaisesRegex(InputError, "sets info twice"):
+                            self.convert(document)
+
+    def test_endpoint_limit_of_an_oas_api_with_a_quoted_rate_is_refused(self):
+        limit = {"enabled": True, "rate": "5", "per": "60s"}
+        self.assertIn("has a value of the wrong type", self.refusal(oas(operations={"list": {"rateLimit": limit}})))
 
     def test_apis_tyk_does_not_serve_are_left_out(self):
         nothing = api("nothing", proxy={"listen_path": ""})

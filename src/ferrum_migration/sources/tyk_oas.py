@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .. import util
+from ..errors import InputError
 from . import tyk_fields as fields
 from .common import mapping, seq
 
@@ -20,6 +21,9 @@ EXTENSION = "x-tyk-api-gateway"
 STREAMING_EXTENSION = "x-tyk-streaming"
 _METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 _PARAMETER = re.compile(r"\{[^}]+\}")
+#: The settings that decide whether and where an API is served, which a refusal needs too.
+_PLACE = frozenset("""server.listenPath.value server.customDomain server.customDomain.name server.customDomain.enabled
+                      info.state.active info.state.internal""".split())
 
 
 @dataclass
@@ -48,7 +52,8 @@ def is_document(item: Any) -> bool:
 
 def lower(document: dict) -> Definition:
     result = Definition({}, is_oas=True)
-    extension = document[EXTENSION]
+    wrong: list[str] = []
+    extension = _normalized(document[EXTENSION], fields.OAS_SHAPE, "", wrong)
     _check(result, fields.EXTENSION, extension, f"{EXTENSION}.")
     if fields.is_set(document.get(STREAMING_EXTENSION)):
         result.refusals.append("it defines Tyk streams, which have no Ferrum equivalent")
@@ -57,6 +62,13 @@ def lower(document: dict) -> Definition:
     data["proxy"] = {}
     version: dict[str, Any] = {"name": "", "use_extended_paths": True, "extended_paths": {}}
     data["version_data"] = {"not_versioned": True, "versions": {"": version}}
+    if wrong:
+        state = mapping(mapping(extension.get("info")).get("state"))
+        if {"info", "info.state"} & set(wrong) and (state.get("active") is False or state.get("internal") is True):
+            # The API would be left out, with its refusal, although a copy of its settings may say that it is served.
+            raise InputError("a Tyk OAS document sets info twice, and one of the two turns the API off or makes it internal")
+        names = fields.field_names(wrong)
+        result.refusals.append(f"settings have a value of the wrong type or are set twice ({names})")
     _info(result, mapping(extension.get("info")))
     _upstream(result, mapping(extension.get("upstream")), version)
     _server(result, mapping(extension.get("server")))
@@ -76,8 +88,53 @@ def _check(result: Definition, table: fields.Fields, item: dict, path: str) -> N
 
 
 def _enabled(section: Any) -> bool:
-    # Go reads field names without regard to case.
-    return any(value is True and str(key).lower() == "enabled" for key, value in mapping(section).items())
+    return mapping(section).get("enabled") is True
+
+
+def _normalized(value: Any, shape: fields.Shape, path: str, wrong: list[str]) -> Any:
+    """``value`` with the field names of ``shape``, because Go reads field names without regard to case.
+
+    ``wrong`` gets the settings of another type than Tyk's, which would read as off, and the names that are set twice.
+    """
+    if shape is None or value is None:
+        return value
+    if isinstance(shape, fields.MapOf):
+        # The keys are names of the input, such as operation IDs.
+        if isinstance(value, dict):
+            return {key: _normalized(item, shape.shape, path, wrong) for key, item in value.items()}
+    elif isinstance(shape, list):
+        if isinstance(value, list):
+            return [_normalized(item, shape[0], path, wrong) for item in value]
+    elif isinstance(shape, dict):
+        if isinstance(value, dict):
+            names, result = {name.lower(): name for name in shape}, {}
+            for key, item in value.items():
+                name = key if key in shape else names.get(str(key).lower(), key)
+                where = f"{path}.{name}".lstrip(".") if name in shape else path
+                item = _normalized(item, shape.get(name), where, wrong)
+                if name in result:
+                    wrong.append(where)
+                    item = _merged(result[name], item, where)
+                result[name] = item
+            return result
+    elif isinstance(value, shape):
+        return value
+    wrong.append(path)
+    return None
+
+
+def _merged(first: Any, second: Any, path: str) -> Any:
+    """The value of a setting that is there twice. Go reads the second object into the first one.
+
+    The API is refused, but the refusal needs the place of the API: if that is not clear, a wider API could serve the
+    requests of this one.
+    """
+    if isinstance(first, dict) and isinstance(second, dict):
+        return first | {key: _merged(first[key], value, f"{path}.{key}") if key in first else value
+                        for key, value in second.items()}
+    if path in _PLACE and first != second:
+        raise InputError(f"a Tyk OAS document sets {path} twice, with different values")
+    return first if second is None else second
 
 
 def seconds(value: Any) -> float | None:

@@ -2730,6 +2730,107 @@ class TraefikRetryAndRateLimitTest(unittest.TestCase):
                 self.assertIn(f"{1 + reported} route(s)", mixed[0].message)
 
 
+class TraefikMalformedNumberTest(unittest.TestCase):
+    def _convert(self, middleware):
+        result, report, _ = asserted(yaml.safe_dump({"http": {
+            "routers": {"r": {"rule": "PathPrefix(`/a`)", "service": "s", "middlewares": ["m"]}},
+            "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}},
+            "middlewares": {"m": middleware}}}))
+        proxy = one_proxy(self, result.config, "/a")
+        return result, report, proxy, proxy["labels"]["ferrum-migration/status"]
+
+    def test_rate_limit_that_cannot_be_read_is_not_no_limit(self):
+        for average in ("ten", 10.5, True, "", [10]):
+            with self.subTest(average=average):
+                _result, report, _proxy, status = self._convert({"rateLimit": {"average": average}})
+                self.assertEqual(status, "refused")
+                self.assertIn("rateLimit average is not a whole number",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+                self.assertNotIn("traefik-rate-limit-off", codes(report))
+        for config in ({"average": 0}, {"average": -1}, {"average": None}, {"burst": 5}):  # Traefik: no limit
+            with self.subTest(config=config):
+                _result, report, _proxy, status = self._convert({"rateLimit": config})
+                self.assertEqual(status, "migrated")
+                self.assertIn("traefik-rate-limit-off", codes(report, "info"))
+
+    def test_middleware_that_is_not_a_mapping_refuses(self):
+        for name, value in (("rateLimit", False), ("rateLimit", 5), ("rateLimit", []), ("rateLimit", True),
+                            ("ipAllowList", False), ("basicAuth", True), ("headers", "x"), ("compress", 5)):
+            with self.subTest(name=name, value=value):
+                _result, report, _proxy, status = self._convert({name: value})
+                self.assertEqual(status, "refused")
+                self.assertIn("middleware m config is not a mapping",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+        _result, report, _proxy, status = self._convert({"rateLimit": {"average": 10, "sourceCriterion": False}})
+        self.assertEqual(status, "refused")
+        self.assertIn("rateLimit sourceCriterion is not a mapping", " ".join(c.message for c in report.caveats))
+        # Traefik's file format allows this for the middlewares whose settings are all optional (file:"allowEmpty").
+        for name in ("compress", "contentType"):
+            self.assertEqual(self._convert({name: True})[3], "migrated", name)
+
+    def test_rate_limit_values_that_traefik_accepts(self):
+        for config in ({"average": "+10"}, {"average": 10, "period": "0s"}, {"average": 10, "period": 0},
+                       {"average": 10, "period": "1s"}):
+            with self.subTest(config=config):
+                result, _report, proxy, status = self._convert({"rateLimit": config})
+                self.assertEqual(status, "migrated")
+                self.assertEqual(plugin(self, result.config, proxy, "rate_limiting")["config"]["limits"],
+                                 [{"scope": "default", "requests_per_second": 10}])
+        for config in ({"average": "+-10"}, {"average": "+"}, {"average": 10, "period": "-1s"},
+                       {"average": 10, "period": False}):
+            with self.subTest(config=config):
+                self.assertEqual(self._convert({"rateLimit": config})[3], "refused")
+
+    def test_rate_limit_period_is_compared_exactly(self):
+        for period, reason in (("1.0004s", "not a whole number of seconds"), ("1s1ns", "not a whole number of seconds"),
+                               ("24h0.0004s", "not a whole number of seconds"), ("24h1s", "longer than a day")):
+            with self.subTest(period=period):
+                _result, report, _proxy, status = self._convert({"rateLimit": {"average": 10, "period": period}})
+                self.assertEqual(status, "refused")
+                self.assertIn(reason, " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+        for period, limit in (("1000ms", {"requests_per_second": 10}),
+                              ("24h", {"window_seconds": 86400, "max_requests": 10})):
+            with self.subTest(period=period):
+                result, _report, proxy, status = self._convert({"rateLimit": {"average": 10, "period": period}})
+                self.assertEqual(status, "migrated")
+                self.assertEqual(plugin(self, result.config, proxy, "rate_limiting")["config"]["limits"],
+                                 [{"scope": "default", **limit}])
+
+    def test_hsts_age_that_cannot_be_read_is_reported(self):
+        _result, report, _proxy, status = self._convert({"headers": {"stsSeconds": "a year"}})
+        self.assertEqual(status, "migrated")
+        self.assertIn("stsSeconds is not a whole number",
+                      " ".join(c.message for c in report.caveats if c.code == "traefik-response-header"))
+        self.assertNotIn("traefik-response-header", codes(self._convert({"headers": {"stsSeconds": 0}})[1]))
+
+    def test_security_headers_are_read_like_traefik_does(self):
+        def sent(config):
+            result, report, proxy, status = self._convert({"headers": config})
+            self.assertEqual(status, "migrated")
+            rules = [rule for item in own_plugins_of(result.config, proxy)
+                     if item["plugin_name"] == "response_transformer" for rule in item["config"]["rules"]]
+            return {rule["key"]: rule["value"] for rule in rules}, report
+
+        for config, value in (
+                ({"stsSeconds": "+600"}, "max-age=600"),
+                ({"stsSeconds": 600, "stsIncludeSubdomains": "false", "stsPreload": "0"}, "max-age=600"),
+                ({"stsSeconds": "600", "stsIncludeSubdomains": "true", "stsPreload": True},
+                 "max-age=600; includeSubDomains; preload")):
+            with self.subTest(config=config):
+                headers, report = sent(config)
+                self.assertEqual(headers, {"strict-transport-security": value})
+                self.assertNotIn("traefik-response-header", codes(report))
+        for name in ("frameDeny", "contentTypeNosniff", "browserXssFilter"):
+            with self.subTest(name=name):
+                self.assertEqual(sent({name: "false", "stsSeconds": 600})[0],
+                                 {"strict-transport-security": "max-age=600"})
+                self.assertEqual(len(sent({name: "true"})[0]), 1)
+        headers, report = sent({"stsSeconds": 600, "stsPreload": "maybe"})
+        self.assertEqual(headers, {"strict-transport-security": "max-age=600"})
+        self.assertIn("stsPreload is not true or false",
+                      " ".join(c.message for c in report.caveats if c.code == "traefik-response-header"))
+
+
 class TraefikQuotedBooleanTest(unittest.TestCase):
     # Traefik's file decoder reads a boolean from the scalar's text (strconv.ParseBool), so "true" means true. Read as
     # false, it left the credentials header in place or wrote a cookie without Secure.

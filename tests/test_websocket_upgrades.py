@@ -99,10 +99,11 @@ class EnvoyWebSocketTest(WebSocketTestCase):
 
 
 class NginxWebSocketTest(WebSocketTestCase):
-    def convert(self, location, server="", target="proxy_pass http://app.internal:8080"):
+    def convert(self, location, server="", target="proxy_pass http://app.internal:8080", http=""):
         return migrate("nginx", textwrap.dedent(f"""
             events {{}}
             http {{
+              {http}
               server {{
                 listen 80;
                 server_name app.example.test;
@@ -116,7 +117,9 @@ class NginxWebSocketTest(WebSocketTestCase):
         for location in ("", "proxy_set_header Upgrade $http_upgrade;", "proxy_set_header Connection upgrade;",
                          "proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection '';",
                          "proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection close;",
-                         "proxy_set_header Upgrade ''; proxy_set_header Connection upgrade;"):
+                         "proxy_set_header Upgrade ''; proxy_set_header Connection upgrade;",
+                         "proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection no-upgrade;",
+                         "proxy_set_header Upgrade not-websocket; proxy_set_header Connection upgrade;"):
             with self.subTest(location=location):
                 result, report = self.convert(location)
                 self.assert_blocked(result, report)
@@ -131,6 +134,67 @@ class NginxWebSocketTest(WebSocketTestCase):
                 result, report = self.convert(location)
                 self.assert_passed(result, report)
                 self.assertIn("nginx-websocket-headers", codes(report, "info"))
+
+    USUAL = "proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $connection_upgrade;"
+
+    def test_usual_maps_pass(self):
+        for http in ("map $http_upgrade $connection_upgrade { default upgrade; '' close; }",
+                     "map $http_upgrade $connection_upgrade { default upgrade; '' ''; }",
+                     "map ${http_upgrade} $connection_upgrade { '' close; default upgrade; }",
+                     "map $http_upgrade $connection_upgrade { ~*^websocket$ upgrade; default close; }",
+                     "map $http_upgrade $connection_upgrade { websocket Upgrade; default close; }",
+                     r"map $http_upgrade $connection_upgrade { \websocket upgrade; default close; }",
+                     r"map $http_upgrade $connection_upgrade { \default close; \~websocket close; default upgrade; }",
+                     "map $http_upgrade $connection_upgrade { ~^$ close; default upgrade; }",
+                     "map $http_upgrade $connection_upgrade { default 'keep-alive, Upgrade'; '' close; }",
+                     "map $http_connection $connection_upgrade { ~*upgrade $http_connection; default keep-alive; }"):
+            for location in (self.USUAL, self.USUAL.replace("$connection_upgrade", "${connection_upgrade}"),
+                             self.USUAL.replace("$connection_upgrade", "'keep-alive, $connection_upgrade'")):
+                with self.subTest(http=http, location=location):
+                    result, report = self.convert(location, http=http)
+                    self.assert_passed(result, report)
+                    self.assertNotIn("nginx-websocket-unknown", codes(report))
+
+    def test_map_that_does_not_pass_the_upgrade_is_blocked(self):
+        for http in ("map $http_upgrade $connection_upgrade { default close; }",
+                     "map $http_upgrade $connection_upgrade { websocket close; default upgrade; }",
+                     "map $http_upgrade $connection_upgrade { '' upgrade; }",
+                     "map $http_upgrade $connection_upgrade { ~^WebSocket$ no; default close; }",
+                     "map $http_upgrade $connection_upgrade { default no-upgrade; }"):
+            with self.subTest(http=http):
+                result, report = self.convert(self.USUAL, http=http)
+                self.assert_blocked(result, report)
+                self.assertNotIn("nginx-websocket-unknown", codes(report))
+
+    def test_variable_with_an_unknown_value_is_blocked_with_a_warning(self):
+        upgrade = "proxy_set_header Upgrade $ws; proxy_set_header Connection upgrade;"
+        for http, server, location in (
+                ("map $host $ws { include upgrade.map; default ''; }", "", upgrade),
+                ("map $host $ws { app.example.test $http_upgrade; default ''; }", "", upgrade),
+                ("geo $ws { default websocket; }", "", upgrade),
+                ("", "", upgrade),  # defined in a file that the input does not hold
+                ("map $host $http_upgrade { include upgrade.map; }", "", self.USUAL),
+                ("map $http_upgrade $connection_upgrade { include upgrade.map; default upgrade; }", "", self.USUAL),
+                # Clients may write both values in any case, and other options before or after "upgrade".
+                ("map $http_upgrade $ws { ~^WebSocket$ ''; default $http_upgrade; }", "", upgrade),
+                ("map $http_upgrade $ws { ~SOCKET ''; default $http_upgrade; }", "", upgrade),
+                ("map $http_upgrade $connection_upgrade { ~^websocket$ upgrade; default close; }", "", self.USUAL),
+                ("map $http_connection $connection_upgrade { ~*upgrade$ upgrade; default close; }", "", self.USUAL),
+                ("map $http_connection $ws { ~*^upgrade $http_upgrade; '~*, upgrade' $http_upgrade; default ''; }", "",
+                 upgrade),
+                ("map $http_connection $connection_upgrade { upgrade upgrade; default close; }", "", self.USUAL),
+                ("map $http_connection $connection_upgrade { ~Upgrade upgrade; default close; }", "", self.USUAL),
+                ("map $http_upgrade $connection_upgrade { ~w.b upgrade; default close; }", "", self.USUAL),
+                ("", "", self.USUAL.replace("$connection_upgrade", "pre$connection_upgrade")),
+                # The input's own $http_upgrade and $http_connection are not the request's headers.
+                ("map $host $http_upgrade { default ''; } map $http_upgrade $connection_upgrade { '' close; default "
+                 "upgrade; }", "", self.USUAL.replace("$http_upgrade", "websocket")),
+                ("map $host $http_connection { default close; } map $http_upgrade $connection_upgrade { default "
+                 "$http_connection; }", "", self.USUAL)):
+            with self.subTest(http=http, server=server, location=location):
+                result, report = self.convert(location, server, http=http)
+                self.assert_blocked(result, report)
+                self.assertIn("nginx-websocket-unknown", codes(report, "warning"))
 
     def test_inherited_headers_count(self):
         server = "proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection $connection_upgrade;"
