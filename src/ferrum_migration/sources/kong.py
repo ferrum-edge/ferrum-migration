@@ -44,7 +44,7 @@ KONG_DEFAULT_RETRIES = 5
 KONG_MAX_RETRIES = 32_767
 TLS_PROTOCOLS = {"https", "grpcs", "wss"}
 #: Ferrum verifies a backend's chain with rustls-webpki, which allows this many intermediate CAs (MAX_SUB_CA_COUNT,
-#: src/verify_cert.rs, 0.103.16 in Ferrum Edge v1.6.0) and has no setting to lower it.
+#: src/verify_cert.rs, 0.103.16 in Ferrum Edge v1.7.0) and has no setting to lower it.
 _FERRUM_CHAIN_MAX_INTERMEDIATES = 6
 #: ``https_redirect_status_code`` values that make Kong redirect a plaintext request. The default, 426, only refuses it.
 _HTTPS_REDIRECT_STATUSES = (301, 302, 307, 308)

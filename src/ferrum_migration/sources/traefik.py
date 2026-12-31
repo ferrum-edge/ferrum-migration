@@ -734,7 +734,7 @@ class _Traefik:
         for ref, count in mirrors.items():
             self.report.warning("traefik-mirroring", ref,
                                 f"{count} mirror(s) in the output use plain HTTP and therefore set allow_plaintext. "
-                                "With FERRUM_FIPS_MODE=enforce, Ferrum Edge v1.6.0 refuses the resources file because "
+                                "With FERRUM_FIPS_MODE=enforce, Ferrum Edge v1.7.0 refuses the resources file because "
                                 "of it.",
                                 "For a Ferrum in FIPS mode, give the mirror target an https:// URL in the input, or "
                                 "remove the mirror.")

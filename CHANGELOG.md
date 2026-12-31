@@ -10,13 +10,52 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
-Settings that earlier versions lost without a word are now refused or reported, so some inputs that ended with exit
-code 0 now end with exit code 4.
+## [1.7.0] - 2026-12-31
+
+**Some inputs that 1.6.0 converted with exit code 0 now end with exit code 4, and some NGINX routes no longer pass
+WebSocket upgrades, which gives only a warning.** 1.6.0 lost some settings without a word; they are now refused or
+reported. The exit codes mean the same as before. Read these points before you upgrade:
+
+- **NGINX, WebSockets (exit code stays 0):** a route passes WebSocket upgrades only if the converter can tell that its
+  `Upgrade` and `Connection` headers pass them. Any other route answers upgrades with 403. If the converter cannot tell,
+  the route may work in NGINX, and the report has the warning `nginx-websocket-unknown`. Examples are a `Connection`
+  header from a `map` with `"~*(websocket|h2c)" upgrade` or `~websocket upgrade`, from a `map` that reads the variable
+  of another `map`, from `geo`, or from a variable that another file defines, unless its name is `$connection_upgrade`.
+  The usual maps of `$http_upgrade` and the text `upgrade` pass as before. If clients use WebSockets on a route with
+  this warning, write `proxy_set_header Upgrade $http_upgrade;` and `proxy_set_header Connection upgrade;` in a copy of
+  the input and convert again.
+- **NGINX, `include` (exit code 4):** each `include` that is not followed is an error (`nginx-include-not-followed`). An
+  `nginx.conf` whose servers are all in included files ended with exit code 0 and an empty output. Put the content of
+  the files in place of the `include` lines in a copy of the input. `mime.types`, the module directory and Debian's
+  `proxy_params` give no error.
+- **Istio (exit code 4):** a Gateway server with protocol `HTTPS` and no `tls.mode` is refused, because Istio's default
+  is `PASSTHROUGH`. Set `mode: SIMPLE` in the input if the gateway terminates TLS.
+- **Values of the wrong type (exit code 4):** in the settings that "Fixed" names, a value such as `"true"` in place of
+  `true` now refuses the route or the API; for response headers it gives a warning. It was read as not set or as the
+  default. This is not a check of the whole input: other settings are read as before.
+- **Exit code 3, nothing is written:** a plugin or route nested in a Kong service, route or consumer that is not a
+  mapping, and a Tyk OAS document that sets the listen path, custom domain or state twice with different values.
+
+If a CI pipeline runs the converter, stay on 1.6.0 (`python -m pip install ferrum-migration==1.6.0`) until you have run
+`ferrum-migrate check INPUT --from PLATFORM` of 1.7.0 with the options of the pipeline. It writes no files. Go through
+the errors, and for NGINX also look for `nginx-websocket-unknown`: the exit code does not show it.
+
+Targets **Ferrum Edge `v1.7.0`** (`4b510626b22ca87b3625f7d3db5a550a617899a8`), replacing `v1.6.0`. Edge 1.7.0 accepts
+the files that 1.6.0 wrote. Convert again to see what the report now names.
 
 ### Changed
 
 - **Istio:** a Gateway server with protocol `HTTPS` and no `tls.mode` is refused. Istio's default is `PASSTHROUGH`; the
   converter took it for `SIMPLE`. Set `mode: SIMPLE` in the input if the gateway terminates TLS.
+
+### Changed for Ferrum Edge v1.7.0
+
+- The mappings were checked again against the Edge source. Edge 1.7.0 changes only AI plugins, and the converter writes
+  none of them. The settings, fields, plugin options and limits that it writes or relies on are the same as for
+  `v1.6.0`. The container command names the `v1.7.0` image.
+- Edge 1.7.0 fixes a security problem of 1.6.0 and earlier in `ai_semantic_firewall` and `ai_semantic_cache`
+  ([GHSA-7qw3-mh9h-85g8](https://github.com/ferrum-edge/ferrum-edge/security/advisories/GHSA-7qw3-mh9h-85g8)). It
+  concerns you only if you added one of these plugins to a converted configuration by hand.
 
 ### Fixed
 
@@ -28,26 +67,31 @@ code 0 now end with exit code 4.
 - **NGINX:** a route to an `upstream` block with an `include` is refused. It was migrated with the servers of the block
   itself only.
 - **NGINX:** `stream` and `mail` blocks, and in a file with an `http` block any other block beside it except `events`,
-  are errors (`nginx-context-unsupported`). `stream` and `mail` were not reported in a file without an `http` block, and
-  a `server` or other block beside `http` was never reported.
+  are errors (`nginx-context-unsupported`). `stream` and `mail` had no entry of their own in a file without an `http`
+  block, and a `server` or other block beside `http` was never reported.
 - **NGINX:** a variable that the input defines itself (`map`, `geo`, `split_clients`, `set`, a named group and so on) is
   no longer taken for the built-in variable of the same name. With `map $host $http_region { ... }`, a header set to
   `$http_region` was filled from the client's `Region` header; the route is now refused.
 - **NGINX:** a route passes WebSocket upgrades only if the values of `Upgrade` and `Connection` are known to pass them.
   Every variable counted before. The usual `map $http_upgrade $connection_upgrade` still passes, also as
-  `"keep-alive, $connection_upgrade"`; a value that is not known, or that depends on how a client writes the header,
-  gives a 403 for upgrades and the new warning `nginx-websocket-unknown`.
+  `"keep-alive, $connection_upgrade"`. A value that is not known, or that depends on how a client writes the header,
+  gives a 403 for upgrades and the new warning `nginx-websocket-unknown`, also if NGINX passes the upgrade. The
+  converter evaluates `map` keys and patterns of plain text with `^` and `$`, such as `~*websocket`. It does not
+  evaluate other patterns, a `map` with an `include` or `hostnames`, or `geo`. `~websocket` depends on the client,
+  because it compares upper and lower case.
 - **Istio:** a Gateway server with an unknown TLS mode is refused. It was treated as `SIMPLE`. The report does not
   repeat the unknown value.
-- **Istio:** a `match` with a field that the converter does not know, or with a value of the wrong type, refuses its
-  route. The condition was ignored, so the route served requests that Istio sends elsewhere; a `uri` value that is not
-  a string ended with an internal error. The same internal error in Envoy route matches is now a refusal too, and in
-  both a `prefix` of `false`, `0` or `[]` no longer means `/`. A path that cannot be read also refuses the later routes
-  that it may cover.
+- **Istio:** a `match` with a field that the converter does not know, or with a condition of the wrong type, such as
+  `method: false`, refuses its route. The condition was ignored, so the route served requests that Istio sends
+  elsewhere; a `uri` value that is not a string ended with an internal error. The same internal error in Envoy route
+  matches is now a refusal too, and in both a `prefix` of `false`, `0` or `[]` no longer means `/`. A path that cannot
+  be read also refuses the later routes that it may cover.
 - **Istio:** a DestinationRule whose `trafficPolicy` or `tls` is not a mapping, or with a `portLevelSettings` entry that
   cannot be read, refuses its routes. They used plain HTTP to the backend.
 - **Envoy and Istio:** a path matcher that is `null` no longer hides the one that is set: `prefix: null` beside
   `path: /healthz` (Istio: `exact`) matched every path. A match with more than one of them is refused.
+- **Istio:** a `method` whose only value is `null`, such as `exact: null`, counts as not set, so the route matches all
+  methods, as in Istio. 1.6.0 refused it.
 - **Envoy:** a route match condition of the wrong type (`headers: false`) refuses the route, and a list entry that is
   not a route refuses the later routes that it may cover. Both were ignored.
 - **Kong:** wrongly typed values are no longer read as unset: nested fields of `request-transformer` (refused) and
@@ -59,9 +103,11 @@ code 0 now end with exit code 4.
 - **Kong:** a switch of `key-auth`, `basic-auth`, `jwt` or `acl` that is not `true` or `false`, such as
   `key_in_query: "false"`, refuses the route. It was read as the default, so keys in the query were accepted.
 - **Tyk:** an API whose `active`, `domain`, authentication, `graphql`, version, size limit or rate limit setting has a
-  value of the wrong type is refused, and so is a Tyk OAS document in which a setting that the converter reads has one
-  (`"enabled": "true"`, `"authentication": true`). This includes `use_extended_paths` and the rates of endpoints. The
-  setting was read as unset, so an API could be served without it.
+  value of the wrong type is refused. So is a Tyk OAS document with a switch, object or list of the wrong type among the
+  settings that the converter reads (`"enabled": "true"`, `"authentication": true`). This includes `use_extended_paths`
+  and the rates of endpoints. The setting was read as unset, so an API could be served without it. The listen path is an
+  exception: if it cannot be read, as in `"listenPath": "/orders"`, the API is left out with the warning
+  `tyk-listen-path-missing` and exit code 0, as before.
 - **Tyk:** field names of a Tyk OAS document are read without regard to case, as Tyk does; `Allow` in `ipAccessControl`
   and `Name` in `customDomain` were lost. A field that is set twice in different case refuses the API, and so does a
   rate limit or authentication field of a classic definition in another case. If the API then has two listen paths,
@@ -71,7 +117,8 @@ code 0 now end with exit code 4.
 - **Kong:** a `jwt` `maximum_expiration` that is not a whole number refuses the route instead of being ignored, and an
   empty `header_names` (`jwt`) or `key_names` (`key-auth`) no longer enables Kong's default name.
 - **Traefik:** a `rateLimit` whose `average` is not a whole number refuses the router instead of being read as no limit,
-  and a `period` is compared exactly: `1.0004s` was rounded to one second. An unreadable `stsSeconds` is reported.
+  and so does a `sourceCriterion` that is not a mapping. An `average` of 0 or less still means no limit. A `period` is
+  compared exactly: `1.0004s` was rounded to one second. An unreadable `stsSeconds` is reported.
 - **Traefik:** a middleware whose configuration is not a mapping, such as `rateLimit: false`, refuses the router; its
   settings were read as unset. The `sts*`, `frameDeny`, `contentTypeNosniff` and `browserXssFilter` fields of `headers`
   are read like Traefik does: `stsPreload: "false"` added `preload`, and `stsSeconds: "+600"` was lost. An `average` of

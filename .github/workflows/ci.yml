@@ -120,12 +120,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      FERRUM_EDGE_VERSION: v1.6.0
-      FERRUM_EDGE_COMMIT: 2c97e5870c91b6bef1e553496b6722a6fdb5f832
+      FERRUM_EDGE_VERSION: v1.7.0
+      FERRUM_EDGE_COMMIT: 4b510626b22ca87b3625f7d3db5a550a617899a8
       FERRUM_EDGE_ASSET: ferrum-edge-linux-x86_64
-      # SHA-256 of ferrum-edge-linux-x86_64 in the v1.6.0 release, cross-checked against the
+      # SHA-256 of ferrum-edge-linux-x86_64 in the v1.7.0 release, cross-checked against the
       # GitHub release asset metadata and the release's published checksum file.
-      FERRUM_EDGE_SHA256: "9b005745ecfcb8ec7ef2dca8187e70b45df44a949f226397c1dd88451db41a17"
+      FERRUM_EDGE_SHA256: "8b655baea9fca4e5af35c5af99b531b91877fe395a27661454aa7a1ead8e1c13"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,7 +151,7 @@ jobs:
           python scripts/release_check.py fetch-edge-binary --dest "$bin_dir" --version "$FERRUM_EDGE_VERSION" --asset "$FERRUM_EDGE_ASSET" --sha256 "$FERRUM_EDGE_SHA256"
           echo "FERRUM_EDGE_BIN=$bin_dir/$FERRUM_EDGE_ASSET" >> "$GITHUB_ENV"
 
-      - name: Fetch pinned ferrum-edge v1.6.0 source for schema checks
+      - name: Fetch pinned ferrum-edge v1.7.0 source for schema checks
         shell: bash
         run: |
           set -euo pipefail
