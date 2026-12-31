@@ -178,6 +178,8 @@ class NginxWebSocketTest(WebSocketTestCase):
                 ("map $http_upgrade $ws { ~SOCKET ''; default $http_upgrade; }", "", upgrade),
                 ("map $http_upgrade $connection_upgrade { ~^websocket$ upgrade; default close; }", "", self.USUAL),
                 ("map $http_connection $connection_upgrade { ~*upgrade$ upgrade; default close; }", "", self.USUAL),
+                ("map $http_connection $ws { ~*^upgrade $http_upgrade; '~*, upgrade' $http_upgrade; default ''; }", "",
+                 upgrade),
                 ("map $http_connection $connection_upgrade { upgrade upgrade; default close; }", "", self.USUAL),
                 ("map $http_connection $connection_upgrade { ~Upgrade upgrade; default close; }", "", self.USUAL),
                 ("map $http_upgrade $connection_upgrade { ~w.b upgrade; default close; }", "", self.USUAL),

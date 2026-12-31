@@ -63,6 +63,10 @@ def lower(document: dict) -> Definition:
     version: dict[str, Any] = {"name": "", "use_extended_paths": True, "extended_paths": {}}
     data["version_data"] = {"not_versioned": True, "versions": {"": version}}
     if wrong:
+        state = mapping(mapping(extension.get("info")).get("state"))
+        if {"info", "info.state"} & set(wrong) and (state.get("active") is False or state.get("internal") is True):
+            # The API would be left out, with its refusal, although a copy of its settings may say that it is served.
+            raise InputError("a Tyk OAS document sets info twice, and one of the two turns the API off or makes it internal")
         names = fields.field_names(wrong)
         result.refusals.append(f"settings have a value of the wrong type or are set twice ({names})")
     _info(result, mapping(extension.get("info")))

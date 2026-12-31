@@ -27,8 +27,9 @@ code 0 now end with exit code 4.
   entry (`nginx-include-assumed`).
 - **NGINX:** a route to an `upstream` block with an `include` is refused. It was migrated with the servers of the block
   itself only.
-- **NGINX:** every block outside `http` is an error (`nginx-context-unsupported`). `stream` and `mail` were not reported
-  in a file without an `http` block, and a `server` or other block beside `http` was never reported.
+- **NGINX:** `stream` and `mail` blocks, and in a file with an `http` block any other block beside it except `events`,
+  are errors (`nginx-context-unsupported`). `stream` and `mail` were not reported in a file without an `http` block, and
+  a `server` or other block beside `http` was never reported.
 - **NGINX:** a variable that the input defines itself (`map`, `geo`, `split_clients`, `set`, a named group and so on) is
   no longer taken for the built-in variable of the same name. With `map $host $http_region { ... }`, a header set to
   `$http_region` was filled from the client's `Region` header; the route is now refused.
@@ -64,7 +65,7 @@ code 0 now end with exit code 4.
 - **Tyk:** field names of a Tyk OAS document are read without regard to case, as Tyk does; `Allow` in `ipAccessControl`
   and `Name` in `customDomain` were lost. A field that is set twice in different case refuses the API, and so does a
   rate limit or authentication field of a classic definition in another case. If the API then has two listen paths,
-  custom domains or states, the input is rejected with exit code 3.
+  custom domains or states, or one of two `info` sections turns it off, the input is rejected with exit code 3.
 - **Kong:** `response-transformer` entries that cannot be read, such as `remove.headers` names that are not header
   names, are reported (`kong-response-transformer`), and the other names of the same list are kept.
 - **Kong:** a `jwt` `maximum_expiration` that is not a whole number refuses the route instead of being ignored, and an

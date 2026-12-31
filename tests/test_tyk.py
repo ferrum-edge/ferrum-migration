@@ -469,6 +469,19 @@ class RoutingTest(TykCase):
                 self.convert(document)
             self.assertIn("twice, with different values", str(caught.exception))
             self.assertNotIn("example.com", str(caught.exception))
+        # Only one of the two has a state. The API would be left out, and a wider one would answer for it.
+        for state in ({"active": False}, {"internal": True}, {"active": True}):
+            for order in (1, -1):
+                document = oas()
+                extension = document["x-tyk-api-gateway"]
+                info = {key: value for key, value in extension.pop("info").items() if key != "state"}
+                extension |= dict([("Info", {"state": state}), ("info", info)][::order])
+                with self.subTest(state=state, order=order):
+                    if state == {"active": True}:
+                        self.assertIn("set twice (info", self.refusal(document))
+                    else:
+                        with self.assertRaisesRegex(InputError, "sets info twice"):
+                            self.convert(document)
 
     def test_endpoint_limit_of_an_oas_api_with_a_quoted_rate_is_refused(self):
         limit = {"enabled": True, "rate": "5", "per": "60s"}

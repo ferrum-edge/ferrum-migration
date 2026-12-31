@@ -4047,9 +4047,10 @@ def _nginx_regex(pattern: str, case_insensitive: bool) -> str | None:
 
 
 #: What a header must hold in a WebSocket handshake, and the values that clients send in it, in any mix of upper and
-#: lower case (RFC 6455, 4.2.1). ``Connection`` may name other options too.
+#: lower case (RFC 6455, 4.2.1). ``Connection`` may name other options too, with or without a space after the comma.
 HANDSHAKE = {"upgrade": ("websocket", ("websocket",)),
-             "connection": ("upgrade", ("upgrade", "keep-alive, upgrade", "upgrade, keep-alive"))}
+             "connection": ("upgrade", ("upgrade", "keep-alive, upgrade", "upgrade, keep-alive", "keep-alive,upgrade",
+                                        "upgrade,keep-alive"))}
 #: The ``map`` patterns that are compared: literal text with optional anchors, such as ``~*upgrade`` and ``~^$``.
 PLAIN_PATTERN = re.compile(r"~(\*?)(\^?)([\w ,-]*)(\$?)", re.ASCII)
 

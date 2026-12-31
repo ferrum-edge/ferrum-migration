@@ -289,7 +289,8 @@ otherwise. An export writes every field, set or not, so only fields with a value
 refuses the API (`tyk-unknown-field`), because it may limit access. So does a value of the wrong type in a setting that
 decides who is served or how much, such as `"use_basic_auth": "true"`: Tyk does not load such a definition. Tyk reads
 field names without regard to case. The tool does the same for the settings it reads in a Tyk OAS document, and refuses
-one that is set twice (exit code 3 if the listen path, custom domain or state then has two values); in a classic
+one that is set twice (exit code 3 if the listen path, custom domain or state then has two values, or if one of two
+`info` sections turns the API off or makes it internal); in a classic
 definition a name in another case refuses the API.
 
 The input is one JSON or YAML file: a classic API definition, a Tyk OAS document (`x-tyk-api-gateway`), a list of them, a
