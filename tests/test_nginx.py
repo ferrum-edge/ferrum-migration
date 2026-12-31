@@ -7,6 +7,7 @@ import os
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from helpers import answer, assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, \
     one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
@@ -169,6 +170,15 @@ class NginxSemanticsTest(unittest.TestCase):
         self.assertEqual(one_proxy(self, result.config, "/x")["labels"]["ferrum-migration/status"], "refused")
         self.assertEqual(result.config["upstreams"], [])
         self.assertEqual(self._include_lines(report), ["nginx include (line 2)"])
+
+    def test_upstream_with_an_include_is_read_once(self):
+        locations = "".join(f"location /r{number} {{ proxy_pass http://u; }} " for number in range(5))
+        with mock.patch("ferrum_migration.util.split_host_port", wraps=util.split_host_port) as split:
+            result, _report, _ = nginx("upstream u { server a.internal:1; include peers.conf; } "
+                                       f"server {{ listen 80; {locations} }}")
+        self.assertEqual([call.args[0] for call in split.call_args_list].count("a.internal:1"), 1)
+        self.assertEqual({one_proxy(self, result.config, f"/r{number}")["labels"]["ferrum-migration/status"]
+                          for number in range(5)}, {"refused"})
 
     def test_include_that_can_hide_nothing_is_only_an_info(self):
         for text in ("include /etc/nginx/modules-enabled/*.conf; http { %s }",

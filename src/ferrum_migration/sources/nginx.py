@@ -479,6 +479,8 @@ class _Nginx:
         self.retry_routes: list[RouteSpec] = []
         #: Directives of SAFE_IGNORED in the input, named in one report entry.
         self.skipped_directives: set[str] = set()
+        #: Keys of the upstreams that hold an include, so that their routes are refused.
+        self.refused_upstreams: set[str] = set()
         #: Routes under a limit of CLIENT_LIMITS that is stricter than Ferrum's.
         self.client_limit_routes: list[tuple[RouteSpec, dict[str, int]]] = []
         #: Routes to an upstream block that carry NGINX's default 60s connect timeout, with the directive that sets it.
@@ -3339,6 +3341,8 @@ class _Nginx:
         key = upstream_key(name, scheme, tls.key())
         if key in self.plan.upstreams:
             return key
+        if key in self.refused_upstreams:
+            return None  # read once, however many routes name it
         block = self.upstream_blocks[name]
         name = block.args[0]  # the spelling the upstream block declares, for ids and diagnostics
         ref = f"nginx upstream '{safe_label(name)}' (line {block.line})"
@@ -3422,6 +3426,7 @@ class _Nginx:
                                         "Set algorithm: least_connections in the Ferrum upstream if the load must be "
                                         "compared.")
             elif directive.name == "include":
+                self.refused_upstreams.add(key)
                 return None  # the servers or the balancing method in the file are unknown (see _report_includes)
             elif directive.name in ("keepalive", "keepalive_timeout", "keepalive_requests", "keepalive_time", "zone"):
                 self.skipped_directives.add(directive.name)
