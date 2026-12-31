@@ -658,6 +658,16 @@ class EnvoyPrefixSemanticsTest(unittest.TestCase):
         self.assertNotIn("route-refused", codes(report))
 
 
+    def test_path_that_is_not_a_string_refuses_the_route(self):
+        for match in ({"prefix": 5}, {"path": ["/a"]}, {"path_separated_prefix": True}, {"safe_regex": {"regex": 5}},
+                      {"safe_regex": {}}):
+            with self.subTest(match=match):
+                result, report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap(match)))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn("the path to match is not a string",
+                              " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+
+
 class EnvoyHardeningTest(unittest.TestCase):
     def test_optional_downstream_validation_context_is_not_dropped(self):
         doc = minimal_bootstrap({"path_separated_prefix": "/api"})

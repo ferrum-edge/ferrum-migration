@@ -24,7 +24,7 @@ cannot reproduce is refused or reported.
 | Source | Input accepted |
 |---|---|
 | Kong Gateway | DB-less `kong.yml` or a decK dump (`deck gateway dump`), YAML or JSON. Both share one schema, so `--from kong` handles either; no extra flag is needed, and the report states which flavor was detected. The tool never talks to a Kong database or Admin API. `kong.conf` is not read, so `ip-restriction` and `rate-limiting` by IP are refused unless you pass `--assert-kong-trusted-ips-empty` (see Options). |
-| NGINX OSS | One `nginx.conf`-syntax file with an `http {}` block (or bare `server {}` blocks). Includes are never followed. |
+| NGINX OSS | One `nginx.conf`-syntax file with an `http {}` block (or bare `server {}` blocks). Includes are never followed: each is an error in the report, except those of well-known files that hold nothing to migrate (`mime.types`, the module directory). |
 | Traefik OSS | Dynamic configuration for the file provider (`http` section), YAML, TOML or JSON. The static configuration (entryPoints) and other providers are not read, so forwarding routes are refused unless you pass `--assert-traefik-input-includes-effective-controls` (see Options). |
 | Envoy | v3 static bootstrap (`static_resources`) with HTTP connection managers and inline `route_config`. |
 | Istio | Networking CRDs (`Gateway`, `VirtualService`, `DestinationRule`, `ServiceEntry`) as multi-document YAML or a `kind: List`. This is an **ingress projection**: only Gateway-bound routes become Ferrum edge proxies. Mesh routing, sidecars and workload mTLS are reported, not migrated. |

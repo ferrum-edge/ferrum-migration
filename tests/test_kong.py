@@ -1893,6 +1893,55 @@ class KongAuditFixesTest(unittest.TestCase):
                 self.assertEqual(one_proxy(self, bres.config, "/r")["labels"]["ferrum-migration/status"], "refused")
 
 
+class KongMalformedSettingTest(unittest.TestCase):
+    """A setting that cannot be read refuses the route or is reported; it never just disappears."""
+
+    def _convert(self, name, config):
+        result, report, _ = migrate("kong", yaml.safe_dump({"_format_version": "3.0", "services": [{
+            "name": "s", "url": "http://s.internal", "routes": [{"name": "r", "paths": ["/a"]}],
+            "plugins": [{"name": name, "config": config}]}]}))
+        return result, report, one_proxy(self, result.config, "/a")
+
+    def test_response_transformations_that_are_dropped_are_reported(self):
+        for config, names, kept in (
+                ({"remove": {"headers": ["X-Trace", 1]}}, "remove", ["x-trace"]),
+                ({"remove": {"headers": ["X-Trace", "X-Debug:v", "bad name"]}}, "remove", ["x-trace"]),
+                ({"remove": {"headers": 5}}, "remove", []),
+                ({"remove": ["X-Trace"], "rename": ["a:b"], "add": "a:b"}, "add, remove, rename", []),
+                ({"replace": ["x"], "append": ["x"]}, "append, replace", []),
+                ({"remove": {"headers": ["X-Trace"]}}, None, ["x-trace"]),
+                ({"remove": {"headers": []}, "add": None}, None, [])):
+            with self.subTest(config=config):
+                result, report, proxy = self._convert("response-transformer", config)
+                removed = [rule["key"] for item in own_plugins_of(result.config, proxy)
+                           if item["plugin_name"] == "response_transformer" for rule in item["config"]["rules"]]
+                self.assertEqual(removed, kept)
+                self.assertEqual([c.message for c in report.caveats if c.code == "kong-response-transformer"],
+                                 [f"Some response transformations were not translated: {names}."] if names else [])
+
+    def test_jwt_lifetime_cap_of_any_form_refuses(self):
+        for cap in (3600, 3600.5, 0.5, "soon"):
+            with self.subTest(cap=cap):
+                _result, report, proxy = self._convert("jwt", {"maximum_expiration": cap, "claims_to_verify": ["exp"]})
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertIn("maximum_expiration", " ".join(c.message for c in report.caveats))
+        for config in ({"maximum_expiration": 0}, {"maximum_expiration": 0.0}, {"maximum_expiration": None}):
+            with self.subTest(config=config):
+                self.assertEqual(self._convert("jwt", config)[2]["labels"]["ferrum-migration/status"], "migrated")
+
+    def test_empty_list_of_credential_names_is_not_the_default(self):
+        # Kong then looks for the credential nowhere, so Ferrum must not accept one in the default header.
+        for name, setting, default in (("jwt", "header_names", "header:Authorization"),
+                                       ("key-auth", "key_names", "header:apikey")):
+            with self.subTest(name=name):
+                result, _report, proxy = self._convert(name, {setting: []})
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                self.assertNotIn(default, json.dumps(result.config))
+                result, _report, proxy = self._convert(name, {})
+                self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                self.assertIn(default, json.dumps(result.config))
+
+
 class KongRequestSizeStreamingTest(unittest.TestCase):
     # #33: Kong buffers the body and rejects an oversized chunked upload before the upstream; Ferrum streams it up
     # to max_bytes. The mapping must say so, and require_content_length (no Ferrum equivalent) fails closed.

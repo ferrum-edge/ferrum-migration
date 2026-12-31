@@ -2,6 +2,8 @@ import json
 import textwrap
 import unittest
 
+import yaml
+
 from helpers import answer, assert_listener_contract, assert_structurally_valid, codes, live_routes, migrate, \
     one_proxy, plugin, plugins_of, proxies, read_fixture, upstream_of
 
@@ -2215,6 +2217,61 @@ class IstioAuditFixesTest(unittest.TestCase):
             "ferrum-migration/status"], "refused")
         self.assertEqual(one_proxy(self, res.config, "=/dyn-hdr", "api.example.test")["labels"][
             "ferrum-migration/status"], "refused")
+
+
+class IstioUnreadableSettingTest(unittest.TestCase):
+    """A TLS mode or a match condition the converter does not know refuses the route."""
+
+    def _convert(self, match=None, tls=None):
+        files = {"serverCertificate": "/etc/synthetic/tls.crt", "privateKey": "/etc/synthetic/tls.key"}
+        server = {"port": {"number": 80, "name": "http", "protocol": "HTTP"}, "hosts": ["*"]} if tls is None else {
+            "port": {"number": 443, "name": "https", "protocol": "HTTPS"}, "hosts": ["*"], "tls": {**files, **tls}}
+        result, report, _ = migrate("istio", yaml.safe_dump_all([
+            {"apiVersion": "networking.istio.io/v1", "kind": "Gateway", "metadata": {"name": "gw", "namespace": "a"},
+             "spec": {"selector": {"istio": "ingressgateway"}, "servers": [server]}},
+            {"apiVersion": "networking.istio.io/v1", "kind": "VirtualService",
+             "metadata": {"name": "v", "namespace": "a"},
+             "spec": {"hosts": ["shop.example.test"], "gateways": ["gw"], "http": [
+                 {"match": match or [{"uri": {"prefix": "/cart"}}],
+                  "route": [{"destination": {"host": "app.a.svc.cluster.local", "port": {"number": 80}}}]}]}}]))
+        return result.config, report, " ".join(c.message for c in report.caveats if c.code == "route-refused")
+
+    def test_server_tls_mode_is_only_simple_when_it_says_so(self):
+        for tls, reason in (({"mode": "STRICT"}, "TLS mode STRICT is"), ({"mode": 5}, "TLS mode 5 is"),
+                            # istio/api: PASSTHROUGH = 0, the protobuf default
+                            ({}, "TLS mode PASSTHROUGH (Istio's default"),
+                            ({"mode": None}, "TLS mode PASSTHROUGH (Istio's default")):
+            with self.subTest(tls=tls):
+                config, report, refusals = self._convert(tls=tls)
+                self.assertEqual(live_routes(config), [])
+                self.assertIn(reason, refusals)
+                self.assertIn("istio-server-tls", codes(report, "error"))
+        for mode in ("SIMPLE", "simple"):
+            with self.subTest(mode=mode):
+                config, report, _refusals = self._convert(tls={"mode": mode})
+                self.assertEqual(live_routes(config), [("/cart", ["shop.example.test"])])
+                self.assertNotIn("istio-server-tls", codes(report))
+
+    def test_match_condition_that_cannot_be_read_refuses_the_route(self):
+        uri = {"uri": {"prefix": "/cart"}}
+        for match, reason in (
+                ([{**uri, "futureField": {"exact": "secret-value"}}], "field(s) futureField"),
+                ([{**uri, "futureField": False}], "field(s) futureField"),
+                ([{"uri": "/cart"}], "a uri matcher that is not a mapping"),
+                ([{"uri": {"prefix": 5}}], "a uri value that is not a string"),
+                ([{"uri": {"exact": ["/cart"]}}], "a uri value that is not a string"),
+                ([{**uri, "method": "GET"}], "a method matcher that is not a mapping"),
+                ([{**uri, "port": "https"}], "a port that is not a number"),
+                (["/cart"], "an entry that is not a mapping"), ([None], "an entry that is not a mapping")):
+            with self.subTest(match=match):
+                config, _report, refusals = self._convert(match)
+                self.assertEqual(live_routes(config), [])
+                self.assertIn(reason, refusals)
+                self.assertNotIn("secret-value", refusals)
+        # Known fields without an effect on the requests, and unset ones, change nothing.
+        config, _report, _refusals = self._convert([{**uri, "name": "n", "statPrefix": "s", "port": 80,
+                                                    "futureField": None, "otherField": ""}])
+        self.assertEqual(live_routes(config), [("/cart", ["shop.example.test"])])
 
 
 class IstioVirtualServiceExportTest(unittest.TestCase):

@@ -1,8 +1,9 @@
 """NGINX OSS ``http {}`` reverse-proxy configuration to the IR.
 
 The parser is a small, bounded tokenizer for the nginx configuration grammar.
-``include`` directives are never followed (only well-known ``mime.types`` and
-Debian ``proxy_params`` are recognized by name); Lua/Perl/JS blocks are refused.
+``include`` directives are never followed, and each is reported. Only well-known
+files are recognized by name (``mime.types``, Debian ``proxy_params``, the
+distributions' module directories); Lua/Perl/JS blocks are refused.
 Only ``http`` reverse proxying (``proxy_pass``/``grpc_pass``/``return``) is
 migrated; ``stream``/``mail`` contexts and static file serving are reported.
 """
@@ -213,6 +214,13 @@ STRUCTURAL = {"server", "location", "listen", "server_name", "proxy_pass", "grpc
               "grpc_ssl_trusted_certificate", "grpc_ssl_certificate", "grpc_ssl_certificate_key", "grpc_ssl_name",
               "grpc_ssl_server_name", "gzip", "gzip_types", "gzip_comp_level", "gzip_min_length",
               "gzip_proxied", "gzip_disable", "gzip_http_version"} | INHERITED_ARRAYS
+#: Blocks that can only hold entries of their own kind, which the converter does not migrate: an include there hides no
+#: server, route or access rule. A route that uses a variable of a ``map``, ``geo`` or ``split_clients`` block is
+#: refused or reported where it is used, with or without the include.
+DATA_BLOCKS = frozenset({"events", "types", "map", "geo", "split_clients"})
+#: Where the packages of Debian/Ubuntu (``modules-enabled``), RHEL/Fedora and Alpine (``modules``) keep the
+#: ``load_module`` lines that their stock nginx.conf includes at the top level.
+MODULE_INCLUDE = re.compile(r"(?:.*/)?modules(?:-enabled)?/[^/]+\.conf")
 #: Limits for clients that NGINX can set lower than Ferrum: what Ferrum does with its default settings, and what to
 #: set (ferrum-edge ``docs/configuration.md``).
 CLIENT_LIMITS = {
@@ -617,16 +625,60 @@ class _Nginx:
 
     # ----------------------------------------------------------------- run
 
+    def _report_includes(self, directives: list[Directive], context: str, assumed: list[int]) -> None:
+        """Report every ``include`` below ``context`` (a block name, ``main`` for the top level of nginx.conf).
+
+        What an unread file configures is unknown: whole servers, or an access rule. So each such include is an error,
+        whether or not a route in this file is affected. The exceptions, whose lines are added to ``assumed``, are
+        files that by their well-known name or their place cannot hold anything that is migrated; ``apply`` reports
+        ``proxy_params``. Nothing in a ``stream`` or ``mail`` block is migrated, which is an error of its own.
+        """
+        for directive in directives:
+            if directive.name == "include":
+                target = directive.args[0] if directive.args else ""
+                base = target.rsplit("/", 1)[-1]
+                if context in ("http", "server", "location") and base == "proxy_params":
+                    continue
+                if context in DATA_BLOCKS or (context in ("http", "server", "location") and base == "mime.types") \
+                        or (context == "main" and MODULE_INCLUDE.fullmatch(target)):
+                    assumed.append(directive.line)
+                    continue
+                where = "at the top level" if context == "main" else f"in the {safe_label(context, 40)} block"
+                self.report.error("nginx-include-not-followed", f"nginx include (line {directive.line})",
+                                  f"The include {where} was not followed, because the input is one file. Nothing that "
+                                  "the included files configure is in the output, for example servers, routes or "
+                                  "access rules.",
+                                  "Put the content of the files in place of the include line in a copy of the input "
+                                  "and convert again.")
+            elif directive.block and directive.name not in ("stream", "mail"):
+                self._report_includes(directive.block, directive.name, assumed)
+
     def run(self) -> Plan:
         top = parse(self.text, self.ctx.limits)
         http_blocks = [d for d in top if d.name == "http"]
         if len(http_blocks) > 1:
             raise InputError("more than one http block")
+        for directive in top:
+            if directive.name in ("stream", "mail"):
+                self.report.error("nginx-context-unsupported", f"nginx {directive.name} (line {directive.line})",
+                                  "TCP/UDP stream and mail proxying are not migrated.")
+            elif http_blocks and directive.block is not None and directive.name not in ("http", "events"):
+                self.report.error("nginx-context-unsupported",
+                                  f"nginx {safe_label(directive.name, 40)} (line {directive.line})",
+                                  "Only the content of the http block is migrated; this block is outside it.",
+                                  "Move the block into the http block in a copy of the input if it belongs there, and "
+                                  "convert again.")
+        assumed_includes: list[int] = []
+        self._report_includes(top, "main" if http_blocks else "http", assumed_includes)
+        if assumed_includes:
+            self.report.info("nginx-include-assumed", HTTP_REF,
+                             "These includes were not followed, and lose nothing that would be migrated: they name "
+                             "mime.types or the module directory, which were taken to hold only types and "
+                             "load_module lines, or are in a block whose entries are not migrated (events, types, "
+                             f"map, geo, split_clients). Line(s) {', '.join(map(str, sorted(assumed_includes)))}.",
+                             "If you added other directives to mime.types or to the module directory, put them in a "
+                             "copy of the input.")
         if http_blocks:
-            for directive in top:
-                if directive.name in ("stream", "mail"):
-                    self.report.error("nginx-context-unsupported", f"nginx {directive.name} (line {directive.line})",
-                                      "TCP/UDP stream and mail proxying are not migrated.")
             http = http_blocks[0].block or []
         else:
             if any(d.name == "location" for d in top):
@@ -3266,6 +3318,8 @@ class _Nginx:
                                         "and sends the request to the better of them, whereas Ferrum picks one.",
                                         "Set algorithm: least_connections in the Ferrum upstream if the load must be "
                                         "compared.")
+            elif directive.name == "include":
+                return None  # the servers or the balancing method in the file are unknown (see _report_includes)
             elif directive.name in ("keepalive", "keepalive_timeout", "keepalive_requests", "keepalive_time", "zone"):
                 self.skipped_directives.add(directive.name)
             else:

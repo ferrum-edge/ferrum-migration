@@ -10,6 +10,38 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+Settings that earlier versions lost without a word are now refused or reported, so some inputs that ended with exit
+code 0 now end with exit code 4.
+
+### Changed
+
+- **Istio:** a Gateway server with protocol `HTTPS` and no `tls.mode` is refused. Istio's default is `PASSTHROUGH`; the
+  converter took it for `SIMPLE`. Set `mode: SIMPLE` in the input if the gateway terminates TLS.
+
+### Fixed
+
+- **NGINX:** each `include` that is not followed is an error (`nginx-include-not-followed`), at every level of the file.
+  A stock Debian/Ubuntu `nginx.conf`, whose sites are all in included files, was converted to an empty configuration with
+  exit code 0, even with `--strict`. Includes of `mime.types` and of the module directory, and those in `events`,
+  `types`, `map`, `geo` and `split_clients` blocks, hide nothing that would be migrated and are only named in an info
+  entry (`nginx-include-assumed`).
+- **NGINX:** a route to an `upstream` block with an `include` is refused. It was migrated with the servers of the block
+  itself only.
+- **NGINX:** every block outside `http` is an error (`nginx-context-unsupported`). `stream` and `mail` were not reported
+  in a file without an `http` block, and a `server` or other block beside `http` was never reported.
+- **Istio:** a Gateway server with an unknown TLS mode is refused. It was treated as `SIMPLE`.
+- **Istio:** a `match` with a field that the converter does not know, or with a value of the wrong type, refuses its
+  route. The condition was ignored, so the route served requests that Istio sends elsewhere; a `uri` value that is not
+  a string ended with an internal error. The same internal error in Envoy route matches is now a refusal too.
+- **Kong:** `response-transformer` entries that cannot be read, such as `remove.headers` names that are not header names,
+  are reported (`kong-response-transformer`), and the other names of the same list are kept.
+- **Kong:** a `jwt` `maximum_expiration` that is not a whole number refuses the route instead of being ignored, and an
+  empty `header_names` (`jwt`) or `key_names` (`key-auth`) no longer enables Kong's default name.
+- **Traefik:** a `rateLimit` whose `average` is not a whole number refuses the router instead of being read as no limit,
+  and a `period` is compared exactly: `1.0004s` was rounded to one second. An unreadable `stsSeconds` is reported.
+- Malformed YAML numbers and booleans (`0x_`, `!!int abc`), numbers with thousands of digits in YAML, JSON and TOML, and
+  characters that YAML does not allow end with exit code 3, as documented. They ended with exit code 1.
+
 ## [1.6.0] - 2026-12-30
 
 **Many inputs that 1.5.0 converted with exit code 0 now end with exit code 4.** The output is still written, and the

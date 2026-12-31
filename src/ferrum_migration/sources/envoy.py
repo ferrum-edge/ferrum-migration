@@ -1260,6 +1260,11 @@ class _Envoy:
             spec.path_ok = False
             spec.extra_conditions = True
             spec.refuse("route match type is not supported")
+        if not isinstance(spec.path, str):
+            spec.path = "/"
+            spec.path_ok = False
+            spec.extra_conditions = True
+            spec.refuse("the path to match is not a string")
         raw_case = match.get("case_sensitive")
         parsed_case = _proto_bool(raw_case)
         if raw_case is not None and parsed_case is None:

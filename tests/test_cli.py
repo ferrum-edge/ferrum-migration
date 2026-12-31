@@ -553,6 +553,31 @@ class CliTest(unittest.TestCase):
         self.assertEqual(run_cli("check", fixture_path("kong", "kong.yaml"), "--from", "kong",
                                  "--max-input-bytes", "0")[0], 2)
 
+    def _input(self, name, text):
+        path = os.path.join(self.temp.name, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        return path
+
+    def test_nginx_conf_whose_sites_are_included_needs_review(self):
+        path = self._input("nginx.conf", "events { }\nhttp { include sites-enabled/*; }\n")
+        for flags in ((), ("--strict",)):
+            code, stdout, _err = run_cli("check", path, "--from", "nginx", *flags)
+            self.assertEqual(code, 4)
+            self.assertIn("nginx-include-not-followed", stdout)
+        # The includes of every stock file must not keep --strict from passing.
+        path = self._input("nginx.conf", "include /etc/nginx/modules-enabled/*.conf;\nevents { }\n"
+                                         "http { include /etc/nginx/mime.types; }\n")
+        self.assertEqual(run_cli("check", path, "--from", "nginx", "--strict")[0], 0)
+
+    def test_malformed_number_exit_3(self):
+        for name, value in (("kong.yaml", "!!int test-only-secret"), ("kong.yaml", "9" * 5000),
+                            ("kong.json", "9" * 5000)):
+            code, _out, err = run_cli("check", self._input(name, '{"_format_version": "3.0", "a": %s}' % value),
+                                      "--from", "kong")
+            self.assertEqual(code, 3, err)
+            self.assertNotIn("test-only-secret", err)
+
     def test_strict_turns_warnings_into_review(self):
         self.assertEqual(run_cli("check", fixture_path("nginx", "nginx.conf"), "--from", "nginx", "--strict")[0], 4)
 

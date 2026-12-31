@@ -2196,7 +2196,7 @@ def _kong_key_auth(self: _Kong, config: dict, ref: str) -> tuple:
     names = str_list(raw_names)
     if raw_names is not None and names is None:
         return ("refuse", "key_names has unexpected types")
-    names = names or ["apikey"]
+    names = ["apikey"] if raw_names is None else names  # Kong looks for no key when the list is empty
     in_header = config.get("key_in_header", True) is not False
     in_query = config.get("key_in_query", True) is not False
     locations = []
@@ -2241,12 +2241,14 @@ def _kong_basic_auth(self: _Kong, config: dict, ref: str) -> tuple:
 def _kong_jwt(self: _Kong, config: dict, ref: str) -> tuple:
     if config.get("secret_is_base64"):
         return ("refuse", "secret_is_base64 is not supported")
-    if util.as_int(config.get("maximum_expiration")):
+    if config.get("maximum_expiration") is not None and util.as_int(config["maximum_expiration"]) != 0:
         return ("refuse", "maximum_expiration (token lifetime cap) has no Ferrum equivalent")
     raw_headers = config.get("header_names")
     parsed_headers = str_list(raw_headers)
     if raw_headers is not None and parsed_headers is None:
         return ("refuse", "header_names has unexpected types")
+    if raw_headers == []:  # Kong reads no header then; only a missing field means Authorization
+        return ("refuse", "header_names is empty: Kong reads no token from a header, and token_lookup would")
     headers = [h.lower() for h in (parsed_headers or ["authorization"])]
     if len(headers) != 1:
         return ("refuse", "several token headers cannot be expressed as one token_lookup")
@@ -2610,16 +2612,19 @@ def _kong_request_transformer(self: _Kong, config: dict, ref: str) -> tuple:
 
 def _kong_response_transformer(self: _Kong, config: dict, ref: str) -> tuple:
     rules: list[dict] = []
-    dropped = []
+    dropped = [section for section in ("replace", "append", "remove", "rename", "add")
+               if config.get(section) is not None and not isinstance(config[section], dict)]
     for section in ("replace", "append"):
         if any(mapping(config.get(section)).get(sub) for sub in ("headers", "json")):
             dropped.append(section)
     if any(mapping(config.get(section)).get("json") for section in ("remove", "rename", "add")):
         dropped.append("json body")
-    for name in str_list(mapping(config.get("remove")).get("headers")) or []:
+    for name in seq(mapping(config.get("remove")).get("headers")):
         rule, problem = response_header_rule("remove", name)
         if rule:
             rules.append(rule)
+        else:
+            dropped.append("remove")
     for entry in seq(mapping(config.get("rename")).get("headers")):
         pair = _split_pair(entry)
         rule, problem = response_header_rule("rename", pair[0], None, pair[1]) if pair else (None, "bad")

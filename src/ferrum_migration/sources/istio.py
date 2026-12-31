@@ -37,9 +37,10 @@ from .common import (ENVOY_APPEND, ENVOY_EDGE_WRITTEN_REQUEST_HEADERS, ENVOY_OVE
                      merge_weighted_targets, parse_percentage, replaced_prefix_backend_path,
                      replaced_prefix_keeps_double_slash, request_id_plugin, retry_adds_buffering, retry_applies,
                      retry_buffering_message, retry_from_policy, selection_targets, seq, str_list)
+from .envoy_fields import field_names
 from .listener_tls import record_listener_tls, version_range
 from .object_fields import (ISTIO_CONSISTENT_HASH, ISTIO_HASH_COOKIE, ISTIO_HASH_COOKIE_ATTRIBUTE,
-                            ISTIO_LOAD_BALANCER, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY, ObjectFields,
+                            ISTIO_LOAD_BALANCER, ISTIO_MATCH, ISTIO_RETRIES, ISTIO_TRAFFIC_POLICY, ObjectFields,
                             report_omitted_fields)
 
 PLATFORM = "istio"
@@ -293,7 +294,9 @@ class _Istio:
                 "port": util.parse_port(port.get("number")),
                 "protocol": protocol,
                 "tls": protocol == "HTTPS",
-                "tls_mode": str(tls.get("mode", "SIMPLE")).upper() if protocol == "HTTPS" else None,
+                # The protobuf default is PASSTHROUGH (ServerTLSSettings.TLSmode in istio/api): Istio does not
+                # terminate TLS for a server that sets no mode, so it serves none of the HTTP routes.
+                "tls_mode": str(tls.get("mode") or "PASSTHROUGH").upper() if protocol == "HTTPS" else None,
                 "redirect": tls.get("httpsRedirect") is True and protocol != "HTTPS",
                 "hosts": str_list(raw.get("hosts")) or [],
                 "tls_config": tls,
@@ -324,8 +327,9 @@ class _Istio:
     def _server_tls(self, server: dict) -> str | None:
         mode = server["tls_mode"]
         tls = server["tls_config"]
-        if mode in ("PASSTHROUGH", "AUTO_PASSTHROUGH", "ISTIO_MUTUAL"):
-            return f"TLS mode {mode} is not migrated"
+        if mode not in ("SIMPLE", "MUTUAL", "OPTIONAL_MUTUAL"):
+            unset = "" if tls.get("mode") else " (Istio's default, because the server sets no mode)"
+            return f"TLS mode {safe_label(mode, 32)}{unset} is not migrated"
         cert, key = tls.get("serverCertificate"), tls.get("privateKey")
         if isinstance(cert, str) and isinstance(key, str):
             self.plan.settings.frontend_cert_pairs.append((cert, key))
@@ -921,11 +925,12 @@ class _Istio:
         name = str(entry.get("name") or f"{vs_name}-http-{index + 1}")
         base_ref = f"istio route '{safe_label(name)}' in {vs_ref}"
         blocks: dict[tuple, dict] = {}
-        for match in seq(entry.get("match")) or [{}]:
-            match = mapping(match)
+        for raw_match in seq(entry.get("match")) or [{}]:
+            match = mapping(raw_match)
             port_condition = False
-            if match.get("port"):
-                if util.as_int(match.get("port")) not in server_ports:
+            port = util.as_int(match.get("port"))
+            if match.get("port") and port is not None:
+                if port not in server_ports:
                     continue
                 # One projection serves several gateway server ports (plaintext and HTTPS share these hosts):
                 # Ferrum cannot keep a match that only applied on one of them.
@@ -942,6 +947,17 @@ class _Istio:
                 ):
                     continue
                 extra = []
+            # A condition that cannot be read must not be left out: the route would serve requests that Istio sends
+            # elsewhere.
+            if not isinstance(raw_match, dict):
+                extra.append("an entry that is not a mapping")
+            extra.extend(f"a {key} matcher that is not a mapping" for key in ("uri", "method")
+                         if match.get(key) is not None and not isinstance(match[key], dict))
+            if match.get("port") and port is None:
+                extra.append("a port that is not a number")
+            unknown = ISTIO_MATCH.omitted(match)
+            if unknown:
+                extra.append(f"field(s) {field_names(unknown, 10)}")
             uri = mapping(match.get("uri"))
             extra.extend(key for key in ("headers", "queryParams", "authority", "scheme", "sourceLabels",
                                          "sourceNamespace", "withoutHeaders") if match.get(key))
@@ -964,6 +980,9 @@ class _Istio:
                 extra.append("uri matcher")
             else:
                 kind, path = "prefix", "/"
+            if not isinstance(path, str):
+                path = "/"
+                extra.append("a uri value that is not a string")
             # ignoreUriCase applies to exact and prefix URI matches only. Ferrum matches paths case-sensitively:
             # the route keeps its exact-case path and the emitter refuses every route that could receive the case
             # variants (fail closed), instead of letting them reach an overlapping route.

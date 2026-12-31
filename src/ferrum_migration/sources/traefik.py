@@ -1624,8 +1624,11 @@ class _Traefik:
             else:
                 self.report.warning("traefik-response-header", ref, f"Response header not migrated ({problem}).")
         security: list[tuple[str, str]] = []
-        sts = util.as_int(config.get("stsSeconds"))
-        if sts and sts > 0:
+        sts = 0 if config.get("stsSeconds") is None else util.as_int(config["stsSeconds"])
+        if sts is None:
+            self.report.warning("traefik-response-header", ref,
+                                "Response header not migrated (stsSeconds is not a whole number).")
+        elif sts > 0:
             value = f"max-age={sts}"
             if config.get("stsIncludeSubdomains"):
                 value += "; includeSubDomains"
@@ -1818,15 +1821,18 @@ class _Traefik:
         if criterion.get("ipStrategy") or criterion.get("requestHeaderName") or criterion.get("requestHost"):
             acc.refusals.append("rateLimit sourceCriterion has no Ferrum equivalent")
             return
-        average = util.as_int(config.get("average"))
-        if not average or average <= 0:
+        average = 0 if config.get("average") is None else util.as_int(config["average"])
+        if average is None:
+            acc.refusals.append("rateLimit average is not a whole number")
+            return
+        if average <= 0:
             self.report.info("traefik-rate-limit-off", ref, "rateLimit with average 0 means no limit; omitted.")
             return
-        period_ms = util.parse_go_duration_ms(config.get("period", "1s"))
-        if not period_ms or period_ms % 1000:
+        period = util.parse_go_duration_ns(config.get("period", "1s"))
+        if not period or period % 1_000_000_000:
             acc.refusals.append("rateLimit period is not a whole number of seconds")
             return
-        seconds = period_ms // 1000
+        seconds = period // 1_000_000_000
         units = {1: "second", 60: "minute", 3600: "hour"}
         number = min(average, util.MAX_RATE_LIMIT_REQUESTS)
         if seconds in units:

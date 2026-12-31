@@ -69,6 +69,25 @@ class SafeLoadTest(unittest.TestCase):
         with self.assertRaises(InputError):
             self.load("a = 1\na = 2\n", "toml")
 
+    def test_scalars_that_are_no_value_of_their_type_are_rejected(self):
+        for scalar in ("0x_", "0b_", "!!int abc", "!!int ''", "!!float abc", "!!bool maybe", "9" * 5000):
+            with self.subTest(scalar=scalar[:12]):
+                with self.assertRaises(InputError) as caught:
+                    self.load(f"a: 1\nb: [{scalar}]\n")
+                self.assertEqual(str(caught.exception), "invalid YAML scalar at line 2, column 5")
+        for text, reason in (('a: 1\nb: "\\U00110000"\n', "invalid YAML value at line 2"),
+                             ("a: 1\nb: \x7f\n", "not allowed in YAML at line 2")):
+            with self.subTest(text=text), self.assertRaisesRegex(InputError, reason):
+                self.load(text)
+
+    def test_numbers_python_cannot_write_are_rejected(self):
+        digits, hexadecimal = "9" * 5000, "0x" + "f" * 5000
+        for fmt, text in (("json", '{"a": %s}' % digits), ("toml", f"a = {digits}"), ("toml", f"a = {hexadecimal}"),
+                          ("yaml", f"a: {hexadecimal}"), ("yaml", f"? {hexadecimal}\n: 1")):
+            with self.subTest(fmt=fmt, text=text[:10]), self.assertRaisesRegex(InputError, "too many digits"):
+                self.load(text, fmt)
+        self.assertEqual(self.load(f"a: {2 ** 64}"), [{"a": 2 ** 64}])
+
     def test_syntax_errors_do_not_echo_content(self):
         secret = "test-only-secret-value-9f8e7d"
         with self.assertRaises(InputError) as caught:

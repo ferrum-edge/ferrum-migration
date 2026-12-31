@@ -116,6 +116,87 @@ class NginxSemanticsTest(unittest.TestCase):
         """)
         self.assertEqual(one_proxy(self, result.config, "/x")["labels"]["ferrum-migration/status"], "refused")
 
+    def _include_lines(self, report):
+        """Lines of the includes reported as not followed; each is an error of its own."""
+        found = [c for c in report.caveats if c.code == "nginx-include-not-followed"]
+        self.assertEqual({c.severity for c in found} - {"error"}, set())
+        return [c.ref for c in found]
+
+    def test_stock_nginx_conf_reports_the_site_files_it_does_not_read(self):
+        # Debian's nginx.conf: every server is in an included file, so the output is empty.
+        result, report, _ = nginx("""
+            user www-data;
+            include /etc/nginx/modules-enabled/*.conf;
+            events { worker_connections 768; }
+            http {
+                include /etc/nginx/mime.types;
+                include /etc/nginx/conf.d/*.conf;
+                include /etc/nginx/sites-enabled/*;
+            }
+        """)
+        self.assertEqual(result.config["proxies"], [])
+        self.assertEqual(self._include_lines(report), ["nginx include (line 7)", "nginx include (line 8)"])
+        assumed = [c for c in report.caveats if c.code == "nginx-include-assumed"]
+        self.assertEqual([c.severity for c in assumed], ["info"])
+        self.assertIn("Line(s) 3, 6.", assumed[0].message)
+
+    def test_include_that_is_not_followed_is_reported_in_every_block(self):
+        served = "location /x { proxy_pass http://a.internal:1; }"
+        for name, text in (
+                ("main", "include x.conf; http { server { listen 80; %s } }" % served),
+                ("http", "http { include x.conf; server { listen 80; %s } }" % served),
+                ("http without server", "http { include x.conf; }"),
+                ("bare file", "include x.conf; server { listen 80; %s }" % served),
+                ("bare file without server", "include x.conf;"),
+                ("server", "http { server { listen 80; include x.conf; %s } }" % served),
+                ("server without location", "http { server { listen 80; include x.conf; } }"),
+                ("location", "http { server { listen 80; location /x { include x.conf; } } }"),
+                ("nested location", "http { server { listen 80; location /x { location /x/y { include x.conf; } } } }"),
+                ("if", "http { server { listen 80; if ($host = a) { include x.conf; } %s } }" % served),
+                ("limit_except", "http { server { listen 80; location /x { limit_except GET { include x.conf; } } } }"),
+                ("unused upstream", "http { upstream u { server a:1; include x.conf; } server { listen 80; %s } }"
+                 % served)):
+            with self.subTest(name):
+                _result, report, _ = nginx(text)
+                self.assertEqual(self._include_lines(report), ["nginx include (line 1)"])
+
+    def test_upstream_with_an_include_refuses_its_routes(self):
+        # The file may hold more servers or another balancing method, so the visible servers are not the pool.
+        result, report, _ = nginx("""
+            upstream u { server a.internal:1; include peers.conf; }
+            server { listen 80; location /x { proxy_pass http://u; } }
+        """)
+        self.assertEqual(one_proxy(self, result.config, "/x")["labels"]["ferrum-migration/status"], "refused")
+        self.assertEqual(result.config["upstreams"], [])
+        self.assertEqual(self._include_lines(report), ["nginx include (line 2)"])
+
+    def test_include_that_can_hide_nothing_is_only_an_info(self):
+        for text in ("include /etc/nginx/modules-enabled/*.conf; http { %s }",
+                     "include /usr/share/nginx/modules/*.conf; http { %s }",
+                     "http { include mime.types; %s }", "http { types { include extra.types; } %s }",
+                     "events { include events.conf; } http { %s }",
+                     "http { map $http_a $b { include a.map; } %s }", "http { geo $g { include geo.conf; } %s }",
+                     "http { split_clients $arg_a $s { include split.conf; } %s }"):
+            with self.subTest(text=text):
+                served = "server { listen 80; location /x { proxy_pass http://a.internal:1; } }"
+                result, report, _ = nginx(text % served)
+                self.assertEqual(live_routes(result.config), [("/x", [])])
+                self.assertEqual(self._include_lines(report), [])
+                self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-include-assumed"], ["info"])
+        # The names count only where the packages use them: elsewhere the file can hold anything.
+        for text in ("http { include /etc/nginx/modules-enabled/*.conf; }", "include mime.types; http { }"):
+            with self.subTest(text=text):
+                self.assertEqual(self._include_lines(nginx(text)[1]), ["nginx include (line 1)"])
+
+    def test_blocks_outside_http_are_reported(self):
+        for text, ref in (("stream { server { listen 53; proxy_pass a:53; } }", "nginx stream (line 1)"),
+                          ("mail { server { listen 25; } }", "nginx mail (line 1)"),
+                          ("http { } server { listen 80; return 200; }", "nginx server (line 1)")):
+            with self.subTest(text=text):
+                _result, report, _ = nginx(text)
+                self.assertEqual([c.ref for c in report.caveats if c.code == "nginx-context-unsupported"
+                                  and c.severity == "error"], [ref])
+
     def test_lua_blocks_rejected(self):
         with self.assertRaises(InputError):
             nginx("""
