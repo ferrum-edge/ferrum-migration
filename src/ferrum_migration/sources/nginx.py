@@ -165,6 +165,9 @@ VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))", re.ASCII)
 NAMED_GROUP = re.compile(r"\(\?P?[<'](\w+)[>']", re.ASCII)
 #: Directives whose first argument is a variable that they define, such as set, auth_request_set and js_set.
 DEFINES_VARIABLE = re.compile(r"set|set_\w+|\w+_set|js_var")
+#: The blocks of the ``http`` configuration that hold directives. The rows of a ``map`` or ``types`` block are data, and
+#: ``stream`` and ``mail`` have variables of their own.
+DIRECTIVE_BLOCKS = frozenset({"http", "server", "location", "if", "limit_except"})
 #: Written in place of the ``$`` of a variable that the input defines itself, so that no code takes it for the
 #: built-in variable of the same name. NGINX configurations cannot hold it: names are letters, digits and ``_``.
 OWN_VARIABLE = "$input:"
@@ -183,7 +186,7 @@ def _own_variables(directives: list[Directive]) -> dict[str, Directive | None]:
     def visit(items: list[Directive]) -> None:
         for directive in items:
             name, args = directive.name, directive.args
-            for text in (name, *args):
+            for text in _patterns(directive):
                 for match in NAMED_GROUP.finditer(text):
                     found[match[1].lower()] = None
             if name in ("map", "split_clients", "keyval") and len(args) > 1:
@@ -195,25 +198,57 @@ def _own_variables(directives: list[Directive]) -> dict[str, Directive | None]:
             elif name == "geoip2":
                 for entry in directive.block or []:
                     define(entry.name)
-            visit(directive.block or [])
+            if name in DIRECTIVE_BLOCKS:
+                visit(directive.block or [])
 
     visit(directives)
     return found
 
 
-def _mark_own_variables(directives: list[Directive], names: Collection[str]) -> None:
-    """Rewrite every use of ``names`` in place (``OWN_VARIABLE``).
+def _patterns(directive: Directive) -> list[str]:
+    """The regular expressions of a directive whose named groups NGINX makes variables (``ngx_http_regex_compile``)."""
+    name, args = directive.name, directive.args
+    if name == "rewrite":
+        return args[:1]
+    if name == "map":
+        return [entry.name for entry in directive.block or [] if entry.name.startswith("~")]
+    if name == "location":
+        return args if args and args[0].startswith("~") else []
+    if name == "if":
+        return args if not {"~", "~*", "!~", "!~*"}.isdisjoint(args) else []
+    if name in ("server_name", "proxy_redirect", "proxy_cookie_domain", "proxy_cookie_path"):
+        return [arg for arg in args if arg.startswith("~")]
+    return []
 
-    A map, geo or set may define a name with a built-in prefix, such as ``$http_region`` or ``$arg_x``, and NGINX then
-    uses that value and not the request's header or argument (``ngx_http_variables_init_vars``).
+
+def _mark_own_variables(directives: list[Directive], names: Collection[str]) -> None:
+    """Rewrite the uses of ``names`` in place (``OWN_VARIABLE``) where the translator gives a variable a meaning.
+
+    A map, geo or set may define a name with a built-in prefix, such as ``$http_region``, and NGINX then uses that value
+    and not the request's header (``ngx_http_variables_init_vars``). Only the value of a request header, the target of a
+    ``return`` and what a map reads and returns are rewritten. Everything else stays as written: a location, a pattern
+    or a map key is plain text to NGINX even with a ``$`` in it, and in other values the translator refuses or reports
+    any variable, or reads only those that NGINX does not let the input define, such as ``$remote_addr``.
     """
     def mark(match: re.Match) -> str:
         name = (match[1] or match[2]).lower()
         return OWN_VARIABLE + name if name in names else match[0]
 
+    def rewrite(directive: Directive, position: int) -> None:
+        if 0 <= position < len(directive.args):
+            directive.args[position] = VARIABLE.sub(mark, directive.args[position])
+
     for directive in directives:
-        directive.args = [VARIABLE.sub(mark, arg) for arg in directive.args]
-        _mark_own_variables(directive.block or [], names)
+        if directive.name in ("proxy_set_header", "grpc_set_header"):
+            rewrite(directive, 1)
+        elif directive.name == "return":
+            rewrite(directive, len(directive.args) - 1)
+        elif directive.name == "map":
+            rewrite(directive, 0)
+            for entry in directive.block or []:
+                rewrite(entry, 0)
+        elif directive.name in DIRECTIVE_BLOCKS:
+            _mark_own_variables(directive.block or [], names)
 
 
 # ------------------------------------------------------------------ scopes
@@ -685,7 +720,9 @@ class _Nginx:
     # ----------------------------------------------------------------- run
 
     def _report_includes(self, directives: list[Directive], context: str, assumed: list[int]) -> None:
-        """Report every ``include`` below ``context`` (a block name, ``main`` for the top level of nginx.conf).
+        """Report every ``include`` below ``context``: a block name, ``main`` for the top level of nginx.conf, or
+        ``file`` for that of a file without an ``http`` block. Such a file is usually one for ``conf.d``, which is read
+        in the ``http`` block, but it can also be a part of nginx.conf itself.
 
         What an unread file configures is unknown: whole servers, or an access rule. So each such include is an error,
         whether or not a route in this file is affected. The exceptions, whose lines are added to ``assumed``, are
@@ -697,13 +734,14 @@ class _Nginx:
             if directive.name == "include":
                 target = directive.args[0] if directive.args else ""
                 base = target.rsplit("/", 1)[-1]
-                if context in ("http", "server", "location") and base == "proxy_params":
+                in_http = context in ("file", "http", "server", "location")
+                if in_http and base == "proxy_params":
                     continue
-                if context in DATA_BLOCKS or (context in ("http", "server", "location") and base == "mime.types") \
-                        or (context == "main" and MODULE_INCLUDE.fullmatch(target)):
+                if context in DATA_BLOCKS or (in_http and base == "mime.types") \
+                        or (context in ("main", "file") and MODULE_INCLUDE.fullmatch(target)):
                     assumed.append(directive.line)
                     continue
-                where = "at the top level" if context == "main" else f"in the {safe_label(context, 40)} block"
+                where = "at the top level" if context in ("main", "file") else f"in the {safe_label(context, 40)} block"
                 self.report.error("nginx-include-not-followed", f"nginx include (line {directive.line})",
                                   f"The include {where} was not followed, because the input is one file. Nothing that "
                                   "the included files configure is in the output, for example servers, routes or "
@@ -732,7 +770,7 @@ class _Nginx:
                                   "Move the block into the http block in a copy of the input if it belongs there, and "
                                   "convert again.")
         assumed_includes: list[int] = []
-        self._report_includes(top, "main" if http_blocks else "http", assumed_includes)
+        self._report_includes(top, "main" if http_blocks else "file", assumed_includes)
         if assumed_includes:
             self.report.info("nginx-include-assumed", HTTP_REF,
                              "These includes were not followed, and lose nothing that would be migrated: they name "
@@ -746,7 +784,8 @@ class _Nginx:
         else:
             if any(d.name == "location" for d in top):
                 raise InputError("location blocks must be inside a server block")
-            http = top
+            # The module directory holds no directives of the http context (see _report_includes).
+            http = [d for d in top if d.name != "include" or not d.args or not MODULE_INCLUDE.fullmatch(d.args[0])]
         self.skipped_directives.update({directive.name for directive in top} & SAFE_IGNORED)
         self.http_directives = http
         self.http_legacy_ssl = False
@@ -4006,6 +4045,14 @@ def _nginx_regex(pattern: str, case_insensitive: bool) -> str | None:
     return body
 
 
+#: What a header must hold in a WebSocket handshake, and the values that clients send in it: every browser writes
+#: ``Upgrade: websocket``, but ``Connection`` also comes in lower case and next to other options.
+HANDSHAKE = {"upgrade": ("websocket", ("websocket",)),
+             "connection": ("upgrade", ("Upgrade", "upgrade", "keep-alive, Upgrade"))}
+#: The ``map`` patterns that are compared: literal text with optional anchors, such as ``~*upgrade`` and ``~^$``.
+PLAIN_PATTERN = re.compile(r"~(\*?)(\^?)([\w ,-]*)(\$?)", re.ASCII)
+
+
 def _forwards_websocket_upgrade(entries: list[list[str]], own: dict[str, Directive | None]) -> bool | None:
     """Whether ``proxy_set_header`` passes a client's WebSocket handshake on to the backend. None: not known.
 
@@ -4013,58 +4060,88 @@ def _forwards_websocket_upgrade(entries: list[list[str]], own: dict[str, Directi
     configuration sets both, usually to ``$http_upgrade`` and to ``upgrade`` or a mapped variable. ``own`` holds the
     variables that the input defines.
     """
-    answers: dict[str, list[bool | None]] = {token: [] for token in HANDSHAKE.values()}
+    answers: dict[str, list[bool | None]] = {header: [] for header in HANDSHAKE}
     for entry in entries:
-        token = HANDSHAKE.get("$http_" + entry[0].lower()) if len(entry) == 2 else None
-        if token:
-            answers[token].append(_sends_handshake(entry[1], token, own))
-    results = [True if True in found else None if None in found else False for found in answers.values()]
-    return False if False in results else None if None in results else True
+        if len(entry) == 2 and entry[0].lower() in HANDSHAKE:
+            answers[entry[0].lower()].append(_holds_token(entry[1], entry[0].lower(), own))
+    return _all(_any(found) for found in answers.values())
 
 
-#: The request headers of a WebSocket handshake, and what each must hold.
-HANDSHAKE = {"$http_upgrade": "websocket", "$http_connection": "upgrade"}
+def _any(answers: Iterable[bool | None]) -> bool | None:
+    found = set(answers)
+    return True if True in found else None if None in found else False
 
 
-def _sends_handshake(value: str, token: str, own: dict[str, Directive | None]) -> bool | None:
-    """Whether ``value`` holds ``token`` for a client that sends a WebSocket handshake. None: not known."""
-    value = re.sub(r"\A\$\{(\w+)\}\Z", r"$\1", value).lower()
-    if token in re.sub(r"\$[\w:{}]+", "", value) or HANDSHAKE.get(value) == token:
-        return True
-    if "$" not in value:
-        return False
-    if value == "$connection_upgrade" and token == "upgrade":
-        # The name that the NGINX documentation uses. A file for one site leaves the map in nginx.conf.
-        return True
-    source = own.get(value.removeprefix(OWN_VARIABLE)) if value.startswith(OWN_VARIABLE) else None
-    if source is None:
-        return None
-    answers = {None if OWN_VARIABLE in result else _sends_handshake(result, token, {})
-               for result in _handshake_results(source)}
-    return answers.pop() if len(answers) == 1 else None
+def _all(answers: Iterable[bool | None]) -> bool | None:
+    found = set(answers)
+    return False if False in found else None if None in found else True
 
 
-def _handshake_results(source: Directive) -> list[str]:
-    """The values a ``map`` can have for a WebSocket handshake; a value that is not known is a variable."""
-    sent = HANDSHAKE.get(re.sub(r"\A\$\{(\w+)\}\Z", r"$\1", source.args[0]).lower())
+def _holds_token(value: str, header: str, own: dict[str, Directive | None]) -> bool | None:
+    """Whether a value for ``header`` holds the token of a WebSocket handshake when a client sends one.
+
+    Only whole members of the comma-separated list count. None: not known.
+    """
+    def member(text: str) -> bool | None:
+        if "$" not in text:
+            return text.lower() == HANDSHAKE[header][0]
+        name = _variable(text)
+        if name == "$http_" + header:
+            return True
+        source = own.get(name.removeprefix(OWN_VARIABLE)) if name.startswith(OWN_VARIABLE) else None
+        if source is None:
+            # The name that the NGINX documentation uses: a file for one site leaves its map in nginx.conf.
+            return True if name == "$connection_upgrade" and header == "connection" else None
+        answers = {_holds_token(result, header, {}) for result in _map_results(source)}
+        return answers.pop() if len(answers) == 1 else None
+
+    return _any(member(part.strip()) for part in value.split(","))
+
+
+def _variable(text: str) -> str:
+    """A value that is one variable, in one spelling: ``${Name}`` is ``$name``."""
+    return re.sub(r"\A\$\{(\w+)\}\Z", r"$\1", text).lower()
+
+
+def _map_results(source: Directive) -> set[str]:
+    """Every value a ``map`` may have for a WebSocket handshake; ``OWN_VARIABLE`` stands for one that is not known."""
     entries = [(entry.name, entry.args[0]) for entry in source.block or [] if len(entry.args) == 1]
-    if any(key in ("include", "hostnames") for key, _result in entries) \
-            or any(entry.name == "hostnames" for entry in source.block or []):
-        return [OWN_VARIABLE]
-    default = [result for key, result in entries if key == "default"] or [""]
+    if any(entry.name in ("include", "hostnames") for entry in source.block or []):
+        return {OWN_VARIABLE}
+    default = next((result for key, result in entries if key == "default"), "")
+    fixed = {key.lower(): result for key, result in entries if key != "default" and not key.startswith("~")}
     patterns = [(key, result) for key, result in entries if key.startswith("~")]
-    fixed = [(key, result) for key, result in entries if key not in ("default", "volatile") and key[:1] != "~"]
+    sent = next((values for header, (_token, values) in HANDSHAKE.items()
+                 if _variable(source.args[0]) == "$http_" + header), None)
     if sent is None:
-        return [result for _key, result in fixed + patterns] + default
-    for key, result in fixed:
-        if key.lower() == sent:
-            return [result]
-    results = []
-    for key, result in patterns:
-        results.append(result)
-        if re.fullmatch(r"~\*?\^?" + sent + r"\$?", key, re.IGNORECASE):
-            return results
-    return results + default
+        return {default, *(result for _key, result in entries)}
+    results: set[str] = set()
+    for value in sent:
+        if value.lower() in fixed:  # NGINX compares text without regard to case, and before the patterns
+            results.add(fixed[value.lower()])
+            continue
+        for key, result in patterns:
+            matched = _pattern_matches(key, value)
+            if matched is not False:
+                results.add(result)
+            if matched:
+                break
+        else:
+            results.add(default)
+    return results
+
+
+def _pattern_matches(key: str, value: str) -> bool | None:
+    """Whether a ``map`` pattern matches; None when it is more than ``PLAIN_PATTERN``."""
+    plain = PLAIN_PATTERN.fullmatch(key)
+    if plain is None:
+        return None
+    any_case, start, text, end = plain.groups()
+    if any_case:
+        text, value = text.lower(), value.lower()
+    if start and end:
+        return value == text
+    return value.startswith(text) if start else value.endswith(text) if end else text in value
 
 
 def _header_value(value: str) -> str | None:

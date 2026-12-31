@@ -60,6 +60,15 @@ _AUTH_METHODS = {
 _ACCESS_TYPES = {"active": bool, "internal": bool, "use_keyless": bool, "domain": str, "domain_disabled": bool,
                  "disable_rate_limit": bool, "graphql": dict, "global_rate_limit": dict, "version_data": dict,
                  "auth_configs": dict, **{name: bool for name in _AUTH_METHODS}, "external_oauth": dict}
+#: Objects without a table in ``tyk_fields``, and the names that are read from them.
+_UNLISTED = ("global_rate_limit", "graphql", "external_oauth", "basic_auth", "request_signing", "upstream_auth")
+_SWITCH_NAMES = {"rate", "per", "disabled", "enabled", "extract_from_body", "is_enabled", "use_discovery_service"}
+_NUMBER = (int, float)
+_VERSION_TYPES = {"use_extended_paths": bool, "extended_paths": dict, "paths": dict, "ignore_endpoint_case": bool,
+                  "global_size_limit": _NUMBER, "global_size_limit_disabled": bool}
+#: The types in the API's rate limit and in the entries of the endpoint lists.
+_LIMIT_TYPES = {"rate": _NUMBER, "per": _NUMBER, "size_limit": _NUMBER, "disabled": bool, "ignore_case": bool,
+                "method_actions": dict}
 #: Definition fields that are copied as they are, so a reference to a secret store in them would be taken literally.
 _COPIED = ("domain", "auth", "auth_configs", "CORS", "jwt_identity_base_field", "jwt_policy_field_name")
 
@@ -511,7 +520,7 @@ class _Tyk:
                      for item in seq(data.get("response_processors"))), "it uses a custom response processor"),
                 (_expires(data.get("expiration")), "it has an expiry date"),
                 (_mistyped_settings(data), "a setting that decides who is served or how much has a value of the "
-                                           "wrong type")):
+                                           "wrong type or a name in another case")):
             if active:
                 spec.refuse(reason)
 
@@ -1063,15 +1072,31 @@ class _Tyk:
 
 
 def _mistyped_settings(data: dict) -> bool:
-    """Whether a setting that limits access has another type than Tyk's. Tyk does not load such a definition."""
-    limit = mapping(data.get("global_rate_limit"))
-    versions = mapping(data.get("version_data"))
+    """Whether a setting that limits access would read as unset, although it is not.
+
+    Tyk does not load a definition with a value of another type, and it reads field names without regard to case. (The
+    tables in ``tyk_fields`` refuse a name in another case in the objects they cover.)
+    """
+    versions, proxy = mapping(data.get("version_data")), mapping(data.get("proxy"))
+    if any(name not in _SWITCH_NAMES and str(name).lower() in _SWITCH_NAMES
+           for section in (*(data.get(key) for key in _UNLISTED), proxy.get("service_discovery"),
+                           proxy.get("dns_discovery")) for name in mapping(section)):
+        return True
     return bool(mistyped(data, _ACCESS_TYPES) or mistyped(mapping(data.get("graphql")), {"enabled": bool})
-                or mistyped(limit, {"rate": (int, float), "per": (int, float), "disabled": bool})
-                or mistyped(versions, {"versions": dict})
-                or any(version is not None and not isinstance(version, dict)
-                       or mistyped(mapping(version), {"global_size_limit": (int, float)})
+                or mistyped(mapping(data.get("global_rate_limit")), _LIMIT_TYPES)
+                or mistyped(versions, {"versions": dict, "not_versioned": bool})
+                or any(version is not None and _mistyped_version(version)
                        for version in mapping(versions.get("versions")).values()))
+
+
+def _mistyped_version(version: Any) -> bool:
+    if not isinstance(version, dict) or mistyped(version, _VERSION_TYPES):
+        return True
+    lists, older = mapping(version.get("extended_paths")), mapping(version.get("paths"))
+    return bool(mistyped(lists, dict.fromkeys(fields.EXTENDED_PATHS.read, list)) or mistyped(
+        older, dict.fromkeys(("ignored", "white_list", "black_list"), list)) or any(
+            mistyped(mapping(entry), _LIMIT_TYPES)
+            for name in fields.EXTENDED_PATHS.read for entry in seq(lists.get(name))))
 
 
 def _folded(section: Any) -> dict:

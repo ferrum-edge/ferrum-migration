@@ -22,6 +22,7 @@ import datetime as _dt
 import errno
 import json
 import os
+import re
 import signal
 import stat
 import sys
@@ -218,11 +219,15 @@ for _tag in ("tag:yaml.org,2002:bool", "tag:yaml.org,2002:int", "tag:yaml.org,20
     _BoundedLoader.add_constructor(_tag, _checked_scalar(yaml.SafeLoader.yaml_constructors[_tag]))
 
 
+#: The line breaks of YAML 1.1, which ``yaml`` also counts.
+_LINE_BREAK = re.compile("\r\n|[\n\r\x85\u2028\u2029]")
+
+
 def load_yaml(text: str, limits: Limits, allow_multi: bool) -> list[Any]:
     try:
         loader = _BoundedLoader(text)
     except yaml.reader.ReaderError as exc:  # raised before anything is parsed
-        line = text.count("\n", 0, exc.position) + 1
+        line = len(_LINE_BREAK.findall(text, 0, exc.position)) + 1
         raise InputError(f"character that is not allowed in YAML at line {line}") from None
     loader._limits = limits
     loader._aliases = 0

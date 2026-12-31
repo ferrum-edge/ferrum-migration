@@ -1637,26 +1637,34 @@ class _Traefik:
             else:
                 self.report.warning("traefik-response-header", ref, f"Response header not migrated ({problem}).")
         security: list[tuple[str, str]] = []
-        sts = 0 if config.get("stsSeconds") is None else util.as_int(config["stsSeconds"])
+
+        def switch(name: str) -> bool | None:
+            value = _file_bool(config.get(name))
+            if value is None:
+                self.report.warning("traefik-response-header", ref,
+                                    f"Response header not migrated ({name} is not true or false).")
+            return value
+
+        sts = 0 if config.get("stsSeconds") is None else _file_int(config["stsSeconds"])
         if sts is None:
             self.report.warning("traefik-response-header", ref,
                                 "Response header not migrated (stsSeconds is not a whole number).")
         elif sts > 0:
             value = f"max-age={sts}"
-            if config.get("stsIncludeSubdomains"):
+            if switch("stsIncludeSubdomains"):
                 value += "; includeSubDomains"
-            if config.get("stsPreload"):
+            if switch("stsPreload"):
                 value += "; preload"
             security.append(("strict-transport-security", value))
         if config.get("customFrameOptionsValue"):
             security.append(("x-frame-options", str(config["customFrameOptionsValue"])))
-        elif config.get("frameDeny"):
+        elif switch("frameDeny"):
             security.append(("x-frame-options", "DENY"))
-        if config.get("contentTypeNosniff"):
+        if switch("contentTypeNosniff"):
             security.append(("x-content-type-options", "nosniff"))
         if config.get("customBrowserXSSValue"):
             security.append(("x-xss-protection", str(config["customBrowserXSSValue"])))
-        elif config.get("browserXssFilter"):
+        elif switch("browserXssFilter"):
             security.append(("x-xss-protection", "1; mode=block"))
         for key, header in (("contentSecurityPolicy", "content-security-policy"),
                             ("contentSecurityPolicyReportOnly", "content-security-policy-report-only"),

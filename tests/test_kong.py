@@ -1913,7 +1913,8 @@ class KongMalformedSettingTest(unittest.TestCase):
                 ({"remove": {"headers": 0}, "add": {"json": False}}, "add, remove", []),
                 ({"add": 0, "rename": False}, "add, rename", []),
                 ({"remove": {"headers": ["X-Trace"]}}, None, ["x-trace"]),
-                ({"remove": {"headers": []}, "add": None}, None, [])):
+                ({"remove": {"headers": []}, "add": None}, None, []),
+                ({section: {"headers": {}} for section in ("remove", "rename", "add")}, None, [])):
             with self.subTest(config=config):
                 result, report, proxy = self._convert("response-transformer", config)
                 removed = [rule["key"] for item in own_plugins_of(result.config, proxy)
@@ -1933,7 +1934,8 @@ class KongMalformedSettingTest(unittest.TestCase):
                                       " ".join(c.message for c in report.caveats))
         for value in ([], {}, None):  # an empty list, also as Lua writes it
             with self.subTest(value=value):
-                config = {"remove": {"body": value, "querystring": ["a"]}}
+                config = {"remove": {"body": value, "headers": value, "querystring": ["a"]},
+                          "rename": {"headers": value}, "add": {"querystring": value}}
                 self.assertEqual(self._convert("request-transformer", config)[2]["labels"]["ferrum-migration/status"],
                                  "migrated")
 
@@ -1944,6 +1946,20 @@ class KongMalformedSettingTest(unittest.TestCase):
                     _result, report, proxy = self._convert(name, {"allow": allow, "deny": [entry]})
                     self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
                     self.assertIn("allow/deny lists have unexpected types", " ".join(c.message for c in report.caveats))
+
+    def test_switch_of_an_authentication_plugin_that_is_no_boolean_refuses(self):
+        for name, switches in (("key-auth", ("key_in_header", "key_in_query", "key_in_body", "hide_credentials")),
+                               ("basic-auth", ("hide_credentials",)), ("jwt", ("secret_is_base64",)),
+                               ("acl", ("include_consumer_groups", "hide_groups_header"))):
+            for switch in switches:
+                config = {"allow": ["staff"]} if name == "acl" else {}
+                for value in ("false", "true", 0, []):
+                    with self.subTest(name=name, switch=switch, value=value):
+                        _result, report, proxy = self._convert(name, {**config, switch: value})
+                        self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                        self.assertIn(f"{switch} is not true or false", " ".join(c.message for c in report.caveats))
+                self.assertEqual(self._convert(name, {**config, switch: None})[2]["labels"]["ferrum-migration/status"],
+                                 "migrated")
 
     def test_route_matcher_of_the_wrong_type_refuses(self):
         def convert(matchers):

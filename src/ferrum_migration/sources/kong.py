@@ -889,18 +889,17 @@ class _Kong:
                 self.consumer_by_username.setdefault(consumer["username"], []).append(index)
             if isinstance(consumer.get("custom_id"), str):
                 self.consumer_by_custom_id.setdefault(consumer["custom_id"], []).append(index)
-            for plugin in seq(consumer.get("plugins")):
-                if isinstance(plugin, dict):
-                    if isinstance(plugin.get("id"), str):
-                        self.consumer_plugin_ids.add(plugin["id"])
-                    if plugin.get("enabled") is not False and self._raw_uses_partials(plugin):
-                        pname = safe_label(plugin.get("name"), 40)
-                        self.report.error("kong-plugin-partials", f"kong consumer plugin {pname}",
-                                          "Consumer-scoped plugin references Kong 3.x partials which are not resolved "
-                                          "offline; consumer is quarantined (fail closed).")
-                    self.consumer_quarantine_by_idx.setdefault(index, []).append(
-                        f"plugin {safe_label(plugin.get('name'), 40)} is scoped to this consumer and has no Ferrum "
-                        "equivalent")
+            for plugin in _entries(consumer, "plugins"):
+                if isinstance(plugin.get("id"), str):
+                    self.consumer_plugin_ids.add(plugin["id"])
+                if plugin.get("enabled") is not False and self._raw_uses_partials(plugin):
+                    pname = safe_label(plugin.get("name"), 40)
+                    self.report.error("kong-plugin-partials", f"kong consumer plugin {pname}",
+                                      "Consumer-scoped plugin references Kong 3.x partials which are not resolved "
+                                      "offline; consumer is quarantined (fail closed).")
+                self.consumer_quarantine_by_idx.setdefault(index, []).append(
+                    f"plugin {safe_label(plugin.get('name'), 40)} is scoped to this consumer and has no Ferrum "
+                    "equivalent")
         # Top-level DB-less ACL records associate consumers with ACL groups; resolve typed references strictly
         # before emitting credentials so deny-lists cannot be bypassed and allow-lists cannot widen.
         raw_acls = self.root.get("acls")
@@ -2190,7 +2189,16 @@ def _kong_consumer_headers(self: _Kong, ref: str) -> None:
                         "(a backend keyed on the Kong consumer id can use that id as the Ferrum consumer's custom_id).")
 
 
+def _unclear_switches(config: dict, *names: str) -> str | None:
+    """Why the switches of an authentication plugin cannot be read: another type would count as the default."""
+    wrong = mistyped(config, dict.fromkeys(names, bool))
+    return f"{', '.join(wrong)} is not true or false" if wrong else None
+
+
 def _kong_key_auth(self: _Kong, config: dict, ref: str) -> tuple:
+    unclear = _unclear_switches(config, "key_in_header", "key_in_query", "key_in_body", "hide_credentials")
+    if unclear:
+        return ("refuse", unclear)
     raw_names = config.get("key_names")
     names = str_list(raw_names)
     if raw_names is not None and names is None:
@@ -2222,6 +2230,9 @@ def _kong_key_auth(self: _Kong, config: dict, ref: str) -> tuple:
 
 
 def _kong_basic_auth(self: _Kong, config: dict, ref: str) -> tuple:
+    unclear = _unclear_switches(config, "hide_credentials")
+    if unclear:
+        return ("refuse", unclear)
     if config.get("anonymous"):
         self.report.warning("kong-anonymous", ref, "Anonymous fallback is not supported (stricter).")
     caveats: list[ReportEntry] = []
@@ -2238,6 +2249,9 @@ def _kong_basic_auth(self: _Kong, config: dict, ref: str) -> tuple:
 
 
 def _kong_jwt(self: _Kong, config: dict, ref: str) -> tuple:
+    unclear = _unclear_switches(config, "secret_is_base64")
+    if unclear:
+        return ("refuse", unclear)
     if config.get("secret_is_base64"):
         return ("refuse", "secret_is_base64 is not supported")
     if config.get("maximum_expiration") is not None and util.as_int(config["maximum_expiration"]) != 0:
@@ -2281,6 +2295,9 @@ _ACCESS_LISTS = dict.fromkeys(("allow", "whitelist", "deny", "blacklist"), (list
 
 
 def _kong_acl(self: _Kong, config: dict, ref: str) -> tuple:
+    unclear = _unclear_switches(config, "include_consumer_groups", "hide_groups_header")
+    if unclear:
+        return ("refuse", unclear)
     allow = str_list(config.get("allow") or config.get("whitelist"))
     deny = str_list(config.get("deny") or config.get("blacklist"))
     if allow is None or deny is None or mistyped(config, _ACCESS_LISTS):
@@ -2556,7 +2573,7 @@ _ROUTE_MATCHER_TYPES = {"headers": (dict, list), "snis": (list, dict, str), "exp
 
 
 def _entries(owner: dict, name: str) -> list[dict]:
-    """The plugins or routes nested in a service or route, under the same rule as those at the top level."""
+    """The plugins or routes nested in a service, route or consumer, under the same rule as those at the top level."""
     entries = seq(owner.get(name))
     if not all(isinstance(entry, dict) for entry in entries):
         raise InputError(f"every Kong {name[:-1]} must be a mapping")
@@ -2576,6 +2593,12 @@ def _unreadable_lists(config: dict, section: str, *names: str) -> bool:
     return any(block[name] != {} for name in mistyped(block, dict.fromkeys(names, (list, str))))
 
 
+def _operations(config: dict, section: str, name: str) -> list:
+    """The entries of a list of a transformer's ``section``. An empty list can be ``{}`` in a dump."""
+    entries = mapping(config.get(section)).get(name)
+    return [] if entries == {} else seq(entries)
+
+
 def _kong_request_transformer(self: _Kong, config: dict, ref: str) -> tuple:
     rules: list[dict] = []
     if config.get("http_method"):
@@ -2592,25 +2615,24 @@ def _kong_request_transformer(self: _Kong, config: dict, ref: str) -> tuple:
     for section in ("remove", "rename", "add"):
         if mapping(config.get(section)).get("body"):
             return ("refuse", "body transformations are not translated")
-    remove_block = mapping(config.get("remove"))
-    remove_headers = str_list(remove_block.get("headers"))
-    if remove_block.get("headers") is not None and remove_headers is None:
+    remove_headers = str_list(_operations(config, "remove", "headers"))
+    if remove_headers is None:
         return ("refuse", "remove.headers has unexpected types")
-    for name in remove_headers or []:
+    for name in remove_headers:
         rule, problem = request_header_rule("remove", name)
         if problem:
             return ("refuse", problem)
         rules.append(rule)
-    remove_qs = str_list(remove_block.get("querystring"))
-    if remove_block.get("querystring") is not None and remove_qs is None:
+    remove_qs = str_list(_operations(config, "remove", "querystring"))
+    if remove_qs is None:
         return ("refuse", "remove.querystring has unexpected types")
-    for name in remove_qs or []:
+    for name in remove_qs:
         rule, problem = query_rule("remove", name)
         if problem:
             return ("refuse", problem)
         rules.append(rule)
     for target in ("headers", "querystring"):
-        for entry in seq(mapping(config.get("rename")).get(target)):
+        for entry in _operations(config, "rename", target):
             pair = _split_pair(entry)
             if pair is None:
                 return ("refuse", "malformed rename entry")
@@ -2620,7 +2642,7 @@ def _kong_request_transformer(self: _Kong, config: dict, ref: str) -> tuple:
                 return ("refuse", problem)
             rules.append(rule)
     for target in ("headers", "querystring"):
-        for entry in seq(mapping(config.get("add")).get(target)):
+        for entry in _operations(config, "add", target):
             pair = _split_pair(entry)
             if pair is None:
                 return ("refuse", "malformed add entry")
@@ -2647,20 +2669,20 @@ def _kong_response_transformer(self: _Kong, config: dict, ref: str) -> tuple:
             dropped.append(section)
     if any(mapping(config.get(section)).get("json") for section in ("remove", "rename", "add")):
         dropped.append("json body")
-    for name in seq(mapping(config.get("remove")).get("headers")):
+    for name in _operations(config, "remove", "headers"):
         rule, problem = response_header_rule("remove", name)
         if rule:
             rules.append(rule)
         else:
             dropped.append("remove")
-    for entry in seq(mapping(config.get("rename")).get("headers")):
+    for entry in _operations(config, "rename", "headers"):
         pair = _split_pair(entry)
         rule, problem = response_header_rule("rename", pair[0], None, pair[1]) if pair else (None, "bad")
         if rule:
             rules.append(rule)
         else:
             dropped.append("rename")
-    for entry in seq(mapping(config.get("add")).get("headers")):
+    for entry in _operations(config, "add", "headers"):
         pair = _split_pair(entry)
         rule, problem = response_header_rule("add", pair[0], pair[1]) if pair else (None, "bad")
         if rule and "$(" not in pair[1]:

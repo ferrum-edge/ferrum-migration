@@ -579,12 +579,13 @@ class CliTest(unittest.TestCase):
             self.assertNotIn("test-only-secret", err)
 
     def test_nested_kong_entry_that_is_not_a_mapping_exit_3(self):
-        for service in ('"plugins": ["key-auth"]', '"routes": ["r"]',
-                        '"routes": [{"name": "r", "paths": ["/a"], "plugins": ["key-auth"]}]'):
-            with self.subTest(service=service):
-                code, _out, err = run_cli("check", self._input("kong.json", '{"_format_version": "3.0", "services": '
-                                                               '[{"name": "s", "url": "http://a", %s}]}' % service),
-                                          "--from", "kong")
+        service = '"services": [{"name": "s", "url": "http://a", %s}]'
+        for text in (service % '"plugins": ["key-auth"]', service % '"routes": ["r"]',
+                     service % '"routes": [{"name": "r", "paths": ["/a"], "plugins": ["key-auth"]}]',
+                     '"consumers": [{"username": "u", "plugins": ["ip-restriction"]}]'):
+            with self.subTest(text=text):
+                path = self._input("kong.json", '{"_format_version": "3.0", %s}' % text)
+                code, _out, err = run_cli("check", path, "--from", "kong")
                 self.assertEqual(code, 3)
                 self.assertIn("must be a mapping", err)
 

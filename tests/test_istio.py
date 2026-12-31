@@ -2311,6 +2311,19 @@ class IstioUnknownPathTest(IstioUnreadableSettingTest):
         self.assertEqual(live_routes(self._convert([{"uri": {"exact": "/cart"}}], more=[later])[0]),
                          [("=/cart", ["shop.example.test"]), ("=/orders", ["shop.example.test"])])
 
+    def test_null_matcher_is_not_set(self):
+        for uri, path in (({"prefix": None, "exact": "/healthz"}, "=/healthz"),
+                          ({"prefix": None, "regex": "/a[0-9]"}, "~/a[0-9]"), ({"exact": None, "prefix": "/a"}, "/a")):
+            with self.subTest(uri=uri):
+                self.assertEqual(live_routes(self._convert([{"uri": uri}])[0]), [(path, ["shop.example.test"])])
+        later = {"match": [{"uri": {"exact": "/orders"}}],
+                 "route": [{"destination": {"host": "b.a.svc.cluster.local", "port": {"number": 80}}}]}
+        config, _report, refusals = self._convert([{"uri": {"exact": "/a", "prefix": "/"}}], more=[later])
+        self.assertEqual(live_routes(config), [])
+        self.assertIn("a uri with more than one value", refusals)
+        method = {"exact": "GET", "prefix": "P"}
+        self.assertEqual(live_routes(self._convert([{"uri": {"exact": "/a"}, "method": method}])[0]), [])
+
     def test_destination_tls_of_the_wrong_type_is_not_no_tls(self):
         rule = {"apiVersion": "networking.istio.io/v1", "kind": "DestinationRule",
                 "metadata": {"name": "d", "namespace": "a"}, "spec": {"host": "app.a.svc.cluster.local"}}
@@ -2320,7 +2333,14 @@ class IstioUnknownPathTest(IstioUnreadableSettingTest):
         service = {"apiVersion": "networking.istio.io/v1", "kind": "VirtualService", "metadata": {"name": "v"},
                    "spec": {"hosts": ["*"], "gateways": ["gw"], "http": [
                        {"route": [{"destination": {"host": "app.a.svc.cluster.local", "port": {"number": 80}}}]}]}}
+        tls = {"mode": "SIMPLE"}
         for policy, live in ((False, 0), ("SIMPLE", 0), ({"tls": False}, 0), ({"tls": "SIMPLE"}, 0),
+                             ({"portLevelSettings": "x"}, 0), ({"portLevelSettings": ["x"]}, 0),
+                             ({"portLevelSettings": [{"port": 80, "tls": tls}]}, 0),
+                             ({"portLevelSettings": [{"tls": tls}]}, 0),
+                             ({"portLevelSettings": {"port": {"number": 80}, "tls": tls}}, 0),
+                             ({"portLevelSettings": None}, 1), ({"portLevelSettings": []}, 1),
+                             ({"portLevelSettings": [{"port": {"number": 80}, "tls": tls}]}, 1),
                              (None, 1), ({"tls": None}, 1), ({"tls": {"mode": "SIMPLE"}}, 1)):
             with self.subTest(policy=policy):
                 rule["spec"]["trafficPolicy"] = policy

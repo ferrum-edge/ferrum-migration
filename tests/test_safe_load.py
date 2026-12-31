@@ -76,7 +76,8 @@ class SafeLoadTest(unittest.TestCase):
                     self.load(f"a: 1\nb: [{scalar}]\n")
                 self.assertEqual(str(caught.exception), "invalid YAML scalar at line 2, column 5")
         for text, reason in (('a: 1\nb: "\\U00110000"\n', "invalid YAML value at line 2"),
-                             ("a: 1\nb: \x7f\n", "not allowed in YAML at line 2")):
+                             ("a: 1\nb: \x7f\n", "not allowed in YAML at line 2"),
+                             ("a: 1\r\nb: 2\rc: 3\x85d: 4\u2028e: \x7f", "not allowed in YAML at line 5")):
             with self.subTest(text=text), self.assertRaisesRegex(InputError, reason):
                 self.load(text)
 

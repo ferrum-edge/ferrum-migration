@@ -271,6 +271,8 @@ _EXACT_NAME_KINDS = {
 # RouteMatch fields that are single messages: present (even empty) means the route only matches requests that
 # satisfy them. Envoy's `grpc: {}` (GrpcRouteMatchOptions) matches only requests with a gRPC content type.
 _ENVOY_MESSAGE_MATCHERS = frozenset({"grpc", "runtime_fraction", "cel_expr"})
+#: The alternatives of ``path_specifier``: a route sets one.
+_ENVOY_PATH_MATCHERS = ("prefix", "path", "safe_regex", "path_separated_prefix")
 _ENVOY_MATCHER_TYPES = {"headers": list, "query_parameters": list, "cookies": list, "dynamic_metadata": list,
                         "filter_state": list, "tls_context": dict}
 
@@ -1238,14 +1240,15 @@ class _Envoy:
         route_problem = self._fields_problem(ROUTE, raw, ref)
         if route_problem:
             spec.refuse(route_problem)
-        match = mapping(raw.get("match"))
+        # ProtoJSON: a null field is not set, so it must not hide the matcher that is.
+        match = {key: value for key, value in mapping(raw.get("match")).items() if value is not None}
         match_problem = self._fields_problem(ROUTE_MATCH, match, ref)
         if match_problem:
             # An unknown matcher narrows the route, so later routes also receive some of its requests.
             spec.extra_conditions = True
             spec.refuse(match_problem)
         if "prefix" in match:
-            spec.kind, spec.path = "prefix", "/" if match.get("prefix") in (None, "") else match["prefix"]
+            spec.kind, spec.path = "prefix", match["prefix"] or "/" if isinstance(match["prefix"], str) else None
             spec.empty_source_prefix = match.get("prefix") == ""
             # `prefix` is a plain string prefix (/api also matches /apix); `path_separated_prefix` below is
             # segment-based like Ferrum and needs no sibling report.
@@ -1262,6 +1265,10 @@ class _Envoy:
             spec.path_ok = False
             spec.extra_conditions = True
             spec.refuse("route match type is not supported")
+        if sum(name in match for name in _ENVOY_PATH_MATCHERS) > 1:
+            spec.path_ok = False
+            spec.extra_conditions = True
+            spec.refuse("the route match sets more than one path")
         if not isinstance(spec.path, str):
             spec.path = "/"
             spec.path_ok = False

@@ -172,6 +172,7 @@ class NginxSemanticsTest(unittest.TestCase):
 
     def test_include_that_can_hide_nothing_is_only_an_info(self):
         for text in ("include /etc/nginx/modules-enabled/*.conf; http { %s }",
+                     "include /etc/nginx/modules-enabled/*.conf; %s", "include mime.types; %s",
                      "include /usr/share/nginx/modules/*.conf; http { %s }",
                      "http { include mime.types; %s }", "http { types { include extra.types; } %s }",
                      "events { include events.conf; } http { %s }",
@@ -183,6 +184,9 @@ class NginxSemanticsTest(unittest.TestCase):
                 self.assertEqual(live_routes(result.config), [("/x", [])])
                 self.assertEqual(self._include_lines(report), [])
                 self.assertEqual([c.severity for c in report.caveats if c.code == "nginx-include-assumed"], ["info"])
+        message = next(c.message for c in nginx("include x.conf; server { listen 80; }")[1].caveats
+                       if c.code == "nginx-include-not-followed")
+        self.assertIn("The include at the top level was not followed", message)
         # The names count only where the packages use them: elsewhere the file can hold anything.
         for text in ("http { include /etc/nginx/modules-enabled/*.conf; }", "include mime.types; http { }"):
             with self.subTest(text=text):
@@ -214,7 +218,11 @@ class NginxSemanticsTest(unittest.TestCase):
                 ("split_clients", "split_clients $arg_id $http_region { 50% a; * b; }", "", use),
                 ("set", "", "set $http_region east;", use),
                 ("set in the location", "", "", "set $http_region east; " + use),
-                ("server_name", "", "server_name ~^(?<http_region>[a-z]+)[.]example[.]test$;", use)):
+                ("server_name", "", "server_name ~^(?<http_region>[a-z]+)[.]example[.]test$;", use),
+                ("rewrite", "", "", "rewrite ^/(?<http_region>[a-z]+)$ /b break; " + use),
+                ("if", "", "if ($arg_a ~* '^(?<http_region>[a-z]+)$') { return 403; }", use),
+                ("map pattern", "map $arg_a $b { ~^(?<http_region>[a-z]+)$ x; default y; }", "", use),
+                ("proxy_redirect", "", "proxy_redirect '~^http://(?<http_region>[a-z]+)/' /;", use)):
             with self.subTest(name):
                 result, report, _ = nginx("http { %s server { listen 80; %s location = /x { proxy_pass "
                                           "http://a.internal:1; %s } } }" % (http, server, location))
@@ -224,11 +232,43 @@ class NginxSemanticsTest(unittest.TestCase):
         result, _report, _ = nginx("server { listen 80; location ~ '^/(?P<http_region>[a-z]+)/x$' { proxy_pass "
                                    "http://a.internal:1; %s } }" % use)
         self.assertEqual(live_routes(result.config), [])
-        # A header that nothing in the input defines is still the request's own.
-        result, _report, _ = nginx("http { map $host $http_other { default east; } server { listen 80; location = /x "
-                                   "{ proxy_pass http://a.internal:1; %s } } }" % use)
-        self.assertEqual(live_routes(result.config), [("=/x", [])])
-        self.assertIn("header.region", json.dumps(result.config))
+        # NGINX has one set of variables for all servers.
+        for other in ("rewrite ^/(?<http_region>[a-z]+)$ /b break;",
+                      "if ($arg_a ~* '^(?<http_region>[a-z]+)$') { return 403; }",
+                      "server_name ~^(?<http_region>[a-z]+)[.]example[.]test$;"):
+            with self.subTest(other=other):
+                result, _report, _ = nginx("http { server { listen 80; server_name a.example; location = /x { "
+                                           "proxy_pass http://a.internal:1; %s } } server { listen 81; %s } }"
+                                           % (use, other))
+                self.assertNotIn("header.region", json.dumps(result.config))
+        # A header that nothing in the input defines is still the request's own: a named group in other text is no
+        # pattern, the rows of a map are no directives, and stream and mail have variables of their own.
+        for outside, http, server in (
+                ("", "map $host $http_other { default east; }", ""),
+                ("", "", "add_header X-Debug '(?<http_region>east)';"),
+                ("", "map $arg_command $command { set $http_region; default east; }", ""),
+                ("", "map $arg_command $command { '(?<http_region>east)' a; default b; }", ""),
+                ("stream { map $ssl_preread_server_name $http_region { default east; } }", "", ""),
+                ("mail { server { listen 25; set $http_region east; } }", "", "")):
+            with self.subTest(outside=outside, http=http, server=server):
+                result, _report, _ = nginx("%s http { %s server { listen 80; %s location = /x { proxy_pass "
+                                           "http://a.internal:1; %s } } }" % (outside, http, server, use))
+                self.assertEqual(live_routes(result.config), [("=/x", [])])
+                self.assertIn("header.region", json.dumps(result.config))
+
+    def test_dollar_sign_in_literal_text_is_not_a_variable(self):
+        # NGINX compares a location as it is written, also when the input defines a variable of that name.
+        for own in ("", "map $host $metadata { default x; }"):
+            for location, path in (("= /odata/$metadata", "/odata/$metadata"),
+                                   ("^~ /odata/$metadata", "/odata/$metadata"),
+                                   ("/odata/$metadata/", "/odata/$metadata/x")):
+                with self.subTest(own=own, location=location):
+                    result, _report, _ = nginx(
+                        "http { %s server { listen 80; server_name a.example; location %s { deny all; } "
+                        "location /odata/ { proxy_pass http://b.internal:1; } } }" % (own, location))
+                    self.assertEqual(answer(result.config, "a.example", path), "terminated")
+                    self.assertEqual(answer(result.config, "a.example", "/odata/x"), "migrated")
+                    self.assertNotIn("$input", json.dumps(result.config))
 
     def test_own_http_host_is_not_the_clients_host(self):
         for http, preserved in (("", True), ("map $uri $http_host { default internal.example; }", False)):
@@ -237,6 +277,17 @@ class NginxSemanticsTest(unittest.TestCase):
                                           "http://a.internal:1; proxy_set_header Host $http_host; } } }" % http)
                 self.assertEqual(one_proxy(self, result.config, "=/x")["preserve_host_header"], preserved)
                 self.assertEqual("nginx-host-override" in codes(report, "warning"), not preserved)
+
+        # A redirect to the input's own $http_host is not the upgrade to HTTPS of the same host.
+        for http, folded in (("", True), ("map $uri $http_host { default other.example; }", False)):
+            for block in ("return 301 https://$http_host$request_uri;",
+                          "location / { return 301 https://$http_host$request_uri; }"):
+                with self.subTest(http=http, block=block):
+                    _result, report, _ = nginx(
+                        "http { %s server { listen 443 ssl; ssl_certificate a; ssl_certificate_key b; server_name "
+                        "a.example; location / { proxy_pass http://a.internal:1; } } server { listen 80; server_name "
+                        "a.example; %s } }" % (http, block))
+                    self.assertEqual("nginx-redirect-refused" in codes(report, "error"), not folded)
 
     def test_every_use_of_an_own_variable_is_refused_or_reported(self):
         plain = "location = /x { proxy_pass http://a.internal:1; %s }"

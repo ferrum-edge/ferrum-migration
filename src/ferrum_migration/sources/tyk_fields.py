@@ -196,3 +196,75 @@ JWT = Fields(
         "expiresAtValidationSkew allowedIssuers allowedAudiences jtiValidation allowedSubjects customClaimValidation",
         "skipKid"),
     inert=_names("idpClientIdMappingDisabled"))
+
+
+@dataclass(frozen=True)
+class MapOf:
+    """An object whose keys are names chosen by the user, with one shape for all values."""
+
+    shape: Any
+
+
+#: What a value of a Tyk OAS document looks like: an object by its field names, a list of one shape, a map, a type, or
+#: None for a value that is read or refused elsewhere.
+Shape = dict | list | MapOf | type | None
+
+
+def _object(names: Fields | str = "", **shapes: Shape) -> dict[str, Shape]:
+    known = names.split() if isinstance(names, str) else names.read | names.inert | names.omitted.keys()
+    return dict.fromkeys(known) | shapes
+
+
+def _switch(names: str = "", **shapes: Shape) -> dict[str, Shape]:
+    return _object(names, enabled=bool, **shapes)
+
+
+def _switches(names: str) -> dict[str, Shape]:
+    return {name: _switch() for name in names.split()}
+
+
+_SOURCE, _RATE = _switch("name"), _switch("rate per")
+_HEADERS = _switch("remove", add=[_object("name value")])
+_PLUGINS = [_switch("functionName path rawBodyOnly requireSession")]
+_OLD_PLUGINS = _object(plugins=_PLUGINS)
+_LISTED = _switch(ignoreCase=bool)
+#: The objects of ``x-tyk-api-gateway`` whose settings the translator reads (``apidef/oas``).
+OAS_SHAPE = _object(
+    EXTENSION,
+    info=_object(INFO, state=_object(active=bool, internal=bool), versioning=_switch()),
+    upstream=_object(
+        UPSTREAM, rateLimit=_RATE, proxy=_switch("url"), enforceTimeout=_switch("duration"),
+        mutualTLS=_switch("domainToCertificateMapping"), certificatePinning=_switch("domainToPublicKeysMapping"),
+        loadBalancing=_switch(skipUnavailableHosts=bool, targets=[_object("url weight")]),
+        tlsTransport=_object(TLS_TRANSPORT, insecureSkipVerify=bool),
+        **_switches("serviceDiscovery uptimeTests authentication dnsDiscovery preserveHostHeader "
+                    "preserveTrailingSlash")),
+    server=_object(
+        SERVER, listenPath=_object("value", strip=bool), clientCertificates=_switch(), gatewayTags=_switch("tags"),
+        customDomain=_switch("name certificates"), ipAccessControl=_switch("allow block"),
+        authentication=_object(
+            AUTHENTICATION, enabled=bool, stripAuthorizationData=bool,
+            securitySchemes=MapOf(_object(TOKEN) | _object(BASIC) | _object(
+                JWT, enabled=bool, header=_SOURCE, cookie=_SOURCE, query=_SOURCE, enableClientCertificate=bool,
+                signatureValidation=_switch(), extractCredentialsFromBody=_switch(),
+                scopes=_object("scopeToPolicyMapping"))),
+            **_switches("hmac oidc custom certificateAuth protectedResourceMetadata"))),
+    middleware=_object(
+        MIDDLEWARE,
+        **{"global": _object(
+            GLOBAL, skipRateLimit=bool, skipQuota=bool, cache=_switch(), ignoreCase=_switch(),
+            cors=_switch("maxAge exposedHeaders allowedHeaders allowedOrigins allowedMethods", allowCredentials=bool,
+                         optionsPassthrough=bool),
+            pluginConfig=_object(bundle=_switch("path")), requestSizeLimit=_switch("value"),
+            transformRequestHeaders=_HEADERS, transformResponseHeaders=_HEADERS,
+            prePlugin=_OLD_PLUGINS, postAuthenticationPlugin=_OLD_PLUGINS, postPlugin=_OLD_PLUGINS,
+            responsePlugin=_OLD_PLUGINS, prePlugins=_PLUGINS, postAuthenticationPlugins=_PLUGINS, postPlugins=_PLUGINS,
+            responsePlugins=_PLUGINS)},
+        operations=MapOf(_object(
+            OPERATION, allow=_LISTED, block=_LISTED, ignoreAuthentication=_LISTED, rateLimit=_RATE,
+            transformRequestHeaders=_HEADERS, transformResponseHeaders=_HEADERS, postPlugins=_PLUGINS,
+            urlRewrite=_switch("pattern rewriteTo triggers"), enforceTimeout=_switch("value duration"),
+            requestSizeLimit=_switch("value"),
+            mockResponse=_switch("code body", headers=[_object("name value")], fromOASExamples=_switch()),
+            **_switches("internal transformRequestMethod transformRequestBody transformResponseBody validateRequest "
+                        "virtualEndpoint scopeCheck exchange")))))

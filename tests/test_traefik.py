@@ -2803,6 +2803,33 @@ class TraefikMalformedNumberTest(unittest.TestCase):
                       " ".join(c.message for c in report.caveats if c.code == "traefik-response-header"))
         self.assertNotIn("traefik-response-header", codes(self._convert({"headers": {"stsSeconds": 0}})[1]))
 
+    def test_security_headers_are_read_like_traefik_does(self):
+        def sent(config):
+            result, report, proxy, status = self._convert({"headers": config})
+            self.assertEqual(status, "migrated")
+            rules = [rule for item in own_plugins_of(result.config, proxy)
+                     if item["plugin_name"] == "response_transformer" for rule in item["config"]["rules"]]
+            return {rule["key"]: rule["value"] for rule in rules}, report
+
+        for config, value in (
+                ({"stsSeconds": "+600"}, "max-age=600"),
+                ({"stsSeconds": 600, "stsIncludeSubdomains": "false", "stsPreload": "0"}, "max-age=600"),
+                ({"stsSeconds": "600", "stsIncludeSubdomains": "true", "stsPreload": True},
+                 "max-age=600; includeSubDomains; preload")):
+            with self.subTest(config=config):
+                headers, report = sent(config)
+                self.assertEqual(headers, {"strict-transport-security": value})
+                self.assertNotIn("traefik-response-header", codes(report))
+        for name in ("frameDeny", "contentTypeNosniff", "browserXssFilter"):
+            with self.subTest(name=name):
+                self.assertEqual(sent({name: "false", "stsSeconds": 600})[0],
+                                 {"strict-transport-security": "max-age=600"})
+                self.assertEqual(len(sent({name: "true"})[0]), 1)
+        headers, report = sent({"stsSeconds": 600, "stsPreload": "maybe"})
+        self.assertEqual(headers, {"strict-transport-security": "max-age=600"})
+        self.assertIn("stsPreload is not true or false",
+                      " ".join(c.message for c in report.caveats if c.code == "traefik-response-header"))
+
 
 class TraefikQuotedBooleanTest(unittest.TestCase):
     # Traefik's file decoder reads a boolean from the scalar's text (strconv.ParseBool), so "true" means true. Read as

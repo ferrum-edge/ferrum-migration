@@ -669,6 +669,21 @@ class EnvoyPrefixSemanticsTest(unittest.TestCase):
         result, _report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap({"prefix": ""})))
         self.assertEqual(live_routes(result.config), [("/", [])])
 
+    def test_null_matcher_is_not_set(self):
+        for match, path in (({"prefix": None, "path": "/healthz"}, "=/healthz"),
+                            ({"prefix": None, "path_separated_prefix": "/a"}, "/a"),
+                            ({"path": None, "safe_regex": {"regex": "/a[0-9]"}}, "~/a[0-9]")):
+            with self.subTest(match=match):
+                result, _report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap(match)))
+                self.assertEqual(live_routes(result.config), [(path, [])])
+        for match, reason in (({"prefix": "/", "path": "/a"}, "sets more than one path"),
+                              ({"path": "/a", "safe_regex": {"regex": "/b"}}, "sets more than one path"),
+                              ({"prefix": None}, "route match type is not supported")):
+            with self.subTest(match=match):
+                result, report, _plan = migrate("envoy", yaml.safe_dump(minimal_bootstrap(match)))
+                self.assertEqual(live_routes(result.config), [])
+                self.assertIn(reason, " ".join(c.message for c in report.caveats if c.code == "route-refused"))
+
     def test_condition_of_the_wrong_type_refuses_the_route(self):
         for key, value in (("headers", False), ("headers", {}), ("query_parameters", 0), ("dynamic_metadata", ""),
                            ("tls_context", [])):

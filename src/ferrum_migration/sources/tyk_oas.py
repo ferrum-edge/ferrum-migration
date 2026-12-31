@@ -14,7 +14,7 @@ from typing import Any
 
 from .. import util
 from . import tyk_fields as fields
-from .common import mapping, mistyped, seq
+from .common import mapping, seq
 
 EXTENSION = "x-tyk-api-gateway"
 STREAMING_EXTENSION = "x-tyk-streaming"
@@ -48,7 +48,8 @@ def is_document(item: Any) -> bool:
 
 def lower(document: dict) -> Definition:
     result = Definition({}, is_oas=True)
-    extension = document[EXTENSION]
+    wrong: list[str] = []
+    extension = _normalized(document[EXTENSION], fields.OAS_SHAPE, "", wrong)
     _check(result, fields.EXTENSION, extension, f"{EXTENSION}.")
     if fields.is_set(document.get(STREAMING_EXTENSION)):
         result.refusals.append("it defines Tyk streams, which have no Ferrum equivalent")
@@ -57,8 +58,9 @@ def lower(document: dict) -> Definition:
     data["proxy"] = {}
     version: dict[str, Any] = {"name": "", "use_extended_paths": True, "extended_paths": {}}
     data["version_data"] = {"not_versioned": True, "versions": {"": version}}
-    if _unclear_switch(extension):
-        result.refusals.append("an enabled setting is not true or false")
+    if wrong:
+        names = fields.field_names(wrong)
+        result.refusals.append(f"settings have a value of the wrong type or are set twice ({names})")
     _info(result, mapping(extension.get("info")))
     _upstream(result, mapping(extension.get("upstream")), version)
     _server(result, mapping(extension.get("server")))
@@ -78,16 +80,37 @@ def _check(result: Definition, table: fields.Fields, item: dict, path: str) -> N
 
 
 def _enabled(section: Any) -> bool:
-    # Go reads field names without regard to case.
-    return any(value is True and str(key).lower() == "enabled" for key, value in mapping(section).items())
+    return mapping(section).get("enabled") is True
 
 
-def _unclear_switch(section: Any) -> bool:
-    """Whether an ``enabled`` field in ``section`` has a value that is no boolean, which ``_enabled`` reads as off."""
-    if isinstance(section, list):
-        return any(map(_unclear_switch, section))
-    return any(str(key).lower() == "enabled" and value is not None and not isinstance(value, bool)
-               or _unclear_switch(value) for key, value in mapping(section).items())
+def _normalized(value: Any, shape: fields.Shape, path: str, wrong: list[str]) -> Any:
+    """``value`` with the field names of ``shape``, because Go reads field names without regard to case.
+
+    ``wrong`` gets the settings of another type than Tyk's, which would read as off, and the names that are set twice.
+    """
+    if shape is None or value is None:
+        return value
+    if isinstance(shape, fields.MapOf):
+        # The keys are names of the input, such as operation IDs.
+        if isinstance(value, dict):
+            return {key: _normalized(item, shape.shape, path, wrong) for key, item in value.items()}
+    elif isinstance(shape, list):
+        if isinstance(value, list):
+            return [_normalized(item, shape[0], path, wrong) for item in value]
+    elif isinstance(shape, dict):
+        if isinstance(value, dict):
+            names, result = {name.lower(): name for name in shape}, {}
+            for key, item in value.items():
+                name = key if key in shape else names.get(str(key).lower(), key)
+                where = f"{path}.{name}".lstrip(".") if name in shape else path
+                if name in result:
+                    wrong.append(where)
+                result[name] = _normalized(item, shape.get(name), where, wrong)
+            return result
+    elif isinstance(value, shape):
+        return value
+    wrong.append(path)
+    return None
 
 
 def seconds(value: Any) -> float | None:
@@ -156,8 +179,6 @@ def _server(result: Definition, server: dict) -> None:
     data["use_mutual_tls_auth"] = _enabled(server.get("clientCertificates"))
     tags = mapping(server.get("gatewayTags"))
     data["tags"], data["tags_disabled"] = tags.get("tags"), not _enabled(tags)
-    if mistyped(server, {"customDomain": dict}):
-        result.refusals.append("its custom domain is not a mapping")
     domain = mapping(server.get("customDomain"))
     data["domain"], data["domain_disabled"] = domain.get("name"), not _enabled(domain)
     data["certificates"] = domain.get("certificates") if _enabled(domain) else []

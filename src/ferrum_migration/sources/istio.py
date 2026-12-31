@@ -960,8 +960,12 @@ class _Istio:
             unknown = ISTIO_MATCH.omitted(match)
             if unknown:
                 extra.append(f"field(s) {field_names(unknown, 10)}")
-            uri = mapping(match.get("uri"))
-            path_ok = "uri" not in wrong
+            # A null field is not set (ProtoJSON), so it must not hide the one that is.
+            uri, method = ({key: value for key, value in mapping(match.get(name)).items() if value is not None}
+                           for name in ("uri", "method"))
+            path_ok = "uri" not in wrong and len(uri) < 2
+            if len(uri) > 1:
+                extra.append("a uri with more than one value")
             extra.extend(key for key in ("headers", "queryParams", "authority", "scheme", "sourceLabels",
                                          "sourceNamespace", "withoutHeaders") if match.get(key) and key not in wrong)
             if port_condition:
@@ -973,7 +977,7 @@ class _Istio:
                 # A VirtualService uri.prefix is a plain string prefix (/api also matches /apix); flagged for the
                 # emitter's sibling report below. exact and regex matches are not prefixes. Istio-generated
                 # (route-semantics) VirtualServices use path-separated prefixes instead.
-                kind, path = "prefix", "/" if uri["prefix"] in (None, "") else uri["prefix"]
+                kind, path = "prefix", "/" if uri["prefix"] == "" else uri["prefix"]
                 if self.route_semantics and isinstance(path, str) and path != "/":
                     kind, path = "segment", (path[:-1] if path.endswith("/") else path) or "/"
             elif "regex" in uri:
@@ -997,10 +1001,9 @@ class _Istio:
                                     "ignoreUriCase: Ferrum matches this path case-sensitively. Only the exact-case "
                                     "path is routed here; other case variants answer 404 or a fail-closed response, "
                                     "and routes that could receive them were refused.")
-            method = mapping(match.get("method"))
             methods = None
             if method:
-                if isinstance(method.get("exact"), str):
+                if list(method) == ["exact"] and isinstance(method["exact"], str):
                     methods = [method["exact"].upper()]
                 else:
                     extra.append("non-exact method matcher")
@@ -2145,6 +2148,12 @@ class _Istio:
                 "does only on TCP proxies")
         if mistyped(mapping(rule.get("spec")), {"trafficPolicy": dict}) or mistyped(policy, {"tls": dict}):
             return tls, "http", "round_robin", None, "DestinationRule trafficPolicy or its tls is not a mapping"
+        levels = mapping(mapping(rule.get("spec")).get("trafficPolicy")).get("portLevelSettings")
+        if levels is not None and not (isinstance(levels, list) and all(
+                util.parse_port(mapping(mapping(level).get("port")).get("number")) for level in levels)):
+            # The setting that cannot be read may be the TLS of this port.
+            return tls, "http", "round_robin", None, (
+                "DestinationRule portLevelSettings has an entry that cannot be read")
         tls_policy = mapping(policy.get("tls"))
         mode = str(tls_policy.get("mode", "DISABLE")).upper()
         scheme = "http"
