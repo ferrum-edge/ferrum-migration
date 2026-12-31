@@ -5532,10 +5532,6 @@ class NginxSslVerifyDepthTest(unittest.TestCase):
         self.assertFalse(report.has_errors)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NginxUpstreamNameCaseTest(unittest.TestCase):
     # #39: NGINX resolves `proxy_pass http://pool` to `upstream Pool` (names compare ASCII case-insensitively), so the
     # pool must not turn into a direct host on port 80.
@@ -5764,6 +5760,11 @@ class NginxUnrepresentableAccessTest(unittest.TestCase):
                 ('http { server { server_name "a; } }', "unterminated quoted string"),
                 ("http { } http { }", "more than one http block"),
                 ("location / { return 200; }", "must be inside a server block")):
-            with self.subTest(text=text), self.assertRaises(InputError) as caught:
-                nginx(text)
-            self.assertIn(reason, str(caught.exception))
+            with self.subTest(text=text):
+                with self.assertRaises(InputError) as caught:
+                    nginx(text)
+                self.assertIn(reason, str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

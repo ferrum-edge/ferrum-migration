@@ -3397,15 +3397,20 @@ class EnvoyUnmigratedListenerTest(unittest.TestCase):
 
     def test_client_certificate_trust_outside_the_input_refuses_the_routes(self):
         file_ca = {"trusted_ca": {"filename": "/etc/synthetic/client-ca.pem"}}
-        for name, context in (
-                ("sds", {"validation_context_sds_secret_config": {"name": "client-ca"}}),
-                ("combined", {"combined_validation_context": {
+        # Optional validation (require_client_certificate unset) also refuses when the trust comes from elsewhere;
+        # without any trust source, only a required certificate does.
+        for name, required, context in (
+                ("sds", False, {"validation_context_sds_secret_config": {"name": "client-ca"}}),
+                ("combined", False, {"combined_validation_context": {
                     "default_validation_context": file_ca,
                     "validation_context_sds_secret_config": {"name": "client-ca"}}}),
-                ("no ca", {})):
+                ("no ca", True, {})):
             with self.subTest(name):
                 doc = with_client_cert_listener(minimal_bootstrap({"path_separated_prefix": "/api"}), file_ca)
-                tls = self._listener(doc)["filter_chains"][0]["transport_socket"]["typed_config"]["common_tls_context"]
+                downstream = self._listener(doc)["filter_chains"][0]["transport_socket"]["typed_config"]
+                if not required:
+                    del downstream["require_client_certificate"]
+                tls = downstream["common_tls_context"]
                 del tls["validation_context"]
                 tls.update(context)
                 result, report, plan = migrate("envoy", yaml.safe_dump(doc))

@@ -2570,6 +2570,9 @@ class IstioUnrepresentableTlsTest(unittest.TestCase):
 
     def _convert(self, server=None, rule=None, destination_tls=None):
         host = "app.shop.svc.cluster.local"
+        rule = rule or {}
+        # Istio wants no route beside a delegate.
+        action = {} if "delegate" in rule else {"route": [{"destination": {"host": host, "port": {"number": 80}}}]}
         docs = [
             {"apiVersion": "networking.istio.io/v1", "kind": "Gateway", "metadata": {"name": "gw", "namespace": "shop"},
              "spec": {"selector": {"istio": "ingressgateway"}, "servers": [
@@ -2577,8 +2580,7 @@ class IstioUnrepresentableTlsTest(unittest.TestCase):
             {"apiVersion": "networking.istio.io/v1", "kind": "VirtualService",
              "metadata": {"name": "vs", "namespace": "shop"},
              "spec": {"hosts": ["shop.example.test"], "gateways": ["gw"], "http": [
-                 {"match": [{"uri": {"prefix": "/cart"}}],
-                  "route": [{"destination": {"host": host, "port": {"number": 80}}}], **(rule or {})}]}}]
+                 {"match": [{"uri": {"prefix": "/cart"}}], **action, **rule}]}}]
         if destination_tls is not None:
             docs.append({"apiVersion": "networking.istio.io/v1", "kind": "DestinationRule",
                          "metadata": {"name": "dr", "namespace": "shop"},

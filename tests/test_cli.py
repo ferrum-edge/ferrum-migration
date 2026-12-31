@@ -9,7 +9,7 @@ from unittest import mock
 
 import yaml
 
-from helpers import fixture_path
+from helpers import fixture_path, one_proxy, plugins_of
 
 from ferrum_migration.cli import main
 from ferrum_migration.envprofile import KNOWN_SETTINGS, RUN_MODES, active_settings, conf_value
@@ -565,8 +565,10 @@ acls: [{consumer: nobody, group: suspended}]
         self.assertEqual(code, 4, stderr)
         resources = yaml.safe_load(self.read(out, "resources.yaml"))
         self.assertEqual([p["labels"]["ferrum-migration/status"] for p in resources["proxies"]], ["refused"])
-        self.assertEqual([p["config"]["status_code"] for p in resources["plugin_configs"]
-                          if p["plugin_name"] == "request_termination"], [503])
+        guarded = one_proxy(self, resources, "/guarded")
+        self.assertEqual([(p["plugin_name"], p["config"]["status_code"], "trigger" in p["config"])
+                          for p in plugins_of(resources, guarded)], [("request_termination", 503, False)])
+        self.assertNotIn("s.internal", self.read(out, "resources.yaml"))
         report = json.loads(self.read(out, "migration-report.json"))
         self.assertEqual((report["summary"]["migrated_routes"], report["summary"]["credentials_emitted"]), (0, 0))
         for text in (stdout, stderr, *(self.read(out, name) for name in OUTPUT_FILES)):

@@ -2473,10 +2473,6 @@ class KongMappedIpEntriesTest(unittest.TestCase):
                 self.assertEqual(self.mapped_caveats(report), [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class KongFailoverTargetsTest(unittest.TestCase):
     # #38: Kong 3.12+ failover targets take traffic only when every regular target is unhealthy. Ferrum has no
     # standby targets, so they must not join the regular pool.
@@ -2684,7 +2680,7 @@ class KongUnrepresentableAccessControlTest(unittest.TestCase):
     def test_jwt_settings_that_would_verify_tokens_differently_refuse_the_route(self):
         for config, reason in (
                 ({"secret_is_base64": True}, "secret_is_base64"),
-                ({"maximum_expiration": 3600}, "maximum_expiration"),
+                ({"maximum_expiration": 3600, "claims_to_verify": ["exp"]}, "maximum_expiration"),
                 ({"header_names": ["authorization", "x-token"]}, "several token headers"),
                 ({"header_names": ["x token"]}, "not a valid HTTP header token"),
                 ({"claims_to_verify": {"exp": True}}, "claims_to_verify has unexpected types")):
@@ -2776,3 +2772,7 @@ class KongUnrepresentableAccessControlTest(unittest.TestCase):
                          ["Some response transformations were not translated: add, json body, rename, replace."])
         self.assertNotIn("test-only-response-secret",
                          json.dumps([result.config, [c.to_dict() for c in report.caveats]]))
+
+
+if __name__ == "__main__":
+    unittest.main()

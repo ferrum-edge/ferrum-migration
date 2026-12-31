@@ -2866,10 +2866,6 @@ class TraefikBufferingRequestStreamingTest(unittest.TestCase):
                     "ferrum-migration/status"], "refused")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TraefikNegativePriorityTest(unittest.TestCase):
     # #43: Traefik replaces only an omitted or zero priority with the rule length. A negative priority ranks below
     # every other router, so it must not become the rule length and shadow the exact route.
@@ -3029,13 +3025,20 @@ class TraefikUnrepresentableMiddlewareTest(unittest.TestCase):
                 self.assertIn(reason, self._refusal(middlewares, list(middlewares), path))
 
     def test_requests_of_a_refused_rule_do_not_reach_the_catch_all(self):
-        # Each rule is narrower than its path, so without a guard its requests would go to the catch-all's backend.
-        for rule, path in (("PathPrefix(`/admin`) && PathPrefix(`/admin/users`)", "/admin/users/1"),
-                           ("PathPrefix(`/admin`) && ClientIP(`192.0.2.0/24`)", "/admin/users"),
-                           ("Path(`/admin/{id}`)", "/admin/7")):
-            with self.subTest(rule=rule):
+        # Traefik's PathPrefix also matches /admin.php, which no /admin placeholder answers in Ferrum: the catch-all
+        # needs a guard for it. A template rule has no path of its own to refuse, so it takes the catch-all with it.
+        guarded = {"/admin/users/1": "refused", "/admin.php": "guard", "/shop": "migrated"}
+        for router, answers in (
+                ({"rule": "PathPrefix(`/admin`) && PathPrefix(`/admin/users`)"}, guarded),
+                ({"rule": "PathPrefix(`/admin`) && ClientIP(`192.0.2.0/24`)"}, guarded),
+                ({"rule": "Path(`/admin/{id}`)", "ruleSyntax": "v2"}, {"/admin/7": "refused"})):
+            with self.subTest(router=router):
                 result, _report, _ = asserted(yaml.safe_dump({"http": {
-                    "routers": {"admin": {"rule": rule, "service": "s"},
+                    "routers": {"admin": {**router, "service": "s"},
                                 "all": {"rule": "PathPrefix(`/`)", "service": "s"}},
                     "services": {"s": {"loadBalancer": {"servers": [{"url": "http://s.internal:8080"}]}}}}}))
-                self.assertEqual(answer(result.config, "any.example.test", path), "refused")
+                self.assertEqual({path: answer(result.config, "any.example.test", path) for path in answers}, answers)
+
+
+if __name__ == "__main__":
+    unittest.main()
