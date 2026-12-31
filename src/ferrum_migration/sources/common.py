@@ -275,7 +275,7 @@ _SENSITIVE_WORDS = (
     "csrf",
     "xsrf",
 )
-#: Additional stems Ferrum Edge v1.6.0 rejects in ``$(header.<name>)`` templates
+#: Additional stems Ferrum Edge v1.7.0 rejects in ``$(header.<name>)`` templates
 #: (``request_transformer::template_source_name_is_sensitive`` / ``metadata_redaction::is_sensitive_header_name``).
 _EDGE_TEMPLATE_EXTRA_STEMS = (
     "passw",
@@ -571,7 +571,7 @@ def _has_edge_key_material(tokens: list[str]) -> bool:
 
 
 def is_edge_sensitive_template_header(name: str) -> bool:
-    """Whether Ferrum Edge v1.6.0 rejects ``$(header.<name>)`` for this header name.
+    """Whether Ferrum Edge v1.7.0 rejects ``$(header.<name>)`` for this header name.
 
     Mirrors ``request_transformer::template_source_name_is_sensitive`` (built-in credential headers plus
     ``metadata_redaction::is_sensitive_header_name``): blocks credential stems, credential-class tokens,
@@ -1129,7 +1129,7 @@ _CORS_MAX_COMPILED_COST = 512
 
 
 def _cors_regex_problem(pattern: str) -> str | None:
-    """Validate that a CORS origin regex stays within Ferrum Edge v1.6.0's Rust regex limits.
+    """Validate that a CORS origin regex stays within Ferrum Edge v1.7.0's Rust regex limits.
 
     Ferrum wraps each origin regex as ``^(?:<pattern>)$`` and compiles it with
     ``nest_limit(24)``, ``size_limit(64 KiB)``, and ``dfa_size_limit(64 KiB)``.
@@ -1858,7 +1858,7 @@ def is_loopback_ip_literal(host: str) -> bool:
 
 
 def correlation_id_header_ok(name: Any) -> bool:
-    """Whether ``name`` is accepted by Ferrum Edge v1.6.0 ``correlation_id.header_name``."""
+    """Whether ``name`` is accepted by Ferrum Edge v1.7.0 ``correlation_id.header_name``."""
     if not isinstance(name, str):
         return False
     trimmed = name.strip()
@@ -1884,7 +1884,7 @@ def compression_config(
     remove_accept_encoding: bool | None = None,
     weaken_strong_etag: bool | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.6.0 ``compression`` plugin config, rejecting unsupported values."""
+    """Build a Ferrum Edge v1.7.0 ``compression`` plugin config, rejecting unsupported values."""
     config: dict[str, Any] = {}
     if algorithms is not None:
         if not isinstance(algorithms, list) or not algorithms:
@@ -1968,7 +1968,7 @@ def fault_injection_config(
     delay: dict[str, Any] | None = None,
     match_headers: dict[str, str] | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.6.0 ``fault_injection`` config."""
+    """Build a Ferrum Edge v1.7.0 ``fault_injection`` config."""
     config: dict[str, Any] = {}
     if abort is not None:
         status = util.as_int(abort.get("status_code"))
@@ -2023,7 +2023,7 @@ def fault_injection_config(
 
 
 def _is_valid_mirror_host(norm_host: str) -> bool:
-    """Mirror Ferrum Edge v1.6.0 ``request_mirror::parse_mirror_host`` host rules.
+    """Mirror Ferrum Edge v1.7.0 ``request_mirror::parse_mirror_host`` host rules.
 
     Accepts canonical IPv4/IPv6 literals (without IPv6 ``%`` zone identifiers) and plain ASCII DNS
     domain names whose labels avoid IDNA/Punycode (``xn--``) UTS #46 edge cases and whose final
@@ -2061,7 +2061,7 @@ def request_mirror_config(
     mirror_request_body: bool | None = None,
     max_body_bytes: int | None = None,
 ) -> tuple[dict | None, str | None]:
-    """Build a Ferrum Edge v1.6.0 ``request_mirror`` config."""
+    """Build a Ferrum Edge v1.7.0 ``request_mirror`` config."""
     norm_host = util.normalize_backend_host(host)
     if norm_host is None or not _is_valid_mirror_host(norm_host):
         return None, "mirror_host is not a valid hostname or IP address"

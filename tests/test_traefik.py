@@ -2307,7 +2307,7 @@ class TraefikHardeningTest(unittest.TestCase):
 
 class TraefikAuditFixesTest(unittest.TestCase):
     def test_plaintext_mirror_names_the_fips_mode_that_refuses_it(self):
-        # Ferrum Edge v1.6.0 refuses request_mirror.allow_plaintext with FERRUM_FIPS_MODE=enforce
+        # Ferrum Edge v1.7.0 refuses request_mirror.allow_plaintext with FERRUM_FIPS_MODE=enforce
         # (src/fips/policy.rs), so the report says it for the mirrors that need the option and are in the output, and
         # only for them: not for a loopback IP address, and not for a mirror that a path rewrite removes.
         for url, rewrite, plaintext in (("http://shadow.internal:9090", False, True),
