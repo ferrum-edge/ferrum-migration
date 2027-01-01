@@ -7,6 +7,9 @@ import yaml
 from helpers import answer, assert_structurally_valid, codes, live_routes, migrate, one_proxy, own_plugins_of, plugin, \
     plugins_of, read_fixture, upstream_of
 
+# A placeholder that decK fills in when it applies the file; the converter reads it as text.
+DECK_SWITCH = '${{ env "DECK_SWITCH" | toBool }}'
+
 
 class KongFixtureTest(unittest.TestCase):
     def setUp(self):
@@ -1947,19 +1950,69 @@ class KongMalformedSettingTest(unittest.TestCase):
                     self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
                     self.assertIn("allow/deny lists have unexpected types", " ".join(c.message for c in report.caveats))
 
-    def test_switch_of_an_authentication_plugin_that_is_no_boolean_refuses(self):
-        for name, switches in (("key-auth", ("key_in_header", "key_in_query", "key_in_body", "hide_credentials")),
-                               ("basic-auth", ("hide_credentials",)), ("jwt", ("secret_is_base64",)),
-                               ("acl", ("include_consumer_groups", "hide_groups_header"))):
+    def test_switch_of_a_plugin_that_is_no_boolean_refuses(self):
+        for name, switches, config in (
+                ("key-auth", ("key_in_header", "key_in_query", "key_in_body", "hide_credentials"), {}),
+                ("basic-auth", ("hide_credentials",), {}), ("jwt", ("secret_is_base64",), {}),
+                ("acl", ("include_consumer_groups", "hide_groups_header"), {"allow": ["staff"]}),
+                ("cors", ("credentials", "preflight_continue", "private_network"), {"origins": ["https://a.example"]}),
+                ("rate-limiting", ("hide_client_headers",), {"minute": 5, "policy": "local"}),
+                ("request-size-limiting", ("require_content_length",), {"allowed_payload_size": 5})):
             for switch in switches:
-                config = {"allow": ["staff"]} if name == "acl" else {}
-                for value in ("false", "true", 0, []):
+                for value in ("false", "true", 0, [], DECK_SWITCH):
                     with self.subTest(name=name, switch=switch, value=value):
                         _result, report, proxy = self._convert(name, {**config, switch: value})
                         self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
                         self.assertIn(f"{switch} is not true or false", " ".join(c.message for c in report.caveats))
                 self.assertEqual(self._convert(name, {**config, switch: None})[2]["labels"]["ferrum-migration/status"],
                                  "migrated")
+
+    def test_cors_credentials_follow_the_source(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                result, _report, proxy = self._convert("cors", {
+                    "origins": ["https://a.example"], "credentials": value, "private_network": value})
+                config, = [item["config"] for item in own_plugins_of(result.config, proxy)
+                           if item["plugin_name"] == "cors"]
+                self.assertIs(config["allow_credentials"], value)
+                self.assertIs(config["allow_private_network"], value)
+
+    def test_plugin_whose_enabled_is_no_boolean_refuses(self):
+        def convert(value, level):
+            plugin = {"name": "cors", "enabled": value, "config": {"origins": ["https://a.example"]}}
+            route = {"name": "r", "paths": ["/a"], **({"plugins": [plugin]} if level == "route" else {})}
+            result, report, _ = migrate("kong", yaml.safe_dump({
+                "_format_version": "3.0", "services": [{"name": "s", "url": "http://s.internal", "routes": [route]}],
+                "plugins": [plugin] if level == "global" else []}))
+            return report, one_proxy(self, result.config, "/a")["labels"]["ferrum-migration/status"]
+        for level in ("route", "global"):
+            for value in ("false", "true", 0, DECK_SWITCH):
+                with self.subTest(level=level, value=value):
+                    report, status = convert(value, level)
+                    self.assertEqual(status, "refused")
+                    self.assertIn("enabled is not true or false", " ".join(c.message for c in report.caveats))
+            for value in (None, True, False):
+                with self.subTest(level=level, value=value):
+                    self.assertEqual(convert(value, level)[1], "migrated")
+
+    def test_switch_of_a_route_that_is_no_boolean_refuses(self):
+        def convert(name, value):
+            result, report, _ = migrate("kong", yaml.safe_dump({"_format_version": "3.0", "services": [{
+                "name": "s", "url": "http://s.internal", "routes": [{"name": "r", "paths": ["/a"], name: value}]}]}))
+            return report, one_proxy(self, result.config, "/a")
+        for name, field in (("strip_path", "strip_listen_path"), ("preserve_host", "preserve_host_header"),
+                            ("request_buffering", None)):
+            for value in ("false", "true", 0, DECK_SWITCH):
+                with self.subTest(name=name, value=value):
+                    report, proxy = convert(name, value)
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], "refused")
+                    self.assertIn(f"{name} is not true or false", " ".join(c.message for c in report.caveats))
+            for value in (None, True, False):
+                with self.subTest(name=name, value=value):
+                    proxy = convert(name, value)[1]
+                    self.assertEqual(proxy["labels"]["ferrum-migration/status"], "migrated")
+                    if field and value is not None:
+                        self.assertIs(proxy[field], value)
 
     def test_route_matcher_of_the_wrong_type_refuses(self):
         def convert(matchers):

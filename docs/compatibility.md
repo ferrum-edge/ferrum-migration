@@ -5,7 +5,8 @@
 > effect starting with `1.0.0` (which targeted Ferrum Edge `v1.0.1`); `1.1.0` targeted
 > Ferrum Edge `v1.1.0`, `1.2.0` targeted Ferrum Edge `v1.2.0`, `1.4.0` targeted Ferrum Edge
 > `v1.4.0` (there is no `1.3.0`), `1.5.0` targeted Ferrum Edge `v1.5.0`, `1.6.0` targeted
-> Ferrum Edge `v1.6.0`, and `1.7.0` targets Ferrum Edge `v1.7.0`.
+> Ferrum Edge `v1.6.0`, and `1.7.0` and `1.7.1` target Ferrum
+> Edge `v1.7.0`.
 
 Ferrum Migration follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 (`X.Y.Z`, with `__version__` in `src/ferrum_migration/__init__.py` as the single

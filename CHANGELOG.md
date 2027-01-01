@@ -10,6 +10,31 @@ Releases are `vX.Y.Z` tags; see [docs/releasing.md](docs/releasing.md).
 
 ## [Unreleased]
 
+## [1.7.1] - 2027-01-01
+
+**Kong: some settings that are not `true` or `false` were read wrongly, without a word in the report.** Two cases
+matter most: text such as `credentials: "false"`, and decK placeholders such as `${{ env "DECK_X" | toBool }}`, which
+only decK can fill in. The converter now refuses the routes that such a setting applies to (exit code 4). Files with
+plain `true` and `false` give the same result as before, and only Kong inputs are affected.
+
+If you converted a Kong file with such a value, compare these settings in `resources.yaml` with the source, or convert
+again. The most important one is `allow_credentials` of the `cors` plugin: in all releases from 1.0.0 to 1.7.0 it was
+`true` for any text. To convert a file with decK placeholders, let decK fill them in first:
+`deck file render --populate-env-vars`.
+
+Targets **Ferrum Edge `v1.7.0`**, like 1.7.0.
+
+### Fixed
+
+- **Kong `cors`:** `credentials` and `private_network`. Any text counted as true, so `"false"` allowed credentials, or
+  requests from public pages to a private network, for the listed origins.
+- **Kong `request-size-limiting`:** `require_content_length`. `"true"` counted as false, so the route was migrated
+  without this check. Plain `true` was already refused.
+- **Kong `rate-limiting`:** `hide_client_headers`. `"true"` counted as false, so clients saw the rate limit headers.
+- **Kong routes:** `strip_path`, `preserve_host` and `request_buffering`. They counted as the default, so for example
+  `strip_path: "false"` still removed the path.
+- **Kong plugins:** `enabled`. A plugin with `enabled: "false"` counted as enabled.
+
 ## [1.7.0] - 2026-12-31
 
 **Some inputs that 1.6.0 converted with exit code 0 now end with exit code 4, and some NGINX routes no longer pass

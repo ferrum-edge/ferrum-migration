@@ -1765,6 +1765,10 @@ def has_leading_zero_origin_port(origin: str) -> bool:
 def cors_config(origins: Any, methods: Any = None, headers: Any = None, exposed: Any = None,
                 credentials: Any = None, max_age: Any = None, preflight_continue: Any = None,
                 private_network: Any = None, unmatched_preflights: str | None = None) -> tuple[dict | None, str | None]:
+    for name, value in (("credentials", credentials), ("preflight_continue", preflight_continue),
+                        ("private_network", private_network)):
+        if value is not None and not isinstance(value, bool):  # "false" must not count as true
+            return None, f"{name} is not true or false"
     if not isinstance(origins, list) or not origins:
         return None, "no allowed origins"
     if len(origins) > 64:
@@ -1803,20 +1807,19 @@ def cors_config(origins: Any, methods: Any = None, headers: Any = None, exposed:
         if items:
             config[field_name] = items
     if credentials is not None:
-        creds_bool = bool(credentials)
-        if creds_bool and any(_cors_origin_effectively_universal(item) for item in clean):
+        if credentials and any(_cors_origin_effectively_universal(item) for item in clean):
             return None, ("allow_credentials=true cannot be combined with an effectively universal origin matcher "
                           "(such as exact 'null', a prefix without a scheme://host: boundary, or a broad regex)")
-        config["allow_credentials"] = creds_bool
+        config["allow_credentials"] = credentials
     if max_age is not None:
         age = util.as_int(max_age)
         if age is None or age < 0 or age > (1 << 64) - 1:
             return None, "max_age is not representable"
         config["max_age"] = age
     if preflight_continue is not None:
-        config["preflight_continue"] = bool(preflight_continue)
+        config["preflight_continue"] = preflight_continue
     if private_network is not None:
-        config["allow_private_network"] = bool(private_network)
+        config["allow_private_network"] = private_network
     if unmatched_preflights is not None:
         if unmatched_preflights not in ("forward", "ignore"):
             return None, "unmatched_preflights must be 'forward' or 'ignore'"
