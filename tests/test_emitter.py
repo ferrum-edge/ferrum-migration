@@ -855,6 +855,17 @@ class MatchingTest(unittest.TestCase):
         self.assertIsNone(built)
         self.assertIsNotNone(problem)
 
+    def test_cors_switch_that_is_no_boolean_is_refused(self):
+        from ferrum_migration.sources.common import cors_config
+
+        for name in ("credentials", "preflight_continue", "private_network"):
+            for value in ("false", "true", 0, 1, []):
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(cors_config(["https://example.test"], **{name: value}),
+                                     (None, f"{name} is not true or false"))
+            for value in (True, False):
+                self.assertIsNotNone(cors_config(["https://example.test"], **{name: value})[0])
+
     def test_termination_validation_global_and_edge_cases(self):
         from ferrum_migration.model import PluginSpec
         # 205 with non-empty body, reserved header, trailing whitespace, whitespace-only content_type,

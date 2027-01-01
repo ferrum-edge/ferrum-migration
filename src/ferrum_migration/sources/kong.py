@@ -1312,6 +1312,9 @@ class _Kong:
                 self.report.warning("kong-plugin-omitted", ref, f"Omitted: {COSMETIC_PLUGINS[name]}.")
                 return ("omit",)
             return ("refuse", f"plugin {safe_label(name, 40)} has no safe Ferrum equivalent")
+        unclear = _unclear_switches(raw, "enabled")
+        if unclear:
+            return ("refuse", unclear)
         outcome = handler(self, config, ref)
         if outcome[0] != "refuse":
             self._report_fields(KONG_PLUGIN, raw, ref)
@@ -1789,6 +1792,9 @@ class _Kong:
         plugins, termination, plugin_refusals = self._effective_plugins(index, service_key, frozenset(protocols))
         if service_key is not None and service_key in self.invalid_enabled_services:
             plugin_refusals.append("service has a non-boolean enabled field")
+        unclear = _unclear_switches(route, "strip_path", "preserve_host", "request_buffering")
+        if unclear:
+            plugin_refusals.append(unclear)
         if index in self.unresolved_service_routes:
             plugin_refusals.append("route references an unknown, malformed or ambiguous service")
             self.report.error("kong-route-service-unresolved", ref,
@@ -2190,7 +2196,8 @@ def _kong_consumer_headers(self: _Kong, ref: str) -> None:
 
 
 def _unclear_switches(config: dict, *names: str) -> str | None:
-    """Why the switches of an authentication plugin cannot be read: another type would count as the default."""
+    """Why the switches of a plugin cannot be read: another type, such as ``"false"``, would count as the default or as
+    true."""
     wrong = mistyped(config, dict.fromkeys(names, bool))
     return f"{', '.join(wrong)} is not true or false" if wrong else None
 
@@ -2324,6 +2331,9 @@ def _kong_acl(self: _Kong, config: dict, ref: str) -> tuple:
 
 
 def _kong_rate_limiting(self: _Kong, config: dict, ref: str) -> tuple:
+    unclear = _unclear_switches(config, "hide_client_headers")
+    if unclear:
+        return ("refuse", unclear)
     windows: dict[str, int] = {}
     capped: list[str] = []
     for unit, field_name in (("second", "requests_per_second"), ("minute", "requests_per_minute"),
@@ -2367,10 +2377,10 @@ _FERRUM_DEFAULT_CORS_HEADERS = ["Content-Type", "Authorization", "X-Requested-Wi
 
 
 def _kong_cors(self: _Kong, config: dict, ref: str) -> tuple:
-    raw_preflight_continue = config.get("preflight_continue")
-    if raw_preflight_continue is not None and not isinstance(raw_preflight_continue, bool):
-        return ("refuse", "CORS preflight_continue must be a boolean")
-    if raw_preflight_continue is True:
+    unclear = _unclear_switches(config, "credentials", "preflight_continue", "private_network")
+    if unclear:
+        return ("refuse", unclear)
+    if config.get("preflight_continue"):
         return ("refuse", "preflight_continue: true lets the upstream control OPTIONS CORS headers in Kong, "
                           "whereas Ferrum replaces them with gateway-generated headers")
     raw_origins = config.get("origins")
@@ -2545,6 +2555,9 @@ def _kong_ipv4_mapped_entries(self: _Kong, plugin_config: dict[str, list[str]], 
 
 
 def _kong_request_size(self: _Kong, config: dict, ref: str) -> tuple:
+    unclear = _unclear_switches(config, "require_content_length")
+    if unclear:
+        return ("refuse", unclear)
     size = config.get("allowed_payload_size", 128)
     number = util.as_int(size)
     if number is None or number <= 0:
